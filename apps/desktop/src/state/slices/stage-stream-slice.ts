@@ -147,13 +147,51 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     return currentDraft || snapshotDraft;
   }
 
+  function publishComposerDraftForScope(
+    scopeKey: string,
+    text: string,
+    immediate: boolean = true,
+  ): void {
+    const cleanScope = scopeKey.trim();
+    if (!cleanScope) return;
+    const snap = getState();
+    if (cleanScope.startsWith("draft::")) {
+      const hostId = cleanScope.slice("draft::".length).trim();
+      if (!hostId) return;
+      const draftConfig: ComposerDraftConfig = {
+        provider: snap.draftProvider,
+        acp_agent_id: snap.draftAcpAgentId ?? null,
+        model: snap.draftModels[snap.draftProvider] ?? null,
+        effort: snap.draftEffort,
+        fast_mode: snap.draftFastMode,
+        mode: snap.draftMode,
+      };
+      void orbitIpc.syncComposerDraft(
+        hostId,
+        COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+        text,
+        draftConfig,
+        immediate,
+      );
+      return;
+    }
+    const sepIdx = cleanScope.indexOf("::");
+    if (sepIdx <= 0) return;
+    const hostId = cleanScope.slice(0, sepIdx).trim();
+    const agentId = cleanScope.slice(sepIdx + 2).trim();
+    if (!hostId || !agentId || agentId.startsWith("opt_")) return;
+    void orbitIpc.syncComposerDraft(hostId, agentId, text, null, immediate);
+  }
+
   function restoreComposerDraftSnapshot(
     scopeKey: string,
     snapshot: ComposerDraftSnapshot,
   ): void {
+    let restoredText = "";
     setState((s) => {
       const currentDraft = s.composerDrafts[scopeKey] ?? "";
       const mergedDraft = mergeRestoredDraftText(snapshot.draft, currentDraft);
+      restoredText = mergedDraft;
 
       const currentDirective = s.slashDirectives[scopeKey] ?? null;
       const mergedDirective = currentDirective ?? snapshot.slashDirective;
@@ -197,6 +235,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       };
     });
     draftPersistence.flushNow();
+    publishComposerDraftForScope(scopeKey, restoredText, true);
   }
 
   function rememberLocalQueuedDraftExtras(
@@ -596,7 +635,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         worktreeRepoPath?: string | null;
         workspaceId?: string | null;
       },
-      opts?: { fromRemote?: boolean },
+      opts?: { fromRemote?: boolean; syncLiveDraft?: boolean },
     ): void {
       setState(
         (s) => {
@@ -634,7 +673,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         },
         true,
       );
-      if (opts?.fromRemote) {
+      if (opts?.fromRemote || opts?.syncLiveDraft === false) {
         return;
       }
       const nextSnap = getState();
@@ -868,15 +907,20 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         if (cfg.provider && cfg.provider !== cur.draftProvider) {
           patch.provider = cfg.provider;
         }
-        if (cfg.acp_agent_id !== undefined && cfg.acp_agent_id !== cur.draftAcpAgentId) {
-          patch.acpAgentId = cfg.acp_agent_id;
+        const nextAcpId = cfg.acp_agent_id ?? null;
+        if (
+          (cfg.acp_agent_id !== undefined || patch.provider !== undefined) &&
+          nextAcpId !== cur.draftAcpAgentId
+        ) {
+          patch.acpAgentId = nextAcpId;
         }
         const effectiveProvider = patch.provider ?? cur.draftProvider;
+        const nextModel = cfg.model ?? null;
         if (
-          cfg.model !== undefined &&
-          cfg.model !== (cur.draftModels[effectiveProvider] ?? null)
+          (cfg.model !== undefined || patch.provider !== undefined) &&
+          nextModel !== (cur.draftModels[effectiveProvider] ?? null)
         ) {
-          patch.model = cfg.model;
+          patch.model = nextModel;
         }
         if (cfg.effort && cfg.effort !== cur.draftEffort) {
           patch.effort = cfg.effort;
@@ -890,6 +934,25 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         if (Object.keys(patch).length > 0) {
           ctx.actions.setDraftConfig(patch, { fromRemote: true });
         }
+      }
+    },
+
+    syncComposerDraftScope(scopeKey: string, text: string, immediate: boolean = true): void {
+      publishComposerDraftForScope(scopeKey, text, immediate);
+    },
+
+    async hydrateSyncedComposerDraftsForHost(hostId: string): Promise<void> {
+      const cleanHost = hostId.trim();
+      if (!cleanHost) return;
+      try {
+        const drafts = await orbitIpc.listSyncedComposerDrafts(cleanHost);
+        for (const draft of drafts) {
+          if (draft?.scope_key) {
+            ctx.actions.applyRemoteComposerDraft(cleanHost, draft.scope_key, draft);
+          }
+        }
+      } catch {
+        // Best-effort hydration on connect/switch.
       }
     },
 
@@ -959,6 +1022,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         composerDrafts: { ...s.composerDrafts, [key]: next },
       }));
       draftPersistence.markDirty(key);
+      publishComposerDraftForScope(key, next, true);
       notifyToast(translateGlobal("composer.toastCited", { citation: clean }));
       ctx.actions.focusComposer();
     },
@@ -988,9 +1052,11 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       const clean = text.trim();
       if (!clean) return;
       const key = composerScopeKey(getState());
+      let nextDraftText = "";
       setState((s) => {
         const existing = (s.composerDrafts[key] ?? "").trimEnd();
         const nextText = existing ? `${existing}\n\n${clean}` : clean;
+        nextDraftText = nextText;
         return {
           ...s,
           composerDrafts: {
@@ -999,6 +1065,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           },
         };
       });
+      publishComposerDraftForScope(key, nextDraftText, true);
       ctx.actions.refreshSidebarView();
     },
 
@@ -1656,6 +1723,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             composerDrafts: { ...s.composerDrafts, [submitTarget.scopeKey]: "" },
           }));
           draftPersistence.flushNow();
+          publishComposerDraftForScope(submitTarget.scopeKey, "", true);
         };
         const applyImmediateMode = async (nextMode: SessionMode) => {
           clearBareCommand();
@@ -2107,6 +2175,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           slashDirectives: { ...s.slashDirectives, [submitTarget.scopeKey]: null },
         }));
         draftPersistence.flushNow();
+        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
         void ctx.actions.forkAgent({
           hostId: submitTarget.hostId,
           sourceAgentId: submitTarget.agentId,
@@ -2124,6 +2193,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           slashDirectives: { ...s.slashDirectives, [submitTarget.scopeKey]: null },
         }));
         draftPersistence.flushNow();
+        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
         const stillOnOrigin =
           getState().selectedHostId === submitTarget.hostId &&
           (getState().isDraftNewSession || !getState().selectedAgentId) === submitTarget.isDraftNewSession &&
@@ -2140,6 +2210,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           composerDrafts: { ...s.composerDrafts, [submitTarget.scopeKey]: "" },
         }));
         draftPersistence.flushNow();
+        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
         const stillOnOrigin =
           getState().selectedHostId === submitTarget.hostId &&
           (getState().isDraftNewSession || !getState().selectedAgentId) === submitTarget.isDraftNewSession &&
@@ -2175,6 +2246,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           slashDirectives: { ...s.slashDirectives, [submitTarget.scopeKey]: null },
         }));
         draftPersistence.flushNow();
+        publishComposerDraftForScope(submitTarget.scopeKey, "", true);
         try {
           const detail = getState().hostDetails[submitTarget.hostId];
           const activeAgent = detail?.agents.find((a) => a.agent_id === submitTarget.agentId);
@@ -2407,6 +2479,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         true,
       );
       draftPersistence.flushNow();
+      publishComposerDraftForScope(submitTarget.scopeKey, "", true);
 
       const commitSubmissionSuccess = () => {
         if (sentImages.length > 0) {
@@ -2815,6 +2888,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             [key]: [...(s.diffQuotes[key] ?? []), ...(extras?.quotes ?? [])],
           },
         }));
+        publishComposerDraftForScope(key, getState().composerDrafts[key] ?? "", true);
         ctx.actions.refreshSidebarView();
         if (composerScopeKey(getState()) === key) {
           ctx.actions.focusComposer();
@@ -2855,6 +2929,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           [key]: list.filter((_, idx) => idx !== index),
         },
       }));
+      publishComposerDraftForScope(key, getState().composerDrafts[key] ?? "", true);
       ctx.actions.refreshSidebarView();
       ctx.actions.focusComposer();
     },

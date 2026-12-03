@@ -72,13 +72,6 @@ const LAUNCHPAD_TILES: OrbitLaunchpadTile[] = [
     subtitleRes: $r('app.string.sidepanel_tile_briefing_sub'),
     fallbackTitle: 'Briefing',
     requiresAgent: false
-  },
-  {
-    kind: 'automations',
-    titleRes: $r('app.string.sidepanel_tile_automations'),
-    subtitleRes: $r('app.string.sidepanel_tile_automations_sub'),
-    fallbackTitle: 'Automations',
-    requiresAgent: false
   }
 ];
 
@@ -250,7 +243,7 @@ export struct OrbitSidePanelLaunchpad {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
     .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     .backgroundColor(this.store.palette.canvas)
   }

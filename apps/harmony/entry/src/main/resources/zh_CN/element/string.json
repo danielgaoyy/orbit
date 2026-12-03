@@ -285,8 +285,16 @@
       "value": "取消运行"
     },
     {
+      "name": "automations_action_delete_schedule",
+      "value": "删除定时任务"
+    },
+    {
       "name": "automations_action_fire_now",
       "value": "立即触发"
+    },
+    {
+      "name": "automations_action_new",
+      "value": "新建"
     },
     {
       "name": "automations_action_pause",
@@ -301,6 +309,10 @@
       "value": "运行"
     },
     {
+      "name": "automations_action_run_now",
+      "value": "立即运行"
+    },
+    {
       "name": "automations_action_runs",
       "value": "记录"
     },
@@ -313,12 +325,100 @@
       "value": "创建定时任务"
     },
     {
+      "name": "automations_create_title",
+      "value": "新建自动化"
+    },
+    {
+      "name": "automations_create_type_label",
+      "value": "类型"
+    },
+    {
+      "name": "automations_criteria_progress",
+      "value": "%d/%d 条件通过"
+    },
+    {
+      "name": "automations_cron_custom",
+      "value": "自定义"
+    },
+    {
+      "name": "automations_cron_daily_time",
+      "value": "每天 %s"
+    },
+    {
+      "name": "automations_cron_every_15m",
+      "value": "每 15 分钟"
+    },
+    {
+      "name": "automations_cron_every_30m",
+      "value": "每 30 分钟"
+    },
+    {
+      "name": "automations_cron_every_n_hr",
+      "value": "每 %d 小时"
+    },
+    {
+      "name": "automations_cron_every_n_min",
+      "value": "每 %d 分钟"
+    },
+    {
+      "name": "automations_cron_hourly",
+      "value": "每小时"
+    },
+    {
+      "name": "automations_cron_weekdays_time",
+      "value": "工作日 %s"
+    },
+    {
+      "name": "automations_cron_weekly_mon_time",
+      "value": "每周一 %s"
+    },
+    {
       "name": "automations_delete_schedule_message",
       "value": "删除后将从当前主机移除该定时任务，并停止后续执行。"
     },
     {
       "name": "automations_delete_schedule_title",
       "value": "删除定时任务「%s」？"
+    },
+    {
+      "name": "automations_detail_back",
+      "value": "返回"
+    },
+    {
+      "name": "automations_detail_goal",
+      "value": "目标循环"
+    },
+    {
+      "name": "automations_detail_monitor",
+      "value": "监控守望"
+    },
+    {
+      "name": "automations_detail_schedule",
+      "value": "定时任务"
+    },
+    {
+      "name": "automations_detail_timer",
+      "value": "条件计时器"
+    },
+    {
+      "name": "automations_detail_workflow",
+      "value": "工作流"
+    },
+    {
+      "name": "automations_duration_mins",
+      "value": "%d 分钟"
+    },
+    {
+      "name": "automations_duration_secs",
+      "value": "%d 秒"
+    },
+    {
+      "name": "automations_empty_all_sub",
+      "value": "可在当前主机创建定时任务、自主目标或实时监控。"
+    },
+    {
+      "name": "automations_empty_all_title",
+      "value": "暂无自动化任务"
     },
     {
       "name": "automations_empty_goals_sub",
@@ -361,6 +461,118 @@
       "value": "暂无工作流运行记录"
     },
     {
+      "name": "automations_enabled_label",
+      "value": "启用状态"
+    },
+    {
+      "name": "automations_exit_code",
+      "value": "退出码 %d"
+    },
+    {
+      "name": "automations_field_cadence",
+      "value": "执行频率"
+    },
+    {
+      "name": "automations_field_condition",
+      "value": "触发策略"
+    },
+    {
+      "name": "automations_field_criteria",
+      "value": "验收条件"
+    },
+    {
+      "name": "automations_field_cron",
+      "value": "Cron 表达式"
+    },
+    {
+      "name": "automations_field_duration",
+      "value": "触发时长"
+    },
+    {
+      "name": "automations_field_last_event",
+      "value": "最近匹配事件"
+    },
+    {
+      "name": "automations_field_max_iter",
+      "value": "最大轮次"
+    },
+    {
+      "name": "automations_field_monitor_kind",
+      "value": "监听方式"
+    },
+    {
+      "name": "automations_field_monitor_target",
+      "value": "监听目标"
+    },
+    {
+      "name": "automations_field_name",
+      "value": "名称"
+    },
+    {
+      "name": "automations_field_objective",
+      "value": "目标描述"
+    },
+    {
+      "name": "automations_field_options",
+      "value": "运行选项"
+    },
+    {
+      "name": "automations_field_pattern",
+      "value": "匹配规则"
+    },
+    {
+      "name": "automations_field_prompt",
+      "value": "执行指令"
+    },
+    {
+      "name": "automations_field_run_count",
+      "value": "累计运行"
+    },
+    {
+      "name": "automations_field_runs",
+      "value": "运行记录"
+    },
+    {
+      "name": "automations_field_status",
+      "value": "状态"
+    },
+    {
+      "name": "automations_field_steps",
+      "value": "执行步骤"
+    },
+    {
+      "name": "automations_field_target_dir",
+      "value": "工作目录"
+    },
+    {
+      "name": "automations_field_verify",
+      "value": "验收命令"
+    },
+    {
+      "name": "automations_filter_all",
+      "value": "全部"
+    },
+    {
+      "name": "automations_filter_goals",
+      "value": "目标"
+    },
+    {
+      "name": "automations_filter_monitors",
+      "value": "监控"
+    },
+    {
+      "name": "automations_filter_schedules",
+      "value": "定时"
+    },
+    {
+      "name": "automations_filter_timers",
+      "value": "计时"
+    },
+    {
+      "name": "automations_filter_workflows",
+      "value": "工作流"
+    },
+    {
       "name": "automations_goal_iteration",
       "value": "第 %d / %d 轮"
     },
@@ -375,6 +587,26 @@
     {
       "name": "automations_goals_count",
       "value": "%d 个目标"
+    },
+    {
+      "name": "automations_history_count",
+      "value": "%d 项"
+    },
+    {
+      "name": "automations_idle_summary",
+      "value": "当前无活跃任务"
+    },
+    {
+      "name": "automations_idle_with_schedules",
+      "value": "%d 项定时已就绪"
+    },
+    {
+      "name": "automations_live_summary",
+      "value": "%d 项进行中"
+    },
+    {
+      "name": "automations_matches_count",
+      "value": "%d 次命中"
     },
     {
       "name": "automations_monitor_kind_cmd",
@@ -473,6 +705,14 @@
       "value": "刷新自动化"
     },
     {
+      "name": "automations_requires_session_hint",
+      "value": "需在已打开的会话中创建此类任务。"
+    },
+    {
+      "name": "automations_run_count_meta",
+      "value": "已运行 %d 次"
+    },
+    {
       "name": "automations_run_in_worktree",
       "value": "在隔离的 Git Worktree 中运行"
     },
@@ -487,6 +727,22 @@
     {
       "name": "automations_schedules_count",
       "value": "已配置 %d 项"
+    },
+    {
+      "name": "automations_section_active",
+      "value": "进行中"
+    },
+    {
+      "name": "automations_section_history",
+      "value": "历史记录"
+    },
+    {
+      "name": "automations_section_templates",
+      "value": "快捷模板"
+    },
+    {
+      "name": "automations_show_more_history",
+      "value": "展开更多（剩余 %d 项）"
     },
     {
       "name": "automations_status_active",
@@ -537,6 +793,10 @@
       "value": "校验中"
     },
     {
+      "name": "automations_steps_progress",
+      "value": "%d/%d 步骤"
+    },
+    {
       "name": "automations_summary_counts",
       "value": "%d 定时 · %d 计时 · %d 目标 · %d 监控 · %d 工作流"
     },
@@ -557,6 +817,38 @@
       "value": "剩余 %d 分 %d 秒"
     },
     {
+      "name": "automations_timer_preset_15m",
+      "value": "15 分钟"
+    },
+    {
+      "name": "automations_timer_preset_1m",
+      "value": "1 分钟"
+    },
+    {
+      "name": "automations_timer_preset_30m",
+      "value": "30 分钟"
+    },
+    {
+      "name": "automations_timer_preset_5m",
+      "value": "5 分钟"
+    },
+    {
+      "name": "automations_timer_preset_custom",
+      "value": "自定义"
+    },
+    {
+      "name": "automations_timer_reason_elapsed",
+      "value": "倒计时结束触发"
+    },
+    {
+      "name": "automations_timer_reason_manual",
+      "value": "已手动取消"
+    },
+    {
+      "name": "automations_timer_reason_message",
+      "value": "收到消息后取消"
+    },
+    {
       "name": "automations_timer_secs_left",
       "value": "剩余 %d 秒"
     },
@@ -575,6 +867,130 @@
     {
       "name": "automations_title",
       "value": "自动化"
+    },
+    {
+      "name": "automations_toast_goal_paused",
+      "value": "目标已暂停"
+    },
+    {
+      "name": "automations_toast_goal_required",
+      "value": "请先打开会话并填写目标描述"
+    },
+    {
+      "name": "automations_toast_goal_resumed",
+      "value": "目标已恢复"
+    },
+    {
+      "name": "automations_toast_goal_started",
+      "value": "目标循环已启动"
+    },
+    {
+      "name": "automations_toast_goal_stopped",
+      "value": "目标已停止"
+    },
+    {
+      "name": "automations_toast_goal_verifying",
+      "value": "已触发验收检查"
+    },
+    {
+      "name": "automations_toast_monitor_required",
+      "value": "请填写名称与监听目标（需在会话内）"
+    },
+    {
+      "name": "automations_toast_monitor_started",
+      "value": "监控守望已启动"
+    },
+    {
+      "name": "automations_toast_monitor_stopped",
+      "value": "监控已停止"
+    },
+    {
+      "name": "automations_toast_schedule_created",
+      "value": "已创建定时任务「%s」"
+    },
+    {
+      "name": "automations_toast_schedule_deleted",
+      "value": "已删除定时任务"
+    },
+    {
+      "name": "automations_toast_schedule_paused",
+      "value": "定时任务已暂停"
+    },
+    {
+      "name": "automations_toast_schedule_required",
+      "value": "请填写名称、执行频率与指令内容"
+    },
+    {
+      "name": "automations_toast_schedule_resumed",
+      "value": "定时任务已恢复"
+    },
+    {
+      "name": "automations_toast_schedule_triggered",
+      "value": "已触发立即运行"
+    },
+    {
+      "name": "automations_toast_timer_armed",
+      "value": "计时器已启动"
+    },
+    {
+      "name": "automations_toast_timer_canceled",
+      "value": "计时器已取消"
+    },
+    {
+      "name": "automations_toast_timer_fired",
+      "value": "计时器已立即触发"
+    },
+    {
+      "name": "automations_toast_timer_required",
+      "value": "请先打开会话并填写触发提示词"
+    },
+    {
+      "name": "automations_toast_workflow_canceled",
+      "value": "工作流已取消"
+    },
+    {
+      "name": "automations_toast_workflow_required",
+      "value": "请填写工作流名称与步骤指令"
+    },
+    {
+      "name": "automations_toast_workflow_started",
+      "value": "工作流已启动"
+    },
+    {
+      "name": "automations_tpl_daily_brief_desc",
+      "value": "汇总近期提交、分支状态与下一步建议"
+    },
+    {
+      "name": "automations_tpl_daily_brief_prompt",
+      "value": "检查当前仓库最近的 Git 提交、分支状态与未提交变更，输出一份简洁的工程状态简报及建议的下一步计划。"
+    },
+    {
+      "name": "automations_tpl_daily_brief_title",
+      "value": "每日仓库简报"
+    },
+    {
+      "name": "automations_tpl_diff_audit_desc",
+      "value": "排查未提交改动中的缺陷与边界隐患"
+    },
+    {
+      "name": "automations_tpl_diff_audit_prompt",
+      "value": "审查当前工作区的全部未提交代码变更，排查逻辑缺陷、边界问题及规范偏离并给出修复建议。"
+    },
+    {
+      "name": "automations_tpl_diff_audit_title",
+      "value": "代码变更审查"
+    },
+    {
+      "name": "automations_tpl_quality_gate_desc",
+      "value": "运行静态检查与单元测试并诊断报错"
+    },
+    {
+      "name": "automations_tpl_quality_gate_prompt",
+      "value": "运行项目的标准静态检查、类型校验与测试命令，汇总所有警告或失败并给出具体修复方案。"
+    },
+    {
+      "name": "automations_tpl_quality_gate_title",
+      "value": "构建与测试巡检"
     },
     {
       "name": "automations_verify_now",
@@ -1299,6 +1715,14 @@
     {
       "name": "composer_delivery_steer_hint",
       "value": "不中断运行，引导当前方向"
+    },
+    {
+      "name": "composer_delivery_stop_only",
+      "value": "仅停止生成"
+    },
+    {
+      "name": "composer_delivery_stop_only_hint",
+      "value": "停止当前运行并保留草稿"
     },
     {
       "name": "composer_delivery_waiting_queue",
@@ -2233,10 +2657,6 @@
       "value": "全局概览"
     },
     {
-      "name": "nav_personal_router",
-      "value": "个人代理与互联"
-    },
-    {
       "name": "nav_search_fleet",
       "value": "全机群搜索"
     },
@@ -2489,14 +2909,6 @@
       "value": "轮次完成提醒"
     },
     {
-      "name": "push_sync_hosts",
-      "value": "同步推送令牌到所有主机"
-    },
-    {
-      "name": "push_test_button",
-      "value": "发送测试推送"
-    },
-    {
       "name": "push_title",
       "value": "推送与通知"
     },
@@ -2637,6 +3049,10 @@
       "value": "可执行命令（例如 npx）"
     },
     {
+      "name": "settings_acp_deleted_toast",
+      "value": "已删除自定义 ACP 代理"
+    },
+    {
       "name": "settings_acp_empty",
       "value": "此主机暂未报告任何 ACP 代理。"
     },
@@ -2669,8 +3085,20 @@
       "value": "ACP 注册表"
     },
     {
+      "name": "settings_acp_saved_toast",
+      "value": "已保存自定义 ACP 代理"
+    },
+    {
       "name": "settings_acp_test_btn",
       "value": "测试"
+    },
+    {
+      "name": "settings_acp_test_failed",
+      "value": "%s 测试失败"
+    },
+    {
+      "name": "settings_acp_test_failed_detail",
+      "value": "%1$s 测试失败：%2$s"
     },
     {
       "name": "settings_acp_test_ok",
@@ -2698,11 +3126,15 @@
     },
     {
       "name": "settings_agents_no_catalogs",
-      "value": "连接主机并刷新后即可查看可用提供商模型目录。"
+      "value": "连接主机并下拉刷新即可查看可用提供商模型目录。"
     },
     {
       "name": "settings_agents_no_models",
       "value": "该主机尚未发现可用模型。"
+    },
+    {
+      "name": "settings_agents_no_providers",
+      "value": "该主机暂未发现可用提供商。"
     },
     {
       "name": "settings_agents_provider_label",
@@ -2719,6 +3151,14 @@
     {
       "name": "settings_agents_select_model_hint",
       "value": "点击选择默认模型"
+    },
+    {
+      "name": "settings_agents_select_provider_hint",
+      "value": "点击选择默认提供商"
+    },
+    {
+      "name": "settings_agents_show_all_providers",
+      "value": "显示全部提供商"
     },
     {
       "name": "settings_appearance_dark",
@@ -3053,46 +3493,6 @@
       "value": "请先配对或选择一台主机以查看主机级设置。"
     },
     {
-      "name": "settings_pa_memory_capable",
-      "value": "支持本地记忆引擎"
-    },
-    {
-      "name": "settings_pa_mesh_empty",
-      "value": "暂未配置主机互联节点。"
-    },
-    {
-      "name": "settings_pa_no_hosts",
-      "value": "暂未发现可用的候选主机。"
-    },
-    {
-      "name": "settings_pa_prereview_assist",
-      "value": "辅助建议"
-    },
-    {
-      "name": "settings_pa_prereview_label",
-      "value": "预审策略"
-    },
-    {
-      "name": "settings_pa_prereview_medium",
-      "value": "中风险预审"
-    },
-    {
-      "name": "settings_pa_row_subtitle",
-      "value": "%d 个互联节点"
-    },
-    {
-      "name": "settings_pa_scope_fleet",
-      "value": "全局主机群"
-    },
-    {
-      "name": "settings_pa_scope_label",
-      "value": "调度范围"
-    },
-    {
-      "name": "settings_pa_scope_local",
-      "value": "仅本机"
-    },
-    {
       "name": "settings_pair_host_submit",
       "value": "配对主机"
     },
@@ -3118,7 +3518,7 @@
     },
     {
       "name": "settings_permissions_subtitle",
-      "value": "默认模式、Guardian 策略与工具规则"
+      "value": "Guardian 策略与工具规则"
     },
     {
       "name": "settings_plugins_caps_summary",
@@ -3137,32 +3537,8 @@
       "value": "启用通知提醒"
     },
     {
-      "name": "settings_push_not_registered",
-      "value": "未注册"
-    },
-    {
       "name": "settings_push_pref_timers",
       "value": "定时任务与条件定时器触发"
-    },
-    {
-      "name": "settings_push_synced_count",
-      "value": "已同步至 %d 台主机"
-    },
-    {
-      "name": "settings_push_synced_daemons",
-      "value": "已同步主机"
-    },
-    {
-      "name": "settings_push_token_label",
-      "value": "Push Kit 令牌"
-    },
-    {
-      "name": "settings_push_token_ready",
-      "value": "系统推送令牌已就绪"
-    },
-    {
-      "name": "settings_push_unavailable_hint",
-      "value": "当前环境或模拟器暂不支持系统级 Push Kit 推送，应用内提醒仍正常生效。"
     },
     {
       "name": "settings_readonly_badge",
@@ -3221,12 +3597,12 @@
       "value": "允许"
     },
     {
-      "name": "settings_rule_decision_ask",
-      "value": "询问"
-    },
-    {
       "name": "settings_rule_decision_deny",
       "value": "拒绝"
+    },
+    {
+      "name": "settings_rule_decision_label",
+      "value": "处理动作"
     },
     {
       "name": "settings_rule_delete_message",
@@ -3237,28 +3613,72 @@
       "value": "删除权限规则？"
     },
     {
+      "name": "settings_rule_deleted_toast",
+      "value": "权限规则已删除"
+    },
+    {
       "name": "settings_rule_pattern_input_a11y",
       "value": "权限规则匹配模式输入框"
+    },
+    {
+      "name": "settings_rule_pattern_label",
+      "value": "匹配规则"
     },
     {
       "name": "settings_rule_pattern_placeholder",
       "value": "前缀匹配规则（例如 cargo test）"
     },
     {
-      "name": "settings_rule_scope_global",
-      "value": "全局"
+      "name": "settings_rule_pattern_placeholder_path",
+      "value": "路径通配符（例如 src/**）"
+    },
+    {
+      "name": "settings_rule_pattern_placeholder_tool",
+      "value": "工具名称（例如 github_*）"
+    },
+    {
+      "name": "settings_rule_saved_toast",
+      "value": "权限规则已保存"
+    },
+    {
+      "name": "settings_rule_scope_host",
+      "value": "主机"
     },
     {
       "name": "settings_rule_scope_project",
       "value": "项目"
     },
     {
-      "name": "settings_rule_scope_session",
-      "value": "会话"
+      "name": "settings_rule_tool_any",
+      "value": "全部工具"
+    },
+    {
+      "name": "settings_rule_tool_file_read",
+      "value": "文件读取"
+    },
+    {
+      "name": "settings_rule_tool_file_write",
+      "value": "文件写入"
     },
     {
       "name": "settings_rule_tool_kind_a11y",
       "value": "规则工具类型：%s"
+    },
+    {
+      "name": "settings_rule_tool_label",
+      "value": "工具类型"
+    },
+    {
+      "name": "settings_rule_tool_mcp",
+      "value": "MCP 工具"
+    },
+    {
+      "name": "settings_rule_tool_network",
+      "value": "网络访问"
+    },
+    {
+      "name": "settings_rule_tool_shell",
+      "value": "终端命令"
     },
     {
       "name": "settings_rules_empty",
@@ -4049,12 +4469,20 @@
       "value": "待确认决策与主机任务动态"
     },
     {
+      "name": "sidepanel_tile_file_preview",
+      "value": "文件预览"
+    },
+    {
       "name": "sidepanel_tile_files",
       "value": "文件浏览"
     },
     {
       "name": "sidepanel_tile_files_sub",
       "value": "浏览目录树、预览与编辑工作区文件"
+    },
+    {
+      "name": "sidepanel_tile_peer",
+      "value": "协作同伴"
     },
     {
       "name": "sidepanel_tile_review",
@@ -4149,6 +4577,14 @@
       "value": "%d 个文件已变更"
     },
     {
+      "name": "stage_from_source",
+      "value": "来自 %s"
+    },
+    {
+      "name": "stage_image_gallery_counter",
+      "value": "%d / %d"
+    },
+    {
       "name": "stage_interrupt_and_continue",
       "value": "打断并继续"
     },
@@ -4193,6 +4629,10 @@
       "value": "orbit://pair/..."
     },
     {
+      "name": "stage_preview_image",
+      "value": "预览 %s"
+    },
+    {
       "name": "stage_reconnecting_banner",
       "value": "正在重连主机…"
     },
@@ -4203,6 +4643,22 @@
     {
       "name": "stage_review_changes",
       "value": "查看"
+    },
+    {
+      "name": "stage_rewind_message",
+      "value": "会将对话回退到此消息之前，并将原输入内容恢复到输入框。"
+    },
+    {
+      "name": "stage_rewind_messages_only",
+      "value": "仅撤销消息"
+    },
+    {
+      "name": "stage_rewind_restore_files",
+      "value": "撤销并还原文件"
+    },
+    {
+      "name": "stage_rewind_title",
+      "value": "撤销到此消息？"
     },
     {
       "name": "stage_show_earlier_step",
@@ -4263,6 +4719,10 @@
     {
       "name": "stage_time_mins_ago",
       "value": "%d 分钟前"
+    },
+    {
+      "name": "stage_undo_to_here",
+      "value": "撤销到此处"
     },
     {
       "name": "stage_welcome_prompt",

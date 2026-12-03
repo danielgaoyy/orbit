@@ -467,6 +467,72 @@ impl PendingAgentConfigGuard {
         ag.fast_mode = self.prev.fast_mode;
         ag.mode = self.prev.mode.clone();
     }
+
+    fn merge_with(&mut self, next: PendingAgentConfigGuard) {
+        self.req_id = next.req_id;
+        self.set_at = next.set_at;
+        if let Some(p) = next.provider {
+            if self.provider.is_none() {
+                self.prev.provider = next.prev.provider;
+            }
+            self.provider = Some(p);
+        }
+        if let Some(acp) = next.acp_agent_id {
+            if self.acp_agent_id.is_none() {
+                self.prev.acp_agent_id = next.prev.acp_agent_id;
+            }
+            self.acp_agent_id = Some(acp);
+        }
+        if let Some(m) = next.model {
+            if self.model.is_none() {
+                self.prev.model = next.prev.model;
+            }
+            self.model = Some(m);
+        }
+        if let Some(e) = next.effort {
+            if self.effort.is_none() {
+                self.prev.effort = next.prev.effort;
+            }
+            self.effort = Some(e);
+        }
+        if let Some(fm) = next.fast_mode {
+            if self.fast_mode.is_none() {
+                self.prev.fast_mode = next.prev.fast_mode;
+            }
+            self.fast_mode = Some(fm);
+        }
+        if let Some(md) = next.mode {
+            if self.mode.is_none() {
+                self.prev.mode = next.prev.mode;
+            }
+            self.mode = Some(md);
+        }
+    }
+}
+
+fn upsert_pending_config_guard(
+    guards: &mut HashMap<String, PendingAgentConfigGuard>,
+    agent_id: &str,
+    next: PendingAgentConfigGuard,
+) {
+    if let Some(existing) = guards.get_mut(agent_id)
+        && existing.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL
+    {
+        existing.merge_with(next);
+    } else {
+        guards.insert(agent_id.to_string(), next);
+    }
+}
+
+fn reset_host_composer_draft_session_state(h: &mut HostMemoryState) {
+    h.composer_draft_sync_supported = false;
+    h.last_sent_composer_draft.clear();
+    // Reset cached revision watermarks while keeping scopes in `synced_composer_drafts` so the
+    // reconnect `ComposerDraftsSnapshot` still diffs removed scopes AND post-restart daemon
+    // revisions starting from 1 are never rejected as stale.
+    for draft in h.synced_composer_drafts.values_mut() {
+        draft.revision = 0;
+    }
 }
 
 pub trait CoreEventSubscriber: Send + Sync {
@@ -6739,8 +6805,7 @@ impl OrbitAppCore {
                 h.session = None;
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
-                h.composer_draft_sync_supported = false;
-                h.last_sent_composer_draft.clear();
+                reset_host_composer_draft_session_state(h);
                 h.session_gen = h.session_gen.wrapping_add(1);
                 let _ = h.session_gen_tx.send(h.session_gen);
                 h.connecting_in_flight = false;
@@ -7099,8 +7164,7 @@ impl OrbitAppCore {
             h.session = None;
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
-            h.composer_draft_sync_supported = false;
-            h.last_sent_composer_draft.clear();
+            reset_host_composer_draft_session_state(h);
             h.session_gen = h.session_gen.wrapping_add(1);
             let dial_gen = h.session_gen;
             let _ = h.session_gen_tx.send(dial_gen);
@@ -7143,8 +7207,7 @@ impl OrbitAppCore {
             }
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
-            h.composer_draft_sync_supported = false;
-            h.last_sent_composer_draft.clear();
+            reset_host_composer_draft_session_state(h);
             h.caught_up_agents.clear();
             h.timeline_loading_older.clear();
             h.pending_timeline_before_requests.clear();
@@ -7360,6 +7423,9 @@ impl OrbitAppCore {
                         .as_ref()
                         .is_some_and(|host_info| host_info.composer_draft_sync_supported);
                     h.last_sent_composer_draft.clear();
+                    for draft in h.synced_composer_drafts.values_mut() {
+                        draft.revision = 0;
+                    }
                     fail_pending_host_requests(h, "Host session replaced before request completed");
                     h.session = Some(handle.clone());
                     h.board_cas_supported = false;
@@ -7503,6 +7569,20 @@ impl OrbitAppCore {
                                         agent_id: None,
                                     })
                                     .await;
+                                let draft_sync_ok = loop_core
+                                    .hosts
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| {
+                                        g.get(&owned_host_id)
+                                            .map(|h| h.composer_draft_sync_supported)
+                                    })
+                                    .unwrap_or(false);
+                                if draft_sync_ok {
+                                    let _ = loop_handle
+                                        .send_wire(WireMessage::ListComposerDrafts)
+                                        .await;
+                                }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 loop_core
@@ -7536,6 +7616,15 @@ impl OrbitAppCore {
                         parent_agent_id: None,
                     })
                     .await;
+                let draft_sync_ok = self
+                    .hosts
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(host_id).map(|h| h.composer_draft_sync_supported))
+                    .unwrap_or(false);
+                if draft_sync_ok {
+                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
+                }
                 let _ = handle
                     .send_wire(WireMessage::ListModels {
                         request_id: Uuid::new_v4(),
@@ -7784,8 +7873,7 @@ impl OrbitAppCore {
                 h.via_ssh_tunnel = false;
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
-                h.composer_draft_sync_supported = false;
-                h.last_sent_composer_draft.clear();
+                reset_host_composer_draft_session_state(h);
                 h.last_error = Some(err.to_string());
                 h.reconnect_attempt = h.reconnect_attempt.saturating_add(1);
 
@@ -7921,8 +8009,7 @@ impl OrbitAppCore {
             h.via_ssh_tunnel = false;
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
-            h.composer_draft_sync_supported = false;
-            h.last_sent_composer_draft.clear();
+            reset_host_composer_draft_session_state(h);
             h.session = None;
             let _ = h.session_gen_tx.send(h.session_gen);
             h.caught_up_agents.clear();
@@ -7956,6 +8043,7 @@ impl OrbitAppCore {
         if !did_disconnect {
             return;
         }
+        self.cancel_pending_composer_drafts_for_host(host_id);
         tracing::warn!(host_id = %host_id, "Host session disconnected unexpectedly; scheduling reconnect");
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.emit(|revision| CoreNotification::HostChanged {
@@ -8224,6 +8312,15 @@ impl OrbitAppCore {
                     for mut a in agents {
                         reconcile_pending_queue_ops(state, &mut a);
                         let ag_id = a.agent_id.clone();
+                        if let Some(guard) = state.pending_config_guards.get(&ag_id) {
+                            if guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                                || guard.matches_agent(&a)
+                            {
+                                state.pending_config_guards.remove(&ag_id);
+                            } else {
+                                guard.apply_overlay(&mut a);
+                            }
+                        }
                         let prev = prev_agents.get(&ag_id).copied();
                         if let Some((_, _, prev_human_ts)) = prev {
                             a.last_human_prompt_at =
@@ -9344,9 +9441,48 @@ impl OrbitAppCore {
                     {
                         ag.latest_seq = live_seq;
                     }
+                    let committed_prompt_mid = if live_seq > 0 {
+                        match &event.payload {
+                            TimelinePayload::UserPrompt { message_id, .. } => {
+                                Some(message_id.clone())
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     let list = state.timelines.entry(agent_id.clone()).or_default();
+                    // If a previously timed-out prompt later commits cleanly (seq > 0), prune
+                    // the stale client-local `seq == 0` `[send_prompt_failed]` error notice so
+                    // the stage never displays a phantom red error above a healthy running turn.
+                    let mut pruned_error_idx: Option<usize> = None;
+                    if let Some(ref mid) = committed_prompt_mid
+                        && !mid.is_empty()
+                    {
+                        let mut i = 0usize;
+                        while i < list.len() {
+                            let is_stale_send_err = list[i].seq == 0
+                                && matches!(
+                                    &list[i].payload,
+                                    TimelinePayload::Notice { level, message }
+                                        if level == "error"
+                                            && message.starts_with("[send_prompt_failed]")
+                                            && message.contains(mid.as_str())
+                                );
+                            if is_stale_send_err {
+                                list.remove(i);
+                                pruned_error_idx =
+                                    Some(pruned_error_idx.map_or(i, |prev| prev.min(i)));
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
                     let idx = coalesce_or_push_timeline(list, event);
-                    let dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
+                    let mut dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
+                    if let Some(p_idx) = pruned_error_idx {
+                        dirty_idx = dirty_idx.min(p_idx);
+                    }
                     let aux_dirty = payload_affects_auxiliary_state(&list[idx].payload);
                     state.mark_stage_dirty_with_aux(&agent_id, dirty_idx, false, aux_dirty);
                     if is_status_changed {
@@ -12211,14 +12347,18 @@ impl OrbitAppCore {
                                     state.mark_stage_meta_dirty(&agent_id);
                                     notify_fleet = true;
                                 }
-                                let is_pending_turn =
-                                    state.agents.get(&agent_id).is_some_and(|ag| {
-                                        matches!(
-                                            &ag.status,
-                                            AgentStatus::Running { turn_id } if turn_id == "pending"
-                                        )
-                                    });
-                                let reset_status = is_pending_turn || code == "send_prompt_failed";
+                                let (is_pending_turn, is_running_real_turn) = state
+                                    .agents
+                                    .get(&agent_id)
+                                    .map(|ag| match &ag.status {
+                                        AgentStatus::Running { turn_id } => {
+                                            (turn_id == "pending", turn_id != "pending")
+                                        }
+                                        _ => (false, false),
+                                    })
+                                    .unwrap_or((false, false));
+                                let reset_status = is_pending_turn
+                                    || (code == "send_prompt_failed" && !is_running_real_turn);
                                 record_agent_rpc_error(
                                     state,
                                     &agent_id,
@@ -12263,6 +12403,9 @@ impl OrbitAppCore {
                                 state.synced_composer_drafts.insert(scope.clone(), draft);
                             }
                             state.last_sent_composer_draft.remove(&scope);
+                            if let Ok(mut pending) = self.draft_coalescer.pending.lock() {
+                                pending.remove(&(host_id.to_string(), scope.clone()));
+                            }
                             push_notify_composer_draft(scope);
                         }
                     }
@@ -12282,16 +12425,28 @@ impl OrbitAppCore {
                             .synced_composer_drafts
                             .get(&draft.scope_key)
                             .is_some_and(|prev| {
-                                prev.text == draft.text
-                                    && prev.config == draft.config
-                                    && prev.revision >= draft.revision
+                                prev.text == draft.text && prev.config == draft.config
                             });
                         if !unchanged {
                             changed_scopes.push(draft.scope_key.clone());
+                            state.last_sent_composer_draft.remove(&draft.scope_key);
                         }
                         next_map.insert(draft.scope_key.clone(), draft);
                     }
+                    // Also notify every scope that existed prior to reconnect/snapshot and has
+                    // since been cleared or submitted on another device.
+                    for prev_scope in state.synced_composer_drafts.keys() {
+                        if !next_map.contains_key(prev_scope) {
+                            changed_scopes.push(prev_scope.clone());
+                            state.last_sent_composer_draft.remove(prev_scope);
+                        }
+                    }
                     state.synced_composer_drafts = next_map;
+                    if let Ok(mut pending) = self.draft_coalescer.pending.lock() {
+                        for scope in &changed_scopes {
+                            pending.remove(&(host_id.to_string(), scope.clone()));
+                        }
+                    }
                     for scope in changed_scopes {
                         push_notify_composer_draft(scope);
                     }
@@ -13459,7 +13614,18 @@ impl OrbitAppCore {
                 }],
             );
             h.mark_stage_dirty(&opt_id, 0, true);
+            // Clear cached new-session draft text after submit (preserving config) so a queued
+            // coalescer frame can never resurrect the submitted prompt on peer devices.
+            let draft_scope = orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE;
+            h.last_sent_composer_draft.remove(draft_scope);
+            if let Some(existing_draft) = h.synced_composer_drafts.get_mut(draft_scope) {
+                existing_draft.text.clear();
+            }
         }
+        self.cancel_non_empty_pending_composer_draft(
+            req.host_id,
+            orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+        );
 
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.emit(|revision| CoreNotification::HostChanged {
@@ -13877,6 +14043,8 @@ impl OrbitAppCore {
                         });
                         h.mark_stage_dirty(&owned_agent_id, push_idx, false);
                         h.mark_stage_meta_dirty(&owned_agent_id);
+                        h.last_sent_composer_draft.remove(&owned_agent_id);
+                        h.synced_composer_drafts.remove(&owned_agent_id);
                         h.pending_queue_acks.insert(req_id, ack_tx);
                         (session, prev_status)
                     }
@@ -13890,6 +14058,7 @@ impl OrbitAppCore {
                     return;
                 }
             };
+            core.cancel_non_empty_pending_composer_draft(&owned_host_id, &owned_agent_id);
 
             core.emit(|revision| CoreNotification::HostChanged {
                 revision,
@@ -13985,7 +14154,7 @@ impl OrbitAppCore {
                 return;
             }
 
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(rpc_err))) => {
                     rollback_optimistic(
@@ -14096,7 +14265,10 @@ impl OrbitAppCore {
             });
             h.mark_stage_dirty(agent_id, push_idx, false);
             h.mark_stage_meta_dirty(agent_id);
+            h.last_sent_composer_draft.remove(agent_id);
+            h.synced_composer_drafts.remove(agent_id);
         }
+        self.cancel_non_empty_pending_composer_draft(host_id, agent_id);
 
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
@@ -14173,7 +14345,10 @@ impl OrbitAppCore {
                 .or_default()
                 .insert(qid.clone());
             h.mark_stage_meta_dirty(agent_id);
+            h.last_sent_composer_draft.remove(agent_id);
+            h.synced_composer_drafts.remove(agent_id);
         }
+        self.cancel_non_empty_pending_composer_draft(host_id, agent_id);
 
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
@@ -14333,7 +14508,7 @@ impl OrbitAppCore {
                 return;
             }
 
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(rpc_err))) => Err(rpc_err),
                 Ok(Err(_)) => {
@@ -14881,7 +15056,7 @@ impl OrbitAppCore {
                 return;
             }
 
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(rpc_err))) => Err(rpc_err),
                 Ok(Err(_)) => {
@@ -15032,8 +15207,9 @@ impl OrbitAppCore {
                 };
                 ag.mode = mode.clone();
                 if !agent_id.starts_with("opt_") {
-                    h.pending_config_guards.insert(
-                        agent_id.to_string(),
+                    upsert_pending_config_guard(
+                        &mut h.pending_config_guards,
+                        agent_id,
                         PendingAgentConfigGuard {
                             req_id,
                             set_at: std::time::Instant::now(),
@@ -15112,8 +15288,9 @@ impl OrbitAppCore {
                     ag.fast_mode = fm;
                 }
                 if !agent_id.starts_with("opt_") {
-                    h.pending_config_guards.insert(
-                        agent_id.to_string(),
+                    upsert_pending_config_guard(
+                        &mut h.pending_config_guards,
+                        agent_id,
                         PendingAgentConfigGuard {
                             req_id,
                             set_at: std::time::Instant::now(),
@@ -15173,8 +15350,9 @@ impl OrbitAppCore {
                 };
                 ag.model = clean_model.clone();
                 if !agent_id.starts_with("opt_") {
-                    h.pending_config_guards.insert(
-                        agent_id.to_string(),
+                    upsert_pending_config_guard(
+                        &mut h.pending_config_guards,
+                        agent_id,
                         PendingAgentConfigGuard {
                             req_id,
                             set_at: std::time::Instant::now(),
@@ -15259,8 +15437,9 @@ impl OrbitAppCore {
                 ag.effort = effort;
                 ag.acp_agent_id = clean_acp_id.clone();
                 if !agent_id.starts_with("opt_") {
-                    h.pending_config_guards.insert(
-                        agent_id.to_string(),
+                    upsert_pending_config_guard(
+                        &mut h.pending_config_guards,
+                        agent_id,
                         PendingAgentConfigGuard {
                             req_id,
                             set_at: std::time::Instant::now(),
@@ -15640,8 +15819,9 @@ impl OrbitAppCore {
                         || fast_mode.is_some()
                         || mode.is_some())
                 {
-                    h.pending_config_guards.insert(
-                        agent_id.to_string(),
+                    upsert_pending_config_guard(
+                        &mut h.pending_config_guards,
+                        agent_id,
                         PendingAgentConfigGuard {
                             req_id,
                             set_at: std::time::Instant::now(),
@@ -15661,6 +15841,8 @@ impl OrbitAppCore {
                 h.agent_req_by_req_id.insert(req_id, agent_id.to_string());
             }
         }
+        let stage_config_changed =
+            model.is_some() || effort.is_some() || fast_mode.is_some() || mode.is_some();
         if !agent_id.starts_with("opt_") {
             self.dispatch_wire_queued(
                 host_id,
@@ -15683,6 +15865,40 @@ impl OrbitAppCore {
             revision,
             host_id: host_id.to_string(),
         });
+        if stage_config_changed && !agent_id.starts_with("opt_") {
+            self.emit(|revision| CoreNotification::TimelineChanged {
+                revision,
+                host_id: host_id.to_string(),
+                agent_id: agent_id.to_string(),
+            });
+        }
+    }
+
+    fn cancel_pending_composer_draft(&self, host_id: &str, scope_key: &str) {
+        if let Ok(mut pending) = self.draft_coalescer.pending.lock() {
+            pending.remove(&(host_id.to_string(), scope_key.to_string()));
+        }
+    }
+
+    /// Cancels a queued non-empty typing frame when submitting/enqueuing a prompt, while
+    /// preserving an explicit immediate clear (`text.is_empty()`) queued right before submit so
+    /// peer devices clear their composer immediately without waiting for `SendPrompt` Ack.
+    fn cancel_non_empty_pending_composer_draft(&self, host_id: &str, scope_key: &str) {
+        if let Ok(mut pending) = self.draft_coalescer.pending.lock() {
+            let key = (host_id.to_string(), scope_key.to_string());
+            if pending
+                .get(&key)
+                .is_some_and(|entry| !entry.text.is_empty())
+            {
+                pending.remove(&key);
+            }
+        }
+    }
+
+    fn cancel_pending_composer_drafts_for_host(&self, host_id: &str) {
+        if let Ok(mut pending) = self.draft_coalescer.pending.lock() {
+            pending.retain(|(hid, _), _| hid != host_id);
+        }
     }
 
     /// Publish a live composer draft (text and/or pre-creation config) to `orbit-daemon`
@@ -15698,7 +15914,11 @@ impl OrbitAppCore {
     ) {
         let clean_host = host_id.trim();
         let clean_scope = scope_key.trim();
-        if clean_host.is_empty() || clean_scope.is_empty() || clean_scope.len() > 256 {
+        if clean_host.is_empty()
+            || clean_scope.is_empty()
+            || clean_scope.len() > 256
+            || clean_scope.starts_with("opt_")
+        {
             return;
         }
         let bounded_text = orbit_protocol::truncate_utf8_bytes(
@@ -15740,6 +15960,9 @@ impl OrbitAppCore {
             (supported, config_changed, unchanged)
         };
         if !supported || unchanged {
+            // Cancel any queued coalescer entry for this scope so rapid type-then-delete-all
+            // returning to `last_sent` never flushes the stale deleted text 80ms later.
+            self.cancel_pending_composer_draft(clean_host, clean_scope);
             return;
         }
         let flush_now = immediate || bounded_text.is_empty() || config_changed;
@@ -17050,7 +17273,7 @@ impl OrbitAppCore {
                 let _ = res_tx.send(Err(format!("failed to send UpsertArtifact: {e}")));
                 return;
             }
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(summary))) => Ok(summary),
                 Ok(Ok(Err(rpc_err))) => Err(rpc_err),
                 Ok(Err(_)) => Err("Host disconnected while saving artifact".to_string()),
@@ -17233,7 +17456,7 @@ impl OrbitAppCore {
                 let _ = res_tx.send(Err(format!("failed to send CallArtifactMcpTool: {e}")));
                 return;
             }
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(result))) => Ok(result),
                 Ok(Ok(Err(rpc_err))) => Err(rpc_err),
                 Ok(Err(_)) => Err("Host disconnected while calling MCP tool".to_string()),
@@ -19515,7 +19738,7 @@ impl OrbitAppCore {
                 return;
             }
 
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(rpc_err))) => Err(rpc_err),
                 Ok(Err(_)) => Err("Host disconnected while resolving plan approval".to_string()),
@@ -19620,7 +19843,7 @@ impl OrbitAppCore {
                 return;
             }
 
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(rpc_err))) => Err(rpc_err),
                 Ok(Err(_)) => Err("Host disconnected while answering question".to_string()),
@@ -21207,6 +21430,15 @@ impl OrbitAppCore {
                         parent_agent_id: None,
                     })
                     .await;
+                let draft_sync_ok = core
+                    .hosts
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&host_id).map(|h| h.composer_draft_sync_supported))
+                    .unwrap_or(false);
+                if draft_sync_ok {
+                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
+                }
                 for (agent_id, since_seq) in resubs {
                     let _ = handle
                         .send_wire(WireMessage::SubscribeTimeline {
@@ -21728,7 +21960,7 @@ impl OrbitAppCore {
                 return;
             }
 
-            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+            let outcome = match tokio::time::timeout(Duration::from_secs(60), ack_rx).await {
                 Ok(Ok(Ok(view))) => Ok(view),
                 Ok(Ok(Err(rpc_err))) => Err(rpc_err),
                 Ok(Err(_)) => Err("Host disconnected while rewinding session".to_string()),
@@ -55116,5 +55348,316 @@ mod tests {
                 .composer_draft_sync_supported,
             "HostCardView must advertise composer_draft_sync_supported"
         );
+    }
+
+    #[test]
+    fn composer_draft_clear_cancels_coalescer_diffs_empty_snapshot_and_preserves_submit_clear() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let host_id = "host_draft_clear_edge";
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let mut host = HostMemoryState::new(SavedHostProfile {
+                host_id: host_id.into(),
+                hostname: "Clear Edge Host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_clear".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            host.composer_draft_sync_supported = true;
+            host.last_sent_composer_draft
+                .insert("ag_1".into(), (String::new(), None));
+            guard.insert(host_id.into(), host);
+        }
+
+        // 1. P0-2: Rapid type then one-shot delete back to last_sent cancels queued coalescer frame
+        //    even without an active wire session by priming `pending` directly and verifying
+        //    `sync_composer_draft` removes it when returning to unchanged `""`.
+        {
+            let mut pending = core.draft_coalescer.pending.lock().expect("pending lock");
+            pending.insert(
+                (host_id.into(), "ag_1".into()),
+                PendingComposerDraftSend {
+                    scope_key: "ag_1".into(),
+                    text: "stale typed text".into(),
+                    config: None,
+                    updated_at_ms: 100,
+                    due_at: std::time::Instant::now() + Duration::from_secs(10),
+                },
+            );
+        }
+        core.sync_composer_draft(host_id, "ag_1", "", None, true);
+        assert!(
+            !core
+                .draft_coalescer
+                .pending
+                .lock()
+                .expect("pending lock")
+                .contains_key(&(host_id.into(), "ag_1".into())),
+            "returning to last_sent empty string must cancel pending non-empty coalescer entry"
+        );
+
+        // 2. Submit clear preservation: `cancel_non_empty_pending_composer_draft` cancels non-empty
+        //    stale typing frames but preserves an explicit empty clear queued right before submit.
+        {
+            let mut pending = core.draft_coalescer.pending.lock().expect("pending lock");
+            pending.insert(
+                (host_id.into(), "ag_clear".into()),
+                PendingComposerDraftSend {
+                    scope_key: "ag_clear".into(),
+                    text: String::new(),
+                    config: None,
+                    updated_at_ms: 200,
+                    due_at: std::time::Instant::now(),
+                },
+            );
+            pending.insert(
+                (host_id.into(), "ag_stale".into()),
+                PendingComposerDraftSend {
+                    scope_key: "ag_stale".into(),
+                    text: "unsent typing".into(),
+                    config: None,
+                    updated_at_ms: 200,
+                    due_at: std::time::Instant::now() + Duration::from_secs(10),
+                },
+            );
+        }
+        core.cancel_non_empty_pending_composer_draft(host_id, "ag_clear");
+        core.cancel_non_empty_pending_composer_draft(host_id, "ag_stale");
+        {
+            let pending = core.draft_coalescer.pending.lock().expect("pending lock");
+            assert!(
+                pending.contains_key(&(host_id.into(), "ag_clear".into())),
+                "explicit empty clear frame must be preserved across submit"
+            );
+            assert!(
+                !pending.contains_key(&(host_id.into(), "ag_stale".into())),
+                "stale non-empty typing frame must be cancelled on submit"
+            );
+        }
+
+        // 3. P0-3 & daemon-restart revision reset: empty snapshot notifies removed scopes, and
+        //    resetting session state clears cached revisions so post-restart rev=1 applies.
+        struct DraftSub(std::sync::Mutex<Vec<CoreNotification>>);
+        impl CoreEventSubscriber for DraftSub {
+            fn on_notification(&self, event: CoreNotification) {
+                self.0.lock().expect("lock").push(event);
+            }
+        }
+        let sub = Arc::new(DraftSub(std::sync::Mutex::new(Vec::new())));
+        core.subscribe(sub.clone());
+
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::ComposerDraftUpdated {
+                draft: orbit_protocol::ComposerDraftState {
+                    scope_key: "ag_1".into(),
+                    text: "typed on desktop".into(),
+                    config: None,
+                    revision: 42,
+                    updated_at_ms: 42_000,
+                    origin_client_id: Some("desktop_a".into()),
+                },
+            },
+        );
+        sub.0.lock().expect("lock").clear();
+
+        // Empty snapshot on reconnect must emit ComposerDraftChanged for removed scope `ag_1`
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::ComposerDraftsSnapshot { drafts: vec![] },
+        );
+        {
+            let events = sub.0.lock().expect("lock");
+            assert!(
+                events.iter().any(|ev| matches!(
+                    ev,
+                    CoreNotification::ComposerDraftChanged { host_id: h, scope_key, .. }
+                        if h == host_id && scope_key == "ag_1"
+                )),
+                "empty ComposerDraftsSnapshot must notify previously-synced scope removal, got {events:?}"
+            );
+        }
+        assert!(core.synced_composer_draft(host_id, "ag_1").is_none());
+
+        // Re-insert rev=42, simulate disconnect reset, then verify daemon restart rev=1 applies!
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::ComposerDraftUpdated {
+                draft: orbit_protocol::ComposerDraftState {
+                    scope_key: "ag_1".into(),
+                    text: "before restart".into(),
+                    config: None,
+                    revision: 42,
+                    updated_at_ms: 42_000,
+                    origin_client_id: Some("desktop_a".into()),
+                },
+            },
+        );
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let host = guard.get_mut(host_id).expect("host");
+            reset_host_composer_draft_session_state(host);
+        }
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::ComposerDraftUpdated {
+                draft: orbit_protocol::ComposerDraftState {
+                    scope_key: "ag_1".into(),
+                    text: "after restart".into(),
+                    config: None,
+                    revision: 1,
+                    updated_at_ms: 43_000,
+                    origin_client_id: Some("desktop_a".into()),
+                },
+            },
+        );
+        assert_eq!(
+            core.synced_composer_draft(host_id, "ag_1")
+                .expect("post-restart draft applied")
+                .text,
+            "after restart"
+        );
+    }
+
+    #[test]
+    fn send_prompt_failed_notice_pruned_on_committed_prompt_and_preserves_running_turn() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let host_id = "host_late_ack_prune";
+        let now = Utc::now();
+        let req_id = Uuid::new_v4();
+        let mut agent = AgentSummary {
+            agent_id: "ag_late".into(),
+            workspace_id: "ws_late".into(),
+            cwd: "/tmp/repo".into(),
+            title: "Late Ack Test".into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Running {
+                turn_id: "turn_real_1".into(),
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 1,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let mut host = HostMemoryState::new(SavedHostProfile {
+                host_id: host_id.into(),
+                hostname: "Late Ack Host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_late".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            host.agents.insert("ag_late".into(), agent.clone());
+            host.agent_req_by_req_id.insert(req_id, "ag_late".into());
+            guard.insert(host_id.into(), host);
+        }
+
+        // 1. Follow-up `send_prompt_failed` while agent is running a real turn must NOT clobber
+        //    `Running { turn_id: "turn_real_1" }` back to Idle, and records the seq==0 Notice.
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::RpcError {
+                request_id: Some(req_id),
+                code: "send_prompt_failed".into(),
+                message: "timed out waiting for driver delivery acknowledgment for `u_late_1`"
+                    .into(),
+            },
+        );
+        {
+            let guard = core.hosts.read().expect("hosts lock");
+            let host = guard.get(host_id).expect("host");
+            assert_eq!(
+                host.agents.get("ag_late").expect("agent").status,
+                AgentStatus::Running {
+                    turn_id: "turn_real_1".into(),
+                },
+                "send_prompt_failed must not clobber an active real turn status"
+            );
+            let tl = host.timelines.get("ag_late").expect("timeline");
+            assert!(
+                tl.iter().any(|ev| ev.seq == 0
+                    && matches!(&ev.payload, TimelinePayload::Notice { message, .. } if message.contains("u_late_1"))),
+                "expected seq==0 send_prompt_failed notice before commit"
+            );
+        }
+
+        // 2. When the daemon's autonomous late-delivery finalizer commits authoritative
+        //    `UserPrompt { message_id: "u_late_1" }` (seq > 0), the stale seq==0 error notice
+        //    must be pruned automatically.
+        agent.latest_seq = 2;
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 2,
+                    epoch: 0,
+                    agent_id: "ag_late".into(),
+                    turn_id: Some("turn_late_1".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: "u_late_1".into(),
+                        text: "hello".into(),
+                        badges: vec![],
+                    },
+                },
+            },
+        );
+        {
+            let guard = core.hosts.read().expect("hosts lock");
+            let tl = guard
+                .get(host_id)
+                .expect("host")
+                .timelines
+                .get("ag_late")
+                .expect("timeline");
+            assert!(
+                !tl.iter().any(|ev| ev.seq == 0
+                    && matches!(&ev.payload, TimelinePayload::Notice { message, .. } if message.contains("send_prompt_failed"))),
+                "authoritative UserPrompt commit must prune stale client-local send_prompt_failed notice"
+            );
+        }
     }
 }

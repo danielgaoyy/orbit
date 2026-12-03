@@ -1927,6 +1927,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         ...s,
         composerDrafts: { ...s.composerDrafts, [key]: nextDraft },
       }));
+      ctx.actions.syncComposerDraftScope(key, nextDraft, true);
       ctx.actions.focusComposer();
       notifyToast("Copied to main Composer");
     },

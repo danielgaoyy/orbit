@@ -500,6 +500,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         );
       }
       ctx.actions.refreshSidebarView();
+      const hydratedHostId = getState().selectedHostId;
+      if (hydratedHostId) {
+        void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
+      }
       void orbitIpc.setAccountDefaultMode(getState().draftMode, 0);
       await subscribePromise;
     },
@@ -524,6 +528,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         );
       }
       ctx.actions.refreshSidebarView();
+      const hydratedHostId = getState().selectedHostId;
+      if (hydratedHostId) {
+        void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
+      }
       void orbitIpc.setAccountDefaultMode(getState().draftMode, 0);
       await subscribePromise;
     },
@@ -1317,6 +1325,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       });
 
       ctx.actions.refreshSidebarView();
+      void ctx.actions.hydrateSyncedComposerDraftsForHost(hostId);
       void orbitIpc.refreshQuotas(hostId);
       if (firstAgent) {
         const firstKey = threadScopeKey(hostId, firstAgent.agent_id);
@@ -1529,6 +1538,11 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       });
 
       ctx.actions.refreshSidebarView();
+      if (prefillPrompt !== undefined) {
+        ctx.actions.syncComposerDraftScope(draftKey, prefillPrompt, true);
+      } else if (targetHostId) {
+        void ctx.actions.hydrateSyncedComposerDraftsForHost(targetHostId);
+      }
       ctx.actions.focusComposer();
       if (targetHostId && defaultCwd && defaultCwd !== "~") {
         void ctx.actions.inspectGitRepos(targetHostId, defaultCwd);

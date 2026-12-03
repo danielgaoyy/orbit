@@ -7,12 +7,11 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { PushPreferencesDto, normalizeModeSlug } from '../../model/OrbitTypes';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
-  orbitButtonSubhead,
   orbitSegmentSelectedBg,
   orbitSegmentSelectedFg,
   orbitTextMeta,
-  orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitIcon, OrbitSectionHeader } from '../common/OrbitCommonControls';
@@ -21,7 +20,6 @@ import {
   ORBIT_APPEARANCE_MODES,
   ORBIT_LANGUAGE_MODES,
   OrbitSettingsControlBinding,
-  OrbitSettingsRequestGuard,
   createSettingsControlBinding,
   isSettingsControlBindingActive,
   resolveOrbitAppearanceIndex
@@ -406,7 +404,8 @@ export struct OrbitSettingsGeneralPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_general'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -537,7 +536,8 @@ export struct OrbitSettingsAppearancePage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_appearance'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -562,27 +562,12 @@ export struct OrbitSettingsNotificationsPage {
   @Param rootEpoch: number = 0;
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
-  private readonly guard: OrbitSettingsRequestGuard = new OrbitSettingsRequestGuard();
-  @Local private testingPush: boolean = false;
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
 
   private resolvedHostId(): string {
     return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId.trim();
-  }
-
-  @Computed
-  get testPushBindings(): OrbitSettingsControlBinding[] {
-    return [
-      createSettingsControlBinding(
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        this.visibleEpoch,
-        'notifications_test'
-      )
-    ];
   }
 
   @Computed
@@ -615,7 +600,6 @@ export struct OrbitSettingsNotificationsPage {
     this.pageMounted = true;
     this.pageVisible = true;
     this.visibleEpoch += 1;
-    this.guard.setVisible(true);
     this.store.probeNotificationPermission();
   }
 
@@ -623,76 +607,6 @@ export struct OrbitSettingsNotificationsPage {
     this.pageMounted = false;
     this.pageVisible = false;
     this.visibleEpoch += 1;
-    this.guard.unmount();
-    this.testingPush = false;
-  }
-
-  @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
-  onHostContextChanged(_mon: IMonitor): void {
-    this.guard.invalidate(this.resolvedHostId(), 'notifications');
-    this.testingPush = false;
-  }
-
-  private runTestPush(binding: OrbitSettingsControlBinding): void {
-    if (!this.isActionBindingActive(binding) || this.testingPush) {
-      return;
-    }
-    const targetHost = binding.hostId;
-    if (targetHost.length === 0) {
-      this.store.showToastResource($r('app.string.toast_connect_host_first'), true);
-      this.store.triggerHapticPreset('warning');
-      return;
-    }
-    const token = this.guard.beginLoad(
-      targetHost,
-      'notifications_test',
-      binding.hostSelectionEpoch,
-      binding.rootEpoch
-    );
-    this.testingPush = true;
-    this.store.triggerHapticPreset('action');
-    this.store.sendTestPushNotificationScoped(targetHost).then((res) => {
-      if (
-        !this.pageMounted ||
-        !this.pageVisible ||
-        binding.visibleEpoch !== this.visibleEpoch ||
-        !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-      ) {
-        return;
-      }
-      this.testingPush = false;
-      if (res.ok) {
-        this.store.showToastResource($r('app.string.toast_test_push_sent'), false);
-        this.store.triggerHapticPreset('success');
-      } else {
-        this.store.showToastResource($r('app.string.toast_test_push_failed'), true, res.errorDetail);
-        this.store.triggerHapticPreset('warning');
-      }
-    });
-  }
-
-  private localizedPushStatusMessage(): ResourceStr {
-    const raw = this.store.pushStatusMessage.trim();
-    const lower = raw.toLowerCase();
-    if (lower === 'push kit token ready') {
-      return $r('app.string.settings_push_token_ready');
-    }
-    if (lower.startsWith('synced to ')) {
-      return $r('app.string.settings_push_synced_count', this.store.pushSyncedHostIds.length);
-    }
-    if (
-      lower.includes('push kit') ||
-      lower.includes('gettoken') ||
-      lower.includes('client id') ||
-      lower.includes('clientid') ||
-      lower.includes('application identity') ||
-      lower.includes('1000900') ||
-      lower.includes('invalid parameter') ||
-      lower.includes('not configured')
-    ) {
-      return $r('app.string.settings_push_unavailable_hint');
-    }
-    return raw;
   }
 
   private updatePushPrefField(binding: OrbitSettingsControlBinding, field: string, nextVal: boolean): void {
@@ -716,98 +630,6 @@ export struct OrbitSettingsNotificationsPage {
   build() {
     NavDestination() {
       List({ space: OrbitTokens.SPACE_MD }) {
-        ListItem() {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Text($r('app.string.settings_push_token_label'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .layoutWeight(1)
-              if (this.store.pushToken.length > 0) {
-                Text(`${this.store.pushToken.substring(0, 12)}…`)
-                  .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              } else {
-                Text($r('app.string.settings_push_not_registered'))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              }
-            }
-            .width('100%')
-
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Text($r('app.string.settings_push_synced_daemons'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .layoutWeight(1)
-              Text(`${this.store.pushSyncedHostIds.length} / ${this.store.hosts.length}`)
-                .attributeModifier(
-                  orbitTextMono(
-                    this.store.pushSyncedHostIds.length > 0
-                      ? this.store.palette.statusDirect
-                      : this.store.palette.fgMuted
-                  )
-                )
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-
-            if (this.store.pushStatusMessage.length > 0) {
-              Text(this.localizedPushStatusMessage())
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
-            }
-
-            ForEach(
-              this.testPushBindings,
-              (binding: OrbitSettingsControlBinding) => {
-                Column({ space: OrbitTokens.SPACE_SM }) {
-                  Button($r('app.string.push_sync_hosts'), { type: ButtonType.Normal, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-                    )
-                    .width('100%')
-                    .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                    .borderRadius(OrbitTokens.RADIUS_MD)
-                    .accessibilityText($r('app.string.push_sync_hosts'))
-                    .onClick(() => {
-                      if (!this.isActionBindingActive(binding)) {
-                        return;
-                      }
-                      this.store.triggerHaptic('action');
-                      if (this.store.pushToken.length === 0 || !this.store.notificationsEnabled) {
-                        this.store.configurePushAndNotifications(this.getUIContext().getHostContext());
-                      } else {
-                        this.store.syncPushTokenToAllHosts(true);
-                      }
-                    })
-
-                  Button($r('app.string.push_test_button'), { type: ButtonType.Normal, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonSubhead(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
-                    )
-                    .width('100%')
-                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                    .borderRadius(OrbitTokens.RADIUS_MD)
-                    .enabled(!this.testingPush)
-                    .accessibilityText($r('app.string.push_test_button'))
-                    .onClick(() => {
-                      this.runTestPush(binding);
-                    })
-                }
-                .width('100%')
-              },
-              (binding: OrbitSettingsControlBinding) => `push_actions_${binding.renderKey}`
-            )
-          }
-          .width('100%')
-          .padding(OrbitTokens.SPACE_LG)
-          .backgroundColor(this.store.palette.listCard)
-          .borderRadius(OrbitTokens.RADIUS_LG)
-          .alignItems(HorizontalAlign.Start)
-        }
-
         ForEach(
           this.pushPrefBindings,
           (binding: OrbitSettingsControlBinding) => {
@@ -1043,24 +865,23 @@ export struct OrbitSettingsNotificationsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_notifications'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
     .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
-      const wasHidden = !this.pageVisible || !this.guard.isVisible;
+      const wasHidden = !this.pageVisible;
       this.pageVisible = true;
-      this.guard.setVisible(true);
       if (wasHidden) {
         this.visibleEpoch += 1;
+        this.store.probeNotificationPermission();
       }
     })
     .onHidden(() => {
       this.pageVisible = false;
       this.visibleEpoch += 1;
-      this.guard.setVisible(false);
-      this.testingPush = false;
     })
   }
 }

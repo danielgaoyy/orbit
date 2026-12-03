@@ -36,6 +36,8 @@ import { StageStepGroup } from './StageStepGroup';
 export struct StagePromptRow {
   @Param @Require row: OrbitStageRow;
 
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
   build() {
     Column() {
       if (this.row.item !== null) {
@@ -43,7 +45,14 @@ export struct StagePromptRow {
           displayText: this.row.item.displayText,
           slashDirective: this.row.item.slashDirective,
           badges: this.row.item.badges,
-          inferredBadges: this.row.item.inferredBadges
+          inferredBadges: this.row.item.inferredBadges,
+          hostId: this.store.selectedHostId,
+          agentId: this.store.selectedAgentId,
+          cwd: this.store.activeCwd,
+          promptSeq: this.row.item.seq,
+          timestampMs: this.row.item.startedAtMs,
+          showActions: true,
+          canRewind: this.row.item.seq > 0 && !this.row.isTurnActive
         })
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       }

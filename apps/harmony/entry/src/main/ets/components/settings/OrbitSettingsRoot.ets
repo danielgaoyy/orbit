@@ -2,6 +2,7 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { HostCardDto } from '../../model/OrbitTypes';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
@@ -33,7 +34,6 @@ import {
 import {
   OrbitSettingsAgentsModelsPage,
   OrbitSettingsPermissionsGuardianPage,
-  OrbitSettingsPersonalAgentPage,
   OrbitSettingsUsageQuotasPage
 } from './OrbitSettingsAgentsSafetyPages';
 import {
@@ -192,9 +192,6 @@ export struct OrbitSettingsRoot {
     }
     if (dest === 'cloud_sync') {
       return this.cloudSyncSummaryResource();
-    }
-    if (dest === 'personal_agent') {
-      return $r('app.string.settings_pa_row_subtitle', this.store.fleetMeshPeers.length);
     }
     return fallback;
   }
@@ -614,12 +611,6 @@ export struct OrbitSettingsRoot {
 
         ListItemGroup() {
           this.renderNavRow(
-            $r('app.media.ic_lucide_bot'),
-            $r('app.string.nav_personal_router'),
-            $r('app.string.settings_pa_row_subtitle', this.store.fleetMeshPeers.length),
-            'personal_agent'
-          )
-          this.renderNavRow(
             $r('app.media.ic_lucide_cpu'),
             $r('app.string.settings_item_agents_models'),
             $r('app.string.settings_agents_models_subtitle'),
@@ -710,7 +701,8 @@ export struct OrbitSettingsRoot {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       .onWillScroll(
         (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
           if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
@@ -762,11 +754,6 @@ export struct OrbitSettingsRoot {
       })
     } else if (name === 'cloud_sync') {
       OrbitSettingsCloudSyncPage()
-    } else if (name === 'personal_agent') {
-      OrbitSettingsPersonalAgentPage({
-        hostId: this.resolvedHostId,
-        rootEpoch: this.rootScopeEpoch
-      })
     } else if (name === 'agents_models') {
       OrbitSettingsAgentsModelsPage({
         hostId: this.resolvedHostId,

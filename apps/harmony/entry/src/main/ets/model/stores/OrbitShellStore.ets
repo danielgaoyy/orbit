@@ -4,6 +4,7 @@ export type OrbitBreakpoint = 'sm' | 'md' | 'lg';
 
 export type OrbitModalRouteKind =
   | 'host_settings'
+  | 'automations'
   | 'global_search'
   | 'archived'
   | 'export_transcript'
@@ -30,6 +31,9 @@ export interface OrbitModalRoute {
   initialPath?: string;
   imageUri?: string;
   imageLabel?: string;
+  imageGalleryUris?: string[];
+  imageGalleryLabels?: string[];
+  imageGalleryIndex?: number;
   diagramKind?: string;
   diagramLanguage?: string;
   diagramSource?: string;
@@ -74,7 +78,7 @@ export function isLightboxModalKind(kind: OrbitModalRouteKind | undefined): bool
 }
 
 export function isFullScreenPageModalKind(kind: OrbitModalRouteKind | undefined): boolean {
-  return kind === 'host_settings';
+  return kind === 'host_settings' || kind === 'automations';
 }
 
 export function syncCompactSidePanelSheetHost(

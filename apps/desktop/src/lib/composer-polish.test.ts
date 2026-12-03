@@ -440,4 +440,22 @@ describe("composer right-bottom action mode", () => {
       "voice_recording",
     );
   });
+
+  it("switches the single stationary action button from stop to send as soon as a draft is typed during an active turn", () => {
+    const busyEmpty = {
+      voiceRecording: false,
+      showStopButton: true,
+      submitBusy: false,
+      voiceTranscribing: false,
+      hasPayload: false,
+      voiceEnabled: true,
+    };
+    const busyWithDraft = {
+      ...busyEmpty,
+      showStopButton: false,
+      hasPayload: true,
+    };
+    assert.equal(resolveComposerActionMode(busyEmpty), "stop");
+    assert.equal(resolveComposerActionMode(busyWithDraft), "send");
+  });
 });

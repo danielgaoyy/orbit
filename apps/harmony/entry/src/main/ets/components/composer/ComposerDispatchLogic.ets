@@ -1,5 +1,37 @@
 export type ActiveTurnSendBehavior = 'queue' | 'steer' | 'interrupt';
 
+export type ComposerRightActionKind =
+  | 'voice_stop'
+  | 'stop'
+  | 'send_busy'
+  | 'send_idle'
+  | 'voice_idle';
+
+/**
+ * Resolves the single stationary circular right-hand action button in `OmniComposer`.
+ * Parity contract with Desktop `resolveComposerActionMode`:
+ * - Voice recording always takes precedence (`voice_stop`).
+ * - While the active agent is busy (running or awaiting permission):
+ *   - Non-empty draft or attachments -> single circular `↑` Send (`send_busy`; long-press opens delivery & stop-only menu).
+ *   - Empty draft -> single circular danger-red square `■` Stop (`stop`).
+ * - While idle:
+ *   - Non-empty draft or attachments -> single circular `↑` Send (`send_idle`).
+ *   - Empty draft -> circular voice dictation mic (`voice_idle`).
+ */
+export function resolveHarmonyComposerRightAction(
+  isVoiceRecording: boolean,
+  isAgentBusy: boolean,
+  canSend: boolean
+): ComposerRightActionKind {
+  if (isVoiceRecording) {
+    return 'voice_stop';
+  }
+  if (isAgentBusy) {
+    return canSend ? 'send_busy' : 'stop';
+  }
+  return canSend ? 'send_idle' : 'voice_idle';
+}
+
 export type PromptDispatchMode =
   | 'send_idle'
   | 'steer'

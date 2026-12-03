@@ -23,7 +23,8 @@ import {
 } from '../../../main/ets/model/OrbitEventFrameScheduler';
 import {
   ORBIT_DRAFTS_STORAGE_KEY,
-  OrbitComposerStore
+  OrbitComposerStore,
+  composerDraftScopeKey
 } from '../../../main/ets/model/stores/OrbitComposerStore';
 import {
   OrbitStageSession,
@@ -1101,6 +1102,101 @@ export default function orbitStatePr1Test(): void {
       expect(session.stageRows[session.stageRows.length - 1] === preservedTailRow).assertTrue();
       expect(session.loadingOlder).assertFalse();
       expect(session.hasOlderHistory).assertFalse();
+    });
+
+    it('stageRowsDataSourceEmitsAddAtZeroOnHeadPrependWithoutReload', 0, async (): Promise<void> => {
+      const store = new OrbitStageStore();
+      const bridge = new PrependDeltaTestBridge();
+      store.bindBridge(bridge);
+      const session = store.activateSession('host-ds', 'agent-ds') as OrbitStageSession;
+
+      const initDelta: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'host-ds',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [
+          makeTurn('turn-cur-0', 0, [], false),
+          makeTurn('turn-cur-1', 1, [], false)
+        ],
+        total_turn_count: 2,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 40,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 0,
+        has_older_turns: true,
+        has_older_history: true,
+        oldest_loaded_seq: 20
+      };
+      expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+
+      const recordedOps: DataOperation[] = [];
+      const listener: DataChangeListener = {
+        onDataReloaded: (): void => {},
+        onDataAdded: (_index: number): void => {},
+        onDataAdd: (_index: number): void => {},
+        onDataMoved: (_from: number, _to: number): void => {},
+        onDataMove: (_from: number, _to: number): void => {},
+        onDataDeleted: (_index: number): void => {},
+        onDataDelete: (_index: number): void => {},
+        onDataChanged: (_index: number): void => {},
+        onDataChange: (_index: number): void => {},
+        onDatasetChange: (ops: DataOperation[]): void => {
+          for (let i = 0; i < ops.length; i++) {
+            recordedOps.push(ops[i]);
+          }
+        }
+      };
+      session.stageRowsDataSource.registerDataChangeListener(listener);
+      try {
+        await store.loadOlderAsync(session);
+        expect(await store.fetchIncremental(session, 24)).assertTrue();
+        expect(recordedOps.length > 0).assertTrue();
+        let sawHeadAdd = false;
+        let sawReload = false;
+        let sawDelete = false;
+        for (let i = 0; i < recordedOps.length; i++) {
+          const op = recordedOps[i];
+          if (op.type === DataOperationType.ADD) {
+            const addOp = op as DataAddOperation;
+            if (addOp.index === 0 && (addOp.count ?? 1) > 0) {
+              sawHeadAdd = true;
+            }
+          } else if (op.type === DataOperationType.RELOAD) {
+            sawReload = true;
+          } else if (op.type === DataOperationType.DELETE) {
+            sawDelete = true;
+          }
+        }
+        expect(sawHeadAdd).assertTrue();
+        expect(sawReload).assertFalse();
+        expect(sawDelete).assertFalse();
+      } finally {
+        session.stageRowsDataSource.unregisterDataChangeListener(listener);
+      }
+    });
+
+    it('composerStoreApplyRemoteClearEmptiesActiveAndBackgroundScopes', 0, () => {
+      const composer = new OrbitComposerStore();
+      const activeKey = composerDraftScopeKey('host-1', 'ag-active');
+      const bgKey = composerDraftScopeKey('host-1', 'ag-bg');
+      composer.setActiveScope('host-1', 'ag-active');
+
+      composer.applyRemoteTextForScope(activeKey, 'hello from desktop');
+      composer.applyRemoteTextForScope(bgKey, 'background draft');
+      expect(composer.text).assertEqual('hello from desktop');
+      expect(composer.getDraftForScope(bgKey)?.text ?? '').assertEqual('background draft');
+
+      // One-shot delete or remote send submits an empty string clear -> both scopes must clear
+      composer.applyRemoteTextForScope(activeKey, '');
+      composer.applyRemoteTextForScope(bgKey, '');
+      expect(composer.text).assertEqual('');
+      expect(composer.getDraftForScope(bgKey)?.text ?? '').assertEqual('');
     });
   });
 }

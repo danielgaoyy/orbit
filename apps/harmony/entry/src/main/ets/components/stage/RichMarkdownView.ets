@@ -1,5 +1,8 @@
+import { common } from '@kit.AbilityKit';
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   HighlightedLineDto,
+  InlineSpanDto,
   RichBlockDto
 } from '../../model/OrbitTypes';
 import {
@@ -12,6 +15,7 @@ import {
 } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { openExternalWebUrl } from '../../model/OrbitDeviceBridge';
+import { parseStageLinkTarget, resolveStageFileLinkPath } from './StageLinkLogic';
 import {
   ORBIT_COLOR,
   OrbitTokens,
@@ -152,6 +156,39 @@ export struct OrbitPlainQuotableText {
  * Renders bold, italic, strikethrough, inline code pills, links, and math capsules inside
  * ONE `Text` node (zero `ForEach` / zero `Span` node explosion) with full Quote menu support.
  */
+function openStageMarkdownLink(
+  store: OrbitHarmonyStore,
+  hostContext: common.Context | undefined,
+  href: string
+): void {
+  const target = parseStageLinkTarget(href);
+  if (target === null || target.kind === 'anchor') {
+    return;
+  }
+  if (target.kind === 'file') {
+    const cachedFiles = store.getCachedWorkspaceFilesForActiveCwd();
+    const resolvedPath = resolveStageFileLinkPath(
+      target.rawPath,
+      store.activeCwd,
+      cachedFiles
+    );
+    if (resolvedPath.length > 0) {
+      store.openFileExplorer(
+        resolvedPath,
+        undefined,
+        undefined,
+        target.startLine,
+        target.endLine
+      );
+      return;
+    }
+  }
+  if (target.kind === 'external' && openExternalWebUrl(hostContext, target.url)) {
+    return;
+  }
+  store.copyToClipboard(href, 'Copied link');
+}
+
 @ComponentV2
 export struct OrbitQuotableSpanText {
   @Param rowKey: string = '';
@@ -204,6 +241,10 @@ export struct OrbitQuotableSpanText {
     }
   }
 
+  private handleMarkdownLinkTap(href: string): void {
+    openStageMarkdownLink(this.store, this.getUIContext().getHostContext(), href);
+  }
+
   private applyStyledString(force: boolean): void {
     const isDark = this.store.palette.isDark;
     const sig = `${this.rowKey}|${this.contentKey}|v${this.blockVersion}|h${this.headingLevel}|${this.colorKind}|${isDark ? 1 : 0}|${this.spans.length}|${this.renderedPlainText.length}`;
@@ -218,9 +259,7 @@ export struct OrbitQuotableSpanText {
       isDark,
       this.colorKind,
       (href: string) => {
-        if (!openExternalWebUrl(this.getUIContext().getHostContext(), href)) {
-          this.store.copyToClipboard(href, 'Copied link');
-        }
+        this.handleMarkdownLinkTap(href);
       },
       (tex: string, mathMl: string) => {
         this.store.openMathLightbox(tex, mathMl, this.store.palette.isDark);
@@ -261,8 +300,24 @@ struct MarkdownTableRowView {
   @Param colWidths: number[] = [];
   @Param alignments: string[] = [];
 
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
   private colAlignAt(cIdx: number): string {
     return cIdx < this.alignments.length ? this.alignments[cIdx] : 'left';
+  }
+
+  private cellSpansAt(cIdx: number): InlineSpanDto[] {
+    return cIdx < this.rowModel.cellSpans.length ? this.rowModel.cellSpans[cIdx] : [];
+  }
+
+  private cellHasLink(cIdx: number): boolean {
+    const spans = this.cellSpansAt(cIdx);
+    for (let i = 0; i < spans.length; i++) {
+      if (spans[i].link_url !== null && spans[i].link_url!.length > 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   build() {
@@ -271,12 +326,53 @@ struct MarkdownTableRowView {
         this.colIndices,
         (cIdx: number) => {
           Row() {
-            Text(cIdx < this.rowModel.cells.length ? this.rowModel.cells[cIdx] : '')
-              .attributeModifier(
-                orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Normal)
-              )
+            if (this.cellHasLink(cIdx)) {
+              Text() {
+                ForEach(
+                  this.cellSpansAt(cIdx),
+                  (sp: InlineSpanDto) => {
+                    if (sp.link_url !== null && sp.link_url.length > 0) {
+                      Span(sp.text)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(ORBIT_COLOR.fgPrimary)
+                        .fontFamily(sp.inline_code ? OrbitTokens.FAMILY_MONO : undefined)
+                        .decoration({
+                          type: TextDecorationType.Underline,
+                          color: ORBIT_COLOR.fgPrimary
+                        })
+                        .onClick(() => {
+                          if (sp.link_url !== null) {
+                            openStageMarkdownLink(
+                              this.store,
+                              this.getUIContext().getHostContext(),
+                              sp.link_url
+                            );
+                          }
+                        })
+                    } else {
+                      Span(sp.text)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontWeight(sp.bold ? FontWeight.Medium : FontWeight.Normal)
+                        .fontColor(ORBIT_COLOR.fgPrimary)
+                        .fontFamily(sp.inline_code ? OrbitTokens.FAMILY_MONO : undefined)
+                    }
+                  },
+                  (sp: InlineSpanDto, sIdx: number): string =>
+                    `tc_${cIdx}_${sIdx}_${sp.text.length}_${sp.link_url ?? ''}`
+                )
+              }
               .lineHeight(OrbitTokens.LINE_HEIGHT_META)
               .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+            } else {
+              Text(cIdx < this.rowModel.cells.length ? this.rowModel.cells[cIdx] : '')
+                .attributeModifier(
+                  orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Normal)
+                )
+                .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+            }
           }
           .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
           .padding({
@@ -386,86 +482,75 @@ export struct MarkdownTableBox {
 
   build() {
     Column() {
-      Stack({ alignContent: Alignment.End }) {
-        Scroll() {
-          Column() {
-            if (this.headers.length > 0) {
-              Row() {
-                ForEach(
-                  this.colIndices,
-                  (cIdx: number) => {
-                    Row() {
-                      Text(cIdx < this.headers.length ? this.headers[cIdx] : '')
-                        .attributeModifier(
-                          orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Bold)
-                        )
-                        .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-                        .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
-                    }
-                    .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
-                    .padding({
-                      left: OrbitTokens.SPACE_MD,
-                      right: OrbitTokens.SPACE_MD,
-                      top: OrbitTokens.SPACE_SM,
-                      bottom: OrbitTokens.SPACE_SM
-                    })
-                    .border({
-                      width: {
-                        right: cIdx < this.colCount - 1 ? OrbitTokens.HAIRLINE : 0
-                      },
-                      color: ORBIT_COLOR.hairline
-                    })
-                    .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
-                    .alignItems(VerticalAlign.Center)
-                  },
-                  (cIdx: number): string => `th_${cIdx}`
-                )
-              }
-              .backgroundColor(ORBIT_COLOR.subtleSurface)
-              .border({
-                width: { bottom: this.effectiveRowModels.length > 0 ? 1 : 0 },
-                color: ORBIT_COLOR.borderDefault
-              })
-            }
-
-            Column() {
+      // Place horizontal Scroll directly inside the bordered Column (never inside an auto-height
+      // Stack alongside a `height('100%')` sibling, which expands the ListItem to viewport height
+      // and leaves large vertical whitespace above & below the table). Use native `fadingEdge`
+      // for wide-table horizontal scroll cues with zero extra layout nodes.
+      Scroll() {
+        Column() {
+          if (this.headers.length > 0) {
+            Row() {
               ForEach(
-                this.effectiveRowModels,
-                (rowModel: OrbitTableRowModel, rIdx: number) => {
-                  MarkdownTableRowView({
-                    rowModel: rowModel,
-                    rowIndex: rIdx,
-                    totalRows: this.effectiveRowModels.length,
-                    colIndices: this.colIndices,
-                    colWidths: this.colWidths,
-                    alignments: this.alignments
+                this.colIndices,
+                (cIdx: number) => {
+                  Row() {
+                    Text(cIdx < this.headers.length ? this.headers[cIdx] : '')
+                      .attributeModifier(
+                        orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Bold)
+                      )
+                      .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                      .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+                  }
+                  .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
+                  .padding({
+                    left: OrbitTokens.SPACE_MD,
+                    right: OrbitTokens.SPACE_MD,
+                    top: OrbitTokens.SPACE_SM,
+                    bottom: OrbitTokens.SPACE_SM
                   })
+                  .border({
+                    width: {
+                      right: cIdx < this.colCount - 1 ? OrbitTokens.HAIRLINE : 0
+                    },
+                    color: ORBIT_COLOR.hairline
+                  })
+                  .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
+                  .alignItems(VerticalAlign.Center)
                 },
-                (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
+                (cIdx: number): string => `th_${cIdx}`
               )
             }
-            .alignItems(HorizontalAlign.Start)
+            .backgroundColor(ORBIT_COLOR.subtleSurface)
+            .border({
+              width: { bottom: this.effectiveRowModels.length > 0 ? 1 : 0 },
+              color: ORBIT_COLOR.borderDefault
+            })
+          }
+
+          Column() {
+            ForEach(
+              this.effectiveRowModels,
+              (rowModel: OrbitTableRowModel, rIdx: number) => {
+                MarkdownTableRowView({
+                  rowModel: rowModel,
+                  rowIndex: rIdx,
+                  totalRows: this.effectiveRowModels.length,
+                  colIndices: this.colIndices,
+                  colWidths: this.colWidths,
+                  alignments: this.alignments
+                })
+              },
+              (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
+            )
           }
           .alignItems(HorizontalAlign.Start)
         }
-        .align(Alignment.TopStart)
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Auto)
-        .width('100%')
-
-        // Subtle horizontal-scroll edge hint on wide tables (BUG-024)
-        Row()
-          .width(18)
-          .height('100%')
-          .hitTestBehavior(HitTestMode.None)
-          .linearGradient({
-            direction: GradientDirection.Left,
-            colors: [
-              [ORBIT_COLOR.listCard, 0.0],
-              [$r('app.color.orbit_surface_raised_transparent'), 1.0]
-            ]
-          })
+        .alignItems(HorizontalAlign.Start)
       }
+      .align(Alignment.TopStart)
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Auto)
+      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
       .width('100%')
     }
     .width('100%')

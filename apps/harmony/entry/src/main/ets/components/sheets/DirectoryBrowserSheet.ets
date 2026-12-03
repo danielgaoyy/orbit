@@ -9,8 +9,7 @@ import {
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
-  resolveDirectoryBrowserCurrentPath,
-  resolveDirectoryBrowserParentPath
+  resolveDirectoryBrowserCurrentPath
 } from '../../model/OrbitDiffInspectorModel';
 import {
   ORBIT_SHEET_NESTED_SCROLL,
@@ -26,6 +25,7 @@ import {
 import {
   OrbitIcon,
   OrbitSectionHeader,
+  OrbitSheetHeader,
   OrbitSpinner,
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource,
@@ -36,6 +36,7 @@ interface WorkspaceBreadcrumbItem {
   id: string;
   label: string;
   targetPath: string;
+  isEllipsis: boolean;
 }
 
 @ComponentV2
@@ -44,7 +45,6 @@ export struct DirectoryBrowserSheet {
   @Local isEditingPath: boolean = false;
   @Local manualPathInput: string = '';
 
-  private navPathStack: NavPathStack = new NavPathStack();
   private breadcrumbScroller: Scroller = new Scroller();
   private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -75,12 +75,6 @@ export struct DirectoryBrowserSheet {
   get currentPath(): string {
     const l = this.listing;
     return resolveDirectoryBrowserCurrentPath(l !== null ? l.current_path : null, this.store.activeCwd);
-  }
-
-  @Computed
-  get parentPath(): string | null {
-    const l = this.listing;
-    return resolveDirectoryBrowserParentPath(l !== null ? l.parent_path : null);
   }
 
   @Computed
@@ -127,28 +121,48 @@ export struct DirectoryBrowserSheet {
   get breadcrumbs(): WorkspaceBreadcrumbItem[] {
     const raw = this.currentPath;
     if (raw === '~' || raw === '/') {
-      return [{ id: 'root', label: raw, targetPath: raw }];
+      return [{ id: 'root', label: raw, targetPath: raw, isEllipsis: false }];
     }
-    const isAbs = raw.startsWith('/');
-    const parts = raw.split('/').filter((s: string) => s.length > 0);
     const items: WorkspaceBreadcrumbItem[] = [];
-    if (isAbs) {
-      items.push({ id: 'root', label: '/', targetPath: '/' });
-    }
-    let accum = isAbs ? '' : '';
-    for (let i = 0; i < parts.length; i++) {
-      const seg = parts[i];
-      accum = isAbs ? `${accum}/${seg}` : (accum.length > 0 ? `${accum}/${seg}` : seg);
-      items.push({
-        id: `seg_${i}_${accum}`,
-        label: seg,
-        targetPath: accum
-      });
+    const homeMatch = /^(\/(?:Users|home)\/[^/]+)(?:\/(.*))?$/.exec(raw);
+    if (homeMatch !== null) {
+      const homeRoot = homeMatch[1];
+      const remainder = homeMatch[2] ?? '';
+      items.push({ id: 'home', label: '~', targetPath: homeRoot, isEllipsis: false });
+      const parts = remainder.split('/').filter((s: string) => s.length > 0);
+      let accum = homeRoot;
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i];
+        accum = `${accum}/${seg}`;
+        items.push({
+          id: `seg_${i}_${accum}`,
+          label: seg,
+          targetPath: accum,
+          isEllipsis: false
+        });
+      }
+    } else {
+      const isAbs = raw.startsWith('/');
+      const parts = raw.split('/').filter((s: string) => s.length > 0);
+      if (isAbs) {
+        items.push({ id: 'root', label: '/', targetPath: '/', isEllipsis: false });
+      }
+      let accum = '';
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i];
+        accum = isAbs ? `${accum}/${seg}` : (accum.length > 0 ? `${accum}/${seg}` : seg);
+        items.push({
+          id: `seg_${i}_${accum}`,
+          label: seg,
+          targetPath: accum,
+          isEllipsis: false
+        });
+      }
     }
     if (items.length > 4) {
       return [
         items[0],
-        items[items.length - 3],
+        { id: 'ellipsis', label: '…', targetPath: '', isEllipsis: true },
         items[items.length - 2],
         items[items.length - 1]
       ];
@@ -195,205 +209,201 @@ export struct DirectoryBrowserSheet {
   }
 
   build() {
-    Navigation(this.navPathStack) {
-      Column({ space: 0 }) {
-        // Top Breadcrumb / Manual Path + Native Search Filter
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          if (this.isEditingPath) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_folder'),
-                iconSize: 15,
-                iconColor: this.store.palette.fgMuted
+    Column({ space: 0 }) {
+      OrbitSheetHeader({
+        title: $r('app.string.dir_choose_workspace'),
+        subtitle: this.store.hosts.length > 1 && this.activeHostCard !== null
+          ? this.activeHostCard.display_name
+          : '',
+        onClose: () => {
+          dismissHarmonyKeyboard(this.getUIContext());
+          this.store.showDirBrowser = false;
+        }
+      })
+
+      // Top Path Trail / Manual Path + Native Search Filter
+      Column({ space: OrbitTokens.SPACE_SM }) {
+        if (this.isEditingPath) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_folder'),
+              iconSize: 15,
+              iconColor: this.store.palette.fgMuted
+            })
+
+            TextInput({
+              placeholder: $r('app.string.dir_path_placeholder'),
+              text: this.manualPathInput
+            })
+              .attributeModifier(
+                orbitInputMono(
+                  this.store.palette.fgPrimary,
+                  this.store.palette.fgMuted,
+                  Color.Transparent
+                )
+              )
+              .layoutWeight(1)
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .borderRadius(0)
+              .padding({ left: 2, right: 2, top: 0, bottom: 0 })
+              .onChange((val: string) => {
+                this.manualPathInput = val;
+              })
+              .onSubmit(() => {
+                this.submitManualPath();
               })
 
-              TextInput({
-                placeholder: $r('app.string.dir_path_placeholder'),
-                text: this.manualPathInput
-              })
-                .attributeModifier(
-                  orbitInputMono(
-                    this.store.palette.fgPrimary,
-                    this.store.palette.fgMuted,
-                    Color.Transparent
-                  )
-                )
-                .layoutWeight(1)
-                .height(OrbitTokens.HIT_COMPACT)
-                .padding(0)
-                .onChange((val: string) => {
-                  this.manualPathInput = val;
-                })
-                .onSubmit(() => {
-                  this.submitManualPath();
-                })
-
-              Button($r('app.string.dir_go_action'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(
-                  orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-                )
-                .height(OrbitTokens.HIT_COMPACT)
-                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                .onClick(() => {
-                  this.submitManualPath();
-                })
-
-              Button({ type: ButtonType.Circle, stateEffect: true }) {
-                OrbitIcon({
-                  icon: $r('app.media.ic_lucide_x'),
-                  iconSize: 14,
-                  iconColor: this.store.palette.iconSecondary
-                })
-              }
-              .width(OrbitTokens.HIT_COMPACT)
-              .height(OrbitTokens.HIT_COMPACT)
-              .padding(0)
-              .backgroundColor(Color.Transparent)
-              .accessibilityText($r('app.string.dir_cancel_path_a11y'))
+            Button($r('app.string.dir_go_action'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(
+                orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+              )
+              .height(32)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .onClick(() => {
-                dismissHarmonyKeyboard(this.getUIContext());
-                this.isEditingPath = false;
+                this.submitManualPath();
+              })
+
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_x'),
+                iconSize: 14,
+                iconColor: this.store.palette.iconSecondary
               })
             }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XS })
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .alignItems(VerticalAlign.Center)
-          } else {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              if (this.parentPath !== null) {
-                Button({ type: ButtonType.Circle, stateEffect: true }) {
-                  OrbitIcon({
-                    icon: $r('app.media.ic_lucide_chevron_left'),
-                    iconSize: 15,
-                    iconColor: this.store.palette.iconPrimary
-                  })
-                }
-                .width(OrbitTokens.HIT_COMPACT)
-                .height(OrbitTokens.HIT_COMPACT)
-                .padding(0)
-                .backgroundColor(this.store.palette.listCard)
-                .accessibilityText($r('app.string.dir_parent_a11y'))
-                .onClick(() => {
-                  this.filterQuery = '';
-                  this.store.browseDirectory(this.parentPath);
-                  this.store.triggerHapticPreset('selection');
-                })
-              }
-
-              Stack({ alignContent: Alignment.End }) {
-                Scroll(this.breadcrumbScroller) {
-                  Row({ space: 4 }) {
-                    ForEach(
-                      this.breadcrumbs,
-                      (seg: WorkspaceBreadcrumbItem, idx: number) => {
-                        Row({ space: 4 }) {
-                          if (idx > 0) {
-                            OrbitIcon({
-                              icon: $r('app.media.ic_lucide_chevron_right'),
-                              iconSize: 11,
-                              iconColor: this.store.palette.fgMuted
-                            })
-                          }
-                          Button(seg.label, { type: ButtonType.Capsule, stateEffect: true })
+            .width(32)
+            .height(32)
+            .padding(0)
+            .backgroundColor(Color.Transparent)
+            .accessibilityText($r('app.string.dir_cancel_path_a11y'))
+            .onClick(() => {
+              dismissHarmonyKeyboard(this.getUIContext());
+              this.isEditingPath = false;
+            })
+          }
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_SM })
+          .backgroundColor(this.store.palette.listCard)
+          .borderRadius(OrbitTokens.RADIUS_XL)
+          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+          .alignItems(VerticalAlign.Center)
+        } else {
+          // Minimalist inline breadcrumb trail (no left back button, no segmented pills, plain current label)
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            Stack({ alignContent: Alignment.End }) {
+              Scroll(this.breadcrumbScroller) {
+                Row({ space: 4 }) {
+                  ForEach(
+                    this.breadcrumbs,
+                    (seg: WorkspaceBreadcrumbItem, idx: number) => {
+                      Row({ space: 4 }) {
+                        if (idx > 0 && this.breadcrumbs[idx - 1].label !== '/') {
+                          Text('/')
+                            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .opacity(0.55)
+                        }
+                        if (seg.isEllipsis) {
+                          Text(seg.label)
+                            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .padding({ left: 2, right: 2 })
+                        } else if (idx === this.breadcrumbs.length - 1) {
+                          Text(seg.label)
+                            .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
+                            .maxLines(1)
+                            .padding({ left: 2, right: 2 })
+                        } else {
+                          Button(seg.label, { type: ButtonType.Normal, stateEffect: true })
                             .attributeModifier(
-                              orbitButtonMeta(
-                                idx === this.breadcrumbs.length - 1
-                                  ? this.store.palette.fgPrimary
-                                  : this.store.palette.fgSecondary,
-                                idx === this.breadcrumbs.length - 1
-                                  ? this.store.palette.listCard
-                                  : Color.Transparent
-                              )
+                              orbitButtonMeta(this.store.palette.fgSecondary, Color.Transparent)
                             )
-                            .height(OrbitTokens.HIT_COMPACT)
-                            .padding({ left: 10, right: 10 })
+                            .height(32)
+                            .padding({ left: 4, right: 4 })
+                            .borderRadius(OrbitTokens.RADIUS_SM)
                             .onClick(() => {
-                              if (idx < this.breadcrumbs.length - 1) {
-                                this.filterQuery = '';
-                                this.store.browseDirectory(seg.targetPath);
-                                this.store.triggerHapticPreset('selection');
-                              }
+                              this.filterQuery = '';
+                              this.store.browseDirectory(seg.targetPath);
+                              this.store.triggerHapticPreset('selection');
                             })
                         }
-                        .alignItems(VerticalAlign.Center)
-                      },
-                      (seg: WorkspaceBreadcrumbItem) => seg.id
-                    )
-                  }
-                  .padding({ right: OrbitTokens.SPACE_SM })
-                  .alignItems(VerticalAlign.Center)
+                      }
+                      .alignItems(VerticalAlign.Center)
+                    },
+                    (seg: WorkspaceBreadcrumbItem) => seg.id
+                  )
                 }
-                .align(Alignment.Start)
-                .scrollable(ScrollDirection.Horizontal)
-                .scrollBar(BarState.Off)
-                .width('100%')
-                .onAreaChange(() => {
-                  this.breadcrumbScroller.scrollEdge(Edge.End);
-                })
-
-                Row()
-                  .width(16)
-                  .height(OrbitTokens.HIT_COMPACT)
-                  .hitTestBehavior(HitTestMode.None)
-                  .linearGradient({
-                    angle: 90,
-                    colors: [
-                      [$r('app.color.orbit_surface_grouped_transparent'), 0.0],
-                      [this.store.palette.groupedCanvas, 1.0]
-                    ]
-                  })
+                .padding({ right: OrbitTokens.SPACE_MD })
+                .alignItems(VerticalAlign.Center)
               }
-              .layoutWeight(1)
+              .align(Alignment.Start)
+              .scrollable(ScrollDirection.Horizontal)
+              .scrollBar(BarState.Off)
+              .width('100%')
+              .onAreaChange(() => {
+                this.breadcrumbScroller.scrollEdge(Edge.End);
+              })
 
-              Button({ type: ButtonType.Circle, stateEffect: true }) {
-                OrbitIcon({
-                  icon: $r('app.media.ic_lucide_pencil'),
-                  iconSize: 15,
-                  iconColor: this.store.palette.iconSecondary
+              Row()
+                .width(16)
+                .height(32)
+                .hitTestBehavior(HitTestMode.None)
+                .linearGradient({
+                  angle: 90,
+                  colors: [
+                    [$r('app.color.orbit_surface_grouped_transparent'), 0.0],
+                    [this.store.palette.groupedCanvas, 1.0]
+                  ]
                 })
-              }
-              .width(OrbitTokens.HIT_COMPACT)
-              .height(OrbitTokens.HIT_COMPACT)
-              .padding(0)
-              .backgroundColor(this.store.palette.listCard)
-              .accessibilityText($r('app.string.dir_enter_path_a11y'))
-              .onClick(() => {
-                this.manualPathInput = this.currentPath;
-                this.isEditingPath = true;
-                this.store.triggerHapticPreset('selection');
+            }
+            .layoutWeight(1)
+
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_pencil'),
+                iconSize: 15,
+                iconColor: this.store.palette.iconSecondary
               })
             }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-          }
-
-          Search({ value: this.filterQuery, placeholder: $r('app.string.dir_filter_placeholder') })
-            .attributeModifier(orbitSearchIcons(this.store.palette))
-            .width('100%')
-            .height(OrbitTokens.HIT_COMPACT)
-            .backgroundColor(this.store.palette.listCard)
-            .placeholderColor(this.store.palette.fgMuted)
-            .fontColor(this.store.palette.fgPrimary)
-            .textFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
-            .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
-            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .onChange((val: string) => {
-              this.filterQuery = val;
+            .width(34)
+            .height(34)
+            .padding(0)
+            .backgroundColor(Color.Transparent)
+            .accessibilityText($r('app.string.dir_enter_path_a11y'))
+            .onClick(() => {
+              this.manualPathInput = this.currentPath;
+              this.isEditingPath = true;
+              this.store.triggerHapticPreset('selection');
             })
+          }
+          .width('100%')
+          .constraintSize({ minHeight: 34 })
+          .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
-        .padding({
-          left: OrbitTokens.SPACE_LG,
-          right: OrbitTokens.SPACE_LG,
-          top: OrbitTokens.SPACE_XS,
-          bottom: OrbitTokens.SPACE_MD
-        })
 
-        // Native Grouped List with Repeat Virtualization
-        List({ space: 0 }) {
+        Search({ value: this.filterQuery, placeholder: $r('app.string.dir_filter_placeholder') })
+          .attributeModifier(orbitSearchIcons(this.store.palette))
+          .width('100%')
+          .height(OrbitTokens.HIT_COMPACT)
+          .backgroundColor(this.store.palette.listCard)
+          .borderRadius(OrbitTokens.RADIUS_XL)
+          .placeholderColor(this.store.palette.fgMuted)
+          .fontColor(this.store.palette.fgPrimary)
+          .textFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
+          .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .onChange((val: string) => {
+            this.filterQuery = val;
+          })
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_LG,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+
+      // Native Grouped List with Repeat Virtualization
+      List({ space: 0 }) {
           ListItem() {
             OrbitSectionHeader({ title: $r('app.string.dir_folders_section'), isFirst: true })
           }
@@ -601,20 +611,20 @@ export struct DirectoryBrowserSheet {
           }
         )
 
-        // Sticky Bottom Thumb-Zone Action Dock
+        // Sticky Bottom Thumb-Zone Action Dock (elevated clean surface, capsule CTAs)
         Divider()
           .strokeWidth(OrbitTokens.HAIRLINE)
           .color(this.store.palette.hairline)
 
         Column({ space: OrbitTokens.SPACE_SM }) {
-          Row({ space: OrbitTokens.SPACE_SM }) {
+          Row({ space: OrbitTokens.SPACE_XS }) {
             OrbitIcon({
               icon: $r('app.media.ic_lucide_folder'),
               iconSize: 13,
               iconColor: this.store.palette.fgMuted
             })
             Text(compactPath(this.currentPath))
-              .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
+              .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
@@ -623,7 +633,7 @@ export struct DirectoryBrowserSheet {
           .alignItems(VerticalAlign.Center)
 
           Row({ space: OrbitTokens.SPACE_SM }) {
-            Button({ type: ButtonType.Normal, stateEffect: true }) {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
               Row({ space: 6 }) {
                 OrbitIcon({
                   icon: this.isCurrentPinned
@@ -647,8 +657,11 @@ export struct DirectoryBrowserSheet {
             }
             .height(OrbitTokens.HIT_MIN)
             .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .backgroundColor(this.store.palette.listCard)
+            .backgroundColor(
+              this.isCurrentPinned
+                ? this.store.palette.accentPrimarySoft
+                : this.store.palette.subtleSurface
+            )
             .onClick(() => {
               const path = this.currentPath;
               if (this.isCurrentPinned) {
@@ -658,13 +671,15 @@ export struct DirectoryBrowserSheet {
               }
             })
 
-            Button($r('app.string.dir_open_folder', this.currentFolderName))
+            Button($r('app.string.dir_open_folder', this.currentFolderName), {
+              type: ButtonType.Capsule,
+              stateEffect: true
+            })
               .attributeModifier(
                 orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
               )
               .layoutWeight(1)
               .height(OrbitTokens.HIT_MIN)
-              .borderRadius(OrbitTokens.RADIUS_MD)
               .onClick(() => {
                 dismissHarmonyKeyboard(this.getUIContext());
                 this.store.startNewSessionDraft(this.currentPath);
@@ -682,19 +697,8 @@ export struct DirectoryBrowserSheet {
             ? OrbitTokens.SPACE_SM
             : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
-        .backgroundColor(this.store.palette.groupedCanvas)
-      }
-      .width('100%')
-      .height('100%')
+        .backgroundColor(this.store.palette.drawer)
     }
-    .title(
-      this.store.hosts.length > 1 && this.activeHostCard !== null
-        ? { main: $r('app.string.dir_choose_workspace'), sub: this.activeHostCard.display_name }
-        : $r('app.string.dir_choose_workspace')
-    )
-    .titleMode(NavigationTitleMode.Mini)
-    .hideBackButton(true)
-    .mode(NavigationMode.Stack)
     .width('100%')
     .height('100%')
     .backgroundColor(this.store.palette.groupedCanvas)

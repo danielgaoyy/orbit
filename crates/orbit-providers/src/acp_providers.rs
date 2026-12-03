@@ -335,16 +335,25 @@ pub async fn spawn_acp_provider_session(
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCommand>(64);
     let (evt_tx, evt_rx) = mpsc::channel::<DriverEvent>(256);
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(crate::driver::DriverReadiness::Booting);
     let evt_tx_handle = evt_tx.downgrade();
     let shim_instance_id = shim.shim_instance_id().map(ToOwned::to_owned);
     let exit_ledger_path = shim.exit_ledger_path().map(ToOwned::to_owned);
 
-    tokio::spawn(run_acp_actor(cfg, shim, is_reattached, cmd_rx, evt_tx));
+    tokio::spawn(Box::pin(run_acp_actor_with_readiness(
+        cfg,
+        shim,
+        is_reattached,
+        cmd_rx,
+        evt_tx,
+        Some(ready_tx),
+    )));
 
     Ok(ProviderSessionHandle {
         cmd_tx,
         evt_tx: evt_tx_handle,
         evt_rx,
+        ready_rx: Some(ready_rx),
         reattached_existing_shim: is_reattached,
         shim_instance_id,
         exit_ledger_path,
@@ -1551,12 +1560,32 @@ async fn finalize_and_emit_unexpected_exit(
     let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
 }
 
+#[cfg(test)]
 async fn run_acp_actor(
+    cfg: SessionLaunchConfig,
+    shim: ShimClient,
+    is_reattached: bool,
+    cmd_rx: mpsc::Receiver<DriverCommand>,
+    evt_tx: mpsc::Sender<DriverEvent>,
+) {
+    Box::pin(run_acp_actor_with_readiness(
+        cfg,
+        shim,
+        is_reattached,
+        cmd_rx,
+        evt_tx,
+        None,
+    ))
+    .await;
+}
+
+async fn run_acp_actor_with_readiness(
     cfg: SessionLaunchConfig,
     mut shim: ShimClient,
     is_reattached: bool,
     mut cmd_rx: mpsc::Receiver<DriverCommand>,
     evt_tx: mpsc::Sender<DriverEvent>,
+    ready_tx: Option<tokio::sync::watch::Sender<crate::driver::DriverReadiness>>,
 ) {
     let provider_name = cfg.provider.display_name();
     let provider_slug = cfg.provider.slug();
@@ -2093,6 +2122,10 @@ async fn run_acp_actor(
         }
     }
 
+    if let Some(ref tx) = ready_tx {
+        let _ = tx.send(crate::driver::DriverReadiness::Ready);
+    }
+
     loop {
         if let Some(seq) = pending_frame_boundary.take()
             && pending_attribution_frames
@@ -2461,6 +2494,12 @@ async fn run_acp_actor(
                         message_id,
                         delivery_receipt,
                     } => {
+                        if delivery_receipt
+                            .as_ref()
+                            .is_some_and(|r| !r.try_begin_dispatch())
+                        {
+                            continue;
+                        }
                         let is_dup = seen_prompt_ids.contains(message_id.as_deref());
                         if is_dup {
                             if let Some(ref receipt) = delivery_receipt {

@@ -8,6 +8,7 @@ import {
 } from './OrbitStageModels';
 import {
   countTrailingUnrecoveredFailures,
+  filterVisibleDisplaySegments,
   isTurnStalled,
   resolveEffectiveWorkDurationMs,
   resolveTurnFooterModel
@@ -253,7 +254,7 @@ function isTurnWorkedOnlyFoldableSettled(turn: OrbitStageTurnModel, isTurnActive
   if (turn.foldHint !== null) {
     return turn.foldHint.is_worked_only_foldable;
   }
-  const segs = turn.displaySegments;
+  const segs = filterVisibleDisplaySegments(turn.displaySegments);
   if (segs.length < 2) {
     return false;
   }
@@ -356,7 +357,7 @@ function shouldShowTurnLevelStallBanner(turn: OrbitStageTurnModel, isTurnActive:
 }
 
 function isSegmentGroupActive(
-  turn: OrbitStageTurnModel,
+  visibleSegs: OrbitLiveSegmentModel[],
   seg: OrbitLiveSegmentModel,
   segIndex: number,
   isTurnActive: boolean
@@ -364,9 +365,79 @@ function isSegmentGroupActive(
   if (!isTurnActive || seg.hasFollowingContent) {
     return false;
   }
-  const isLastSeg = segIndex === turn.displaySegments.length - 1;
+  const isLastSeg = segIndex === visibleSegs.length - 1;
   const isTrailingFailedGroup = !seg.isRunning && seg.unrecoveredFailureCount > 0;
   return seg.isRunning || (isLastSeg && !isTrailingFailedGroup);
+}
+
+export class OrbitStageRowsDataSource implements IDataSource {
+  private readonly rows: OrbitStageRow[];
+  private readonly listeners: DataChangeListener[] = [];
+
+  constructor(rows: OrbitStageRow[]) {
+    this.rows = rows;
+  }
+
+  public totalCount(): number {
+    return this.rows.length;
+  }
+
+  public getData(index: number): OrbitStageRow {
+    return this.rows[index];
+  }
+
+  public registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  public unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+
+  public notifyAdd(index: number, count: number): void {
+    if (count <= 0 || this.listeners.length === 0) {
+      return;
+    }
+    const ops: DataOperation[] = [{
+      type: DataOperationType.ADD,
+      index: index,
+      count: count
+    }];
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDatasetChange(ops);
+    }
+  }
+
+  public notifyDelete(index: number, count: number): void {
+    if (count <= 0 || this.listeners.length === 0) {
+      return;
+    }
+    const ops: DataOperation[] = [{
+      type: DataOperationType.DELETE,
+      index: index,
+      count: count
+    }];
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDatasetChange(ops);
+    }
+  }
+
+  public notifyReload(): void {
+    if (this.listeners.length === 0) {
+      return;
+    }
+    const ops: DataOperation[] = [{
+      type: DataOperationType.RELOAD
+    }];
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDatasetChange(ops);
+    }
+  }
 }
 
 function appendAssistantReplyRows(
@@ -382,8 +453,11 @@ function appendAssistantReplyRows(
     for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
       const blk = blocks[bIdx];
       const rowKind = classifyMarkdownBlockRowKind(blk);
+      // Key by globally unique `(itemKey, blockKey)` rather than `turn.turnKey` so synthetic
+      // `turn-init-*` boundary merges during older-history pagination preserve row identity and
+      // keep `List.maintainVisibleContentPosition(true)` anchored without tearing down visible rows.
       const row = new OrbitStageRow(
-        `${turn.turnKey}:msg:${item.itemKey}:${blk.blockKey}`,
+        `msg:${item.itemKey}:${blk.blockKey}`,
         rowKind,
         turn
       );
@@ -398,7 +472,7 @@ function appendAssistantReplyRows(
   }
   const fallback = item.rawText.trim();
   if (fallback.length > 0) {
-    const row = new OrbitStageRow(`${turn.turnKey}:msg:${item.itemKey}:fallback`, 'md_plain', turn);
+    const row = new OrbitStageRow(`msg:${item.itemKey}:fallback`, 'md_plain', turn);
     row.item = item;
     row.fallbackText = item.rawText;
     row.isTurnActive = isTurnActive;
@@ -457,7 +531,7 @@ export function projectTurnToStageRows(
     promptRow.item = turn.userPrompt;
     pushRow(promptRow, true);
   } else if (turn.agentMessage !== null) {
-    const amRow = new OrbitStageRow(`${turn.turnKey}:am:${turn.agentMessage.itemKey}`, 'agent_msg', turn);
+    const amRow = new OrbitStageRow(`am:${turn.agentMessage.itemKey}`, 'agent_msg', turn);
     amRow.item = turn.agentMessage;
     pushRow(amRow, false);
   }
@@ -502,15 +576,15 @@ export function projectTurnToStageRows(
         justEmittedPrompt = false;
       }
     } else {
-      const segs = turn.displaySegments;
+      const segs = filterVisibleDisplaySegments(turn.displaySegments);
       for (let segIdx = 0; segIdx < segs.length; segIdx++) {
         const seg = segs[segIdx];
         if (seg.kind === 'step_group') {
-          const active = isSegmentGroupActive(turn, seg, segIdx, opts.isTurnActive);
+          const active = isSegmentGroupActive(segs, seg, segIdx, opts.isTurnActive);
           const failCount = seg.unrecoveredFailureCount > 0
             ? seg.unrecoveredFailureCount
             : countTrailingUnrecoveredFailures(seg.items);
-          const stepRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'step_group', turn);
+          const stepRow = new OrbitStageRow(`seg:${seg.segKey}`, 'step_group', turn);
           stepRow.segment = seg;
           stepRow.stepDisclosureMode = 'activity';
           stepRow.stepItems = seg.items;
@@ -545,12 +619,12 @@ export function projectTurnToStageRows(
             justEmittedPrompt = false;
           }
         } else if (seg.kind === 'agent_message' && seg.item !== null) {
-          const amRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'agent_msg', turn);
+          const amRow = new OrbitStageRow(`am:${seg.item.itemKey}`, 'agent_msg', turn);
           amRow.segment = seg;
           amRow.item = seg.item;
           pushRow(amRow, false);
         } else if (seg.kind === 'notice' && seg.item !== null) {
-          const nRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'notice_divider', turn);
+          const nRow = new OrbitStageRow(`notice:${seg.item.itemKey}`, 'notice_divider', turn);
           nRow.segment = seg;
           nRow.item = seg.item;
           nRow.dividerSubKind = 'notice';
@@ -558,13 +632,13 @@ export function projectTurnToStageRows(
           nRow.noticeMessage = seg.item.rawText;
           pushRow(nRow, false);
         } else if (seg.kind === 'compaction') {
-          const cRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'notice_divider', turn);
+          const cRow = new OrbitStageRow(`seg:${seg.segKey}`, 'notice_divider', turn);
           cRow.segment = seg;
           cRow.dividerSubKind = 'compaction';
           cRow.dividerLabel = seg.label;
           pushRow(cRow, false);
         } else if (seg.kind === 'wakeup') {
-          const wRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'notice_divider', turn);
+          const wRow = new OrbitStageRow(`seg:${seg.segKey}`, 'notice_divider', turn);
           wRow.segment = seg;
           wRow.dividerSubKind = 'wakeup';
           wRow.dividerLabel = seg.label;
@@ -573,7 +647,7 @@ export function projectTurnToStageRows(
       }
     }
 
-    if (turn.displaySegments.length === 0 && opts.isTurnActive) {
+    if (filterVisibleDisplaySegments(turn.displaySegments).length === 0 && opts.isTurnActive) {
       const workRow = new OrbitStageRow(`${turn.turnKey}:working`, 'notice_divider', turn);
       workRow.dividerSubKind = 'working';
       workRow.dividerLabel = turn.workSummaryLiveLabel;
@@ -629,7 +703,7 @@ export function projectTurnToStageRows(
     }
     for (let nIdx = 0; nIdx < turn.notices.length; nIdx++) {
       const nItem = turn.notices[nIdx];
-      const nRow = new OrbitStageRow(`${turn.turnKey}:notice:${nItem.itemKey}`, 'notice_divider', turn);
+      const nRow = new OrbitStageRow(`notice:${nItem.itemKey}`, 'notice_divider', turn);
       nRow.item = nItem;
       nRow.dividerSubKind = 'notice';
       nRow.noticeLevel = nItem.level;
@@ -646,7 +720,10 @@ export function projectTurnToStageRows(
     canFork: opts.canForkSession && !opts.isTurnActive
   });
   if (showChanges || resolvedFooter !== null) {
-    const metaRow = new OrbitStageRow(`${turn.turnKey}:meta`, 'turn_meta', turn);
+    // Anchor `turn_meta` to the turn's last stable content row rather than `turn.turnKey` so
+    // `turn-init-*` boundary merges preserve the suffix row identity of Turn 0 intact.
+    const metaAnchor = out.length > 0 ? out[out.length - 1].rowKey : turn.turnKey;
+    const metaRow = new OrbitStageRow(`meta:${metaAnchor}`, 'turn_meta', turn);
     metaRow.showChangesBar = showChanges;
     metaRow.showFooter = resolvedFooter !== null;
     if (resolvedFooter !== null) {
@@ -662,11 +739,16 @@ export function projectTurnToStageRows(
 }
 
 /**
- * Reconciles `target` (`@Trace stageRows`) in-place against `next` so `Repeat.virtualScroll`
- * preserves component identity for unchanged rows, updates in-place for matching `(rowKey, kind)`,
- * and only triggers list splice mutations when rows are actually added, removed, or change template kind.
+ * Reconciles `target` (`@Trace stageRows`) in-place against `next` and emits exact minimal
+ * `DataOperationType.ADD` / `DELETE` notifications to `dataSource` (when provided) so ArkUI
+ * `LazyForEach` + `List.maintainVisibleContentPosition(true)` preserves component identity and
+ * scroll position across both head prepends and 40Hz streaming tail updates.
  */
-export function reconcileStageRowsInPlace(target: OrbitStageRow[], next: OrbitStageRow[]): void {
+export function reconcileStageRowsInPlace(
+  target: OrbitStageRow[],
+  next: OrbitStageRow[],
+  dataSource?: OrbitStageRowsDataSource
+): void {
   // Fast-path: identical key & kind sequence (covers ~95% of streaming text deltas!)
   if (target.length === next.length) {
     let allSameStructure = true;
@@ -708,7 +790,53 @@ export function reconcileStageRowsInPlace(target: OrbitStageRow[], next: OrbitSt
       }
       const headSlice: OrbitStageRow[] = next.slice(0, delta);
       target.splice(0, 0, ...headSlice);
+      if (dataSource !== undefined) {
+        dataSource.notifyAdd(0, delta);
+      }
       return;
+    }
+  }
+
+  // Fast-path: head replacement/prepend preserving common suffix (e.g. Turn 0 boundary merge)
+  if (target.length > 0 && next.length > 0) {
+    let commonSuffix = 0;
+    const minLen = Math.min(target.length, next.length);
+    while (
+      commonSuffix < minLen &&
+      target[target.length - 1 - commonSuffix].rowKey ===
+        next[next.length - 1 - commonSuffix].rowKey &&
+      target[target.length - 1 - commonSuffix].kind ===
+        next[next.length - 1 - commonSuffix].kind
+    ) {
+      commonSuffix += 1;
+    }
+    if (commonSuffix > 0 && commonSuffix < Math.max(target.length, next.length)) {
+      const oldHeadCount = target.length - commonSuffix;
+      const newHeadCount = next.length - commonSuffix;
+      // Only take head-suffix path when head actually changed and suffix covers a real tail.
+      if (oldHeadCount > 0 || newHeadCount > 0) {
+        for (let k = 0; k < commonSuffix; k++) {
+          const existingRow = target[target.length - 1 - k];
+          const nextRow = next[next.length - 1 - k];
+          if (existingRow !== nextRow) {
+            existingRow.syncFrom(nextRow);
+          }
+        }
+        if (oldHeadCount > 0) {
+          target.splice(0, oldHeadCount);
+          if (dataSource !== undefined) {
+            dataSource.notifyDelete(0, oldHeadCount);
+          }
+        }
+        if (newHeadCount > 0) {
+          const headInsert: OrbitStageRow[] = next.slice(0, newHeadCount);
+          target.splice(0, 0, ...headInsert);
+          if (dataSource !== undefined) {
+            dataSource.notifyAdd(0, newHeadCount);
+          }
+        }
+        return;
+      }
     }
   }
 
@@ -743,5 +871,17 @@ export function reconcileStageRowsInPlace(target: OrbitStageRow[], next: OrbitSt
       tailInsert.push(candidate);
     }
   }
-  target.splice(commonPrefix, target.length - commonPrefix, ...tailInsert);
+  const deleteCount = target.length - commonPrefix;
+  if (deleteCount > 0) {
+    target.splice(commonPrefix, deleteCount);
+    if (dataSource !== undefined) {
+      dataSource.notifyDelete(commonPrefix, deleteCount);
+    }
+  }
+  if (tailInsert.length > 0) {
+    target.splice(commonPrefix, 0, ...tailInsert);
+    if (dataSource !== undefined) {
+      dataSource.notifyAdd(commonPrefix, tailInsert.length);
+    }
+  }
 }

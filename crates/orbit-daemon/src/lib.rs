@@ -4859,18 +4859,21 @@ async fn handle_wire_rpc(
             let host_info = runtime.effective_host_info().await;
             if !auth.is_mesh_token() {
                 let drafts = runtime.orchestrator.snapshot_live_composer_drafts();
-                if !drafts.is_empty() {
-                    let tx = out_tx.clone();
-                    let zstd = *use_zstd;
-                    tokio::spawn(async move {
-                        let _ = tx
-                            .send(SessionFrame::Wire {
-                                msg: WireMessage::ComposerDraftsSnapshot { drafts },
-                                zstd,
-                            })
-                            .await;
-                    });
+                let zstd = *use_zstd;
+                // Always send `Welcome` strictly BEFORE `ComposerDraftsSnapshot` in FIFO order,
+                // and emit the snapshot even when empty so reconnecting clients reconcile drafts
+                // that were cleared while offline.
+                if out_tx
+                    .send(SessionFrame::Wire {
+                        msg: WireMessage::Welcome { host: host_info },
+                        zstd,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    return Some(WireMessage::ComposerDraftsSnapshot { drafts });
                 }
+                return None;
             }
             Some(WireMessage::Welcome { host: host_info })
         }
@@ -6966,17 +6969,15 @@ async fn handle_wire_rpc(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
-                match runtime
-                    .orchestrator
-                    .send_prompt_with_options(
-                        &agent_id,
-                        prompt,
-                        display_prompt,
-                        badges,
-                        active_turn_behavior,
-                        message_id,
-                    )
-                    .await
+                match Box::pin(runtime.orchestrator.send_prompt_with_options(
+                    &agent_id,
+                    prompt,
+                    display_prompt,
+                    badges,
+                    active_turn_behavior,
+                    message_id,
+                ))
+                .await
                 {
                     Ok(()) => {
                         runtime
@@ -7046,6 +7047,9 @@ async fn handle_wire_rpc(
                 .await
             {
                 Ok(()) => {
+                    runtime
+                        .orchestrator
+                        .clear_live_composer_draft(session_id, &agent_id, false);
                     runtime.goals.on_user_prompt_sent(&agent_id).await;
                     Some(WireMessage::Ack { request_id })
                 }
@@ -7076,14 +7080,16 @@ async fn handle_wire_rpc(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(agent_id.clone());
-            match runtime
-                .orchestrator
-                .flush_queued_user_prompt_now_with_policy(
-                    &agent_id,
-                    &queue_id,
-                    steer_only_if_no_pending_gates,
-                )
-                .await
+            match Box::pin(
+                runtime
+                    .orchestrator
+                    .flush_queued_user_prompt_now_with_policy(
+                        &agent_id,
+                        &queue_id,
+                        steer_only_if_no_pending_gates,
+                    ),
+            )
+            .await
             {
                 Ok(()) => Some(WireMessage::Ack { request_id }),
                 Err(e) => Some(rpc_err(request_id, "flush_queued_prompt_failed", e)),

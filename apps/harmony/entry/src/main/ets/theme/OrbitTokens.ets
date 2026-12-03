@@ -790,8 +790,8 @@ export function orbitComposerArea(
 }
 
 export const ORBIT_SHEET_NESTED_SCROLL: NestedScrollOptions = {
-  scrollForward: NestedScrollMode.SELF_ONLY,
-  scrollBackward: NestedScrollMode.SELF_ONLY
+  scrollForward: NestedScrollMode.PARENT_FIRST,
+  scrollBackward: NestedScrollMode.SELF_FIRST
 };
 
 export function orbitSurface(

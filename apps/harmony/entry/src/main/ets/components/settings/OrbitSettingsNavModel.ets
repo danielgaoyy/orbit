@@ -21,7 +21,6 @@ export type OrbitSettingsDestinationId =
   | 'host_detail'
   | 'pair_host'
   | 'cloud_sync'
-  | 'personal_agent'
   | 'agents_models'
   | 'permissions_guardian'
   | 'usage_quotas'
@@ -78,7 +77,7 @@ export const ORBIT_SETTINGS_GROUPS: OrbitSettingsGroupSpec[] = [
   },
   {
     id: 'agents_safety',
-    destinations: ['personal_agent', 'agents_models', 'permissions_guardian', 'usage_quotas']
+    destinations: ['agents_models', 'permissions_guardian', 'usage_quotas']
   },
   {
     id: 'context_extensions',
@@ -136,11 +135,12 @@ export function resolveOrbitSettingsInitialDestination(
     key === 'personal_agent' ||
     key === 'router_mesh' ||
     key === 'router' ||
-    key === 'mesh'
+    key === 'mesh' ||
+    key === 'agents_models' ||
+    key === 'agents' ||
+    key === 'models' ||
+    key === 'acp'
   ) {
-    return 'personal_agent';
-  }
-  if (key === 'agents_models' || key === 'agents' || key === 'models' || key === 'acp') {
     return 'agents_models';
   }
   if (
@@ -223,6 +223,20 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     keywords: 'send behavior queue steer interrupt composer running 排队 引导 中断 发送行为 キュー ステア 中断 送信'
   },
   {
+    id: 'pref_default_permission_mode',
+    group: 'preferences',
+    destination: 'general',
+    focusKey: 'default_mode',
+    requiresHost: false,
+    titleEn: 'Default Permission Mode',
+    titleZh: '默认权限模式',
+    titleJa: 'デフォルト権限モード',
+    groupEn: 'Preferences',
+    groupZh: '偏好设置',
+    groupJa: '環境設定',
+    keywords: 'permission mode default auto accept edits full access 默认权限模式 审批 模式 権限モード 自動承認'
+  },
+  {
     id: 'pref_appearance',
     group: 'preferences',
     destination: 'appearance',
@@ -248,7 +262,7 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     groupEn: 'Preferences',
     groupZh: '偏好设置',
     groupJa: '環境設定',
-    keywords: 'notifications push kit alert permission turn error goal test notification 通知与推送提醒 推送 测试通知 权限 提醒 通知とプッシュアラート 通知テスト アラート'
+    keywords: 'notifications alert permission turn error goal timer preview 通知与推送提醒 推送 权限 提醒 通知とアラート 通知 アラート'
   },
 
   // Group 2: Fleet & Sync
@@ -310,20 +324,6 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
   },
 
   // Group 3: Agents & Safety
-  {
-    id: 'agents_personal_agent',
-    group: 'agents_safety',
-    destination: 'personal_agent',
-    focusKey: 'personal_agent',
-    requiresHost: true,
-    titleEn: 'Personal Agent & Mesh',
-    titleZh: '个人代理与互联',
-    titleJa: 'パーソナルエージェント＆メッシュ',
-    groupEn: 'Agents & Safety',
-    groupZh: '代理与安全',
-    groupJa: 'エージェントと安全',
-    keywords: 'personal agent mesh peers routing scope pre review multi host 个人助手与主机互联 个人助手 互联 节点 预审 パーソナルエージェントとメッシュ パーソナルエージェント メッシュ ピア'
-  },
   {
     id: 'agents_models',
     group: 'agents_safety',
@@ -1461,5 +1461,46 @@ export class OrbitPullRefreshController {
       }
     }
     return succeeded;
+  }
+}
+
+/**
+ * Guarantees pull-to-refresh async work ALWAYS settles within `maxWaitMs` (default 10s)
+ * and waits at least `minSettleMs` (default 160ms) so ArkUI `Refresh({ refreshing: $$flag })`
+ * never misses a same-tick `true -> false` transition or hangs on an unresponsive RPC.
+ */
+export async function settleSettingsPullRefreshWork(
+  work: () => Promise<void>,
+  minSettleMs: number = 160,
+  maxWaitMs: number = 10000
+): Promise<void> {
+  const startedAt = Date.now();
+  let timeoutId: number = -1;
+  const timeoutPromise = new Promise<void>((resolve: () => void): void => {
+    timeoutId = setTimeout((): void => {
+      timeoutId = -1;
+      resolve();
+    }, maxWaitMs);
+  });
+  try {
+    const guardedWork: Promise<void> = work().catch((_err: Object): void => {});
+    await Promise.race<void>([
+      guardedWork,
+      timeoutPromise
+    ]);
+  } finally {
+    if (timeoutId !== -1) {
+      clearTimeout(timeoutId);
+      timeoutId = -1;
+    }
+  }
+  const elapsed = Date.now() - startedAt;
+  if (elapsed < minSettleMs) {
+    const remaining = minSettleMs - elapsed;
+    await new Promise<void>((resolve: () => void): void => {
+      setTimeout((): void => {
+        resolve();
+      }, remaining);
+    });
   }
 }

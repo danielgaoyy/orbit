@@ -580,11 +580,13 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
 pub struct ComposerDraftConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Explicitly serialize `null` when cleared so peer clients can distinguish resetting back to
+    /// default/non-ACP from omitted legacy fields while remaining 100% compatible with older readers.
+    #[serde(default)]
     pub acp_agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_mode: Option<bool>,

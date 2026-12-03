@@ -234,6 +234,7 @@ struct OrbitCrewMemberRow {
 export struct OrbitSubagentCrewPanel {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private steeringSubagentKey: string = '';
   @Local private steerDraft: string = '';
@@ -363,9 +364,11 @@ export struct OrbitSubagentCrewPanel {
       // Header bar with counts + Archive done batch action
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
-          Text($r('app.string.sidepanel_tile_subagent'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
+          if (!this.compactSheetMode) {
+            Text($r('app.string.sidepanel_tile_subagent'))
+              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+              .maxLines(1)
+          }
           Text($r('app.string.subagent_crew_counts', this.activeCount, this.subagents.length))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxLines(1)

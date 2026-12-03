@@ -6,24 +6,46 @@ import {
   BriefingMissionDto,
   BriefingWaitItemDto,
   BriefingWorkerDto,
+  ConditionalTimerRecordDto,
   DiffFileDto,
   FleetSidebarDto,
   GoalRunRecordDto,
   HostCardDto,
   HostDetailDto,
+  MonitorWatchRecordDto,
   PersonalAgentActivityEntryDto,
   PersonalAgentBriefingDto,
   PersonalRouterConfigDto,
   ProviderModelCatalogDto,
   ProviderModelSpecDto,
   PushPreferencesDto,
+  ScheduleSpecDto,
   SessionSubagentEntryDto,
   SidebarConversationDto,
   SidebarProjectGroupDto,
   TimelineItemDto,
+  WorkflowRunRecordDto,
   cwdPathsEquivalent,
   modelSupportsFastMode
 } from '../../../main/ets/model/OrbitTypes';
+import {
+  ORBIT_AUTOMATION_CUSTOM_CRON,
+  countCompletedWorkflowSteps,
+  countPassedCriteria,
+  defaultFormKindForFilter,
+  filterBadgeCount,
+  formatCompactCountdown,
+  formatCronHumanResource,
+  matchCronPresetExpr,
+  projectAutomationsView,
+  resolveMonitorTargetText
+} from '../../../main/ets/components/automations/OrbitAutomationsModel';
+import {
+  OrbitShellStore,
+  isFullScreenPageModalKind
+} from '../../../main/ets/model/stores/OrbitShellStore';
+import { OrbitSidePanelStore } from '../../../main/ets/model/stores/OrbitSidePanelStore';
+import { OrbitScopedAutomationsData } from '../../../main/ets/model/OrbitHarmonyStore';
 import {
   parseOrbitOpenDeepLink,
   resolveDeepLinkPostNavigationAction,
@@ -2769,10 +2791,10 @@ export default function orbitPr2Test(): void {
       expect(OrbitTokens.MENU_ITEM_HEIGHT <= 40).assertTrue();
       expect(OrbitTokens.MENU_HEADER_FIRST_HEIGHT).assertEqual(20);
       expect(OrbitTokens.MENU_HEADER_HEIGHT).assertEqual(24);
-      // BUG-012: Inner sheet lists/scrolls must own scroll gestures (SELF_ONLY) so dragging
-      // down inside scrolled sheet content never accidentally dismisses the bottom sheet.
-      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.SELF_ONLY);
-      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_ONLY);
+      // Inner sheet lists/scrolls must consume backward drag while scrolled down (SELF_FIRST) and
+      // seamlessly hand off downward drag to the parent bindSheet once at scroll top (never SELF_ONLY).
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.PARENT_FIRST);
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_FIRST);
       expect(OrbitTokens.FAMILY_MONO).assertEqual('monospace');
     });
 
@@ -2833,6 +2855,215 @@ export default function orbitPr2Test(): void {
       expect(formatRelativeTimestampParts((nowSec - 180) * 1000, nowSec).value).assertEqual(3);
       expect(formatRelativeTimestampParts((nowSec - 7200) * 1000, nowSec).kind).assertEqual('hours');
       expect(formatRelativeTimestampParts((nowSec - 7200) * 1000, nowSec).value).assertEqual(2);
+    });
+
+    it('projects Automations into Active, Schedules, and collapsed History with human cadence and countdowns', 0, () => {
+      const schedPaused: ScheduleSpecDto = {
+        schedule_id: 'sc_paused',
+        kind: 'cron',
+        name: 'Nightly Cleanup',
+        cron_expr: '0 2 * * *',
+        prompt: 'Clean temp dirs',
+        status: 'paused',
+        target: { type: 'new_agent', cwd: '/repo' },
+        run_count: 3,
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-02T00:00:00Z'
+      };
+      const schedActive: ScheduleSpecDto = {
+        schedule_id: 'sc_active',
+        kind: 'cron',
+        name: 'Daily Brief',
+        cron_expr: '0 9 * * 1-5',
+        prompt: 'Summarize commits',
+        status: 'active',
+        target: { type: 'new_agent', cwd: '/repo' },
+        run_count: 12,
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T12:00:00Z'
+      };
+      const goalRunning: GoalRunRecordDto = {
+        goal_id: 'g_1',
+        agent_id: 'ag_1',
+        workspace_id: 'ws_1',
+        objective: 'Fix pagination anchor',
+        criteria: [
+          { id: 'c1', label: 'Unit tests pass', passed: true },
+          { id: 'c2', label: 'Emulator smoke passes', passed: false }
+        ],
+        max_iterations: 6,
+        current_iteration: 2,
+        max_duration_secs: 3600,
+        status: 'running',
+        started_at_ms: 1000,
+        updated_at_ms: 5000
+      };
+      const goalDone: GoalRunRecordDto = {
+        goal_id: 'g_2',
+        agent_id: 'ag_1',
+        workspace_id: 'ws_1',
+        objective: 'Old goal',
+        criteria: [],
+        max_iterations: 4,
+        current_iteration: 4,
+        max_duration_secs: 3600,
+        status: 'succeeded',
+        started_at_ms: 1000,
+        updated_at_ms: 2000
+      };
+      const timerArmed: ConditionalTimerRecordDto = {
+        timer_id: 'tm_armed',
+        agent_id: 'ag_1',
+        workspace_id: 'ws_1',
+        prompt: 'Check CI status',
+        duration_seconds: 300,
+        condition: { kind: 'any_message' },
+        state: 'armed',
+        created_at_ms: 1000,
+        fire_at_ms: 252_000
+      };
+      const timersList: ConditionalTimerRecordDto[] = [timerArmed];
+      for (let i = 0; i < 84; i++) {
+        timersList.push({
+          timer_id: `tm_hist_${i}`,
+          agent_id: 'ag_1',
+          workspace_id: 'ws_1',
+          prompt: `Historical timer ${i}`,
+          duration_seconds: 60,
+          condition: { kind: 'never' },
+          state: i % 2 === 0 ? 'fired' : 'canceled_early',
+          created_at_ms: 100 + i,
+          fire_at_ms: 200 + i,
+          resolved_at_ms: 300 + i
+        });
+      }
+      const monActive: MonitorWatchRecordDto = {
+        monitor_id: 'm_1',
+        agent_id: 'ag_1',
+        name: 'API Health',
+        kind: { kind: 'http_health', url: 'https://api.local/health' },
+        status: 'active',
+        match_count: 2,
+        created_at_ms: 4000
+      };
+      const wfDone: WorkflowRunRecordDto = {
+        run_id: 'wf_1',
+        name: 'Release Sweep',
+        kind: 'dag',
+        workspace_cwd: '/repo',
+        status: 'succeeded',
+        max_concurrency: 2,
+        steps: [
+          {
+            run_id: 'wf_1',
+            step_id: 's1',
+            name: 'Lint',
+            status: 'succeeded',
+            provider: 'codex',
+            diff_additions: 0,
+            diff_deletions: 0,
+            diff_files: 0,
+            is_winner: false
+          },
+          {
+            run_id: 'wf_1',
+            step_id: 's2',
+            name: 'Test',
+            status: 'failed',
+            provider: 'claude_code',
+            diff_additions: 0,
+            diff_deletions: 0,
+            diff_files: 0,
+            is_winner: false
+          }
+        ],
+        created_at_ms: 1000,
+        updated_at_ms: 4500
+      };
+      const sampleData: OrbitScopedAutomationsData = {
+        schedules: [schedPaused, schedActive],
+        timers: timersList,
+        goals: [goalRunning, goalDone],
+        monitors: [monActive],
+        workflows: [wfDone]
+      };
+
+      const allProj = projectAutomationsView(sampleData, 'all');
+      expect(allProj.activeItems.length).assertEqual(3); // 1 running goal + 1 armed timer + 1 active monitor
+      expect(allProj.schedules.length).assertEqual(2);
+      expect(allProj.schedules[0].schedule_id).assertEqual('sc_active'); // active sorts before paused
+      expect(allProj.historyItems.length).assertEqual(86); // 84 hist timers + 1 done goal + 1 done workflow
+      expect(allProj.totalActiveCount).assertEqual(3);
+      expect(allProj.activeScheduleCount).assertEqual(1);
+      expect(filterBadgeCount(allProj, 'all')).assertEqual(3);
+      expect(filterBadgeCount(allProj, 'schedules')).assertEqual(1);
+      expect(filterBadgeCount(allProj, 'goals')).assertEqual(1);
+      expect(filterBadgeCount(allProj, 'timers')).assertEqual(1);
+      expect(filterBadgeCount(allProj, 'monitors')).assertEqual(1);
+      expect(filterBadgeCount(allProj, 'workflows')).assertEqual(0);
+
+      const timerOnlyProj = projectAutomationsView(sampleData, 'timers');
+      expect(timerOnlyProj.activeItems.length).assertEqual(1);
+      expect(timerOnlyProj.schedules.length).assertEqual(0);
+      expect(timerOnlyProj.historyItems.length).assertEqual(84);
+
+      expect(countPassedCriteria(goalRunning)).assertEqual(1);
+      expect(countCompletedWorkflowSteps(wfDone)).assertEqual(1);
+      expect(resolveMonitorTargetText(monActive)).assertEqual('https://api.local/health');
+      expect(defaultFormKindForFilter('all')).assertEqual('schedule');
+      expect(defaultFormKindForFilter('goals')).assertEqual('goal');
+      expect(defaultFormKindForFilter('timers')).assertEqual('timer');
+      expect(defaultFormKindForFilter('monitors')).assertEqual('monitor');
+      expect(defaultFormKindForFilter('workflows')).assertEqual('workflow');
+
+      // Compact tabular countdowns & Cron preset matching
+      expect(formatCompactCountdown(252_000, 0)).assertEqual('04:12');
+      expect(formatCompactCountdown(8_000, 0)).assertEqual('00:08');
+      expect(formatCompactCountdown(3_930_000, 0)).assertEqual('1:05:30');
+      expect(formatCompactCountdown(1000, 5000)).assertEqual('00:00');
+      expect(matchCronPresetExpr('0 9 * * 1-5')).assertEqual('0 9 * * 1-5');
+      expect(matchCronPresetExpr('17 2 * * *')).assertEqual(ORBIT_AUTOMATION_CUSTOM_CRON);
+      // Unrecognized custom cron falls back cleanly to raw trimmed expression
+      expect(formatCronHumanResource('15 4 1 * *')).assertEqual('15 4 1 * *');
+    });
+
+    it('presents Automations as a standalone full-screen page like Settings and strips legacy Side Panel automations tabs', 0, () => {
+      expect(isFullScreenPageModalKind('automations')).assertTrue();
+      expect(isFullScreenPageModalKind('host_settings')).assertTrue();
+      expect(isFullScreenPageModalKind('global_search')).assertFalse();
+
+      const shell = new OrbitShellStore();
+      const presId = shell.openModal({ kind: 'automations', hostId: 'h1' });
+      expect(presId > 0).assertTrue();
+      expect(shell.isFullScreenPagePresented).assertTrue();
+      expect(shell.isStandardSheetPresented).assertFalse();
+      expect(shell.isModalKindOpen('automations')).assertTrue();
+      expect(shell.onModalSheetAppear(presId)).assertTrue();
+      let backConsumed = false;
+      const backHandler = (): boolean => {
+        backConsumed = true;
+        return true;
+      };
+      shell.setFullScreenSubpageBackHandler(backHandler);
+      expect(shell.tryConsumeFullScreenSubpageBack()).assertTrue();
+      expect(backConsumed).assertTrue();
+      shell.clearFullScreenSubpageBackHandler(backHandler);
+      shell.closeModalByPresentationId(presId);
+      shell.onModalSheetDisappear(presId);
+      expect(shell.isFullScreenPagePresented).assertFalse();
+
+      // Legacy persisted Side Panel snapshots containing kind='automations' drop it cleanly on hydrate
+      const panelStore = new OrbitSidePanelStore();
+      const scopeKey = panelStore.scopeKeyFor('h1', null);
+      const legacyJson =
+        `{"version":1,"byScope":${JSON.stringify(scopeKey).length > 0 ? `{${JSON.stringify(scopeKey)}` : '{"h1::draft"'}:{"open":true,"tabs":[` +
+        `{"tabId":"automations:${scopeKey}","kind":"automations","hostId":"h1","agentId":null,"cwd":"/repo","path":null,"parentHostId":"h1","title":"Automations","closable":true},` +
+        `{"tabId":"review:${scopeKey}","kind":"review","hostId":"h1","agentId":null,"cwd":"/repo","path":null,"parentHostId":"h1","title":"Git Review","closable":true}` +
+        `],"activeTabId":"automations:${scopeKey}","unseenTabIds":[],"widthVp":360,"closedTabs":[],"userDismissed":false,"lastUsedAt":1,"lastUsedOrder":1}}}`;
+      expect(panelStore.hydrateFromJson(legacyJson)).assertTrue();
+      panelStore.switchScopeByKey(scopeKey);
+      expect(panelStore.activeSnapshot.tabs.length).assertEqual(1);
+      expect(panelStore.activeSnapshot.tabs[0].kind).assertEqual('review');
     });
   });
 }

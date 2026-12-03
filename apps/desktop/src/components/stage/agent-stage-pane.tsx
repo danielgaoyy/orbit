@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   FileText,
   GitBranch,
-  Square,
   X,
 } from "lucide-react";
 import { resolveComposerEnterAction } from "@/components/composer/omni-composer";
@@ -173,6 +172,7 @@ export const AgentStagePane = memo(function AgentStagePane({
     useState<PromptImagePreviewTarget | null>(null);
   const handleCloseImagePreview = useCallback(() => setImagePreviewTarget(null), []);
   const replyIme = useImeCompositionGuard();
+  const lastEscTimeRef = useRef<number>(0);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const holdViewport = useViewportAnchorHold(viewportRef, stickToBottomRef);
@@ -422,6 +422,17 @@ export const AgentStagePane = memo(function AgentStagePane({
             {...replyIme.compositionProps}
             onKeyDown={(e) => {
               if (replyIme.shouldIgnoreKeyDown(e)) return;
+              if (e.key === "Escape" && isTurnBusy) {
+                const now = Date.now();
+                if (now - lastEscTimeRef.current < 420) {
+                  lastEscTimeRef.current = 0;
+                  e.preventDefault();
+                  void orbitIpc.interruptAgent(hostId, agentId);
+                } else {
+                  lastEscTimeRef.current = now;
+                }
+                return;
+              }
               const enterAction = resolveComposerEnterAction(
                 e,
                 true,
@@ -441,33 +452,22 @@ export const AgentStagePane = memo(function AgentStagePane({
             <button
               type="button"
               title={t("overview.stopAgent")}
+              aria-label={t("overview.stopAgent")}
               onClick={() => void orbitIpc.interruptAgent(hostId, agentId)}
-              className="bg-signal-danger-bg text-signal-danger hover:bg-signal-danger/20 inline-flex size-[24px] cursor-pointer items-center justify-center rounded-full transition-colors"
+              className="orbit-press bg-surface-recessed hover:bg-accent inline-flex size-[24px] shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors"
             >
-              <Square className="size-[10px] fill-current" />
+              <span aria-hidden="true" className="bg-signal-danger size-[9px] rounded-[2px]" />
             </button>
           ) : (
-            <div className="flex shrink-0 items-center gap-1">
-              {isTurnBusy && (
-                <button
-                  type="button"
-                  title={t("overview.stopAgent")}
-                  aria-label={t("overview.stopAgent")}
-                  onClick={() => void orbitIpc.interruptAgent(hostId, agentId)}
-                  className="bg-signal-danger-bg text-signal-danger hover:bg-signal-danger/20 inline-flex size-[24px] cursor-pointer items-center justify-center rounded-full transition-colors"
-                >
-                  <Square className="size-[10px] fill-current" />
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={!reply.trim() || sending}
-                onClick={() => void handleSend()}
-                className="bg-action-primary-bg text-action-primary-fg hover:bg-action-primary-hover inline-flex size-[24px] cursor-pointer items-center justify-center rounded-full transition-colors disabled:opacity-35"
-              >
-                <ArrowUp className="size-[13px] stroke-[2.15]" />
-              </button>
-            </div>
+            <button
+              type="button"
+              disabled={!reply.trim() || sending}
+              aria-label={t("common.send")}
+              onClick={() => void handleSend()}
+              className="orbit-press bg-action-primary-bg text-action-primary-fg hover:bg-action-primary-hover inline-flex size-[24px] shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors disabled:opacity-35"
+            >
+              <ArrowUp className="size-[13px] stroke-[2.15]" />
+            </button>
           )}
         </div>
       </div>

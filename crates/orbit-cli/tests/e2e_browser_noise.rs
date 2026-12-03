@@ -54,20 +54,30 @@ async fn browser_json_rpc_over_direct_and_relay() -> anyhow::Result<()> {
                 mesh_hosts: None,
             };
             for msg in [hello, WireMessage::Ping { ts_ms: 123 }] {
+                let expect_welcome = matches!(msg, WireMessage::Hello { .. });
                 ws.send(Message::Binary(
                     channel.seal_record(&msg.encode_e2ee(false)?)?.into(),
                 ))
                 .await?;
-                let record = ws
-                    .next()
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("closed during RPC"))??;
-                let Message::Binary(bytes) = record else {
-                    anyhow::bail!("expected ciphertext")
+                let reply = loop {
+                    let record = ws
+                        .next()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("closed during RPC"))??;
+                    let Message::Binary(bytes) = record else {
+                        anyhow::bail!("expected ciphertext")
+                    };
+                    let plain = channel.open_record(&bytes)?;
+                    assert_eq!(plain.first(), Some(&E2EE_FRAME_WIRE_JSON));
+                    let decoded = WireMessage::decode_e2ee(&plain)?;
+                    if !expect_welcome
+                        && matches!(decoded, WireMessage::ComposerDraftsSnapshot { .. })
+                    {
+                        continue;
+                    }
+                    break decoded;
                 };
-                let plain = channel.open_record(&bytes)?;
-                assert_eq!(plain.first(), Some(&E2EE_FRAME_WIRE_JSON));
-                match (msg, WireMessage::decode_e2ee(&plain)?) {
+                match (msg, reply) {
                     (WireMessage::Hello { .. }, WireMessage::Welcome { host }) => {
                         assert_eq!(host.host_id, key.host_id()?)
                     }

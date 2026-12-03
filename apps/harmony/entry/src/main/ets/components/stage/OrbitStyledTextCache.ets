@@ -430,7 +430,7 @@ export function buildOrGetInlineStyledString(
         length: piece.length,
         styledKey: StyledStringKey.FONT,
         styledValue: getPooledInlineTextStyle(
-          codeFgHex,
+          sp.href.length > 0 ? accentHex : codeFgHex,
           OrbitTokens.FONT_META,
           FontWeight.Medium,
           false,
@@ -443,6 +443,27 @@ export function buildOrGetInlineStyledString(
         styledKey: StyledStringKey.BACKGROUND_COLOR,
         styledValue: isDark ? defaults.inlineCodeBgDark : defaults.inlineCodeBgLight
       });
+      if (sp.href.length > 0) {
+        overlayStyles.push({
+          start: offset,
+          length: piece.length,
+          styledKey: StyledStringKey.DECORATION,
+          styledValue: getPooledDecoration(TextDecorationType.Underline, accentHex)
+        });
+        if (onTapLink !== undefined) {
+          const capturedHref = sp.href;
+          overlayStyles.push({
+            start: offset,
+            length: piece.length,
+            styledKey: StyledStringKey.GESTURE,
+            styledValue: new GestureStyle({
+              onClick: () => {
+                onTapLink(capturedHref);
+              }
+            })
+          });
+        }
+      }
       offset += piece.length;
     } else if (sp.href.length > 0) {
       if (sp.text.length > 0) {

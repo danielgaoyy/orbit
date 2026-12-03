@@ -69,11 +69,6 @@
     "zh-CN": "旁白追问 (/btw)",
     "ja": "サイド質問 (/btw)"
   },
-  "nav_personal_router": {
-    "en": "Personal Agent & Mesh",
-    "zh-CN": "个人代理与互联",
-    "ja": "パーソナルエージェント＆メッシュ"
-  },
   "nav_archived_sessions": {
     "en": "Archived Sessions",
     "zh-CN": "已归档会话",
@@ -698,16 +693,6 @@
     "en": "Push Kit & Notifications",
     "zh-CN": "推送与通知",
     "ja": "Push Kit と通知"
-  },
-  "push_test_button": {
-    "en": "Send Test Push",
-    "zh-CN": "发送测试推送",
-    "ja": "テスト通知を送信"
-  },
-  "push_sync_hosts": {
-    "en": "Sync Push Registration to Hosts",
-    "zh-CN": "同步推送令牌到所有主机",
-    "ja": "全ホストへトークン同期"
   },
   "push_pref_permissions": {
     "en": "Approval Requests",
@@ -2315,9 +2300,9 @@
     "ja": "プロバイダー・既定モデル・ACP レジストリ"
   },
   "settings_agents_no_catalogs": {
-    "en": "Connect to a host and refresh to inspect available provider catalogs.",
-    "zh-CN": "连接主机并刷新后即可查看可用提供商模型目录。",
-    "ja": "ホストに接続して更新するとプロバイダーのモデル一覧を確認できます。"
+    "en": "Connect to a host and pull down to refresh available provider catalogs.",
+    "zh-CN": "连接主机并下拉刷新即可查看可用提供商模型目录。",
+    "ja": "ホストに接続して下にスワイプするとプロバイダーのモデル一覧を確認できます。"
   },
   "settings_agents_provider_label": {
     "en": "Default Provider",
@@ -2719,56 +2704,6 @@
     "zh-CN": "请先配对或选择一台主机以查看主机级设置。",
     "ja": "ホスト設定を表示するには先にホストをペアリングまたは選択してください。"
   },
-  "settings_pa_memory_capable": {
-    "en": "Local Memory Engine",
-    "zh-CN": "支持本地记忆引擎",
-    "ja": "ローカルメモリ対応"
-  },
-  "settings_pa_mesh_empty": {
-    "en": "No daemon-to-daemon mesh peers configured yet.",
-    "zh-CN": "暂未配置主机互联节点。",
-    "ja": "メッシュピアはまだ構成されていません。"
-  },
-  "settings_pa_no_hosts": {
-    "en": "No eligible hosts discovered yet.",
-    "zh-CN": "暂未发现可用的候选主机。",
-    "ja": "利用可能な候補ホストがまだ見つかりません。"
-  },
-  "settings_pa_prereview_assist": {
-    "en": "Assist",
-    "zh-CN": "辅助建议",
-    "ja": "アシスト"
-  },
-  "settings_pa_prereview_label": {
-    "en": "Pre-Review Policy",
-    "zh-CN": "预审策略",
-    "ja": "事前審査ポリシー"
-  },
-  "settings_pa_prereview_medium": {
-    "en": "Medium Risk",
-    "zh-CN": "中风险预审",
-    "ja": "中リスクのみ"
-  },
-  "settings_pa_row_subtitle": {
-    "en": "%d mesh peer(s)",
-    "zh-CN": "%d 个互联节点",
-    "ja": "メッシュピア %d 件"
-  },
-  "settings_pa_scope_fleet": {
-    "en": "Global Fleet",
-    "zh-CN": "全局主机群",
-    "ja": "フリート全体"
-  },
-  "settings_pa_scope_label": {
-    "en": "Orchestration Scope",
-    "zh-CN": "调度范围",
-    "ja": "オーケストレーション範囲"
-  },
-  "settings_pa_scope_local": {
-    "en": "Local Host Only",
-    "zh-CN": "仅本机",
-    "ja": "ローカルホストのみ"
-  },
   "settings_pair_host_submit": {
     "en": "Pair Host",
     "zh-CN": "配对主机",
@@ -2795,9 +2730,9 @@
     "ja": "orbit://pair/…"
   },
   "settings_permissions_subtitle": {
-    "en": "Default mode, Guardian policy & tool rules",
-    "zh-CN": "默认模式、Guardian 策略与工具规则",
-    "ja": "既定モード・Guardian ポリシー・ツールルール"
+    "en": "Guardian policy & tool rules",
+    "zh-CN": "Guardian 策略与工具规则",
+    "ja": "Guardian ポリシーとツールルール"
   },
   "settings_plugins_caps_summary": {
     "en": "%1$d MCP op(s) · %2$d hook(s)",
@@ -2819,25 +2754,10 @@
     "zh-CN": "启用通知提醒",
     "ja": "通知を有効にする"
   },
-  "settings_push_not_registered": {
-    "en": "Not registered",
-    "zh-CN": "未注册",
-    "ja": "未登録"
-  },
   "settings_push_pref_timers": {
     "en": "Scheduled & Conditional Timers",
     "zh-CN": "定时任务与条件定时器触发",
     "ja": "スケジュール・条件タイマー発火"
-  },
-  "settings_push_synced_daemons": {
-    "en": "Synced Daemons",
-    "zh-CN": "已同步主机",
-    "ja": "同期済みデーモン"
-  },
-  "settings_push_token_label": {
-    "en": "Push Kit Token",
-    "zh-CN": "Push Kit 令牌",
-    "ja": "Push Kit トークン"
   },
   "settings_readonly_badge": {
     "en": "Read-only",
@@ -4319,6 +4239,16 @@
     "zh-CN": "不中断运行，引导当前方向",
     "ja": "中断せずに実行中の方向を誘導"
   },
+  "composer_delivery_stop_only": {
+    "en": "Stop generation",
+    "zh-CN": "仅停止生成",
+    "ja": "生成を停止"
+  },
+  "composer_delivery_stop_only_hint": {
+    "en": "Stop the active run and keep your draft",
+    "zh-CN": "停止当前运行并保留草稿",
+    "ja": "実行を停止し下書きを保持"
+  },
   "composer_delivery_waiting_queue": {
     "en": "Queued",
     "zh-CN": "已排队",
@@ -4699,50 +4629,20 @@
     "zh-CN": "已配对 %d 台主机",
     "ja": "ペアリング済みホスト %d 台"
   },
-  "settings_push_synced_count": {
-    "en": "Synced to %d host(s)",
-    "zh-CN": "已同步至 %d 台主机",
-    "ja": "%d 台のホストに同期済み"
-  },
-  "settings_push_token_ready": {
-    "en": "System push token is ready",
-    "zh-CN": "系统推送令牌已就绪",
-    "ja": "プッシュトークンの準備ができました"
-  },
-  "settings_push_unavailable_hint": {
-    "en": "System push is unavailable in this build or simulator; in-app alerts remain active.",
-    "zh-CN": "当前环境或模拟器暂不支持系统级 Push Kit 推送，应用内提醒仍正常生效。",
-    "ja": "現在の環境ではシステムプッシュを利用できません。アプリ内通知は有効です。"
-  },
   "settings_rule_decision_allow": {
     "en": "Allow",
     "zh-CN": "允许",
     "ja": "許可"
-  },
-  "settings_rule_decision_ask": {
-    "en": "Ask",
-    "zh-CN": "询问",
-    "ja": "確認"
   },
   "settings_rule_decision_deny": {
     "en": "Deny",
     "zh-CN": "拒绝",
     "ja": "拒否"
   },
-  "settings_rule_scope_global": {
-    "en": "Global",
-    "zh-CN": "全局",
-    "ja": "グローバル"
-  },
   "settings_rule_scope_project": {
     "en": "Project",
     "zh-CN": "项目",
     "ja": "プロジェクト"
-  },
-  "settings_rule_scope_session": {
-    "en": "Session",
-    "zh-CN": "会话",
-    "ja": "セッション"
   },
   "settings_usage_tokens_turns_value": {
     "en": "%s · %d turns",
@@ -4794,6 +4694,11 @@
     "zh-CN": "待确认决策与主机任务动态",
     "ja": "保留中の判断とホストの稼働状況"
   },
+  "sidepanel_tile_file_preview": {
+    "en": "File Preview",
+    "zh-CN": "文件预览",
+    "ja": "ファイルプレビュー"
+  },
   "sidepanel_tile_files": {
     "en": "Files",
     "zh-CN": "文件浏览",
@@ -4803,6 +4708,11 @@
     "en": "Browse, preview & edit workspace files",
     "zh-CN": "浏览目录树、预览与编辑工作区文件",
     "ja": "ワークスペースファイルの閲覧・編集"
+  },
+  "sidepanel_tile_peer": {
+    "en": "Peer Session",
+    "zh-CN": "协作同伴",
+    "ja": "ピアセッション"
   },
   "sidepanel_tile_review": {
     "en": "Git Review",
@@ -4998,5 +4908,670 @@
     "en": "User",
     "zh-CN": "用户",
     "ja": "ユーザー"
+  },
+  "automations_filter_all": {
+    "en": "All",
+    "zh-CN": "全部",
+    "ja": "すべて"
+  },
+  "automations_filter_schedules": {
+    "en": "Schedules",
+    "zh-CN": "定时",
+    "ja": "定期"
+  },
+  "automations_filter_goals": {
+    "en": "Goals",
+    "zh-CN": "目标",
+    "ja": "ゴール"
+  },
+  "automations_filter_timers": {
+    "en": "Timers",
+    "zh-CN": "计时",
+    "ja": "タイマー"
+  },
+  "automations_filter_monitors": {
+    "en": "Monitors",
+    "zh-CN": "监控",
+    "ja": "監視"
+  },
+  "automations_filter_workflows": {
+    "en": "Workflows",
+    "zh-CN": "工作流",
+    "ja": "ワークフロー"
+  },
+  "automations_action_new": {
+    "en": "New",
+    "zh-CN": "新建",
+    "ja": "新規"
+  },
+  "automations_live_summary": {
+    "en": "%d active",
+    "zh-CN": "%d 项进行中",
+    "ja": "稼働中 %d 件"
+  },
+  "automations_idle_summary": {
+    "en": "All quiet",
+    "zh-CN": "当前无活跃任务",
+    "ja": "稼働中のタスクなし"
+  },
+  "automations_idle_with_schedules": {
+    "en": "%d scheduled",
+    "zh-CN": "%d 项定时已就绪",
+    "ja": "定期タスク %d 件"
+  },
+  "automations_section_active": {
+    "en": "Active",
+    "zh-CN": "进行中",
+    "ja": "実行中"
+  },
+  "automations_section_history": {
+    "en": "History",
+    "zh-CN": "历史记录",
+    "ja": "履歴"
+  },
+  "automations_history_count": {
+    "en": "%d items",
+    "zh-CN": "%d 项",
+    "ja": "%d 件"
+  },
+  "automations_show_more_history": {
+    "en": "Show %d more",
+    "zh-CN": "展开更多（剩余 %d 项）",
+    "ja": "さらに %d 件を表示"
+  },
+  "automations_cron_every_15m": {
+    "en": "Every 15 min",
+    "zh-CN": "每 15 分钟",
+    "ja": "15分ごと"
+  },
+  "automations_cron_every_30m": {
+    "en": "Every 30 min",
+    "zh-CN": "每 30 分钟",
+    "ja": "30分ごと"
+  },
+  "automations_cron_hourly": {
+    "en": "Hourly",
+    "zh-CN": "每小时",
+    "ja": "毎時"
+  },
+  "automations_cron_daily_time": {
+    "en": "Daily · %s",
+    "zh-CN": "每天 %s",
+    "ja": "毎日 %s"
+  },
+  "automations_cron_weekdays_time": {
+    "en": "Weekdays · %s",
+    "zh-CN": "工作日 %s",
+    "ja": "平日 %s"
+  },
+  "automations_cron_weekly_mon_time": {
+    "en": "Mondays · %s",
+    "zh-CN": "每周一 %s",
+    "ja": "毎週月曜 %s"
+  },
+  "automations_cron_every_n_min": {
+    "en": "Every %d min",
+    "zh-CN": "每 %d 分钟",
+    "ja": "%d分ごと"
+  },
+  "automations_cron_every_n_hr": {
+    "en": "Every %d hr",
+    "zh-CN": "每 %d 小时",
+    "ja": "%d時間ごと"
+  },
+  "automations_cron_custom": {
+    "en": "Custom",
+    "zh-CN": "自定义",
+    "ja": "カスタム"
+  },
+  "automations_section_templates": {
+    "en": "Quick templates",
+    "zh-CN": "快捷模板",
+    "ja": "テンプレート"
+  },
+  "automations_tpl_daily_brief_title": {
+    "en": "Daily Repository Brief",
+    "zh-CN": "每日仓库简报",
+    "ja": "日次リポジトリ要約"
+  },
+  "automations_tpl_daily_brief_desc": {
+    "en": "Summarize commits, branches & next steps",
+    "zh-CN": "汇总近期提交、分支状态与下一步建议",
+    "ja": "最近のコミット・ブランチ・次の手順を要約"
+  },
+  "automations_tpl_daily_brief_prompt": {
+    "en": "Inspect recent git commits, branch status, and uncommitted changes in this repository, then give me a concise engineering status brief and suggested next steps.",
+    "zh-CN": "检查当前仓库最近的 Git 提交、分支状态与未提交变更，输出一份简洁的工程状态简报及建议的下一步计划。",
+    "ja": "このリポジトリの最近のGitコミット、ブランチ状態、未コミットの変更を確認し、簡潔な状況サマリーと次のアクションを提案してください。"
+  },
+  "automations_tpl_diff_audit_title": {
+    "en": "Working Tree Diff Audit",
+    "zh-CN": "代码变更审查",
+    "ja": "差分レビュー"
+  },
+  "automations_tpl_diff_audit_desc": {
+    "en": "Check uncommitted changes for bugs & drift",
+    "zh-CN": "排查未提交改动中的缺陷与边界隐患",
+    "ja": "未コミット変更のバグや境界条件を検査"
+  },
+  "automations_tpl_diff_audit_prompt": {
+    "en": "Audit the current working tree changes for correctness bugs, edge cases, and adherence to project conventions.",
+    "zh-CN": "审查当前工作区的全部未提交代码变更，排查逻辑缺陷、边界问题及规范偏离并给出修复建议。",
+    "ja": "現在の作業ツリーの未コミット変更を監査し、バグ・エッジケース・規約違反と修正案を報告してください。"
+  },
+  "automations_tpl_quality_gate_title": {
+    "en": "Build & Test Check",
+    "zh-CN": "构建与测试巡检",
+    "ja": "ビルド・テスト点検"
+  },
+  "automations_tpl_quality_gate_desc": {
+    "en": "Run lint, typecheck & tests on the host",
+    "zh-CN": "运行静态检查与单元测试并诊断报错",
+    "ja": "静的解析と単体テストを実行し失敗を診断"
+  },
+  "automations_tpl_quality_gate_prompt": {
+    "en": "Run the project standard lint, typecheck, and test commands, and report any warnings or failures with concrete fixes.",
+    "zh-CN": "运行项目的标准静态检查、类型校验与测试命令，汇总所有警告或失败并给出具体修复方案。",
+    "ja": "プロジェクト標準のLint・型チェック・テストを実行し、警告や失敗と具体的な修正案を報告してください。"
+  },
+  "automations_empty_all_title": {
+    "en": "No automations yet",
+    "zh-CN": "暂无自动化任务",
+    "ja": "自動化タスクはまだありません"
+  },
+  "automations_empty_all_sub": {
+    "en": "Schedule recurring checks or start autonomous loops on this host.",
+    "zh-CN": "可在当前主机创建定时任务、自主目标或实时监控。",
+    "ja": "このホストで定期チェックや自律ループを作成できます。"
+  },
+  "automations_detail_back": {
+    "en": "Back",
+    "zh-CN": "返回",
+    "ja": "戻る"
+  },
+  "automations_detail_schedule": {
+    "en": "Schedule",
+    "zh-CN": "定时任务",
+    "ja": "定期タスク"
+  },
+  "automations_detail_timer": {
+    "en": "Timer",
+    "zh-CN": "条件计时器",
+    "ja": "タイマー"
+  },
+  "automations_detail_goal": {
+    "en": "Goal",
+    "zh-CN": "目标循环",
+    "ja": "ゴール"
+  },
+  "automations_detail_monitor": {
+    "en": "Monitor",
+    "zh-CN": "监控守望",
+    "ja": "監視"
+  },
+  "automations_detail_workflow": {
+    "en": "Workflow",
+    "zh-CN": "工作流",
+    "ja": "ワークフロー"
+  },
+  "automations_field_name": {
+    "en": "Name",
+    "zh-CN": "名称",
+    "ja": "名前"
+  },
+  "automations_field_cadence": {
+    "en": "Frequency",
+    "zh-CN": "执行频率",
+    "ja": "実行頻度"
+  },
+  "automations_field_cron": {
+    "en": "Cron expression",
+    "zh-CN": "Cron 表达式",
+    "ja": "Cron 式"
+  },
+  "automations_field_prompt": {
+    "en": "Instructions",
+    "zh-CN": "执行指令",
+    "ja": "指示内容"
+  },
+  "automations_field_options": {
+    "en": "Options",
+    "zh-CN": "运行选项",
+    "ja": "オプション"
+  },
+  "automations_field_duration": {
+    "en": "Duration",
+    "zh-CN": "触发时长",
+    "ja": "待機時間"
+  },
+  "automations_field_condition": {
+    "en": "Trigger rule",
+    "zh-CN": "触发策略",
+    "ja": "トリガー条件"
+  },
+  "automations_field_objective": {
+    "en": "Objective",
+    "zh-CN": "目标描述",
+    "ja": "目標"
+  },
+  "automations_field_verify": {
+    "en": "Verification",
+    "zh-CN": "验收命令",
+    "ja": "検証コマンド"
+  },
+  "automations_field_max_iter": {
+    "en": "Max iterations",
+    "zh-CN": "最大轮次",
+    "ja": "最大反復回数"
+  },
+  "automations_field_monitor_kind": {
+    "en": "Source",
+    "zh-CN": "监听方式",
+    "ja": "監視方式"
+  },
+  "automations_field_monitor_target": {
+    "en": "Target",
+    "zh-CN": "监听目标",
+    "ja": "監視対象"
+  },
+  "automations_field_pattern": {
+    "en": "Match pattern",
+    "zh-CN": "匹配规则",
+    "ja": "一致パターン"
+  },
+  "automations_field_status": {
+    "en": "Status",
+    "zh-CN": "状态",
+    "ja": "状態"
+  },
+  "automations_field_runs": {
+    "en": "Run history",
+    "zh-CN": "运行记录",
+    "ja": "実行履歴"
+  },
+  "automations_field_criteria": {
+    "en": "Exit criteria",
+    "zh-CN": "验收条件",
+    "ja": "完了条件"
+  },
+  "automations_field_steps": {
+    "en": "Steps",
+    "zh-CN": "执行步骤",
+    "ja": "ステップ"
+  },
+  "automations_field_last_event": {
+    "en": "Latest event",
+    "zh-CN": "最近匹配事件",
+    "ja": "最新イベント"
+  },
+  "automations_field_target_dir": {
+    "en": "Directory",
+    "zh-CN": "工作目录",
+    "ja": "作業ディレクトリ"
+  },
+  "automations_action_run_now": {
+    "en": "Run now",
+    "zh-CN": "立即运行",
+    "ja": "今すぐ実行"
+  },
+  "automations_action_delete_schedule": {
+    "en": "Delete schedule",
+    "zh-CN": "删除定时任务",
+    "ja": "定期タスクを削除"
+  },
+  "automations_create_title": {
+    "en": "New Automation",
+    "zh-CN": "新建自动化",
+    "ja": "新規自動化"
+  },
+  "automations_create_type_label": {
+    "en": "Type",
+    "zh-CN": "类型",
+    "ja": "種類"
+  },
+  "automations_timer_preset_1m": {
+    "en": "1 min",
+    "zh-CN": "1 分钟",
+    "ja": "1分"
+  },
+  "automations_timer_preset_5m": {
+    "en": "5 min",
+    "zh-CN": "5 分钟",
+    "ja": "5分"
+  },
+  "automations_timer_preset_15m": {
+    "en": "15 min",
+    "zh-CN": "15 分钟",
+    "ja": "15分"
+  },
+  "automations_timer_preset_30m": {
+    "en": "30 min",
+    "zh-CN": "30 分钟",
+    "ja": "30分"
+  },
+  "automations_timer_preset_custom": {
+    "en": "Custom",
+    "zh-CN": "自定义",
+    "ja": "カスタム"
+  },
+  "automations_requires_session_hint": {
+    "en": "Open an active conversation to attach this automation.",
+    "zh-CN": "需在已打开的会话中创建此类任务。",
+    "ja": "この種別を作成するにはアクティブなセッションが必要です。"
+  },
+  "automations_criteria_progress": {
+    "en": "%d/%d passed",
+    "zh-CN": "%d/%d 条件通过",
+    "ja": "%d/%d 条件達成"
+  },
+  "automations_steps_progress": {
+    "en": "%d/%d steps",
+    "zh-CN": "%d/%d 步骤",
+    "ja": "%d/%d ステップ"
+  },
+  "automations_matches_count": {
+    "en": "%d matches",
+    "zh-CN": "%d 次命中",
+    "ja": "%d 件一致"
+  },
+  "automations_exit_code": {
+    "en": "exit %d",
+    "zh-CN": "退出码 %d",
+    "ja": "終了コード %d"
+  },
+  "automations_enabled_label": {
+    "en": "Enabled",
+    "zh-CN": "启用状态",
+    "ja": "有効"
+  },
+  "automations_run_count_meta": {
+    "en": "%d runs",
+    "zh-CN": "已运行 %d 次",
+    "ja": "%d 回実行"
+  },
+  "automations_toast_schedule_required": {
+    "en": "Name, frequency, and instructions are required.",
+    "zh-CN": "请填写名称、执行频率与指令内容",
+    "ja": "名前・実行頻度・指示内容を入力してください"
+  },
+  "automations_toast_schedule_created": {
+    "en": "Schedule \"%s\" created",
+    "zh-CN": "已创建定时任务「%s」",
+    "ja": "定期タスク「%s」を作成しました"
+  },
+  "automations_toast_schedule_paused": {
+    "en": "Schedule paused",
+    "zh-CN": "定时任务已暂停",
+    "ja": "定期タスクを一時停止しました"
+  },
+  "automations_toast_schedule_resumed": {
+    "en": "Schedule resumed",
+    "zh-CN": "定时任务已恢复",
+    "ja": "定期タスクを再開しました"
+  },
+  "automations_toast_schedule_triggered": {
+    "en": "Schedule run triggered",
+    "zh-CN": "已触发立即运行",
+    "ja": "今すぐ実行を開始しました"
+  },
+  "automations_toast_schedule_deleted": {
+    "en": "Schedule deleted",
+    "zh-CN": "已删除定时任务",
+    "ja": "定期タスクを削除しました"
+  },
+  "automations_toast_timer_required": {
+    "en": "An active session and prompt are required.",
+    "zh-CN": "请先打开会话并填写触发提示词",
+    "ja": "セッションとプロンプトが必要です"
+  },
+  "automations_toast_timer_armed": {
+    "en": "Timer armed",
+    "zh-CN": "计时器已启动",
+    "ja": "タイマーを設定しました"
+  },
+  "automations_toast_timer_canceled": {
+    "en": "Timer canceled",
+    "zh-CN": "计时器已取消",
+    "ja": "タイマーをキャンセルしました"
+  },
+  "automations_toast_timer_fired": {
+    "en": "Timer triggered",
+    "zh-CN": "计时器已立即触发",
+    "ja": "タイマーを実行しました"
+  },
+  "automations_toast_goal_required": {
+    "en": "An active session and objective are required.",
+    "zh-CN": "请先打开会话并填写目标描述",
+    "ja": "セッションと目標を入力してください"
+  },
+  "automations_toast_goal_started": {
+    "en": "Goal loop started",
+    "zh-CN": "目标循环已启动",
+    "ja": "ゴールループを開始しました"
+  },
+  "automations_toast_goal_paused": {
+    "en": "Goal paused",
+    "zh-CN": "目标已暂停",
+    "ja": "ゴールを一時停止しました"
+  },
+  "automations_toast_goal_resumed": {
+    "en": "Goal resumed",
+    "zh-CN": "目标已恢复",
+    "ja": "ゴールを再開しました"
+  },
+  "automations_toast_goal_stopped": {
+    "en": "Goal stopped",
+    "zh-CN": "目标已停止",
+    "ja": "ゴールを停止しました"
+  },
+  "automations_toast_goal_verifying": {
+    "en": "Verification triggered",
+    "zh-CN": "已触发验收检查",
+    "ja": "検証を開始しました"
+  },
+  "automations_toast_monitor_required": {
+    "en": "Session, name, and target are required.",
+    "zh-CN": "请填写名称与监听目标（需在会话内）",
+    "ja": "セッション・名前・監視対象が必要です"
+  },
+  "automations_toast_monitor_started": {
+    "en": "Monitor started",
+    "zh-CN": "监控守望已启动",
+    "ja": "監視を開始しました"
+  },
+  "automations_toast_monitor_stopped": {
+    "en": "Monitor stopped",
+    "zh-CN": "监控已停止",
+    "ja": "監視を停止しました"
+  },
+  "automations_toast_workflow_required": {
+    "en": "Name and step instructions are required.",
+    "zh-CN": "请填写工作流名称与步骤指令",
+    "ja": "名前とステップ指示を入力してください"
+  },
+  "automations_toast_workflow_started": {
+    "en": "Workflow started",
+    "zh-CN": "工作流已启动",
+    "ja": "ワークフローを開始しました"
+  },
+  "automations_toast_workflow_canceled": {
+    "en": "Workflow canceled",
+    "zh-CN": "工作流已取消",
+    "ja": "ワークフローをキャンセルしました"
+  },
+  "automations_field_run_count": {
+    "en": "Total runs",
+    "zh-CN": "累计运行",
+    "ja": "累計実行"
+  },
+  "automations_timer_reason_elapsed": {
+    "en": "Timer elapsed",
+    "zh-CN": "倒计时结束触发",
+    "ja": "タイマー満了により実行"
+  },
+  "automations_timer_reason_manual": {
+    "en": "Canceled manually",
+    "zh-CN": "已手动取消",
+    "ja": "手動でキャンセル"
+  },
+  "automations_timer_reason_message": {
+    "en": "Canceled by new message",
+    "zh-CN": "收到消息后取消",
+    "ja": "新着メッセージによりキャンセル"
+  },
+  "automations_duration_mins": {
+    "en": "%d min",
+    "zh-CN": "%d 分钟",
+    "ja": "%d 分"
+  },
+  "automations_duration_secs": {
+    "en": "%d sec",
+    "zh-CN": "%d 秒",
+    "ja": "%d 秒"
+  },
+  "stage_from_source": {
+    "en": "From %s",
+    "zh-CN": "来自 %s",
+    "ja": "%s より"
+  },
+  "stage_preview_image": {
+    "en": "Preview %s",
+    "zh-CN": "预览 %s",
+    "ja": "%s をプレビュー"
+  },
+  "stage_undo_to_here": {
+    "en": "Undo to this point",
+    "zh-CN": "撤销到此处",
+    "ja": "ここまで元に戻す"
+  },
+  "stage_rewind_title": {
+    "en": "Undo to this message?",
+    "zh-CN": "撤销到此消息？",
+    "ja": "このメッセージまで元に戻しますか？"
+  },
+  "stage_rewind_message": {
+    "en": "Rewinds this conversation before this message and restores your prompt to the composer.",
+    "zh-CN": "会将对话回退到此消息之前，并将原输入内容恢复到输入框。",
+    "ja": "このメッセージの直前まで会話を巻き戻し、元の入力を入力欄に戻します。"
+  },
+  "stage_rewind_messages_only": {
+    "en": "Undo messages",
+    "zh-CN": "仅撤销消息",
+    "ja": "メッセージのみ戻す"
+  },
+  "stage_rewind_restore_files": {
+    "en": "Undo & restore files",
+    "zh-CN": "撤销并还原文件",
+    "ja": "戻してファイルも復元"
+  },
+  "stage_image_gallery_counter": {
+    "en": "%d / %d",
+    "zh-CN": "%d / %d",
+    "ja": "%d / %d"
+  },
+  "settings_agents_select_provider_hint": {
+    "en": "Tap to choose default provider",
+    "zh-CN": "点击选择默认提供商",
+    "ja": "タップしてデフォルトプロバイダーを選択"
+  },
+  "settings_agents_no_providers": {
+    "en": "No providers available on this host yet.",
+    "zh-CN": "该主机暂未发现可用提供商。",
+    "ja": "このホストで利用可能なプロバイダーがまだありません。"
+  },
+  "settings_agents_show_all_providers": {
+    "en": "Show all providers",
+    "zh-CN": "显示全部提供商",
+    "ja": "すべてのプロバイダーを表示"
+  },
+  "settings_acp_test_failed": {
+    "en": "%s test failed",
+    "zh-CN": "%s 测试失败",
+    "ja": "%s のテストに失敗しました"
+  },
+  "settings_acp_test_failed_detail": {
+    "en": "%1$s test failed: %2$s",
+    "zh-CN": "%1$s 测试失败：%2$s",
+    "ja": "%1$s のテストに失敗しました：%2$s"
+  },
+  "settings_acp_saved_toast": {
+    "en": "Custom ACP agent saved",
+    "zh-CN": "已保存自定义 ACP 代理",
+    "ja": "カスタム ACP エージェントを保存しました"
+  },
+  "settings_acp_deleted_toast": {
+    "en": "Custom ACP agent removed",
+    "zh-CN": "已删除自定义 ACP 代理",
+    "ja": "カスタム ACP エージェントを削除しました"
+  },
+  "settings_rule_tool_label": {
+    "en": "Tool Type",
+    "zh-CN": "工具类型",
+    "ja": "ツール種別"
+  },
+  "settings_rule_decision_label": {
+    "en": "Action",
+    "zh-CN": "处理动作",
+    "ja": "アクション"
+  },
+  "settings_rule_pattern_label": {
+    "en": "Match Pattern",
+    "zh-CN": "匹配规则",
+    "ja": "一致パターン"
+  },
+  "settings_rule_tool_shell": {
+    "en": "Shell Command",
+    "zh-CN": "终端命令",
+    "ja": "シェルコマンド"
+  },
+  "settings_rule_tool_file_write": {
+    "en": "File Write",
+    "zh-CN": "文件写入",
+    "ja": "ファイル書き込み"
+  },
+  "settings_rule_tool_file_read": {
+    "en": "File Read",
+    "zh-CN": "文件读取",
+    "ja": "ファイル読み取り"
+  },
+  "settings_rule_tool_mcp": {
+    "en": "MCP Tool",
+    "zh-CN": "MCP 工具",
+    "ja": "MCP ツール"
+  },
+  "settings_rule_tool_network": {
+    "en": "Network",
+    "zh-CN": "网络访问",
+    "ja": "ネットワーク"
+  },
+  "settings_rule_tool_any": {
+    "en": "Any Tool",
+    "zh-CN": "全部工具",
+    "ja": "すべてのツール"
+  },
+  "settings_rule_scope_host": {
+    "en": "Host",
+    "zh-CN": "主机",
+    "ja": "ホスト"
+  },
+  "settings_rule_saved_toast": {
+    "en": "Permission rule saved",
+    "zh-CN": "权限规则已保存",
+    "ja": "権限ルールを保存しました"
+  },
+  "settings_rule_deleted_toast": {
+    "en": "Permission rule removed",
+    "zh-CN": "权限规则已删除",
+    "ja": "権限ルールを削除しました"
+  },
+  "settings_rule_pattern_placeholder_path": {
+    "en": "Path glob (e.g. src/**)",
+    "zh-CN": "路径通配符（例如 src/**）",
+    "ja": "パスグロブ（例：src/**）"
+  },
+  "settings_rule_pattern_placeholder_tool": {
+    "en": "Tool name (e.g. github_*)",
+    "zh-CN": "工具名称（例如 github_*）",
+    "ja": "ツール名（例：github_*）"
   }
 }

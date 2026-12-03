@@ -457,7 +457,7 @@ export default function orbitPr6Test(): void {
       expect(ORBIT_SETTINGS_GROUPS[2].id).assertEqual('agents_safety');
       expect(ORBIT_SETTINGS_GROUPS[3].id).assertEqual('context_extensions');
 
-      expect(resolveOrbitSettingsInitialDestination('router_mesh')).assertEqual('personal_agent');
+      expect(resolveOrbitSettingsInitialDestination('router_mesh')).assertEqual('agents_models');
       expect(resolveOrbitSettingsInitialDestination('push_settings')).assertEqual('notifications');
       expect(resolveOrbitSettingsInitialDestination('add_host')).assertEqual('pair_host');
       expect(resolveOrbitSettingsInitialDestination('sandbox')).assertEqual('sandbox');
@@ -991,10 +991,9 @@ export default function orbitPr6Test(): void {
     });
 
     it('matches all rendered trilingual UI titles, direct host_detail search, and system locale display (P1-4 & P1-7)', 0, () => {
-      // All 5 previously missed zh_CN rendered titles
       const zhTargets: Array<[string, string]> = [
         ['主机管理', 'hosts'],
-        ['个人代理与互联', 'personal_agent'],
+        ['默认权限模式', 'general'],
         ['代理与模型', 'agents_models'],
         ['权限与 Guardian', 'permissions_guardian'],
         ['用量与配额', 'usage_quotas']
@@ -1005,9 +1004,8 @@ export default function orbitPr6Test(): void {
         expect(hits[0].entry.destination).assertEqual(zhTargets[i][1]);
       }
 
-      // All 4 previously missed ja_JP rendered titles
       const jaTargets: Array<[string, string]> = [
-        ['パーソナルエージェント＆メッシュ', 'personal_agent'],
+        ['デフォルト権限モード', 'general'],
         ['エージェントとモデル', 'agents_models'],
         ['権限と Guardian', 'permissions_guardian'],
         ['使用量とクォータ', 'usage_quotas']

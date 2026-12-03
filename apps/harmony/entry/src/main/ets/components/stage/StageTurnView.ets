@@ -26,6 +26,7 @@ import {
   RelativeTimestampParts,
   ResolvedTurnFooterModel,
   countTrailingUnrecoveredFailures,
+  filterVisibleDisplaySegments,
   formatRelativeTimestampParts,
   isTurnStalled,
   resolveEffectiveWorkDurationMs,
@@ -126,6 +127,11 @@ export struct StageTurnView {
    * assistant reply, and contains at least one action step.
    */
   @Computed
+  get visibleDisplaySegments(): OrbitLiveSegmentModel[] {
+    return filterVisibleDisplaySegments(this.turn.displaySegments);
+  }
+
+  @Computed
   get isWorkedOnlyFoldableSettled(): boolean {
     if (this.isTurnActive) {
       return false;
@@ -133,7 +139,7 @@ export struct StageTurnView {
     if (this.turn.foldHint !== null) {
       return this.turn.foldHint.is_worked_only_foldable;
     }
-    const segs = this.turn.displaySegments;
+    const segs = this.visibleDisplaySegments;
     if (segs.length < 2) {
       return false;
     }
@@ -553,7 +559,7 @@ export struct StageTurnView {
     if (!this.isTurnActive || seg.hasFollowingContent) {
       return false;
     }
-    const isLastSeg = segIndex === this.turn.displaySegments.length - 1;
+    const isLastSeg = segIndex === this.visibleDisplaySegments.length - 1;
     const isTrailingFailedGroup = !seg.isRunning && seg.unrecoveredFailureCount > 0;
     return seg.isRunning || (isLastSeg && !isTrailingFailedGroup);
   }
@@ -592,7 +598,7 @@ export struct StageTurnView {
         this.renderAssistantReply(this.workedFinalReplyItem)
       } else {
         ForEach(
-          this.turn.displaySegments,
+          this.visibleDisplaySegments,
           (seg: OrbitLiveSegmentModel, segIdx: number) => {
             if (seg.kind === 'step_group') {
               StageStepGroup({
@@ -651,7 +657,7 @@ export struct StageTurnView {
         )
       }
 
-      if (this.turn.displaySegments.length === 0 && this.isTurnActive) {
+      if (this.visibleDisplaySegments.length === 0 && this.isTurnActive) {
         Row({ space: OrbitTokens.SPACE_SM }) {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_brain'),
@@ -777,7 +783,14 @@ export struct StageTurnView {
             displayText: this.turn.userPrompt.displayText,
             slashDirective: this.turn.userPrompt.slashDirective,
             badges: this.turn.userPrompt.badges,
-            inferredBadges: this.turn.userPrompt.inferredBadges
+            inferredBadges: this.turn.userPrompt.inferredBadges,
+            hostId: this.store.selectedHostId,
+            agentId: this.store.selectedAgentId,
+            cwd: this.store.activeCwd,
+            promptSeq: this.turn.userPrompt.seq,
+            timestampMs: this.turn.userPrompt.startedAtMs,
+            showActions: true,
+            canRewind: this.turn.userPrompt.seq > 0 && !this.isTurnActive
           })
         }
         .width('100%')

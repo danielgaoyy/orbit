@@ -907,15 +907,54 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val remoteSyncedComposerScopesByHost = mutableMapOf<String, MutableSet<String>>()
+
     private fun handleRemoteComposerDraftChanged(hostId: String, scopeKey: String) {
         val activeCore = core ?: return
-        if (scopeKey == "*") {
-            val drafts = runCatching { activeCore.listSyncedComposerDrafts(hostId) }.getOrNull().orEmpty()
-            drafts.forEach { applyRemoteSyncedComposerDraft(hostId, it) }
+        val cleanHost = hostId.trim()
+        val cleanScope = scopeKey.trim()
+        if (cleanHost.isEmpty() || cleanScope.isEmpty()) return
+        if (cleanScope == "*") {
+            val drafts = runCatching { activeCore.listSyncedComposerDrafts(cleanHost) }.getOrNull().orEmpty()
+            val liveScopes = mutableSetOf<String>()
+            drafts.forEach { d ->
+                val s = d.scopeKey.trim()
+                if (s.isNotEmpty()) liveScopes.add(s)
+                applyRemoteSyncedComposerDraft(cleanHost, d)
+            }
+            val prevScopes = remoteSyncedComposerScopesByHost[cleanHost]
+            prevScopes?.forEach { prev ->
+                if (prev !in liveScopes) {
+                    applyRemoteClearedComposerDraft(cleanHost, prev)
+                }
+            }
+            remoteSyncedComposerScopesByHost[cleanHost] = liveScopes
             return
         }
-        val draft = runCatching { activeCore.syncedComposerDraft(hostId, scopeKey) }.getOrNull() ?: return
-        applyRemoteSyncedComposerDraft(hostId, draft)
+        val draft = runCatching { activeCore.syncedComposerDraft(cleanHost, cleanScope) }.getOrNull()
+        if (draft != null) {
+            remoteSyncedComposerScopesByHost.getOrPut(cleanHost) { mutableSetOf() }.add(cleanScope)
+            applyRemoteSyncedComposerDraft(cleanHost, draft)
+        } else {
+            remoteSyncedComposerScopesByHost[cleanHost]?.remove(cleanScope)
+            applyRemoteClearedComposerDraft(cleanHost, cleanScope)
+        }
+    }
+
+    private fun applyRemoteClearedComposerDraft(hostId: String, scopeKey: String) {
+        val cleanHost = hostId.trim()
+        val wireScope = scopeKey.trim()
+        if (cleanHost.isEmpty() || wireScope.isEmpty()) return
+        val mapKey = "$cleanHost::$wireScope"
+        composerDraftsByScope.remove(mapKey)
+        _state.update { prev ->
+            if (prev.selectedHostId != cleanHost) return@update prev
+            val isDraft = prev.isNewSessionMode || prev.selectedAgentId.isNullOrBlank()
+            val matchesActive = (wireScope == "__draft__" && isDraft) ||
+                (!isDraft && prev.selectedAgentId == wireScope)
+            if (!matchesActive || prev.composer.text.isEmpty()) return@update prev
+            prev.copy(composer = prev.composer.copy(text = ""))
+        }
     }
 
     private fun applyRemoteSyncedComposerDraft(hostId: String, draft: FfiComposerDraftState) {
@@ -943,6 +982,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             if (wireScope == "__draft__" && cfg != null) {
                 val nextProvider = cfg.provider ?: nextComposer.provider
                 val nextMode = cfg.mode?.let { OrbitFormatters.normalizeSessionMode(it) } ?: nextComposer.mode
+                hasUserCustomizedDraftModel = true
+                draftSelectionsByProvider[nextProvider] = Pair(cfg.model, cfg.effort)
                 nextComposer = nextComposer.copy(
                     provider = nextProvider,
                     model = cfg.model,
@@ -2960,6 +3001,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         toastMessage = "Queued next prompt",
                     )
                 }
+                val curAfter = _state.value
+                publishLiveComposerDraft(
+                    hostId = hostId,
+                    agentId = agentId,
+                    isNewSession = false,
+                    text = curAfter.composer.text,
+                    composer = curAfter.composer,
+                    immediate = true,
+                )
 
                 if (useServerQueue) {
                     runCatching {
@@ -3030,6 +3080,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 ),
             )
         }
+        val updatedComposer = _state.value.composer
+        publishLiveComposerDraft(
+            hostId = hostId,
+            agentId = agentId,
+            isNewSession = false,
+            text = target.text,
+            composer = updatedComposer,
+            immediate = true,
+        )
         if (useServerQueue) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { core?.removeQueuedPrompt(hostId, agentId, itemId) }

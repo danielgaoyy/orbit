@@ -736,6 +736,7 @@ public final class OrbitIosStore: ObservableObject {
     }
     private var hasUserCustomizedDraftModel: Bool = false
     private var draftSelectionsByHostProvider: [String: (modelId: String?, effort: FfiReasoningEffort?)] = [:]
+    private var remoteSyncedComposerScopesByHost: [String: Set<String>] = [:]
     private var hasSyncedLiveCatalogDefault: Bool = false
     public var attachedContexts: [ComposerContextItem] {
         get { composerState.attachedContexts }
@@ -2157,20 +2158,68 @@ public final class OrbitIosStore: ObservableObject {
 
     private func handleRemoteComposerDraftChanged(hostId: String, scopeKey: String) {
         guard let core else { return }
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanScope = scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanScope.isEmpty else { return }
         coreReadQueue.async { [weak self] in
-            let drafts: [FfiComposerDraftState]
-            if scopeKey == "*" {
-                drafts = core.listSyncedComposerDrafts(hostId: hostId)
-            } else if let single = core.syncedComposerDraft(hostId: hostId, scopeKey: scopeKey) {
-                drafts = [single]
-            } else {
-                drafts = []
+            if cleanScope == "*" {
+                let drafts = core.listSyncedComposerDrafts(hostId: cleanHost)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    var liveScopes = Set<String>()
+                    for draft in drafts {
+                        let s = draft.scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty { liveScopes.insert(s) }
+                        self.applyRemoteSyncedComposerDraft(hostId: cleanHost, draft: draft)
+                    }
+                    if let prevScopes = self.remoteSyncedComposerScopesByHost[cleanHost] {
+                        for vanished in prevScopes where !liveScopes.contains(vanished) {
+                            self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: vanished)
+                        }
+                    }
+                    self.remoteSyncedComposerScopesByHost[cleanHost] = liveScopes
+                }
+                return
             }
+            let single = core.syncedComposerDraft(hostId: cleanHost, scopeKey: cleanScope)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                for draft in drafts {
-                    self.applyRemoteSyncedComposerDraft(hostId: hostId, draft: draft)
+                if let draft = single {
+                    var known = self.remoteSyncedComposerScopesByHost[cleanHost] ?? Set<String>()
+                    known.insert(cleanScope)
+                    self.remoteSyncedComposerScopesByHost[cleanHost] = known
+                    self.applyRemoteSyncedComposerDraft(hostId: cleanHost, draft: draft)
+                } else {
+                    self.remoteSyncedComposerScopesByHost[cleanHost]?.remove(cleanScope)
+                    self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: cleanScope)
                 }
+            }
+        }
+    }
+
+    private func applyRemoteClearedComposerDraft(hostId: String, scopeKey: String) {
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wireScope = scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !wireScope.isEmpty else { return }
+        let isDraft = wireScope == "__draft__"
+        let activeMatches = selectedHostId == cleanHost && (
+            (isDraft && isDraftNewSession) || (!isDraft && selectedAgentId == wireScope)
+        )
+        let targetLocalKey: String? = isDraft
+            ? (activeMatches ? currentComposerScopeKey() : nil)
+            : "agent::\(cleanHost)::\(wireScope)"
+
+        isApplyingRemoteComposerDraft = true
+        defer { isApplyingRemoteComposerDraft = false }
+
+        if activeMatches {
+            if !composerText.isEmpty {
+                composerText = ""
+            }
+        } else if let key = targetLocalKey {
+            if var existing = composerDraftsByScope[key], !existing.text.isEmpty {
+                existing.text = ""
+                composerDraftsByScope[key] = existing
             }
         }
     }
@@ -2184,7 +2233,7 @@ public final class OrbitIosStore: ObservableObject {
             (isDraft && isDraftNewSession) || (!isDraft && selectedAgentId == wireScope)
         )
         let targetLocalKey: String? = isDraft
-            ? (activeMatches ? currentComposerScopeKey() : nil)
+            ? (activeMatches ? currentComposerScopeKey() : "draft::\(cleanHost)::\(activeCwd)")
             : "agent::\(cleanHost)::\(wireScope)"
 
         isApplyingRemoteComposerDraft = true
@@ -2210,6 +2259,8 @@ public final class OrbitIosStore: ObservableObject {
                 if let m = cfg.mode, selectedMode != m {
                     selectedMode = m
                 }
+                hasUserCustomizedDraftModel = true
+                draftSelectionsByHostProvider[draftModelKey(for: selectedProvider)] = (selectedModel, selectedEffort)
                 scheduleRefreshResolvedModelSelection()
             }
         } else if let key = targetLocalKey {

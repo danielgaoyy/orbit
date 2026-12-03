@@ -125,7 +125,7 @@ export const ConversationComposer = memo(function ConversationComposer({
   }, [value, minHeight, maxHeight, widthTick, typographyKey]);
 
   const canSend = value.trim().length > 0 && !isBusy;
-  const showStop = isBusy && Boolean(onInterrupt) && value.trim().length === 0;
+  const showStop = isBusy && Boolean(onInterrupt) && !canSend;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.shouldIgnoreKeyDown(e)) {
@@ -251,21 +251,6 @@ export const ConversationComposer = memo(function ConversationComposer({
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {resolvedRightControls}
-            {isBusy && Boolean(onInterrupt) && !showStop && (
-              <SimpleTooltip label={t("composer.stopGeneration")} shortcut="Esc Esc" side="top">
-                <button
-                  type="button"
-                  onClick={onInterrupt}
-                  aria-label={t("composer.stopGeneration")}
-                  className={cn(
-                    "orbit-press bg-surface-recessed hover:bg-accent inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full",
-                    variant === "compact" ? "size-[30px]" : "size-8.5",
-                  )}
-                >
-                  <span className="bg-signal-danger size-[11px] rounded-[2.5px]" />
-                </button>
-              </SimpleTooltip>
-            )}
             {showStop ? (
               <SimpleTooltip label={t("composer.stopGeneration")} shortcut="Esc Esc" side="top">
                 <button

@@ -32,6 +32,7 @@ import {
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
+import { StagePromptBubble } from '../stage/StagePromptBubble';
 
 function summarizeScopedItem(item: TimelineItemDto): string {
   if ((item.text ?? '').trim().length > 0) {
@@ -161,6 +162,9 @@ function timelineItemTypeResource(itemType: string): Resource {
 struct OrbitScopedTimelineModelCard {
   @Param @Require item: OrbitTimelineItemModel;
   @Param renderMarkdown: boolean = true;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
@@ -169,46 +173,66 @@ struct OrbitScopedTimelineModelCard {
     return this.renderMarkdown && (t === 'assistant_message' || t === 'agent_message');
   }
 
+  private isUserPromptMessage(): boolean {
+    const t = this.item.itemType.trim().toLowerCase();
+    return t === 'user_prompt' || t === 'user_message';
+  }
+
   build() {
-    Column({ space: OrbitTokens.SPACE_XS }) {
-      Row({ space: OrbitTokens.SPACE_XS }) {
-        Text(timelineItemTypeResource(this.item.itemType))
-          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-        Blank()
-        Text(`#${this.item.seq}`)
-          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+    if (this.isUserPromptMessage()) {
+      StagePromptBubble({
+        displayText: this.item.displayText.trim().length > 0 ? this.item.displayText : this.item.rawText,
+        slashDirective: this.item.slashDirective,
+        badges: this.item.badges,
+        inferredBadges: this.item.inferredBadges,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        cwd: this.cwd,
+        timestampMs: this.item.startedAtMs,
+        showActions: true,
+        canRewind: false
+      })
+    } else {
+      Column({ space: OrbitTokens.SPACE_XS }) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Text(timelineItemTypeResource(this.item.itemType))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          Blank()
+          Text(`#${this.item.seq}`)
+            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+        }
+        .width('100%')
+
+        if (this.isMarkdownMessage()) {
+          if (this.item.blocks.length > 0) {
+            RichMarkdownView({
+              modelBlocks: this.item.blocks,
+              fallbackText: this.item.rawText
+            })
+          } else {
+            RichMarkdownView({
+              blocks: this.store.parseMarkdownBlocksForPreview(this.item.rawText),
+              fallbackText: this.item.rawText
+            })
+          }
+        } else {
+          Text(summarizeTimelineModel(this.item))
+            .attributeModifier(
+              this.item.itemType === 'tool_call'
+                ? orbitTextMono(ORBIT_COLOR.fgPrimary)
+                : orbitTextBody(ORBIT_COLOR.fgPrimary)
+            )
+            .width('100%')
+            .copyOption(CopyOptions.LocalDevice)
+        }
       }
       .width('100%')
-
-      if (this.isMarkdownMessage()) {
-        if (this.item.blocks.length > 0) {
-          RichMarkdownView({
-            modelBlocks: this.item.blocks,
-            fallbackText: this.item.rawText
-          })
-        } else {
-          RichMarkdownView({
-            blocks: this.store.parseMarkdownBlocksForPreview(this.item.rawText),
-            fallbackText: this.item.rawText
-          })
-        }
-      } else {
-        Text(summarizeTimelineModel(this.item))
-          .attributeModifier(
-            this.item.itemType === 'tool_call'
-              ? orbitTextMono(ORBIT_COLOR.fgPrimary)
-              : orbitTextBody(ORBIT_COLOR.fgPrimary)
-          )
-          .width('100%')
-          .copyOption(CopyOptions.LocalDevice)
-      }
+      .padding(OrbitTokens.SPACE_MD)
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .backgroundColor(ORBIT_COLOR.listCard)
+      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+      .alignItems(HorizontalAlign.Start)
     }
-    .width('100%')
-    .padding(OrbitTokens.SPACE_MD)
-    .borderRadius(OrbitTokens.RADIUS_MD)
-    .backgroundColor(ORBIT_COLOR.listCard)
-    .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-    .alignItems(HorizontalAlign.Start)
   }
 }
 
@@ -221,6 +245,9 @@ struct OrbitScopedTimelineModelCard {
 struct OrbitScopedStageTurnList {
   @Param @Require session: OrbitStageSession;
   @Param renderMarkdown: boolean = true;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
 
   @Computed
   get flatItems(): OrbitTimelineItemModel[] {
@@ -266,7 +293,10 @@ struct OrbitScopedStageTurnList {
           ListItem() {
             OrbitScopedTimelineModelCard({
               item: ri.item,
-              renderMarkdown: this.renderMarkdown
+              renderMarkdown: this.renderMarkdown,
+              hostId: this.hostId,
+              agentId: this.agentId,
+              cwd: this.cwd
             })
           }
         })
@@ -295,6 +325,7 @@ struct OrbitScopedStageTurnList {
 export struct OrbitScopedSubagentTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private boundSession: OrbitStageSession | null = null;
   @Local private providerItems: TimelineItemDto[] = [];
@@ -460,10 +491,12 @@ export struct OrbitScopedSubagentTabView {
     Column({ space: OrbitTokens.SPACE_SM }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
-          Text(this.tab.title)
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.compactSheetMode) {
+            Text(this.tab.title)
+              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
           Text($r('app.string.subagent_events_meta', this.displayedEventCount, resolveFriendlyHostLabel(this.store, this.tab.hostId)))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxLines(1)
@@ -510,7 +543,10 @@ export struct OrbitScopedSubagentTabView {
       } else if (this.boundSession !== null) {
         OrbitScopedStageTurnList({
           session: this.boundSession,
-          renderMarkdown: true
+          renderMarkdown: true,
+          hostId: this.tab.hostId,
+          agentId: this.effectiveChildAgentId ?? (this.tab.agentId ?? ''),
+          cwd: this.tab.cwd ?? ''
         })
       } else {
         List({ space: OrbitTokens.SPACE_SM }) {
@@ -624,6 +660,7 @@ export struct OrbitScopedSubagentTabView {
 export struct OrbitScopedPeerTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private boundSession: OrbitStageSession | null = null;
   @Local private draftMsg: string = '';
@@ -692,10 +729,12 @@ export struct OrbitScopedPeerTabView {
     Column({ space: OrbitTokens.SPACE_SM }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
-          Text(this.tab.title)
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.compactSheetMode) {
+            Text(this.tab.title)
+              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
           Text($r('app.string.peer_header_meta', resolveFriendlyHostLabel(this.store, this.tab.hostId)))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxLines(1)
@@ -733,7 +772,10 @@ export struct OrbitScopedPeerTabView {
       } else {
         OrbitScopedStageTurnList({
           session: this.boundSession,
-          renderMarkdown: true
+          renderMarkdown: true,
+          hostId: this.tab.hostId,
+          agentId: this.tab.agentId ?? '',
+          cwd: this.tab.cwd ?? ''
         })
       }
 
@@ -794,6 +836,7 @@ export struct OrbitScopedPeerTabView {
 export struct OrbitScopedBriefingTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private scopedBriefing: PersonalAgentBriefingDto | null = null;
   @Local private boundHostId: string = '';
@@ -896,10 +939,17 @@ export struct OrbitScopedBriefingTabView {
     Column({ space: OrbitTokens.SPACE_SM }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
-          Text($r('app.string.briefing_tab_header', this.hostHeaderLabel))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.compactSheetMode) {
+            Text($r('app.string.briefing_tab_header', this.hostHeaderLabel))
+              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else {
+            Text(this.hostHeaderLabel)
+              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
           Text(
             $r(
               'app.string.briefing_tab_counts',

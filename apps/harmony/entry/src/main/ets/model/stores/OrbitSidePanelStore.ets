@@ -20,8 +20,7 @@ export type OrbitSidePanelKind =
   | 'side_question'
   | 'subagent'
   | 'peer'
-  | 'briefing'
-  | 'automations';
+  | 'briefing';
 
 export interface OrbitSidePanelTab {
   tabId: string;
@@ -43,6 +42,9 @@ export interface OrbitSidePanelTab {
   workspaceId?: string | null;
   terminalSlot?: number | null;
   gitStaged?: boolean;
+  focusLine?: number | null;
+  focusEndLine?: number | null;
+  openNonce?: number;
 }
 
 export interface OrbitOpenSidePanelTabOptions {
@@ -105,8 +107,7 @@ const VALID_PANEL_KINDS: string[] = [
   'side_question',
   'subagent',
   'peer',
-  'briefing',
-  'automations'
+  'briefing'
 ];
 
 const DRAFT_CWD_FOLLOWING_KINDS: string[] = [
@@ -114,8 +115,7 @@ const DRAFT_CWD_FOLLOWING_KINDS: string[] = [
   'files',
   'terminal',
   'board',
-  'side_question',
-  'automations'
+  'side_question'
 ];
 
 const FORBIDDEN_SCOPE_KEYS: string[] = ['__proto__', 'constructor', 'prototype'];
@@ -363,6 +363,15 @@ function cloneTab(tab: OrbitSidePanelTab): OrbitSidePanelTab {
   }
   if (tab.gitStaged !== undefined) {
     copy.gitStaged = tab.gitStaged;
+  }
+  if (tab.focusLine !== undefined) {
+    copy.focusLine = tab.focusLine;
+  }
+  if (tab.focusEndLine !== undefined) {
+    copy.focusEndLine = tab.focusEndLine;
+  }
+  if (tab.openNonce !== undefined) {
+    copy.openNonce = tab.openNonce;
   }
   return copy;
 }

@@ -13,6 +13,12 @@ import {
   AgentStageDeltaDto,
   AskSideQuestionRequestDto,
   BriefingDecisionDto,
+  PromoteSideQuestionRequestDto,
+  SideQuestionEntryDto,
+  SideQuestionStepDto,
+  SideQuestionThreadDto,
+  SideQuestionWriteBlockDto,
+  WarmSideSessionRequestDto,
   CancelWorkflowRunRequestDto,
   ClientProjectDto,
   CloudSyncResultDto,
@@ -232,7 +238,8 @@ import {
 } from './stores/OrbitStageStore';
 import {
   OrbitStageTurnModel,
-  OrbitTimelineItemModel
+  OrbitTimelineItemModel,
+  setStageResourceResolver
 } from './viewmodels/OrbitStageModels';
 import { OrbitStageRow, OrbitStageRowsDataSource } from './viewmodels/OrbitStageRows';
 import { OrbitFleetStore } from './stores/OrbitFleetStore';
@@ -341,8 +348,12 @@ function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): b
     a.fast_mode === b.fast_mode &&
     a.mode === b.mode &&
     a.status.state === b.status.state &&
+    (a.status.source ?? '') === (b.status.source ?? '') &&
     a.status_label === b.status_label &&
+    a.latest_seq === b.latest_seq &&
     a.is_running === b.is_running &&
+    a.is_foreground_running === b.is_foreground_running &&
+    a.is_background_waiting === b.is_background_waiting &&
     a.has_background_tasks === b.has_background_tasks &&
     a.has_armed_timers === b.has_armed_timers &&
     a.has_running_subagents === b.has_running_subagents &&
@@ -372,6 +383,7 @@ interface SideQuestionDoneBody {
   request_id?: string;
   full_text?: string;
   error?: string | null;
+  cancelled?: boolean;
 }
 
 interface SideQuestionEnvelopeDto {
@@ -382,6 +394,22 @@ interface SideQuestionEnvelopeDto {
   text_delta?: string;
   full_text?: string;
   error?: string | null;
+  cancelled?: boolean;
+  strategy?: string;
+  step?: SideQuestionStepDto;
+  notice?: SideQuestionWriteBlockDto;
+}
+
+export interface OrbitSideQuestionEntryItem {
+  id: string;
+  question: string;
+  answer: string;
+  error: string;
+  streaming: boolean;
+  cancelled: boolean;
+  strategy: string;
+  steps: SideQuestionStepDto[];
+  writeBlocks: string[];
 }
 
 export interface OrbitScopedBoardData {
@@ -451,6 +479,9 @@ export interface OrbitScopedSideQuestionState {
   answer: string;
   error: string;
   streaming: boolean;
+  cancelled: boolean;
+  strategy: string;
+  entries: OrbitSideQuestionEntryItem[];
   requestId: string;
   requestToken: number;
   generation: number;
@@ -849,6 +880,7 @@ export class OrbitHarmonyStore {
     new Map<string, OrbitScopedSideQuestionState>();
   private readonly activeSideQuestionScopeByToken: Map<number, string> = new Map<number, string>();
   private sideQuestionTokenSeq: number = 0;
+  private promotingSideQuestion: boolean = false;
   private navigationSeq: number = 0;
   private inFlightAgentHydrationNavSeq: number = 0;
   private readonly createdOptimisticAgentKeys: Set<string> = new Set<string>();
@@ -2532,6 +2564,7 @@ export class OrbitHarmonyStore {
 
   public bindContext(ctx: common.Context): void {
     this.abilityContext = ctx;
+    setStageResourceResolver((res: Resource): string => this.resolveResourceText(res, ''));
     this.prefsStore.init(ctx);
     this.appCacheDir = ctx.cacheDir;
     OrbitDiagramSvgCache.getInstance().init(ctx.cacheDir);
@@ -4338,10 +4371,14 @@ export class OrbitHarmonyStore {
         if (matchedAgent === null) {
           this.currentAgent = null;
         } else if (!this.isNewSessionDraft && hostId === this.selectedHostId) {
+          const prevSeq = this.currentAgent?.latest_seq ?? -1;
           // Let `applyAuthoritativeAgentConfigToComposer` diff against the prior `this.currentAgent`
           // BEFORE updating `this.currentAgent`, so remote provider/model/effort changes apply live (P0-4).
           this.applyAuthoritativeAgentConfigToComposer(matchedAgent, false);
           this.bridge.markAgentSeen(hostId, this.selectedAgentId, matchedAgent.latest_seq);
+          if (!matchedAgent.is_running && matchedAgent.latest_seq !== prevSeq) {
+            void this.refreshContextOccupancy();
+          }
         } else {
           this.currentAgent = matchedAgent;
         }
@@ -7065,6 +7102,16 @@ export class OrbitHarmonyStore {
       ) {
         return false;
       }
+      const isWakeupWaiting =
+        agent.status.state === 'autonomous_wakeup' &&
+        typeof agent.status.source === 'string' &&
+        agent.status.source.trim().startsWith('waiting:');
+      if (isWakeupWaiting || agent.is_background_waiting === true) {
+        return false;
+      }
+      if (typeof agent.is_foreground_running === 'boolean') {
+        return agent.is_foreground_running || agent.status.state === 'initializing';
+      }
       if (
         isAgentForegroundRunning(agent.is_running, agent.has_background_tasks, agent.status_label) ||
         agent.status.state === 'initializing'
@@ -7147,28 +7194,7 @@ export class OrbitHarmonyStore {
   }
 
   public isActiveAgentRunning(): boolean {
-    if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
-      return false;
-    }
-    if (this.stageStore.activeTurnKey.length > 0) {
-      return true;
-    }
-    const turns = this.stageTurns;
-    for (let i = 0; i < turns.length; i++) {
-      if (turns[i].hasActiveItem) {
-        return true;
-      }
-    }
-    if (this.currentAgent === null) {
-      return false;
-    }
-    return (
-      this.currentAgent.is_running ||
-      this.currentAgent.is_awaiting_permission ||
-      this.currentAgent.status.state === 'running' ||
-      this.currentAgent.status.state === 'initializing' ||
-      this.currentAgent.status.state === 'awaiting_permission'
-    );
+    return this.isActiveAgentForegroundRunning();
   }
 
   public hasComposerDraftContent(): boolean {
@@ -10940,11 +10966,19 @@ export class OrbitHarmonyStore {
   // 11. File Explorer & Code Viewer (Read / Edit / Create / Rename / Delete)
 
   public getCachedWorkspaceFilesForActiveCwd(): string[] {
-    if (this.workspaceFiles.length > 0) {
+    return this.getCachedWorkspaceFilesForScope(this.selectedHostId, this.activeCwd);
+  }
+
+  public getCachedWorkspaceFilesForScope(hostId: string, cwd: string): string[] {
+    const cleanHost = hostId.trim().length > 0 ? hostId.trim() : this.selectedHostId.trim();
+    const cleanCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : nonBlankPath(this.activeCwd);
+    if (
+      cleanHost === this.selectedHostId.trim() &&
+      cleanCwd === nonBlankPath(this.activeCwd) &&
+      this.workspaceFiles.length > 0
+    ) {
       return this.workspaceFiles;
     }
-    const cleanHost = this.selectedHostId.trim();
-    const cleanCwd = nonBlankPath(this.activeCwd);
     if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
       return [];
     }
@@ -10962,22 +10996,52 @@ export class OrbitHarmonyStore {
     focusLine?: number | null,
     focusEndLine?: number | null
   ): void {
-    const cleanCwd = cwdOverride !== undefined && cwdOverride.trim().length > 0 ? cwdOverride.trim() : undefined;
+    const cleanCwd = nonBlankPath(cwdOverride);
     const cleanHost = hostIdOverride !== undefined && hostIdOverride.trim().length > 0 ? hostIdOverride.trim() : undefined;
     if (this.shellStore.breakpoint === 'sm') {
       this.sidebarOpen = false;
     }
-    if (initialPath !== undefined && initialPath.trim().length > 0) {
-      const cleanPath = initialPath.trim();
+    const cleanPath = nonBlankPath(initialPath);
+    if (cleanPath.length > 0) {
       this.openSidePanelFileTab(
         cleanHost ?? this.selectedHostId,
-        cleanCwd ?? this.activeCwd,
+        cleanCwd.length > 0 ? cleanCwd : this.activeCwd,
         cleanPath,
         focusLine,
         focusEndLine
       );
     } else {
-      this.openSidePanelToolTab('files', null, 'user', cleanCwd, cleanHost);
+      this.openSidePanelToolTab('files', null, 'user', cleanCwd.length > 0 ? cleanCwd : undefined, cleanHost);
+    }
+    this.triggerHapticPreset('selection');
+  }
+
+  public openFileExplorerScoped(
+    hostId: string,
+    cwd: string,
+    initialPath?: string,
+    focusLine?: number | null,
+    focusEndLine?: number | null
+  ): void {
+    const effHost = hostId.trim().length > 0 ? hostId.trim() : this.selectedHostId.trim();
+    const effCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : nonBlankPath(this.activeCwd);
+    if (effHost.length === 0) {
+      return;
+    }
+    if (this.shellStore.breakpoint === 'sm') {
+      this.sidebarOpen = false;
+    }
+    const cleanPath = nonBlankPath(initialPath);
+    if (cleanPath.length > 0) {
+      this.openSidePanelFileTab(
+        effHost,
+        effCwd,
+        cleanPath,
+        focusLine,
+        focusEndLine
+      );
+    } else {
+      this.openSidePanelToolTab('files', null, 'user', effCwd.length > 0 ? effCwd : undefined, effHost);
     }
     this.triggerHapticPreset('selection');
   }
@@ -15355,10 +15419,233 @@ export class OrbitHarmonyStore {
       answer: '',
       error: '',
       streaming: false,
+      cancelled: false,
+      strategy: '',
+      entries: [],
       requestId: '',
       requestToken: 0,
       generation: 0
     };
+  }
+
+  public hydrateAndWarmScopedSideQuestion(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string
+  ): void {
+    const cleanHost = hostId.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
+      return;
+    }
+    const cleanAgent = agentId !== null && agentId.trim().length > 0 ? agentId.trim() : null;
+    const effectiveScopeKey = scopeKey.trim().length > 0
+      ? scopeKey.trim()
+      : this.sidePanelStore.scopeKeyFor(cleanHost, cleanAgent);
+    const effectiveCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~';
+    const bridgeRef = this.bridge;
+    const modelSnap = this.resolveModelSnapshotForScope(cleanHost, cleanAgent);
+
+    bridgeRef.getSideQuestionThreadJson(cleanHost, cleanAgent, effectiveCwd)
+      .then((raw: string | null): void => {
+        if (raw === null || raw.length === 0) {
+          return;
+        }
+        try {
+          const parsed = JSON.parse(raw) as SideQuestionThreadDto;
+          const items: OrbitSideQuestionEntryItem[] = [];
+          for (let i = 0; i < parsed.entries.length; i++) {
+            const e: SideQuestionEntryDto = parsed.entries[i];
+            const blocks: string[] = [];
+            if (e.write_blocks !== undefined) {
+              for (let j = 0; j < e.write_blocks.length; j++) {
+                blocks.push(`${e.write_blocks[j].tool_name}: ${e.write_blocks[j].reason}`);
+              }
+            }
+            items.push({
+              id: e.entry_id,
+              question: e.question,
+              answer: e.answer,
+              error: e.error ?? '',
+              streaming: e.status === 'streaming',
+              cancelled: e.status === 'cancelled',
+              strategy: e.strategy ?? (parsed.strategy ?? ''),
+              steps: e.steps !== undefined ? e.steps.slice() : [],
+              writeBlocks: blocks
+            });
+          }
+          const cur = this.getScopedSideQuestionState(effectiveScopeKey, cleanHost, cleanAgent, effectiveCwd);
+          const merged: OrbitSideQuestionEntryItem[] = items.slice();
+          for (let i = 0; i < cur.entries.length; i++) {
+            const local = cur.entries[i];
+            if (local.streaming && !merged.some((x: OrbitSideQuestionEntryItem): boolean => x.id === local.id)) {
+              merged.push(local);
+            }
+          }
+          const lastItem = merged.length > 0 ? merged[merged.length - 1] : null;
+          const next: OrbitScopedSideQuestionState = {
+            scopeKey: effectiveScopeKey,
+            hostId: cleanHost,
+            agentId: cleanAgent,
+            cwd: effectiveCwd,
+            provider: cur.provider,
+            model: cur.model,
+            draft: cur.draft,
+            prompt: lastItem !== null ? lastItem.question : cur.prompt,
+            answer: lastItem !== null ? lastItem.answer : cur.answer,
+            error: lastItem !== null ? lastItem.error : cur.error,
+            streaming: cur.streaming,
+            cancelled: lastItem !== null ? lastItem.cancelled : cur.cancelled,
+            strategy: parsed.strategy ?? cur.strategy,
+            entries: merged,
+            requestId: cur.requestId,
+            requestToken: cur.requestToken,
+            generation: cur.generation
+          };
+          this.sideQuestionByScope.set(effectiveScopeKey, next);
+          this.sideQuestionRevision += 1;
+        } catch (parseErr) {
+          orbitLogWarn('OrbitStore', 'getSideQuestionThreadJson parse failed', parseErr as Object);
+        }
+      })
+      .catch((_err: Object): void => {
+        // Best-effort hydration for upgraded daemons
+      });
+
+    const warmReq: WarmSideSessionRequestDto = {
+      host_id: cleanHost,
+      agent_id: cleanAgent,
+      cwd: effectiveCwd,
+      provider: modelSnap[0],
+      model: modelSnap[1]
+    };
+    bridgeRef.warmSideSessionJson(JSON.stringify(warmReq)).catch((_err: Object): void => {
+      // Best-effort 0-token pre-warm
+    });
+  }
+
+  public cancelScopedSideQuestion(scopeKey: string): void {
+    const cur = this.sideQuestionByScope.get(scopeKey);
+    if (cur === undefined || !cur.streaming) {
+      return;
+    }
+    if (cur.requestToken > 0) {
+      this.activeSideQuestionScopeByToken.delete(cur.requestToken);
+    }
+    const reqId = cur.requestId;
+    const hostId = cur.hostId;
+    const nextEntries: OrbitSideQuestionEntryItem[] = [];
+    for (let i = 0; i < cur.entries.length; i++) {
+      const e = cur.entries[i];
+      if (e.streaming) {
+        nextEntries.push({
+          id: e.id,
+          question: e.question,
+          answer: e.answer,
+          error: '',
+          streaming: false,
+          cancelled: true,
+          strategy: e.strategy,
+          steps: e.steps,
+          writeBlocks: e.writeBlocks
+        });
+      } else {
+        nextEntries.push(e);
+      }
+    }
+    const updated: OrbitScopedSideQuestionState = {
+      scopeKey: cur.scopeKey,
+      hostId: cur.hostId,
+      agentId: cur.agentId,
+      cwd: cur.cwd,
+      provider: cur.provider,
+      model: cur.model,
+      draft: cur.draft,
+      prompt: cur.prompt,
+      answer: cur.answer,
+      error: '',
+      streaming: false,
+      cancelled: true,
+      strategy: cur.strategy,
+      entries: nextEntries,
+      requestId: '',
+      requestToken: 0,
+      generation: cur.generation + 1
+    };
+    this.sideQuestionByScope.set(scopeKey, updated);
+    this.sideQuestionRevision += 1;
+    if (scopeKey === this.sidePanelStore.activeScopeKey) {
+      this.sideQuestionStreaming = false;
+    }
+    if (this.bridge !== null && reqId.length > 0 && hostId.length > 0) {
+      this.bridge.cancelSideQuestion(hostId, reqId).catch((_err: Object): void => {});
+    }
+  }
+
+  public hostSupportsRichSideSessions(hostId: string): boolean {
+    const clean = hostId.trim();
+    if (clean.length === 0) {
+      return false;
+    }
+    const card = this.hosts.find((h: HostCardDto): boolean => h.host_id === clean);
+    return card !== undefined && card.supports_rich_side_sessions === true;
+  }
+
+  public async promoteScopedSideQuestionToSession(
+    scopeKey: string,
+    useWorktree: boolean
+  ): Promise<void> {
+    if (this.promotingSideQuestion) {
+      return;
+    }
+    if (this.bridge === null) {
+      this.showToast('Native core unavailable', true);
+      return;
+    }
+    const cur = this.sideQuestionByScope.get(scopeKey);
+    const hostId = cur !== undefined && cur.hostId.length > 0 ? cur.hostId : this.selectedHostId;
+    const agentId = cur !== undefined
+      ? cur.agentId
+      : (this.isNewSessionDraft || this.selectedAgentId.length === 0 ? null : this.selectedAgentId);
+    const cwd = cur !== undefined && cur.cwd.length > 0 ? cur.cwd : this.activeCwd;
+    if (hostId.length === 0) {
+      this.showToast('Connect an Orbit host first', true);
+      return;
+    }
+    const req: PromoteSideQuestionRequestDto = {
+      host_id: hostId,
+      agent_id: agentId,
+      cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~',
+      target: useWorktree
+        ? { kind: 'new_worktree', branch: null, base_ref: null }
+        : { kind: 'same_directory' },
+      title: null,
+      initial_prompt: null
+    };
+    this.promotingSideQuestion = true;
+    try {
+      const raw = await this.bridge.promoteSideQuestionToSessionJson(JSON.stringify(req));
+      const res = JSON.parse(raw) as ForkAgentResultDto;
+      if (this.selectedHostId !== hostId) {
+        return;
+      }
+      this.reloadHost(hostId);
+      if (res.agent !== undefined && res.agent.agent_id.length > 0) {
+        this.selectAgent(res.agent.agent_id);
+      }
+      this.showToast(
+        useWorktree ? 'Promoted in new Git worktree' : 'Promoted to session',
+        false
+      );
+      this.triggerHapticPreset('success');
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'promoteSideQuestionToSessionJson failed', err as Object);
+      if (this.selectedHostId === hostId) {
+        this.showToast((err as Error).message || 'Promote failed', true);
+      }
+    } finally {
+      this.promotingSideQuestion = false;
+    }
   }
 
   public setScopedSideQuestionDraft(
@@ -15384,6 +15671,9 @@ export class OrbitHarmonyStore {
       answer: cur.answer,
       error: cur.error,
       streaming: cur.streaming,
+      cancelled: cur.cancelled,
+      strategy: cur.strategy,
+      entries: cur.entries,
       requestId: cur.requestId,
       requestToken: cur.requestToken,
       generation: cur.generation
@@ -15400,6 +15690,14 @@ export class OrbitHarmonyStore {
     if (cur.requestToken > 0) {
       this.activeSideQuestionScopeByToken.delete(cur.requestToken);
     }
+    if (this.bridge !== null && cur.streaming && cur.requestId.length > 0 && cur.hostId.length > 0) {
+      this.bridge.cancelSideQuestion(cur.hostId, cur.requestId).catch((_err: Object): void => {});
+    }
+    if (this.bridge !== null && cur.hostId.length > 0) {
+      const effectiveCwd = nonBlankPath(cur.cwd).length > 0 ? nonBlankPath(cur.cwd) : '~';
+      this.bridge.resetSideQuestionThread(cur.hostId, cur.agentId, effectiveCwd, true)
+        .catch((_err: Object): void => {});
+    }
     const cleared: OrbitScopedSideQuestionState = {
       scopeKey: cur.scopeKey,
       hostId: cur.hostId,
@@ -15412,6 +15710,9 @@ export class OrbitHarmonyStore {
       answer: '',
       error: '',
       streaming: false,
+      cancelled: false,
+      strategy: '',
+      entries: [],
       requestId: '',
       requestToken: 0,
       generation: cur.generation + 1
@@ -15491,6 +15792,9 @@ export class OrbitHarmonyStore {
         answer: cur.answer,
         error: cur.error,
         streaming: cur.streaming,
+        cancelled: cur.cancelled,
+        strategy: cur.strategy,
+        entries: cur.entries,
         requestId: cur.requestId,
         requestToken: cur.requestToken,
         generation: cur.generation
@@ -15566,6 +15870,17 @@ export class OrbitHarmonyStore {
     const sideTab = this.buildSideQuestionTab(effectiveScopeKey, cleanHost, cleanAgent, cwd);
 
     if (this.bridge === null) {
+      const errEntry: OrbitSideQuestionEntryItem = {
+        id: `sq_${Date.now()}_${nextGen}`,
+        question: cleanQ,
+        answer: '',
+        error: 'Native core unavailable',
+        streaming: false,
+        cancelled: false,
+        strategy: '',
+        steps: [],
+        writeBlocks: []
+      };
       this.sideQuestionByScope.set(effectiveScopeKey, {
         scopeKey: effectiveScopeKey,
         hostId: cleanHost,
@@ -15578,6 +15893,9 @@ export class OrbitHarmonyStore {
         answer: '',
         error: 'Native core unavailable',
         streaming: false,
+        cancelled: false,
+        strategy: prev.strategy,
+        entries: prev.entries.concat([errEntry]),
         requestId: '',
         requestToken: 0,
         generation: nextGen
@@ -15585,6 +15903,19 @@ export class OrbitHarmonyStore {
       this.sideQuestionRevision += 1;
       return '';
     }
+
+    const entryId = `sq_${Date.now()}_${requestToken}`;
+    const pendingEntry: OrbitSideQuestionEntryItem = {
+      id: entryId,
+      question: cleanQ,
+      answer: '',
+      error: '',
+      streaming: true,
+      cancelled: false,
+      strategy: prev.strategy,
+      steps: [],
+      writeBlocks: []
+    };
 
     const activeState: OrbitScopedSideQuestionState = {
       scopeKey: effectiveScopeKey,
@@ -15598,6 +15929,9 @@ export class OrbitHarmonyStore {
       answer: '',
       error: '',
       streaming: true,
+      cancelled: false,
+      strategy: prev.strategy,
+      entries: prev.entries.concat([pendingEntry]),
       requestId: '',
       requestToken: requestToken,
       generation: nextGen
@@ -15615,8 +15949,10 @@ export class OrbitHarmonyStore {
       this.sideQuestionError = '';
     }
 
+    const hostCard = this.hosts.find((h: HostCardDto): boolean => h.host_id === cleanHost);
+    const supportsRich = hostCard !== undefined && hostCard.supports_rich_side_sessions === true;
     let ctxSummary = '';
-    if (cleanAgent !== null) {
+    if (!supportsRich && cleanAgent !== null) {
       try {
         ctxSummary = this.bridge.buildSideQuestionContext(cleanHost, cleanAgent, 4000);
       } catch (_err) {
@@ -15630,12 +15966,15 @@ export class OrbitHarmonyStore {
       provider: snapModel[0],
       model: snapModel[1],
       question: cleanQ,
-      context_summary: ctxSummary.length > 0 ? ctxSummary : null
+      context_summary: ctxSummary.length > 0 ? ctxSummary : null,
+      entry_id: entryId
     };
 
-    const applyUpdate = (deltaText: string, fullText: string | null, errMsg: string | null, finished: boolean): void => {
-      // Strictly verify immutable requestToken & its current scope owner (migrated on promoteDraftScope,
-      // revoked on clear/dropScope/removeHost) so late callbacks NEVER leak into reused drafts or deleted scopes.
+    const mutateEntry = (
+      mutator: (entry: OrbitSideQuestionEntryItem) => OrbitSideQuestionEntryItem,
+      finished: boolean,
+      strategyOverride?: string
+    ): void => {
       const ownerScopeKey = this.activeSideQuestionScopeByToken.get(requestToken);
       if (ownerScopeKey === undefined) {
         return;
@@ -15648,10 +15987,24 @@ export class OrbitHarmonyStore {
       if (finished) {
         this.activeSideQuestionScopeByToken.delete(requestToken);
       }
-      const nextAnswer = fullText !== null && fullText.length > 0
-        ? fullText
-        : (deltaText.length > 0 ? `${current.answer}${deltaText}` : current.answer);
-      const nextErr = errMsg !== null && errMsg.length > 0 ? errMsg : current.error;
+      const nextEntries: OrbitSideQuestionEntryItem[] = [];
+      let latestTarget: OrbitSideQuestionEntryItem | null = null;
+      for (let i = 0; i < current.entries.length; i++) {
+        const item = current.entries[i];
+        if (item.id === entryId) {
+          const updatedItem = mutator(item);
+          latestTarget = updatedItem;
+          nextEntries.push(updatedItem);
+        } else {
+          nextEntries.push(item);
+        }
+      }
+      const nextAnswer = latestTarget !== null ? latestTarget.answer : current.answer;
+      const nextErr = latestTarget !== null ? latestTarget.error : current.error;
+      const nextCancelled = latestTarget !== null ? latestTarget.cancelled : current.cancelled;
+      const nextStrategy = strategyOverride !== undefined && strategyOverride.length > 0
+        ? strategyOverride
+        : current.strategy;
       const updated: OrbitScopedSideQuestionState = {
         scopeKey: current.scopeKey,
         hostId: current.hostId,
@@ -15664,6 +16017,9 @@ export class OrbitHarmonyStore {
         answer: nextAnswer,
         error: nextErr,
         streaming: finished ? false : current.streaming,
+        cancelled: nextCancelled,
+        strategy: nextStrategy,
+        entries: nextEntries,
         requestId: current.requestId,
         requestToken: finished ? 0 : current.requestToken,
         generation: current.generation
@@ -15679,7 +16035,6 @@ export class OrbitHarmonyStore {
         }
       }
       if (finished) {
-        // Surface unread indicator in the CURRENT owning scope without stealing focus or compact screen (P1-2).
         const ownerTab = this.buildSideQuestionTab(
           ownerScopeKey,
           current.hostId,
@@ -15688,6 +16043,32 @@ export class OrbitHarmonyStore {
         );
         this.sidePanelStore.openTabInScope(ownerScopeKey, ownerTab, { source: 'auto', activate: false });
       }
+    };
+
+    const applyUpdate = (
+      deltaText: string,
+      fullText: string | null,
+      errMsg: string | null,
+      finished: boolean,
+      cancelled: boolean = false
+    ): void => {
+      mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => {
+        const nextAnswer = fullText !== null && fullText.length > 0
+          ? fullText
+          : (deltaText.length > 0 ? `${item.answer}${deltaText}` : item.answer);
+        const nextErr = cancelled ? '' : (errMsg !== null && errMsg.length > 0 ? errMsg : item.error);
+        return {
+          id: item.id,
+          question: item.question,
+          answer: nextAnswer,
+          error: nextErr,
+          streaming: finished ? false : item.streaming,
+          cancelled: cancelled ? true : item.cancelled,
+          strategy: item.strategy,
+          steps: item.steps,
+          writeBlocks: item.writeBlocks
+        };
+      }, finished);
     };
 
     try {
@@ -15701,16 +16082,83 @@ export class OrbitHarmonyStore {
         }
         try {
           const ev = JSON.parse(eventJson) as SideQuestionEnvelopeDto;
-          if (ev.Delta !== undefined) {
+          if (ev.kind === 'session_meta') {
+            const strat = ev.strategy ?? '';
+            mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => ({
+              id: item.id,
+              question: item.question,
+              answer: item.answer,
+              error: item.error,
+              streaming: item.streaming,
+              cancelled: item.cancelled,
+              strategy: strat.length > 0 ? strat : item.strategy,
+              steps: item.steps,
+              writeBlocks: item.writeBlocks
+            }), false, strat);
+          } else if ((ev.kind === 'step_started' || ev.kind === 'step_updated') && ev.step !== undefined) {
+            const stepItem: SideQuestionStepDto = ev.step;
+            mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => {
+              const nextSteps: SideQuestionStepDto[] = [];
+              let replaced = false;
+              for (let i = 0; i < item.steps.length; i++) {
+                if (item.steps[i].step_id === stepItem.step_id) {
+                  nextSteps.push(stepItem);
+                  replaced = true;
+                } else {
+                  nextSteps.push(item.steps[i]);
+                }
+              }
+              if (!replaced) {
+                nextSteps.push(stepItem);
+              }
+              return {
+                id: item.id,
+                question: item.question,
+                answer: item.answer,
+                error: item.error,
+                streaming: item.streaming,
+                cancelled: item.cancelled,
+                strategy: item.strategy,
+                steps: nextSteps,
+                writeBlocks: item.writeBlocks
+              };
+            }, false);
+          } else if (ev.kind === 'write_blocked' && ev.notice !== undefined) {
+            const msg = `${ev.notice.tool_name}: ${ev.notice.reason}`;
+            mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => {
+              const nextBlocks = item.writeBlocks.includes(msg)
+                ? item.writeBlocks
+                : item.writeBlocks.concat([msg]);
+              return {
+                id: item.id,
+                question: item.question,
+                answer: item.answer,
+                error: item.error,
+                streaming: item.streaming,
+                cancelled: item.cancelled,
+                strategy: item.strategy,
+                steps: item.steps,
+                writeBlocks: nextBlocks
+              };
+            }, false);
+          } else if (ev.kind === 'thinking_delta' || ev.kind === 'blocks') {
+            // Streamed prose/steps cover display cleanly on HarmonyOS.
+          } else if (ev.Delta !== undefined) {
             applyUpdate(ev.Delta.text_delta ?? '', null, null, false);
           } else if (ev.Done !== undefined) {
-            applyUpdate('', ev.Done.full_text ?? '', ev.Done.error ?? '', true);
+            applyUpdate('', ev.Done.full_text ?? '', ev.Done.error ?? '', true, ev.Done.cancelled === true);
           } else {
             const delta = ev.text_delta ?? '';
             const hasFull = ev.full_text !== undefined && ev.full_text !== null;
             const hasErr = ev.error !== undefined && ev.error !== null && ev.error.length > 0;
             const isDone = hasFull || hasErr || ev.kind === 'done';
-            applyUpdate(delta, hasFull ? (ev.full_text ?? '') : null, hasErr ? (ev.error ?? '') : null, isDone);
+            applyUpdate(
+              delta,
+              hasFull ? (ev.full_text ?? '') : null,
+              hasErr ? (ev.error ?? '') : null,
+              isDone,
+              ev.cancelled === true
+            );
           }
         } catch (parseErr) {
           orbitLogWarn('OrbitStore', 'submitScopedSideQuestion event parse failed', parseErr as Object);
@@ -15840,6 +16288,58 @@ export class OrbitHarmonyStore {
     return false;
   }
 
+  private deriveManagedSubagentLiveStatus(card: AgentCardDto, subStatus: string = ''): string {
+    const cardState = (card.status?.state ?? '').trim().toLowerCase();
+    if (card.is_awaiting_permission || cardState === 'awaiting_permission') {
+      return 'awaiting_permission';
+    }
+    if (cardState === 'error' || cardState === 'crashed' || cardState === 'failed') {
+      return 'failed';
+    }
+    const wakeupWaiting =
+      cardState === 'autonomous_wakeup' &&
+      typeof card.status?.source === 'string' &&
+      card.status.source.trim().startsWith('waiting:');
+    const fgRunning =
+      !wakeupWaiting &&
+      (typeof card.is_foreground_running === 'boolean'
+        ? card.is_foreground_running
+        : isAgentForegroundRunning(card.is_running, card.has_background_tasks, card.status_label) ||
+          cardState === 'initializing');
+    if (fgRunning) {
+      return 'running';
+    }
+    const timerOrBgWaiting =
+      wakeupWaiting ||
+      card.is_background_waiting === true ||
+      card.has_armed_timers === true ||
+      isAgentBackgroundWaiting(card.has_background_tasks, card.status_label);
+    if (timerOrBgWaiting) {
+      return 'idle';
+    }
+    const lowerSub = subStatus.trim().toLowerCase();
+    if (lowerSub === 'failed' || lowerSub === 'error') {
+      return 'failed';
+    }
+    if (lowerSub === 'canceled' || lowerSub === 'cancelled' || lowerSub === 'denied') {
+      return lowerSub;
+    }
+    if (
+      card.latest_seq > 0 ||
+      lowerSub === 'running' ||
+      lowerSub === 'working' ||
+      lowerSub === 'streaming' ||
+      lowerSub === 'initializing' ||
+      lowerSub === 'awaiting_permission' ||
+      lowerSub === 'completed' ||
+      lowerSub === 'done' ||
+      lowerSub === 'succeeded'
+    ) {
+      return 'completed';
+    }
+    return 'idle';
+  }
+
   /**
    * Pure projection of Subagent Crew for `(rootHostId, rootAgentId)` across ALL cached hosts (P0-4, P1-12, P1-13):
    * - Preserves actual `host_id`, `parent_host_id`, `parent_agent_id` for cross-host & nested descendants.
@@ -15866,6 +16366,29 @@ export class OrbitHarmonyStore {
       ? sess.insights.subagents
       : EMPTY_SUBAGENTS;
 
+    const rootCard = this.findAgentCardOnHost(cleanRootHost, cleanRootAgent) ?? sess?.agent ?? null;
+    const rootHasActiveTurn = sess !== null && sess.activeTurnKey.length > 0;
+    const rootWakeupWaiting =
+      rootCard !== null &&
+      rootCard.status.state === 'autonomous_wakeup' &&
+      typeof rootCard.status.source === 'string' &&
+      rootCard.status.source.trim().startsWith('waiting:');
+    const rootIsActive =
+      rootHasActiveTurn ||
+      (rootCard !== null &&
+        (rootCard.is_awaiting_permission ||
+          rootCard.status.state === 'awaiting_permission' ||
+          rootCard.status.state === 'initializing' ||
+          (!rootWakeupWaiting &&
+            (typeof rootCard.is_foreground_running === 'boolean'
+              ? rootCard.is_foreground_running
+              : isAgentForegroundRunning(
+                  rootCard.is_running,
+                  rootCard.has_background_tasks,
+                  rootCard.status_label
+                )))));
+    const rootParentSettled = !rootIsActive && (rootCard !== null || sess !== null);
+
     const result: SessionSubagentEntryDto[] = [];
     const seenChildKeys: Set<string> = new Set<string>();
 
@@ -15881,9 +16404,14 @@ export class OrbitHarmonyStore {
         seenChildKeys.add(childKey);
         const card = this.findAgentCardOnHost(actualHost, childId);
         if (card !== null) {
-          const derivedStatus = card.is_awaiting_permission
-            ? 'awaiting_permission'
-            : (card.is_running ? 'running' : sub.status);
+          const isCardArchived =
+            card.archived_at_rfc3339 !== undefined &&
+            card.archived_at_rfc3339 !== null &&
+            card.archived_at_rfc3339.trim().length > 0;
+          if (isCardArchived || card.status.state === 'closed') {
+            continue;
+          }
+          const derivedStatus = this.deriveManagedSubagentLiveStatus(card, sub.status);
           const enriched: SessionSubagentEntryDto = {
             id: sub.id,
             role: sub.role,
@@ -15900,6 +16428,29 @@ export class OrbitHarmonyStore {
             lineage: sub.lineage
           };
           result.push(enriched);
+          continue;
+        }
+        if (
+          childId.startsWith('ag_') &&
+          rootParentSettled &&
+          !isSubagentSettledStatus(sub.status)
+        ) {
+          const settledMissing: SessionSubagentEntryDto = {
+            id: sub.id,
+            role: sub.role,
+            prompt_preview: sub.prompt_preview,
+            status: 'completed',
+            child_agent_id: childId,
+            provider_subagent_id: sub.provider_subagent_id ?? null,
+            last_seq: sub.last_seq,
+            host_id: actualHost,
+            host_name: sub.host_name ?? null,
+            parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
+            parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
+            depth: sub.depth,
+            lineage: sub.lineage
+          };
+          result.push(settledMissing);
           continue;
         }
       }
@@ -15922,7 +16473,7 @@ export class OrbitHarmonyStore {
         }
         const archived = ag.archived_at_rfc3339 !== undefined &&
           ag.archived_at_rfc3339 !== null &&
-          ag.archived_at_rfc3339.length > 0;
+          ag.archived_at_rfc3339.trim().length > 0;
         if (archived || ag.status.state === 'closed') {
           continue;
         }
@@ -15941,9 +16492,7 @@ export class OrbitHarmonyStore {
         )
           ? ag.parent_host_id.trim()
           : candidateHostId;
-        const statusSlug = ag.is_awaiting_permission
-          ? 'awaiting_permission'
-          : (ag.is_running ? 'running' : (ag.status.state || 'idle'));
+        const statusSlug = this.deriveManagedSubagentLiveStatus(ag, '');
         const entry: SessionSubagentEntryDto = {
           id: ag.agent_id,
           role: ag.title.trim().length > 0 ? ag.title.trim() : ag.provider_label,
@@ -17558,13 +18107,13 @@ export class OrbitHarmonyStore {
       return false;
     }
     if (this.isActiveAgentAwaitingPermission()) {
-      this.showToast('Resolve pending approval before compacting context', false);
+      this.showToastResource($r('app.string.context_compact_resolve_approval_toast'), false);
       return false;
     }
     this.compactContextBusy = true;
     try {
       await this.bridge.compactAgentContextJson(hostId, agentId);
-      this.showToast('Compacting context…', false);
+      this.showToastResource($r('app.string.context_compacting_toast'), false);
       this.triggerHapticPreset('action');
       if (this.selectedHostId === hostId && this.selectedAgentId === agentId) {
         this.reloadStage();
@@ -17573,7 +18122,12 @@ export class OrbitHarmonyStore {
       return true;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'compactAgentContextJson failed', err as Object);
-      this.showToast((err as Error).message || 'Context compaction failed', true);
+      const errMsg = err instanceof Error ? err.message.trim() : '';
+      if (errMsg.length > 0) {
+        this.showToast(errMsg, true);
+      } else {
+        this.showToastResource($r('app.string.context_compact_failed_toast'), true);
+      }
       return false;
     } finally {
       this.compactContextBusy = false;

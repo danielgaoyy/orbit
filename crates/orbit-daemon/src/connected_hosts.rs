@@ -1261,7 +1261,7 @@ pub(crate) async fn open_ssh_forward_tunnel(
     drop(probe);
 
     let forward_arg = format!("127.0.0.1:{local_port}:127.0.0.1:{port}");
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = crate::platform::headless_tokio_command("ssh")
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

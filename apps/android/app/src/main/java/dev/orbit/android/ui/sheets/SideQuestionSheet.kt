@@ -36,6 +36,8 @@ import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.NorthEast
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,7 +47,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,12 +66,24 @@ import dev.orbit.android.ui.theme.OrbitTheme
 import uniffi.orbit_ffi_uniffi.parseMarkdownPreview
 
 @Immutable
+data class SideQuestionStepItem(
+    val stepId: String,
+    val label: String,
+    val status: String = "running",
+)
+
+@Immutable
 data class SideQuestionEntry(
     val id: String,
     val question: String,
     val answer: String = "",
     val isStreaming: Boolean = true,
     val error: String? = null,
+    val requestId: String = "",
+    val isCancelled: Boolean = false,
+    val steps: List<SideQuestionStepItem> = emptyList(),
+    val writeBlocks: List<String> = emptyList(),
+    val strategy: String? = null,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -80,6 +97,9 @@ fun SideQuestionSheet(
     onPromoteToComposer: (SideQuestionEntry) -> Unit,
     onCopiedAnswer: () -> Unit,
     onDismiss: () -> Unit,
+    onCancel: () -> Unit = {},
+    onPromoteToSession: (Boolean) -> Unit = {},
+    onOpen: () -> Unit = {},
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -87,6 +107,11 @@ fun SideQuestionSheet(
     val haptics = LocalHapticFeedback.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
+    var promoteMenuExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        onOpen()
+    }
 
     val quickPrompts = remember {
         listOf(
@@ -138,6 +163,43 @@ fun SideQuestionSheet(
                     modifier = Modifier.weight(1f),
                 )
                 if (entries.isNotEmpty()) {
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { promoteMenuExpanded = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.NorthEast,
+                                contentDescription = "Promote to session",
+                                tint = colors.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = promoteMenuExpanded,
+                            onDismissRequest = { promoteMenuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Promote (Same Directory)") },
+                                onClick = {
+                                    promoteMenuExpanded = false
+                                    onPromoteToSession(false)
+                                    onDismiss()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Promote (New Git Worktree)") },
+                                onClick = {
+                                    promoteMenuExpanded = false
+                                    onPromoteToSession(true)
+                                    onDismiss()
+                                },
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .size(36.dp)
@@ -257,6 +319,10 @@ fun SideQuestionSheet(
                                 onPromoteToComposer(entry)
                                 onDismiss()
                             },
+                            onPromoteToSession = {
+                                onPromoteToSession(false)
+                                onDismiss()
+                            },
                         )
                     }
                 }
@@ -265,7 +331,8 @@ fun SideQuestionSheet(
             HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
 
             // Input bar
-            val canSend = draft.trim().isNotEmpty()
+            val isStreaming = entries.any { it.isStreaming }
+            val canSend = draft.trim().isNotEmpty() && !isStreaming
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -300,27 +367,48 @@ fun SideQuestionSheet(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(if (canSend) colors.primary else colors.subtleFill)
-                        .clickable(enabled = canSend) {
-                            val q = draft.trim()
-                            if (q.isNotEmpty()) {
+                if (isStreaming) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(colors.subtleFill)
+                            .clickable {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onDraftChange("")
-                                onAsk(q)
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ArrowUpward,
-                        contentDescription = "Ask side question",
-                        tint = if (canSend) colors.onPrimary else colors.fgMuted,
-                        modifier = Modifier.size(18.dp),
-                    )
+                                onCancel()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(11.dp)
+                                .clip(RoundedCornerShape(2.5.dp))
+                                .background(colors.dangerRemoved),
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(if (canSend) colors.primary else colors.subtleFill)
+                            .clickable(enabled = canSend) {
+                                val q = draft.trim()
+                                if (q.isNotEmpty()) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onDraftChange("")
+                                    onAsk(q)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ArrowUpward,
+                            contentDescription = "Ask side question",
+                            tint = if (canSend) colors.onPrimary else colors.fgMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
@@ -332,6 +420,7 @@ private fun SideQuestionCard(
     entry: SideQuestionEntry,
     onCopy: () -> Unit,
     onPromote: () -> Unit,
+    onPromoteToSession: () -> Unit = {},
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -368,6 +457,44 @@ private fun SideQuestionCard(
         }
 
         HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
+
+        if (entry.steps.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                entry.steps.forEach { step ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (step.status == "running") {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(10.dp),
+                                strokeWidth = 1.5.dp,
+                                color = colors.fgSecondary,
+                            )
+                        } else if (step.status == "failed") {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = colors.dangerRemoved,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        } else {
+                            Text(
+                                text = if (step.status == "blocked") "!" else "·",
+                                style = typography.metaSemiBold,
+                                color = if (step.status == "blocked") colors.dangerRemoved else colors.fgMuted,
+                            )
+                        }
+                        Text(
+                            text = step.label,
+                            style = typography.meta,
+                            color = colors.fgSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
 
         when {
             !entry.error.isNullOrBlank() -> {
@@ -427,6 +554,33 @@ private fun SideQuestionCard(
                     }
                 }
             }
+        }
+
+        if (entry.writeBlocks.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.subtleFill)
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = entry.writeBlocks.joinToString(" · "),
+                    style = typography.meta,
+                    color = colors.fgSecondary,
+                )
+                Text(
+                    text = "Promote to Session to Edit",
+                    style = typography.metaSemiBold,
+                    color = colors.primary,
+                    modifier = Modifier.clickable(onClick = onPromoteToSession),
+                )
+            }
+        }
+
+        if (entry.isCancelled) {
+            Text(text = "Stopped", style = typography.meta, color = colors.fgMuted)
         }
 
         if (!entry.isStreaming && entry.answer.isNotBlank()) {

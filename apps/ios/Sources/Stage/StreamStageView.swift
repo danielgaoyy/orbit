@@ -321,9 +321,9 @@ struct StreamStageView: View {
 
     private var isLatestTurnActive: Bool {
         // Single source of truth: trust authoritative foreground-running agent status
-        // (matching Desktop `stream-stage.tsx`) so background-task waiting or stale
-        // running tool items can never hold a settled turn in a phantom pending state.
-        !turns.isEmpty && store.isActiveAgentTurnBusy
+        // (matching Desktop `stream-stage.tsx`) so background-task waiting, pending permission
+        // waits, or stale running tool items can never hold a turn in a spinning state.
+        !turns.isEmpty && store.isActiveAgentRunning
     }
 
     private var hasLiveBackgroundTasks: Bool {

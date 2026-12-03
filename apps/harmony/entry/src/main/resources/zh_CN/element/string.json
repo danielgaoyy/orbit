@@ -25,6 +25,10 @@
       "value": "关闭 %s"
     },
     {
+      "name": "a11y_context_occupancy",
+      "value": "上下文窗口已使用 %d%%"
+    },
+    {
       "name": "a11y_exec_env_local",
       "value": "执行环境：本地目录"
     },
@@ -39,6 +43,10 @@
     {
       "name": "a11y_fast_mode_on",
       "value": "快速模式已开启"
+    },
+    {
+      "name": "a11y_hide_line_numbers",
+      "value": "隐藏行号"
     },
     {
       "name": "a11y_move_queued_prompt_down",
@@ -79,6 +87,18 @@
     {
       "name": "a11y_scroll_latest_streaming",
       "value": "滚动到最新流式输出"
+    },
+    {
+      "name": "a11y_show_line_numbers",
+      "value": "显示行号"
+    },
+    {
+      "name": "a11y_stage_host",
+      "value": "主机：%s"
+    },
+    {
+      "name": "a11y_stage_project",
+      "value": "项目：%s"
     },
     {
       "name": "a11y_stop_agent",
@@ -1553,6 +1573,10 @@
       "value": "你离开期间：替你处理 %d 项决策"
     },
     {
+      "name": "code_block_line_count",
+      "value": "%d 行"
+    },
+    {
       "name": "common_actionFailed",
       "value": "操作失败，请稍后重试。"
     },
@@ -1847,6 +1871,70 @@
     {
       "name": "conn_state_ssh_tunnel",
       "value": "SSH 隧道"
+    },
+    {
+      "name": "context_compact_failed_toast",
+      "value": "上下文压缩失败"
+    },
+    {
+      "name": "context_compact_resolve_approval_toast",
+      "value": "请先处理待审批项再压缩上下文"
+    },
+    {
+      "name": "context_compacting_toast",
+      "value": "正在压缩上下文…"
+    },
+    {
+      "name": "context_occupancy_compact",
+      "value": "/compact 压缩上下文"
+    },
+    {
+      "name": "context_occupancy_compact_now",
+      "value": "立即执行 /compact 压缩"
+    },
+    {
+      "name": "context_occupancy_compacting",
+      "value": "正在压缩…"
+    },
+    {
+      "name": "context_occupancy_title",
+      "value": "上下文窗口"
+    },
+    {
+      "name": "context_occupancy_tokens_ratio",
+      "value": "%1$s / %2$s tokens"
+    },
+    {
+      "name": "context_seg_free",
+      "value": "可用空间"
+    },
+    {
+      "name": "context_seg_history",
+      "value": "对话历史"
+    },
+    {
+      "name": "context_seg_instructions",
+      "value": "项目指令"
+    },
+    {
+      "name": "context_seg_reasoning",
+      "value": "思考过程"
+    },
+    {
+      "name": "context_seg_rules",
+      "value": "规则"
+    },
+    {
+      "name": "context_seg_skills",
+      "value": "技能"
+    },
+    {
+      "name": "context_seg_system_tools",
+      "value": "系统与工具"
+    },
+    {
+      "name": "context_seg_tool_outputs",
+      "value": "工具输出"
     },
     {
       "name": "decision_custom_answer_placeholder",
@@ -2615,6 +2703,10 @@
     {
       "name": "math_block_label",
       "value": "公式"
+    },
+    {
+      "name": "math_complex_formula",
+      "value": "复杂公式"
     },
     {
       "name": "model_picker_refresh_a11y",
@@ -3997,6 +4089,22 @@
       "value": "估算费用"
     },
     {
+      "name": "sideQuestion_promoteAction",
+      "value": "转为正式会话"
+    },
+    {
+      "name": "sideQuestion_promoteToEdit",
+      "value": "转为正式会话以修改文件"
+    },
+    {
+      "name": "sideQuestion_stoppedLabel",
+      "value": "已停止"
+    },
+    {
+      "name": "sideQuestion_thinkingLabel",
+      "value": "思考中…"
+    },
+    {
       "name": "side_panel_launchpad_subtitle",
       "value": "每个会话都会独立记住自己打开的标签页。"
     },
@@ -4541,8 +4649,16 @@
       "value": "%d 个定时器等待中"
     },
     {
+      "name": "stage_browse_directories",
+      "value": "浏览目录…"
+    },
+    {
       "name": "stage_context_compacted",
       "value": "上下文已压缩"
+    },
+    {
+      "name": "stage_copied_link",
+      "value": "已复制链接"
     },
     {
       "name": "stage_copied_prompt",
@@ -4567,6 +4683,22 @@
     {
       "name": "stage_delivery_settled",
       "value": "已处理"
+    },
+    {
+      "name": "stage_discover_local_daemon",
+      "value": "发现本机守护进程"
+    },
+    {
+      "name": "stage_exec_env_header",
+      "value": "执行环境"
+    },
+    {
+      "name": "stage_exec_env_local_hint",
+      "value": "当前目录"
+    },
+    {
+      "name": "stage_exec_env_worktree_hint",
+      "value": "隔离的 Git 工作树"
     },
     {
       "name": "stage_failed_count_suffix",
@@ -4739,6 +4871,10 @@
     {
       "name": "stage_working",
       "value": "处理中…"
+    },
+    {
+      "name": "stage_worktree_from_branch",
+      "value": "基于 %s 的工作树"
     },
     {
       "name": "store_failedRenameProject",

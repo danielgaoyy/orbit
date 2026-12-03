@@ -1,3 +1,4 @@
+import { isAgentForegroundRunning } from "./agent-status.ts";
 import type { MessageKey } from "./i18n/index.ts";
 import { formatEffortLabel } from "./model-metadata.ts";
 import type {
@@ -64,21 +65,6 @@ function isAgentStatusFailed(
   return state === "error" || /error|fail/.test(lowerLabel);
 }
 
-function isAgentForegroundRunningLocal(
-  agent: Pick<AgentCardView, "is_running" | "has_background_tasks" | "status_label">,
-): boolean {
-  if (!agent.is_running) return false;
-  if (typeof agent.has_background_tasks === "boolean") {
-    return !agent.has_background_tasks;
-  }
-  const lbl = agent.status_label.trim();
-  return !(
-    /^waiting\b/i.test(lbl) ||
-    /^running\s*\(.*background task/i.test(lbl) ||
-    /^background task$/i.test(lbl)
-  );
-}
-
 /**
  * Maps a `PersonalAgentBriefingView` worker/mission state into the unified `AgentListItemStatus`.
  * When the live `AgentCardView` is available, preserves `"canceled"` for closed/stopped workers.
@@ -114,7 +100,7 @@ export function mapAgentCardToItemStatus(
     return "awaiting_permission";
   }
   if (
-    isAgentForegroundRunningLocal(agent) ||
+    isAgentForegroundRunning(agent) ||
     state === "initializing" ||
     state === "running" ||
     (state === "autonomous_wakeup" && !agent.has_background_tasks)

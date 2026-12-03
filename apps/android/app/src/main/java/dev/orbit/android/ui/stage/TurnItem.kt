@@ -1414,6 +1414,7 @@ internal fun StageStepGroupRow(
                 hiddenEarlierCount = foldSlice.hiddenCount,
                 trailingFailureStart = foldSlice.trailingFailureStart,
                 onRevealEarlier = { earlierStepsRevealed = true },
+                isTurnActive = row.isActive,
                 activeCwd = activeCwd,
                 describeStep = describeStep,
                 onOpenDiffFile = onOpenDiffFile,
@@ -1432,6 +1433,7 @@ private fun HairlineStepRail(
     hiddenEarlierCount: Int,
     trailingFailureStart: Int?,
     onRevealEarlier: () -> Unit,
+    isTurnActive: Boolean,
     activeCwd: String,
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
@@ -1502,6 +1504,7 @@ private fun HairlineStepRail(
                         item = step,
                         stableKey = stableKey,
                         autoExpandForError = autoExpand,
+                        isTurnActive = isTurnActive,
                         activeCwd = activeCwd,
                         describeStep = describeStep,
                         onOpenDiffFile = onOpenDiffFile,
@@ -1519,6 +1522,7 @@ private fun StepRow(
     item: FfiTimelineItem,
     stableKey: String,
     autoExpandForError: Boolean,
+    isTurnActive: Boolean,
     activeCwd: String,
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
@@ -1603,6 +1607,7 @@ private fun StepRow(
                 stableKey = stableKey,
                 activeCwd = activeCwd,
                 autoExpandForError = autoExpandForError,
+                isTurnActive = isTurnActive,
                 describeStep = describeStep,
                 onOpenDiffFile = onOpenDiffFile,
                 onQuoteDiffLine = onQuoteDiffLine,
@@ -1635,6 +1640,7 @@ internal fun StageToolStepRow(
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
     modifier: Modifier = Modifier,
+    isTurnActive: Boolean = true,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -1657,7 +1663,7 @@ internal fun StageToolStepRow(
         OrbitFormatters.stripWorkspacePrefix(targetRaw, activeCwd)
     }
     val failed = item.status == FfiToolStatus.FAILED || item.status == FfiToolStatus.DENIED
-    val running = item.status == FfiToolStatus.RUNNING
+    val running = isTurnActive && item.status == FfiToolStatus.RUNNING
 
     var userToggle by rememberSaveable(stableKey) { mutableIntStateOf(0) }
     val expanded = when {

@@ -36,6 +36,7 @@
     "remote_daemon_port": 0,
     "route_mode": "auto",
     "ssh_alias": null,
+    "supports_rich_side_sessions": false,
     "supports_safe_queue_flush": false,
     "supports_server_queue": false,
     "via_ssh_tunnel": false,

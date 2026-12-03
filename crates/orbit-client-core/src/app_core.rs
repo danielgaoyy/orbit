@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::VoiceRpcError;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -87,7 +87,9 @@ use crate::contract::{GitReposInspectionView, SpawnWorkspacePeerRequest};
 use crate::viewmodel::*;
 pub use crate::viewmodel::{
     AgentCardView, AskSideQuestionRequest, ClientProjectView, DirectoryListingView,
-    FleetOverviewView, GitReviewView, HostCardView, HostDetailView, TimelineItemView,
+    FleetOverviewView, GitReviewView, HostCardView, HostDetailView, PromoteSideQuestionRequest,
+    SideQuestionEntryView, SideQuestionThreadView, TimelineItemView, WarmSideSessionRequest,
+    WarmSideSessionResultView,
 };
 
 use crate::desktop_ops::{
@@ -526,6 +528,7 @@ fn upsert_pending_config_guard(
 
 fn reset_host_composer_draft_session_state(h: &mut HostMemoryState) {
     h.composer_draft_sync_supported = false;
+    h.supports_rich_side_sessions = false;
     h.last_sent_composer_draft.clear();
     // Reset cached revision watermarks while keeping scopes in `synced_composer_drafts` so the
     // reconnect `ComposerDraftsSnapshot` still diffs removed scopes AND post-restart daemon
@@ -1037,6 +1040,43 @@ pub struct WorkspaceFileView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SideQuestionStreamEvent {
+    SessionMeta {
+        request_id: String,
+        scope_key: String,
+        side_thread_id: String,
+        entry_id: String,
+        strategy: orbit_protocol::SideQuestionContextStrategy,
+        synced_parent_seq: u64,
+        parent_latest_seq: u64,
+        cache_eligible: bool,
+        effective_provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_acp_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_model: Option<String>,
+        #[serde(default)]
+        warm_reused: bool,
+    },
+    ThinkingDelta {
+        request_id: String,
+        text_delta: String,
+    },
+    StepStarted {
+        request_id: String,
+        step: orbit_protocol::SideQuestionStepRecord,
+    },
+    StepUpdated {
+        request_id: String,
+        step: orbit_protocol::SideQuestionStepRecord,
+    },
+    WriteBlocked {
+        request_id: String,
+        notice: orbit_protocol::SideQuestionWriteBlockNotice,
+    },
+    Blocks {
+        request_id: String,
+        blocks: Vec<RichBlockView>,
+    },
     Delta {
         request_id: String,
         text_delta: String,
@@ -1045,7 +1085,78 @@ pub enum SideQuestionStreamEvent {
         request_id: String,
         full_text: String,
         error: Option<String>,
+        #[serde(default)]
+        cancelled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<orbit_protocol::SideQuestionUsage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<RichBlockView>,
     },
+}
+
+struct PendingSideQuestionStream {
+    tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>,
+    accumulated: String,
+    last_blocks_at: Option<Instant>,
+}
+
+impl PendingSideQuestionStream {
+    fn new(tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>) -> Self {
+        Self {
+            tx,
+            accumulated: String::new(),
+            last_blocks_at: None,
+        }
+    }
+
+    fn push_text_delta(&mut self, request_id: &str, text_delta: String) {
+        self.accumulated.push_str(&text_delta);
+        let _ = self.tx.send(SideQuestionStreamEvent::Delta {
+            request_id: request_id.to_string(),
+            text_delta,
+        });
+        let should_parse = self
+            .last_blocks_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(85));
+        if should_parse && !self.accumulated.trim().is_empty() {
+            self.last_blocks_at = Some(Instant::now());
+            let blocks = parse_markdown_blocks(&self.accumulated, true);
+            if !blocks.is_empty() {
+                let _ = self.tx.send(SideQuestionStreamEvent::Blocks {
+                    request_id: request_id.to_string(),
+                    blocks,
+                });
+            }
+        }
+    }
+
+    fn finish(
+        self,
+        request_id: &str,
+        full_text: String,
+        error: Option<String>,
+        cancelled: bool,
+        usage: Option<orbit_protocol::SideQuestionUsage>,
+    ) {
+        let effective_text = if full_text.is_empty() {
+            self.accumulated
+        } else {
+            full_text
+        };
+        let blocks = if effective_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_markdown_blocks(&effective_text, false)
+        };
+        let _ = self.tx.send(SideQuestionStreamEvent::Done {
+            request_id: request_id.to_string(),
+            full_text: effective_text,
+            error,
+            cancelled,
+            usage,
+            blocks,
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1355,6 +1466,7 @@ struct HostMemoryState {
     daemon_protocol_version: Option<u32>,
     supports_safe_queue_flush: bool,
     composer_draft_sync_supported: bool,
+    supports_rich_side_sessions: bool,
     synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
     composer_draft_client_seq: HashMap<String, u64>,
     last_sent_composer_draft:
@@ -1410,8 +1522,7 @@ struct HostMemoryState {
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<InstructionFileContentView, String>>>,
     pending_instruction_saves:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<InstructionFileSavedView, String>>>,
-    pending_side_questions:
-        HashMap<Uuid, tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>>,
+    pending_side_questions: HashMap<Uuid, PendingSideQuestionStream>,
     pending_rewinds:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<RewindAgentResultView, String>>>,
     pending_rewind_previews: HashMap<
@@ -1681,6 +1792,7 @@ impl HostMemoryState {
             daemon_protocol_version: None,
             supports_safe_queue_flush: false,
             composer_draft_sync_supported: false,
+            supports_rich_side_sessions: false,
             synced_composer_drafts: HashMap::new(),
             composer_draft_client_seq: HashMap::new(),
             last_sent_composer_draft: HashMap::new(),
@@ -2415,6 +2527,7 @@ impl HostMemoryState {
             supports_safe_queue_flush: self.supports_safe_queue_flush,
             board_cas_supported: self.board_cas_supported,
             composer_draft_sync_supported: self.composer_draft_sync_supported,
+            supports_rich_side_sessions: self.supports_rich_side_sessions,
             is_local: self.is_local,
             mesh_participate: self.profile.mesh_participate,
         }
@@ -2766,7 +2879,15 @@ impl OrbitAppCore {
                     if !ag_list.is_empty() {
                         mem.initial_agents_hydrated = true;
                     }
-                    for ag in ag_list {
+                    for mut ag in ag_list {
+                        if matches!(
+                            ag.status,
+                            AgentStatus::Running { .. }
+                                | AgentStatus::Initializing
+                                | AgentStatus::AutonomousWakeup { .. }
+                        ) {
+                            ag.status = AgentStatus::Idle;
+                        }
                         initial_prefs
                             .entry((h.host_id.clone(), ag.agent_id.clone()))
                             .or_insert_with(|| ClientThreadPref {
@@ -5957,7 +6078,7 @@ impl OrbitAppCore {
             git_status.as_ref(),
         );
         match max_chars {
-            Some(limit) if summary.len() > limit => truncate_utf8_prefix(&summary, limit),
+            Some(limit) if summary.len() > limit => truncate_utf8_tail(&summary, limit),
             _ => summary,
         }
     }
@@ -6198,7 +6319,12 @@ impl OrbitAppCore {
         if seeds.is_empty() {
             return;
         }
-        let mut changed = false;
+        let mut affected_hosts: Vec<String> = Vec::new();
+        let mut push_affected_host = |hid: &str| {
+            if !hid.is_empty() && !affected_hosts.iter().any(|h| h == hid) {
+                affected_hosts.push(hid.to_string());
+            }
+        };
         if let Ok(mut prefs) = self.thread_prefs.write() {
             for seed in seeds {
                 if seed.host_id.is_empty() || seed.agent_id.is_empty() {
@@ -6222,9 +6348,10 @@ impl OrbitAppCore {
                     }
                     if dirty {
                         let _ = self.store.upsert_client_thread_pref(existing);
-                        changed = true;
+                        push_affected_host(&seed.host_id);
                     }
                 } else {
+                    let host_id_owned = seed.host_id.clone();
                     let mut normalized = seed;
                     if normalized.is_pinned && normalized.pinned_order <= 0 {
                         normalized.pinned_order =
@@ -6232,12 +6359,18 @@ impl OrbitAppCore {
                     }
                     let _ = self.store.upsert_client_thread_pref(&normalized);
                     prefs.insert(key, normalized);
-                    changed = true;
+                    push_affected_host(&host_id_owned);
                 }
             }
         }
-        if changed {
+        if !affected_hosts.is_empty() {
             self.emit(|revision| CoreNotification::FleetChanged { revision });
+            for hid in affected_hosts {
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: hid.clone(),
+                });
+            }
         }
     }
 
@@ -6262,11 +6395,7 @@ impl OrbitAppCore {
             .filter(|s| !s.trim().is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| {
-                let norm_primary = if primary == "/" {
-                    "/"
-                } else {
-                    primary.trim_end_matches('/')
-                };
+                let norm_primary = crate::sidebar::normalize_project_path(&primary);
                 format!("{host_id}::{norm_primary}")
             });
         let clean_name = if name.trim().is_empty() {
@@ -6578,6 +6707,10 @@ impl OrbitAppCore {
             Self::clear_mesh_opt_out_tombstone(&self.store, &offer.host_id, now_ms);
         }
         self.emit(|revision| CoreNotification::FleetChanged { revision });
+        self.emit(|revision| CoreNotification::HostChanged {
+            revision,
+            host_id: offer.host_id.clone(),
+        });
         self.connect_host_async(offer.host_id);
         self.schedule_cloud_auto_sync(false);
         self.schedule_fleet_mesh_reconcile();
@@ -7179,6 +7312,10 @@ impl OrbitAppCore {
         };
         if started {
             self.emit(|revision| CoreNotification::FleetChanged { revision });
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: host_id.clone(),
+            });
         }
     }
 
@@ -7385,6 +7522,7 @@ impl OrbitAppCore {
                 let (
                     queued_outbox,
                     resub_timelines,
+                    resync_provider_subagent_parents,
                     resub_provider_subagents,
                     resub_terminals,
                     conn_gen,
@@ -7422,6 +7560,9 @@ impl OrbitAppCore {
                     h.composer_draft_sync_supported = welcome_host
                         .as_ref()
                         .is_some_and(|host_info| host_info.composer_draft_sync_supported);
+                    h.supports_rich_side_sessions = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.supports_rich_side_sessions);
                     h.last_sent_composer_draft.clear();
                     for draft in h.synced_composer_drafts.values_mut() {
                         draft.revision = 0;
@@ -7477,10 +7618,18 @@ impl OrbitAppCore {
                             h.pending_tail_catchups.insert(aid.clone());
                         }
                     }
+                    let resync_subagent_parents = collect_running_provider_subagent_parents(h);
                     let resub_subagents = collect_provider_subagent_resubscriptions(h);
                     let resub_terms =
                         self.collect_reconnect_terminal_attaches(host_id, h, conn_gen, &outbox);
-                    (outbox, resubs, resub_subagents, resub_terms, conn_gen)
+                    (
+                        outbox,
+                        resubs,
+                        resync_subagent_parents,
+                        resub_subagents,
+                        resub_terms,
+                        conn_gen,
+                    )
                 };
                 if let Some(host_info) = welcome_host {
                     self.handle_inbound_wire_for_gen(
@@ -7569,15 +7718,27 @@ impl OrbitAppCore {
                                         agent_id: None,
                                     })
                                     .await;
-                                let draft_sync_ok = loop_core
+                                let (draft_sync_ok, lagged_subagent_parents) = loop_core
                                     .hosts
                                     .read()
                                     .ok()
                                     .and_then(|g| {
-                                        g.get(&owned_host_id)
-                                            .map(|h| h.composer_draft_sync_supported)
+                                        g.get(&owned_host_id).map(|h| {
+                                            (
+                                                h.composer_draft_sync_supported,
+                                                collect_running_provider_subagent_parents(h),
+                                            )
+                                        })
                                     })
-                                    .unwrap_or(false);
+                                    .unwrap_or((false, Vec::new()));
+                                for parent_agent_id in lagged_subagent_parents {
+                                    let _ = loop_handle
+                                        .send_wire(WireMessage::ListProviderSubagents {
+                                            request_id: Uuid::new_v4(),
+                                            parent_agent_id,
+                                        })
+                                        .await;
+                                }
                                 if draft_sync_ok {
                                     let _ = loop_handle
                                         .send_wire(WireMessage::ListComposerDrafts)
@@ -7780,6 +7941,14 @@ impl OrbitAppCore {
                         })
                         .await;
                 }
+                for parent_agent_id in resync_provider_subagent_parents {
+                    let _ = handle
+                        .send_wire(WireMessage::ListProviderSubagents {
+                            request_id: Uuid::new_v4(),
+                            parent_agent_id,
+                        })
+                        .await;
+                }
                 for (parent_agent_id, subagent_id, since_seq) in resub_provider_subagents {
                     let _ = handle
                         .send_wire(WireMessage::SubscribeProviderSubagent {
@@ -7978,6 +8147,11 @@ impl OrbitAppCore {
                     }
                     if let Some(stored) = maybe_stored {
                         let _ = heal_core.store.upsert_client_host(&stored);
+                        heal_core.emit(|revision| CoreNotification::FleetChanged { revision });
+                        heal_core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: owned_id.clone(),
+                        });
                     }
                     heal_core.connect_host_async(owned_id);
                 } else {
@@ -8153,6 +8327,23 @@ impl OrbitAppCore {
         let mut persist_has_older: Option<(String, bool)> = None;
         let mut history_page_to_persist: Option<Vec<TimelineEvent>> = None;
         let mut tail_jump_to_persist: Option<(String, Vec<TimelineEvent>)> = None;
+        let mut ancestor_seeds_to_dirty: Vec<(String, String)> = Vec::new();
+        let mut push_ancestor_seed = |parent_host: Option<&str>, parent_id: &str| {
+            let pid = parent_id.trim();
+            if pid.is_empty() {
+                return;
+            }
+            let ph = parent_host
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(host_id);
+            if !ancestor_seeds_to_dirty
+                .iter()
+                .any(|(eh, ep)| eh == ph && ep == pid)
+            {
+                ancestor_seeds_to_dirty.push((ph.to_string(), pid.to_string()));
+            }
+        };
 
         if let Ok(mut guard) = self.hosts.write()
             && let Some(state) = guard.get_mut(host_id)
@@ -8170,6 +8361,7 @@ impl OrbitAppCore {
                     state.supports_safe_queue_flush = host.supports_safe_queue_flush;
                     state.board_cas_supported = host.board_cas_supported;
                     state.composer_draft_sync_supported = host.composer_draft_sync_supported;
+                    state.supports_rich_side_sessions = host.supports_rich_side_sessions;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     if !host.available_providers.is_empty() {
                         state.available_providers = host.available_providers;
@@ -8214,8 +8406,14 @@ impl OrbitAppCore {
                 WireMessage::Pong { ts_ms } => {
                     let now = unix_ms_now();
                     if now >= ts_ms && (now - ts_ms) < 60_000 {
-                        state.last_ping_ms = Some((now - ts_ms) as u32);
-                        notify_fleet = true;
+                        let ping_ms = (now - ts_ms) as u32;
+                        let should_notify = state
+                            .last_ping_ms
+                            .is_none_or(|prev| prev.abs_diff(ping_ms) >= 15);
+                        state.last_ping_ms = Some(ping_ms);
+                        if should_notify {
+                            notify_fleet = true;
+                        }
                     }
                 }
                 WireMessage::DiscoveredProjectsSnapshot { projects, .. } => {
@@ -8379,6 +8577,18 @@ impl OrbitAppCore {
                         }
                         state.agents.insert(ag_id, a);
                     }
+                    let before_ps = state.provider_subagents.len();
+                    state.provider_subagents.retain(|parent_id, _| {
+                        state.agents.get(parent_id).is_some_and(|ag| {
+                            ag.archived_at.is_none() && !matches!(ag.status, AgentStatus::Closed)
+                        })
+                    });
+                    if state.provider_subagents.len() != before_ps {
+                        state
+                            .subscribed_provider_subagents
+                            .retain(|(pid, _)| state.provider_subagents.contains_key(pid));
+                        state.enforce_provider_subagent_timeline_bounds(None);
+                    }
                     notify_fleet = true;
                     notify_host = true;
                 }
@@ -8419,8 +8629,7 @@ impl OrbitAppCore {
                         state.mark_stage_dirty(&ag_id, 0, true);
                     }
                     if let Some(ref parent_id) = agent.parent_agent_id {
-                        state.mark_stage_meta_dirty(parent_id);
-                        push_notify_timeline(parent_id.clone());
+                        push_ancestor_seed(agent.parent_host_id.as_deref(), parent_id);
                     }
                     if agent.read_seq > 0 || agent.is_pinned {
                         server_pref_syncs.push((
@@ -8545,6 +8754,7 @@ impl OrbitAppCore {
                     let prev_epoch = prev_summary.map(|a| a.timeline_epoch);
                     let prev_pinned = prev_summary.map(|a| a.is_pinned);
                     let prev_parent_id = prev_summary.and_then(|a| a.parent_agent_id.clone());
+                    let prev_parent_host_id = prev_summary.and_then(|a| a.parent_host_id.clone());
                     let prev_human_prompt_at = prev_summary.and_then(|a| a.last_human_prompt_at);
                     agent.last_human_prompt_at =
                         merge_monotonic_opt_utc(prev_human_prompt_at, agent.last_human_prompt_at);
@@ -8603,14 +8813,13 @@ impl OrbitAppCore {
                     }
                     if !stage_fields_unchanged {
                         if let Some(ref parent_id) = agent.parent_agent_id {
-                            state.mark_stage_meta_dirty(parent_id);
-                            push_notify_timeline(parent_id.clone());
+                            push_ancestor_seed(agent.parent_host_id.as_deref(), parent_id);
                         }
                         if let Some(prev_pid) = prev_parent_id
-                            && agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
+                            && (agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
+                                || agent.parent_host_id != prev_parent_host_id)
                         {
-                            state.mark_stage_meta_dirty(&prev_pid);
-                            push_notify_timeline(prev_pid);
+                            push_ancestor_seed(prev_parent_host_id.as_deref(), &prev_pid);
                         }
                     }
                     let pin_sync = if state.host_sync_supported
@@ -8646,10 +8855,11 @@ impl OrbitAppCore {
                     }
                 }
                 WireMessage::AgentDeleted { agent_id } => {
-                    let parent_id = state
-                        .agents
-                        .get(&agent_id)
-                        .and_then(|a| a.parent_agent_id.clone());
+                    let parent_ref = state.agents.get(&agent_id).and_then(|a| {
+                        a.parent_agent_id
+                            .clone()
+                            .map(|pid| (a.parent_host_id.clone(), pid))
+                    });
                     state.agents.remove(&agent_id);
                     state.pending_permissions.retain(|p| p.agent_id != agent_id);
                     state.cancelled_optimistic_agents.remove(&agent_id);
@@ -8683,9 +8893,8 @@ impl OrbitAppCore {
                     state.stage_dirty.remove(&agent_id);
                     state.caught_up_agents.remove(&agent_id);
                     state.rewound_agents.remove(&agent_id);
-                    if let Some(pid) = parent_id {
-                        state.mark_stage_meta_dirty(&pid);
-                        push_notify_timeline(pid);
+                    if let Some((parent_host, pid)) = parent_ref {
+                        push_ancestor_seed(parent_host.as_deref(), &pid);
                     }
                     notify_fleet = true;
                     notify_host = true;
@@ -8967,8 +9176,7 @@ impl OrbitAppCore {
                     let next_had_running = subagents
                         .iter()
                         .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running);
-                    state.mark_stage_meta_dirty(&parent_agent_id);
-                    push_notify_timeline(parent_agent_id.clone());
+                    push_ancestor_seed(Some(host_id), &parent_agent_id);
                     state.provider_subagents.insert(parent_agent_id, subagents);
                     state.enforce_provider_subagent_timeline_bounds(None);
                     if prev_had_running != next_had_running {
@@ -9007,8 +9215,7 @@ impl OrbitAppCore {
                     if finished {
                         state.enforce_provider_subagent_timeline_bounds(None);
                     }
-                    state.mark_stage_meta_dirty(&parent_id);
-                    push_notify_timeline(parent_id);
+                    push_ancestor_seed(Some(host_id), &parent_id);
                     if prev_had_running != next_had_running {
                         notify_fleet = true;
                     }
@@ -9084,7 +9291,11 @@ impl OrbitAppCore {
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    notify_host = true;
+                    if state.active_provider_subagent.as_ref() == Some(&key)
+                        || state.subscribed_provider_subagents.contains(&key)
+                    {
+                        notify_host = true;
+                    }
                 }
                 WireMessage::ProviderSubagentTimelineLive { event } => {
                     let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
@@ -9109,7 +9320,11 @@ impl OrbitAppCore {
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    notify_host = true;
+                    if state.active_provider_subagent.as_ref() == Some(&key)
+                        || state.subscribed_provider_subagents.contains(&key)
+                    {
+                        notify_host = true;
+                    }
                 }
                 WireMessage::RewindPreviewResult {
                     request_id,
@@ -9424,13 +9639,12 @@ impl OrbitAppCore {
                     let live_seq = event.seq;
                     let is_status_changed =
                         matches!(event.payload, TimelinePayload::StatusChanged { .. });
-                    let mut parent_to_notify_meta: Option<String> = None;
                     if let TimelinePayload::StatusChanged { ref status } = event.payload
                         && let Some(ag) = state.agents.get_mut(&agent_id)
                     {
                         ag.status = status.clone();
-                        if ag.parent_host_id.as_deref().is_none_or(|ph| ph == host_id) {
-                            parent_to_notify_meta = ag.parent_agent_id.clone();
+                        if let Some(ref pid) = ag.parent_agent_id {
+                            push_ancestor_seed(ag.parent_host_id.as_deref(), pid);
                         }
                         notify_fleet = true;
                         notify_host = true;
@@ -9487,10 +9701,6 @@ impl OrbitAppCore {
                     state.mark_stage_dirty_with_aux(&agent_id, dirty_idx, false, aux_dirty);
                     if is_status_changed {
                         state.mark_stage_meta_dirty(&agent_id);
-                        if let Some(pid) = parent_to_notify_meta {
-                            state.mark_stage_meta_dirty(&pid);
-                            push_notify_timeline(pid);
-                        }
                     }
                     // Only advance the persistent contiguous cursor once this connection has
                     // completed TimelineCatchup for `agent_id`; never jump over an un-synced gap.
@@ -11562,15 +11772,97 @@ impl OrbitAppCore {
                     upsert_cached_workflow_run(&mut state.workflow_runs, run);
                     notify_host = true;
                 }
+                WireMessage::SideQuestionEvent {
+                    request_id,
+                    scope_key,
+                    side_thread_id,
+                    entry_id,
+                    event,
+                } => {
+                    let req_id_str = request_id.to_string();
+                    match event {
+                        orbit_protocol::SideQuestionEventPayload::SessionMeta {
+                            strategy,
+                            synced_parent_seq,
+                            parent_latest_seq,
+                            cache_eligible,
+                            effective_provider,
+                            effective_acp_agent_id,
+                            effective_model,
+                            warm_reused,
+                        } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::SessionMeta {
+                                    request_id: req_id_str,
+                                    scope_key,
+                                    side_thread_id,
+                                    entry_id,
+                                    strategy,
+                                    synced_parent_seq,
+                                    parent_latest_seq,
+                                    cache_eligible,
+                                    effective_provider,
+                                    effective_acp_agent_id,
+                                    effective_model,
+                                    warm_reused,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::ThinkingDelta { text_delta } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::ThinkingDelta {
+                                    request_id: req_id_str,
+                                    text_delta,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::StepStarted { step } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::StepStarted {
+                                    request_id: req_id_str,
+                                    step,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::StepUpdated { step } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::StepUpdated {
+                                    request_id: req_id_str,
+                                    step,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::WriteBlocked { notice } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::WriteBlocked {
+                                    request_id: req_id_str,
+                                    notice,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::TextDelta { text_delta } => {
+                            if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
+                                st.push_text_delta(&req_id_str, text_delta);
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::Done {
+                            full_text,
+                            error,
+                            cancelled,
+                            usage,
+                        } => {
+                            if let Some(st) = state.pending_side_questions.remove(&request_id) {
+                                st.finish(&req_id_str, full_text, error, cancelled, usage);
+                            }
+                        }
+                    }
+                }
                 WireMessage::SideQuestionDelta {
                     request_id,
                     text_delta,
                 } => {
-                    if let Some(tx) = state.pending_side_questions.get(&request_id) {
-                        let _ = tx.send(SideQuestionStreamEvent::Delta {
-                            request_id: request_id.to_string(),
-                            text_delta,
-                        });
+                    if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
+                        st.push_text_delta(&request_id.to_string(), text_delta);
                     }
                 }
                 WireMessage::SideQuestionDone {
@@ -11578,12 +11870,8 @@ impl OrbitAppCore {
                     full_text,
                     error,
                 } => {
-                    if let Some(tx) = state.pending_side_questions.remove(&request_id) {
-                        let _ = tx.send(SideQuestionStreamEvent::Done {
-                            request_id: request_id.to_string(),
-                            full_text,
-                            error,
-                        });
+                    if let Some(st) = state.pending_side_questions.remove(&request_id) {
+                        st.finish(&request_id.to_string(), full_text, error, false, None);
                     }
                 }
                 WireMessage::TerminalsSnapshot { terminals, .. } => {
@@ -12311,13 +12599,15 @@ impl OrbitAppCore {
                     {
                         let _ = tx.send(Err(formatted_err));
                     } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_side_questions.remove(&req_id)
+                        && let Some(st) = state.pending_side_questions.remove(&req_id)
                     {
-                        let _ = tx.send(SideQuestionStreamEvent::Done {
-                            request_id: req_id.to_string(),
-                            full_text: String::new(),
-                            error: Some(formatted_err),
-                        });
+                        st.finish(
+                            &req_id.to_string(),
+                            String::new(),
+                            Some(formatted_err),
+                            false,
+                            None,
+                        );
                     } else if code.starts_with("voice_") {
                         // Voice RPC fallback/control errors are correlated directly by request_id;
                         // do not overwrite host-level `last_error`.
@@ -12768,6 +13058,21 @@ impl OrbitAppCore {
                 }
             });
         }
+        let mut cross_host_ancestors_to_notify: Vec<(String, String)> = Vec::new();
+        if !ancestor_seeds_to_dirty.is_empty()
+            && let Ok(mut guard) = self.hosts.write()
+        {
+            let expanded = mark_and_collect_ancestor_chain(&mut guard, ancestor_seeds_to_dirty);
+            for (anc_host, anc_agent) in expanded {
+                if anc_host == host_id {
+                    notify_host = true;
+                    push_notify_timeline(anc_agent);
+                } else {
+                    notify_fleet = true;
+                    cross_host_ancestors_to_notify.push((anc_host, anc_agent));
+                }
+            }
+        }
         if notify_fleet {
             self.emit(|revision| CoreNotification::FleetChanged { revision });
         }
@@ -12775,6 +13080,21 @@ impl OrbitAppCore {
             self.emit(|revision| CoreNotification::HostChanged {
                 revision,
                 host_id: host_id.to_string(),
+            });
+        }
+        let mut notified_cross_hosts: Vec<String> = Vec::new();
+        for (ph, pid) in cross_host_ancestors_to_notify {
+            if !notified_cross_hosts.iter().any(|h| h == &ph) {
+                notified_cross_hosts.push(ph.clone());
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: ph.clone(),
+                });
+            }
+            self.emit(|revision| CoreNotification::TimelineChanged {
+                revision,
+                host_id: ph,
+                agent_id: pid,
             });
         }
         for agent_id in notify_timeline_agents {
@@ -19065,12 +19385,13 @@ impl OrbitAppCore {
             }
         }
         let now_ms = now_unix_ms();
-        let changed_any = !to_push.is_empty() || !offline_updated.is_empty();
+        let mut affected_hosts: Vec<String> = Vec::new();
         for (hid, session, stored) in to_push {
             let _ = self.store.upsert_client_host(&stored);
             self.record_cloud_meta_mutation(|meta| {
                 meta.record_host_mutated(&hid, now_ms);
             });
+            affected_hosts.push(hid);
             let owned_url = relay_url.to_string();
             tokio::spawn(async move {
                 let _ = session
@@ -19086,10 +19407,17 @@ impl OrbitAppCore {
             self.record_cloud_meta_mutation(|meta| {
                 meta.record_host_mutated(&hid, now_ms);
             });
+            affected_hosts.push(hid.clone());
             self.connect_host_async(hid);
         }
-        if changed_any {
+        if !affected_hosts.is_empty() {
             self.emit(|revision| CoreNotification::FleetChanged { revision });
+            for hid in affected_hosts {
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: hid.clone(),
+                });
+            }
             self.schedule_cloud_auto_sync(false);
         }
     }
@@ -29006,17 +29334,22 @@ impl OrbitAppCore {
             let req_id = Uuid::new_v4();
             let req_id_str = req_id.to_string();
 
-            let register_err = {
+            let (register_err, rich_events) = {
                 match core.hosts.write() {
                     Ok(mut guard) => match guard.get_mut(&req.host_id) {
                         Some(h) if h.session.is_some() => {
-                            h.pending_side_questions.insert(req_id, event_tx);
-                            None
+                            let rich = h.supports_rich_side_sessions;
+                            h.pending_side_questions
+                                .insert(req_id, PendingSideQuestionStream::new(event_tx));
+                            (None, rich)
                         }
-                        Some(_) => Some("Host disconnected before sending side question".into()),
-                        None => Some(format!("host `{}` removed", req.host_id)),
+                        Some(_) => (
+                            Some("Host disconnected before sending side question".into()),
+                            false,
+                        ),
+                        None => (Some(format!("host `{}` removed", req.host_id)), false),
                     },
-                    Err(_) => Some("host state lock poisoned".into()),
+                    Err(_) => (Some("host state lock poisoned".into()), false),
                 }
             };
 
@@ -29030,9 +29363,17 @@ impl OrbitAppCore {
                 agent_id: req.agent_id,
                 cwd: req.cwd,
                 provider: req.provider,
+                acp_agent_id: req.acp_agent_id,
                 model: req.model,
+                effort: req.effort,
+                fast_mode: req.fast_mode,
                 question: req.question,
                 context_summary: req.context_summary,
+                attachments: req.attachments,
+                quotes: req.quotes,
+                force_fresh_fork: req.force_fresh_fork,
+                entry_id: req.entry_id,
+                rich_events,
             };
 
             if let Err(e) = session.send_wire(wire_msg).await {
@@ -29051,19 +29392,21 @@ impl OrbitAppCore {
             let host_for_timeout = req.host_id;
             let core_for_timeout = Arc::clone(&core);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(105)).await;
+                tokio::time::sleep(Duration::from_secs(135)).await;
                 if let Ok(mut guard) = core_for_timeout.hosts.write()
                     && let Some(h) = guard.get_mut(&host_for_timeout)
-                    && let Some(tx) = h.pending_side_questions.remove(&req_id)
+                    && let Some(st) = h.pending_side_questions.remove(&req_id)
                 {
-                    let _ = tx.send(SideQuestionStreamEvent::Done {
-                        request_id: req_id.to_string(),
-                        full_text: String::new(),
-                        error: Some(
+                    st.finish(
+                        &req_id.to_string(),
+                        String::new(),
+                        Some(
                             "Timed out waiting for side question response (ensure remote orbit daemon is up to date)"
                                 .to_string(),
                         ),
-                    });
+                        false,
+                        None,
+                    );
                 }
             });
         });
@@ -29466,6 +29809,333 @@ impl OrbitAppCore {
             }
         });
         Ok(request_id)
+    }
+
+    /// Predictively pre-warm the host's resident `/btw` side worker (0 LLM tokens consumed).
+    pub async fn warm_side_session_on_host(
+        &self,
+        req: WarmSideSessionRequest,
+    ) -> Result<WarmSideSessionResultView, String> {
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(&req.host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            return Ok(WarmSideSessionResultView {
+                scope_key: orbit_protocol::canonical_side_question_scope_key(
+                    req.agent_id.as_deref(),
+                    &req.cwd,
+                ),
+                strategy: orbit_protocol::SideQuestionContextStrategy::ContextSnapshot,
+                synced_parent_seq: 0,
+                warm: false,
+            });
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                &req.host_id,
+                request_id,
+                WireMessage::WarmSideSession {
+                    request_id,
+                    agent_id: req.agent_id,
+                    cwd: req.cwd,
+                    provider: req.provider,
+                    acp_agent_id: req.acp_agent_id,
+                    model: req.model,
+                    effort: req.effort,
+                    fast_mode: req.fast_mode,
+                },
+                Duration::from_secs(20),
+                move |m| {
+                    matches!(
+                        m,
+                        WireMessage::SideSessionWarmed { request_id: rid, .. } if *rid == request_id
+                    )
+                },
+            )
+            .await?
+        {
+            WireMessage::SideSessionWarmed {
+                scope_key,
+                strategy,
+                synced_parent_seq,
+                warm,
+                ..
+            } => Ok(WarmSideSessionResultView {
+                scope_key,
+                strategy,
+                synced_parent_seq,
+                warm,
+            }),
+            _ => Err("unexpected daemon reply for warm_side_session".into()),
+        }
+    }
+
+    pub fn warm_side_session_blocking(
+        &self,
+        req: WarmSideSessionRequest,
+    ) -> Result<WarmSideSessionResultView, String> {
+        self.runtime.block_on(self.warm_side_session_on_host(req))
+    }
+
+    /// Cancel an active `/btw` request on the remote/local host daemon in real time.
+    pub async fn cancel_side_question_on_host(
+        &self,
+        host_id: &str,
+        target_request_id: &str,
+    ) -> Result<(), String> {
+        let Ok(target_uuid) = Uuid::parse_str(target_request_id.trim()) else {
+            return Ok(());
+        };
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            if let Ok(mut guard) = self.hosts.write()
+                && let Some(h) = guard.get_mut(host_id)
+                && let Some(st) = h.pending_side_questions.remove(&target_uuid)
+            {
+                st.finish(&target_uuid.to_string(), String::new(), None, true, None);
+            }
+            return Ok(());
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::CancelSideQuestion {
+                    request_id,
+                    target_request_id: target_uuid,
+                },
+                Duration::from_secs(8),
+                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
+            )
+            .await?
+        {
+            WireMessage::Ack { .. } => Ok(()),
+            _ => Err("unexpected daemon reply for cancel_side_question".into()),
+        }
+    }
+
+    pub fn cancel_side_question_blocking(
+        &self,
+        host_id: &str,
+        target_request_id: &str,
+    ) -> Result<(), String> {
+        self.runtime
+            .block_on(self.cancel_side_question_on_host(host_id, target_request_id))
+    }
+
+    /// Load the daemon-persisted `/btw` side thread snapshot (projected with native Markdown blocks).
+    pub async fn get_side_question_thread_on_host(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+    ) -> Result<Option<SideQuestionThreadView>, String> {
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            return Ok(None);
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::GetSideQuestionThread {
+                    request_id,
+                    agent_id,
+                    cwd,
+                },
+                Duration::from_secs(10),
+                move |m| {
+                    matches!(
+                        m,
+                        WireMessage::SideQuestionThreadLoaded { request_id: rid, .. }
+                            if *rid == request_id
+                    )
+                },
+            )
+            .await?
+        {
+            WireMessage::SideQuestionThreadLoaded { thread, .. } => {
+                Ok(thread.map(project_side_question_thread))
+            }
+            _ => Err("unexpected daemon reply for get_side_question_thread".into()),
+        }
+    }
+
+    pub fn get_side_question_thread_blocking(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+    ) -> Result<Option<SideQuestionThreadView>, String> {
+        self.runtime
+            .block_on(self.get_side_question_thread_on_host(host_id, agent_id, cwd))
+    }
+
+    /// Reset the warm `/btw` side worker (re-fork fresh on next turn) and optionally clear persisted history.
+    pub async fn reset_side_question_thread_on_host(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+        clear_history: bool,
+    ) -> Result<(), String> {
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            return Ok(());
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::ResetSideQuestionThread {
+                    request_id,
+                    agent_id,
+                    cwd,
+                    clear_history,
+                },
+                Duration::from_secs(10),
+                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
+            )
+            .await?
+        {
+            WireMessage::Ack { .. } => Ok(()),
+            _ => Err("unexpected daemon reply for reset_side_question_thread".into()),
+        }
+    }
+
+    pub fn reset_side_question_thread_blocking(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+        clear_history: bool,
+    ) -> Result<(), String> {
+        self.runtime
+            .block_on(self.reset_side_question_thread_on_host(
+                host_id,
+                agent_id,
+                cwd,
+                clear_history,
+            ))
+    }
+
+    /// Promote a `/btw` side thread into a full read-write Orbit session (same directory or new git worktree).
+    pub async fn promote_side_question_to_session_on_host(
+        self: &Arc<Self>,
+        req: PromoteSideQuestionRequest,
+    ) -> Result<ForkAgentResultView, String> {
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&req.host_id)
+                .ok_or_else(|| format!("host `{}` not found", req.host_id))?;
+            if !h.supports_rich_side_sessions {
+                return Err(
+                    "Remote daemon does not yet support promoting /btw threads (upgrade orbit daemon)"
+                        .into(),
+                );
+            }
+            h.session.clone()
+        };
+        let Some(session) = session else {
+            return Err("Host is disconnected; reconnect to promote this side thread".into());
+        };
+
+        let core = Arc::clone(self);
+        let owned_host_id = req.host_id.clone();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+
+            let register_err = {
+                match core.hosts.write() {
+                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
+                        Some(h) if h.session.is_some() => {
+                            h.pending_forks.insert(req_id, ack_tx);
+                            None
+                        }
+                        Some(_) => Some("Host disconnected before promoting side thread".into()),
+                        None => Some(format!("host `{owned_host_id}` removed")),
+                    },
+                    Err(_) => Some("host state lock poisoned".into()),
+                }
+            };
+            if let Some(err) = register_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+
+            let wire_msg = WireMessage::PromoteSideQuestionToSession {
+                request_id: req_id,
+                agent_id: req.agent_id,
+                cwd: req.cwd,
+                target: req.target,
+                title: req.title,
+                initial_prompt: req.initial_prompt,
+            };
+            if let Err(e) = session.send_wire(wire_msg).await {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&owned_host_id)
+                {
+                    h.pending_forks.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to promote side thread: {e}")));
+                return;
+            }
+
+            let outcome = match tokio::time::timeout(Duration::from_secs(30), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while promoting side thread".into()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        h.pending_forks.remove(&req_id);
+                    }
+                    Err("Timed out waiting for side thread promotion".into())
+                }
+            };
+            let _ = res_tx.send(outcome);
+        });
+
+        res_rx
+            .await
+            .map_err(|_| "promote side question task aborted".to_string())?
+    }
+
+    pub fn promote_side_question_to_session_blocking(
+        self: &Arc<Self>,
+        req: PromoteSideQuestionRequest,
+    ) -> Result<ForkAgentResultView, String> {
+        self.runtime
+            .block_on(self.promote_side_question_to_session_on_host(req))
     }
 
     // --- Zero-Server E2EE Cloud Sync (GitHub Device Flow + Secret Gist) ---
@@ -30800,7 +31470,17 @@ impl OrbitAppCore {
 
         // Apply remote host changes locally
         let mut hosts_to_connect: Vec<String> = Vec::new();
+        let mut synced_hosts_changed: Vec<String> = Vec::new();
+        let mut push_synced_host = |hid: &str| {
+            if !hid.is_empty() && !synced_hosts_changed.iter().any(|h| h == hid) {
+                synced_hosts_changed.push(hid.to_string());
+            }
+        };
+        if let Some(ref stored) = refreshed_local_stored {
+            push_synced_host(&stored.host_id);
+        }
         for synced in &outcome.hosts_to_upsert {
+            push_synced_host(&synced.host_id);
             let mut stored = stored_host_from_synced(synced);
             let is_this_machine = local_daemon_id.as_ref().is_some_and(|(lid, lpub)| {
                 *lid == stored.host_id && *lpub == stored.daemon_pubkey_b64
@@ -30994,6 +31674,7 @@ impl OrbitAppCore {
                                 .map_err(|e| CloudSyncError::Storage(e.to_string()))?;
                             self.pin_order_seq
                                 .fetch_max(pref.pinned_order.max(0) as u64, Ordering::Relaxed);
+                            push_synced_host(&pref.host_id);
                             guard.insert(id, pref);
                         }
                     }
@@ -31154,6 +31835,12 @@ impl OrbitAppCore {
         }
         self.schedule_fleet_mesh_reconcile();
         self.emit(|revision| CoreNotification::FleetChanged { revision });
+        for hid in synced_hosts_changed {
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: hid.clone(),
+            });
+        }
 
         Ok(CloudSyncResultView {
             hosts_added: outcome.hosts_added_count,
@@ -31819,6 +32506,22 @@ fn provider_subagent_logical_key(payload: &TimelinePayload) -> Option<(&'static 
     }
 }
 
+fn collect_running_provider_subagent_parents(h: &HostMemoryState) -> Vec<String> {
+    let mut parents: Vec<String> = h
+        .provider_subagents
+        .iter()
+        .filter(|(parent_id, subs)| {
+            !parent_id.starts_with("opt_")
+                && subs
+                    .iter()
+                    .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
+        })
+        .map(|(parent_id, _)| parent_id.clone())
+        .collect();
+    parents.sort();
+    parents
+}
+
 fn collect_provider_subagent_resubscriptions(h: &HostMemoryState) -> Vec<(String, String, u64)> {
     let mut keys: Vec<(String, String)> = h.subscribed_provider_subagents.iter().cloned().collect();
     if let Some(ref active) = h.active_provider_subagent
@@ -32245,12 +32948,14 @@ fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) {
     for (_, tx) in h.pending_hermes_bridge_exports.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
-    for (req_id, tx) in h.pending_side_questions.drain() {
-        let _ = tx.send(SideQuestionStreamEvent::Done {
-            request_id: req_id.to_string(),
-            full_text: String::new(),
-            error: Some(reason.to_string()),
-        });
+    for (req_id, st) in h.pending_side_questions.drain() {
+        st.finish(
+            &req_id.to_string(),
+            String::new(),
+            Some(reason.to_string()),
+            false,
+            None,
+        );
     }
     // Dropping pending daemon-upgrade ack senders lets `upgrade_host_daemon_over_wire` observe
     // `RecvError` immediately when the remote daemon disconnects to hot-restart.
@@ -32991,12 +33696,17 @@ fn unix_ms_now() -> u64 {
 }
 
 fn folder_basename(path: &str) -> String {
-    let clean = path.trim_end_matches('/');
-    if clean.is_empty() || clean == "~" {
+    let clean = path.trim_end_matches(['/', '\\']);
+    if clean.is_empty()
+        || clean == "~"
+        || (clean.len() == 2
+            && clean.as_bytes()[0].is_ascii_alphabetic()
+            && clean.as_bytes()[1] == b':')
+    {
         return "Home".to_string();
     }
     clean
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(clean)
@@ -33259,6 +33969,61 @@ fn agent_status_is_active_for_subagent(status: &AgentStatus) -> bool {
     )
 }
 
+fn mark_and_collect_ancestor_chain(
+    hosts: &mut HashMap<String, HostMemoryState>,
+    seeds: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for seed in seeds {
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        let mut cur = seed;
+        for _ in 0..crate::subagents::MAX_SUBAGENT_LINEAGE_DEPTH {
+            if !visited.insert(cur.clone()) {
+                break;
+            }
+            if !out.iter().any(|(eh, ep)| eh == &cur.0 && ep == &cur.1) {
+                if let Some(pstate) = hosts.get_mut(&cur.0) {
+                    pstate.mark_stage_meta_dirty(&cur.1);
+                }
+                out.push(cur.clone());
+            }
+            let next = hosts
+                .get(&cur.0)
+                .and_then(|hs| hs.agents.get(&cur.1))
+                .filter(|ag| ag.archived_at.is_none())
+                .and_then(|ag| {
+                    let pid = ag
+                        .parent_agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let ph = ag
+                        .parent_host_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(cur.0.as_str());
+                    Some((ph.to_string(), pid.to_string()))
+                });
+            match next {
+                Some(parent_key) => cur = parent_key,
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+fn parent_allows_running_provider_subagents(
+    state: &HostMemoryState,
+    parent_agent_id: &str,
+) -> bool {
+    state.agents.get(parent_agent_id).is_none_or(|ag| {
+        ag.archived_at.is_none()
+            && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+    })
+}
+
 fn collect_parents_with_running_subagents(
     hosts: &HashMap<String, HostMemoryState>,
 ) -> HashSet<(String, String)> {
@@ -33266,30 +34031,49 @@ fn collect_parents_with_running_subagents(
     let mut parent_by_agent: HashMap<(String, String), (String, String)> = HashMap::new();
     for (child_host_id, host_state) in hosts {
         for ag in host_state.agents.values() {
-            if let Some(ref parent_id) = ag.parent_agent_id {
+            if ag.archived_at.is_some() {
+                continue;
+            }
+            if let Some(parent_id) = ag
+                .parent_agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let target_host = ag
                     .parent_host_id
                     .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(child_host_id.as_str());
                 parent_by_agent.insert(
                     (child_host_id.clone(), ag.agent_id.clone()),
-                    (target_host.to_string(), parent_id.clone()),
+                    (target_host.to_string(), parent_id.to_string()),
                 );
-                if ag.archived_at.is_none() && agent_status_is_active_for_subagent(&ag.status) {
-                    active_parents.insert((target_host.to_string(), parent_id.clone()));
+                if agent_status_is_active_for_subagent(&ag.status) {
+                    active_parents.insert((target_host.to_string(), parent_id.to_string()));
                 }
             }
         }
         for (parent_agent_id, subs) in &host_state.provider_subagents {
-            if subs
-                .iter()
-                .any(|ps| ps.status == orbit_protocol::ProviderSubagentStatus::Running)
+            if parent_allows_running_provider_subagents(host_state, parent_agent_id)
+                && subs
+                    .iter()
+                    .any(|ps| ps.status == orbit_protocol::ProviderSubagentStatus::Running)
             {
                 active_parents.insert((child_host_id.clone(), parent_agent_id.clone()));
             }
         }
     }
     crate::subagents::propagate_active_ancestors(active_parents, &parent_by_agent)
+        .into_iter()
+        .filter(|(p_host, p_id)| {
+            hosts
+                .get(p_host)
+                .and_then(|hs| hs.agents.get(p_id))
+                .is_none_or(|ag| ag.archived_at.is_none())
+        })
+        .collect()
 }
 
 fn agent_has_running_subagents(
@@ -33297,56 +34081,69 @@ fn agent_has_running_subagents(
     parent_host_id: &str,
     parent_agent_id: &str,
 ) -> bool {
-    if hosts.get(parent_host_id).is_some_and(|hs| {
-        hs.provider_subagents
-            .get(parent_agent_id)
-            .is_some_and(|subs| {
-                subs.iter()
-                    .any(|ps| ps.status == orbit_protocol::ProviderSubagentStatus::Running)
-            })
-    }) {
-        return true;
-    }
-    hosts.iter().any(|(child_host_id, hs)| {
-        hs.agents.values().any(|ag| {
-            ag.archived_at.is_none()
-                && agent_status_is_active_for_subagent(&ag.status)
-                && ag.parent_agent_id.as_deref() == Some(parent_agent_id)
-                && match ag.parent_host_id.as_deref() {
-                    Some(ph) => ph == parent_host_id,
-                    None => child_host_id == parent_host_id,
-                }
-        })
-    })
+    collect_parents_with_running_subagents(hosts)
+        .contains(&(parent_host_id.to_string(), parent_agent_id.to_string()))
 }
 
 fn host_agent_has_running_subagents(state: &HostMemoryState, parent_agent_id: &str) -> bool {
     if state
-        .provider_subagents
+        .agents
         .get(parent_agent_id)
-        .is_some_and(|subs| {
-            subs.iter()
-                .any(|ps| ps.status == orbit_protocol::ProviderSubagentStatus::Running)
-        })
+        .is_some_and(|ag| ag.archived_at.is_some())
     {
-        return true;
+        return false;
     }
-    state.agents.values().any(|ag| {
-        ag.archived_at.is_none()
-            && agent_status_is_active_for_subagent(&ag.status)
-            && ag.parent_agent_id.as_deref() == Some(parent_agent_id)
-            && ag
+    let host_id = &state.profile.host_id;
+    let mut active_parents: HashSet<(String, String)> = HashSet::new();
+    let mut parent_by_agent: HashMap<(String, String), (String, String)> = HashMap::new();
+    for ag in state.agents.values() {
+        if ag.archived_at.is_some() {
+            continue;
+        }
+        if let Some(pid) = ag
+            .parent_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_host = ag
                 .parent_host_id
                 .as_deref()
-                .is_none_or(|ph| ph == state.profile.host_id)
-    })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(host_id.as_str());
+            parent_by_agent.insert(
+                (host_id.clone(), ag.agent_id.clone()),
+                (target_host.to_string(), pid.to_string()),
+            );
+            if agent_status_is_active_for_subagent(&ag.status) {
+                active_parents.insert((target_host.to_string(), pid.to_string()));
+            }
+        }
+    }
+    for (pid, subs) in &state.provider_subagents {
+        if parent_allows_running_provider_subagents(state, pid)
+            && subs
+                .iter()
+                .any(|ps| ps.status == orbit_protocol::ProviderSubagentStatus::Running)
+        {
+            active_parents.insert((host_id.clone(), pid.clone()));
+        }
+    }
+    crate::subagents::propagate_active_ancestors(active_parents, &parent_by_agent)
+        .contains(&(host_id.clone(), parent_agent_id.to_string()))
 }
 
 fn collect_agents_with_armed_timers(state: &HostMemoryState) -> HashSet<String> {
     state
         .conditional_timers
         .iter()
-        .filter(|t| t.state.is_armed())
+        .filter(|t| {
+            t.state.is_armed()
+                && state.agents.get(&t.agent_id).is_none_or(|ag| {
+                    ag.archived_at.is_none() && !matches!(ag.status, AgentStatus::Closed)
+                })
+        })
         .map(|t| t.agent_id.clone())
         .collect()
 }
@@ -36888,6 +37685,7 @@ mod tests {
                     board_cas_supported: true,
                     supports_safe_queue_flush: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -40783,6 +41581,102 @@ mod tests {
             },
         );
         assert_eq!(parent_has_sub(&core), (false, false, false));
+
+        // 4. Multi-hop grandchild (`h1::ag_parent -> h2::ag_mid -> h2::ag_grand`) stays consistent
+        //    across clean-cache fast reads and full builds, and ignores archived/closed/errored
+        //    provider-subagent parents & armed timers on archived/closed agents.
+        core.handle_inbound_wire(
+            "h2",
+            WireMessage::AgentUpdated {
+                agent: make_summary(
+                    "ag_mid",
+                    AgentStatus::Idle,
+                    Some("ag_parent"),
+                    Some(" h1 "),
+                    false,
+                ),
+            },
+        );
+        core.handle_inbound_wire(
+            "h2",
+            WireMessage::AgentCreated {
+                request_id: Uuid::new_v4(),
+                agent: make_summary(
+                    "ag_grand",
+                    AgentStatus::Running {
+                        turn_id: "t_grand".into(),
+                    },
+                    Some("ag_mid"),
+                    None,
+                    false,
+                ),
+            },
+        );
+        // First read builds cache; second read hits clean-cache fast path (`agent_has_running_subagents`).
+        let built_stage_card = core
+            .agent_stage_delta("h1", "ag_parent", 0)
+            .agent
+            .expect("parent card on build");
+        let warm_stage_card = core
+            .agent_stage_delta("h1", "ag_parent", built_stage_card.latest_seq)
+            .agent
+            .expect("parent card on warm cache");
+        assert!(built_stage_card.has_running_subagents);
+        assert!(warm_stage_card.has_running_subagents);
+        assert_eq!(parent_has_sub(&core), (true, true, true));
+
+        // Settle grandchild via TimelineLive StatusChanged -> ancestor stages invalidate cleanly
+        core.handle_inbound_wire(
+            "h2",
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 2,
+                    epoch: 1,
+                    agent_id: "ag_grand".into(),
+                    turn_id: None,
+                    timestamp: now,
+                    payload: TimelinePayload::StatusChanged {
+                        status: AgentStatus::Idle,
+                    },
+                },
+            },
+        );
+        assert_eq!(parent_has_sub(&core), (false, false, false));
+
+        // Stale Running provider subagent on an Errored/Closed/Archived parent is ignored
+        core.handle_inbound_wire(
+            "h1",
+            WireMessage::ProviderSubagentUpdated {
+                subagent: orbit_protocol::ProviderSubagentDescriptor {
+                    subagent_id: "ps_stale".into(),
+                    parent_agent_id: "ag_parent".into(),
+                    parent_subagent_id: None,
+                    title: "Stale".into(),
+                    subtitle: None,
+                    model: None,
+                    status: orbit_protocol::ProviderSubagentStatus::Running,
+                    created_at: now,
+                    updated_at: now,
+                },
+            },
+        );
+        assert_eq!(parent_has_sub(&core), (true, true, true));
+        core.handle_inbound_wire(
+            "h1",
+            WireMessage::AgentUpdated {
+                agent: make_summary(
+                    "ag_parent",
+                    AgentStatus::Error {
+                        message: "crashed".into(),
+                        recoverable: true,
+                    },
+                    None,
+                    None,
+                    false,
+                ),
+            },
+        );
+        assert_eq!(parent_has_sub(&core), (false, false, false));
     }
 
     fn core_with_stage_turns(count: u64) -> Arc<OrbitAppCore> {
@@ -42291,6 +43185,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -42488,6 +43383,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -43160,6 +44056,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -43413,6 +44310,7 @@ mod tests {
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -43461,6 +44359,7 @@ mod tests {
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -45947,6 +46846,7 @@ mod tests {
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -46119,6 +47019,7 @@ mod tests {
             supports_safe_queue_flush: true,
             board_cas_supported: false,
             composer_draft_sync_supported: false,
+            supports_rich_side_sessions: false,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -53709,6 +54610,7 @@ mod tests {
                     board_cas_supported: false,
                     supports_safe_queue_flush: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );

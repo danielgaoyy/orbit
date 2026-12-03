@@ -140,6 +140,8 @@ pub struct HostCardView {
     #[serde(default)]
     pub composer_draft_sync_supported: bool,
     #[serde(default)]
+    pub supports_rich_side_sessions: bool,
+    #[serde(default)]
     pub is_local: bool,
     #[serde(default = "default_true")]
     pub mesh_participate: bool,
@@ -175,6 +177,7 @@ impl Default for HostCardView {
             supports_safe_queue_flush: false,
             board_cas_supported: false,
             composer_draft_sync_supported: false,
+            supports_rich_side_sessions: false,
             is_local: false,
             mesh_participate: true,
         }
@@ -551,21 +554,288 @@ pub struct AskSideQuestionRequest {
     pub cwd: String,
     pub provider: ProviderKind,
     #[serde(default)]
+    pub acp_agent_id: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
     pub question: String,
     #[serde(default)]
     pub context_summary: String,
+    #[serde(default)]
+    pub attachments: Vec<SideQuestionAttachment>,
+    #[serde(default)]
+    pub quotes: Vec<SideQuestionQuote>,
+    #[serde(default)]
+    pub force_fresh_fork: bool,
+    #[serde(default)]
+    pub entry_id: Option<String>,
 }
 
-pub(crate) fn normalize_cwd_trim(raw: &str) -> &str {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarmSideSessionRequest {
+    pub host_id: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub cwd: String,
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub acp_agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarmSideSessionResultView {
+    pub scope_key: String,
+    pub strategy: SideQuestionContextStrategy,
+    pub synced_parent_seq: u64,
+    pub warm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteSideQuestionRequest {
+    pub host_id: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub target: ForkTarget,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub initial_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideQuestionEntryView {
+    pub entry_id: String,
+    pub seq: u64,
+    pub question: String,
+    #[serde(default)]
+    pub attachments: Vec<SideQuestionAttachment>,
+    #[serde(default)]
+    pub quotes: Vec<SideQuestionQuote>,
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub blocks: Vec<RichBlockView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<SideQuestionStepRecord>,
+    #[serde(default)]
+    pub write_blocks: Vec<SideQuestionWriteBlockNotice>,
+    #[serde(default)]
+    pub status: SideQuestionEntryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    pub provider_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub strategy: SideQuestionContextStrategy,
+    #[serde(default)]
+    pub synced_parent_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SideQuestionUsage>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideQuestionThreadView {
+    pub side_thread_id: String,
+    pub scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    pub cwd: String,
+    pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub strategy: SideQuestionContextStrategy,
+    #[serde(default)]
+    pub synced_parent_seq: u64,
+    #[serde(default)]
+    pub parent_latest_seq: u64,
+    #[serde(default)]
+    pub warm: bool,
+    #[serde(default)]
+    pub entries: Vec<SideQuestionEntryView>,
+    pub updated_at_ms: i64,
+}
+
+pub fn project_side_question_thread(snap: SideQuestionThreadSnapshot) -> SideQuestionThreadView {
+    let entries = snap
+        .entries
+        .into_iter()
+        .map(|e| {
+            let streaming = e.status == SideQuestionEntryStatus::Streaming;
+            let blocks = if e.answer.trim().is_empty() {
+                Vec::new()
+            } else {
+                parse_markdown_blocks(&e.answer, streaming)
+            };
+            SideQuestionEntryView {
+                entry_id: e.entry_id,
+                seq: e.seq,
+                question: e.question,
+                attachments: e.attachments,
+                quotes: e.quotes,
+                answer: e.answer,
+                blocks,
+                thinking: e.thinking,
+                steps: e.steps,
+                write_blocks: e.write_blocks,
+                status: e.status,
+                error: e.error,
+                provider: e.provider,
+                acp_agent_id: e.acp_agent_id,
+                provider_label: e.provider_label,
+                model: e.model,
+                strategy: e.strategy,
+                synced_parent_seq: e.synced_parent_seq,
+                usage: e.usage,
+                created_at_ms: e.created_at_ms,
+                updated_at_ms: e.updated_at_ms,
+            }
+        })
+        .collect();
+    SideQuestionThreadView {
+        side_thread_id: snap.side_thread_id,
+        scope_key: snap.scope_key,
+        parent_agent_id: snap.parent_agent_id,
+        cwd: snap.cwd,
+        provider: snap.provider,
+        acp_agent_id: snap.acp_agent_id,
+        model: snap.model,
+        effort: snap.effort,
+        strategy: snap.strategy,
+        synced_parent_seq: snap.synced_parent_seq,
+        parent_latest_seq: snap.parent_latest_seq,
+        warm: snap.warm,
+        entries,
+        updated_at_ms: snap.updated_at_ms,
+    }
+}
+
+pub(crate) fn collapse_forward_slashes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_cwd_trim(raw: &str) -> String {
     if raw.trim().is_empty() {
-        return "";
+        return String::new();
+    }
+    if raw == "~" {
+        return "~".to_string();
     }
     if raw == "/" {
-        "/"
-    } else {
-        raw.trim_end_matches('/')
+        return "/".to_string();
     }
+
+    // Windows verbatim UNC (`\\?\UNC\server\share\...` or `//?/UNC/server/share/...`)
+    if let Some(after_verbatim) = raw
+        .strip_prefix("\\\\?\\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        && after_verbatim.len() >= 4
+        && after_verbatim.is_char_boundary(4)
+    {
+        let unc_tag = &after_verbatim[..4];
+        if unc_tag.eq_ignore_ascii_case("UNC\\") || unc_tag.eq_ignore_ascii_case("UNC/") {
+            let rest = collapse_forward_slashes(&after_verbatim[4..].replace('\\', "/"));
+            let clean = rest.trim_matches('/');
+            return if clean.is_empty() {
+                "//".to_string()
+            } else {
+                format!("//{clean}")
+            };
+        }
+    }
+
+    // Strip Windows verbatim drive prefix (`\\?\C:\...`, `\??\C:\...`, `//?/C:/...`)
+    let s = if raw.len() >= 6
+        && (raw.starts_with("\\\\?\\") || raw.starts_with("\\??\\") || raw.starts_with("//?/"))
+        && raw.as_bytes()[4].is_ascii_alphabetic()
+        && raw.as_bytes()[5] == b':'
+    {
+        &raw[4..]
+    } else {
+        raw
+    };
+
+    let bytes = s.as_bytes();
+    let is_unc = (s.starts_with("\\\\") || s.starts_with("//"))
+        && bytes.len() >= 3
+        && bytes[2] != b'/'
+        && bytes[2] != b'\\';
+    if is_unc {
+        let slashed = s.replace('\\', "/");
+        let rest = collapse_forward_slashes(&slashed[2..]);
+        let clean = rest.trim_end_matches('/');
+        return if clean.is_empty() {
+            "//".to_string()
+        } else {
+            format!("//{clean}")
+        };
+    }
+
+    let is_win_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_win_drive {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        if s.len() == 2 {
+            return format!("{drive}:/");
+        }
+        let slashed = s[2..].replace('\\', "/");
+        let rest = collapse_forward_slashes(&slashed);
+        let clean = rest.trim_end_matches('/');
+        return if clean.is_empty() {
+            format!("{drive}:/")
+        } else {
+            format!("{drive}:{clean}")
+        };
+    }
+
+    if s.starts_with("~\\") {
+        let slashed = collapse_forward_slashes(&s.replace('\\', "/"));
+        return if slashed == "~/" {
+            "~".to_string()
+        } else {
+            slashed.trim_end_matches('/').to_string()
+        };
+    }
+
+    s.trim_end_matches('/').to_string()
 }
 
 pub(crate) fn cwd_paths_equivalent(stored_cwd: &str, query_cwd: &str) -> bool {
@@ -592,20 +862,7 @@ pub(crate) fn cwd_paths_equivalent(stored_cwd: &str, query_cwd: &str) -> bool {
 /// Collapses consecutive `/` characters into a single `/` without trimming spaces or touching `\`.
 #[cfg(all(feature = "native", test))]
 fn collapse_slashes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_slash = false;
-    for ch in raw.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-                prev_slash = true;
-            }
-        } else {
-            out.push(ch);
-            prev_slash = false;
-        }
-    }
-    out
+    collapse_forward_slashes(raw)
 }
 
 /// Normalizes a filesystem path for strict Git cache lookups WITHOUT calling `.trim()`:

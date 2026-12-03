@@ -34,8 +34,10 @@ export function parseDetachedTerminalParams(search: string): DetachedTerminalPar
 
 function shortDir(path: string): string {
   if (!path || path === "~") return "~";
-  const clean = path.replace(/\/+$/, "");
-  return clean.split("/").pop() || clean;
+  if (/^[A-Za-z]:[\\/]*$/.test(path)) return `${path[0].toUpperCase()}:/`;
+  const clean = path.replace(/[\\/]+$/, "");
+  if (!clean) return "/";
+  return clean.split(/[\\/]/).pop() || clean;
 }
 
 /**
@@ -59,6 +61,7 @@ export function DetachedTerminalWindow({
   // Keep theme, locale, and terminal typography live-synced when preferences change in main window
   useEffect(() => {
     if (typeof window === "undefined") return;
+    orbitActions.syncAppearanceFromStorage();
     const onStorage = () => {
       orbitActions.syncAppearanceFromStorage();
     };
@@ -134,24 +137,38 @@ export function DetachedTerminalWindow({
           className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden"
         >
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-          <span
-            data-tauri-drag-region
-            title={title}
-            className={cn(
-              "text-foreground min-w-0 truncate font-mono text-[12px] font-medium",
-              cwd && "max-w-[55%] shrink-0",
-            )}
-          >
-            {title}
-          </span>
-          {cwd && (
-            <span
-              data-tauri-drag-region
-              title={cwd}
-              className="text-muted-foreground min-w-0 truncate font-mono text-[11px]"
-            >
-              · {shortDir(cwd)}
-            </span>
+          {isMac ? (
+            <>
+              <span
+                data-tauri-drag-region
+                title={title}
+                className={cn(
+                  "text-foreground min-w-0 truncate font-mono text-[12px] font-medium",
+                  cwd && "max-w-[55%] shrink-0",
+                )}
+              >
+                {title}
+              </span>
+              {cwd && (
+                <span
+                  data-tauri-drag-region
+                  title={cwd}
+                  className="text-muted-foreground min-w-0 truncate font-mono text-[11px]"
+                >
+                  · {shortDir(cwd)}
+                </span>
+              )}
+            </>
+          ) : (
+            cwd && (
+              <span
+                data-tauri-drag-region
+                title={cwd}
+                className="text-muted-foreground min-w-0 truncate font-mono text-[11.5px]"
+              >
+                {shortDir(cwd)}
+              </span>
+            )
           )}
         </div>
 

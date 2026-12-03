@@ -5956,35 +5956,66 @@ pub async fn cleanup_stale_shim_sockets(shims_dir: &Path) -> usize {
         return 0;
     };
     let mut removed = 0usize;
+    let mut to_probe: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("sock") {
-            let probe_timeout = if cfg!(unix) {
-                Duration::from_millis(150)
-            } else {
-                // Windows loopback TCP SYN retries take ~1-2s before returning WSAECONNREFUSED.
-                Duration::from_millis(3000)
-            };
-            if let Ok(Err(err)) =
-                tokio::time::timeout(probe_timeout, connect_shim_stream(&path)).await
-                && matches!(
-                    err.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                )
-                && std::fs::remove_file(&path).is_ok()
+            if let Some(rec) = read_pid_file(&path)
+                && !is_pid_alive(rec.shim_pid)
             {
-                let pid_path = pid_file_path(&path);
-                if read_pid_file(&path).is_none_or(|rec| !is_pid_alive(rec.shim_pid)) {
-                    let _ = std::fs::remove_file(pid_path);
+                if std::fs::remove_file(&path).is_ok() {
+                    let _ = std::fs::remove_file(pid_file_path(&path));
+                    removed += 1;
                 }
-                removed += 1;
+                continue;
             }
+            to_probe.push(path);
         } else if path.extension().and_then(|e| e.to_str()) == Some("pid") {
             let sock_path = path.with_extension("sock");
             if !sock_path.exists()
                 && read_pid_file(&sock_path).is_none_or(|rec| !is_pid_alive(rec.shim_pid))
             {
                 let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    if !to_probe.is_empty() {
+        let probe_timeout = if cfg!(unix) {
+            Duration::from_millis(150)
+        } else {
+            // Windows loopback TCP SYN retries take ~1-2s before returning WSAECONNREFUSED.
+            Duration::from_millis(3000)
+        };
+        const MAX_CONCURRENT_PROBES: usize = 32;
+        let mut join_set = tokio::task::JoinSet::new();
+        for path in to_probe {
+            while join_set.len() >= MAX_CONCURRENT_PROBES {
+                if let Some(Ok(n)) = join_set.join_next().await {
+                    removed += n;
+                }
+            }
+            join_set.spawn(async move {
+                if let Ok(Err(err)) =
+                    tokio::time::timeout(probe_timeout, connect_shim_stream(&path)).await
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                    && std::fs::remove_file(&path).is_ok()
+                {
+                    let pid_path = pid_file_path(&path);
+                    if read_pid_file(&path).is_none_or(|rec| !is_pid_alive(rec.shim_pid)) {
+                        let _ = std::fs::remove_file(pid_path);
+                    }
+                    1usize
+                } else {
+                    0usize
+                }
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(n) = res {
+                removed += n;
             }
         }
     }
@@ -8058,10 +8089,20 @@ mod tests {
             let _dead_listener = ShimListener::bind(&dead_sock).await.expect("bind dead");
         } // listener dropped -> stale socket file remains on disk
 
+        let dead_pid_sock = dir.join("dead_fast.sock");
+        std::fs::write(&dead_pid_sock, "127.0.0.1:1\ndeadtoken\n").expect("write dead_fast.sock");
+        write_pid_file(&dead_pid_sock, 4_194_300, None, None, None);
+
         assert!(dead_sock.exists());
+        assert!(dead_pid_sock.exists());
+        assert!(pid_file_path(&dead_pid_sock).exists());
         let removed = cleanup_stale_shim_sockets(&dir).await;
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 2);
         assert!(!dead_sock.exists(), "dead socket should be unlinked");
+        assert!(
+            !dead_pid_sock.exists() && !pid_file_path(&dead_pid_sock).exists(),
+            "dead pid-backed socket and sidecar should fast-unlink immediately"
+        );
         assert!(live_sock.exists(), "live socket must remain untouched");
 
         let _ = std::fs::remove_dir_all(&dir);

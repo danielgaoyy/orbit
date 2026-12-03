@@ -33,6 +33,11 @@ struct SpawnPeerSheet: View {
         store.isActiveFolderGitRepo(hostId: store.selectedHostId, cwd: workspaceCwd ?? store.activeCwd)
     }
 
+    private var inheritedPeerMode: FfiSessionMode {
+        let base = OrbitFormatters.normalizePermissionMode(store.activeAgent?.mode ?? store.selectedMode)
+        return base == .plan ? .acceptEdits : base
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView(.vertical, showsIndicators: true) {
@@ -64,7 +69,7 @@ struct SpawnPeerSheet: View {
                                 tint: palette.accentSky
                             ) {
                                 handle = "worker"
-                                mode = .acceptEdits
+                                mode = inheritedPeerMode
                                 useWorktree = isWorkspaceGitRepo
                                 prompt = "Read BOARD.md and pick up the next independent task on an isolated git worktree."
                             }
@@ -222,7 +227,7 @@ struct SpawnPeerSheet: View {
             }
             .onAppear {
                 provider = store.selectedProvider
-                mode = OrbitFormatters.normalizePermissionMode(store.selectedMode)
+                mode = inheritedPeerMode
                 if !isWorkspaceGitRepo {
                     useWorktree = false
                 }

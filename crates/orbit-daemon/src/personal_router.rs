@@ -675,14 +675,14 @@ impl PersonalRouterManager {
                 .to_string();
 
             // Git branch & dirty state
-            let git_branch = std::process::Command::new("git")
+            let git_branch = crate::platform::headless_std_command("git")
                 .args(["-C", &canon_str, "rev-parse", "--abbrev-ref", "HEAD"])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .filter(|s| !s.is_empty());
-            let git_dirty = std::process::Command::new("git")
+            let git_dirty = crate::platform::headless_std_command("git")
                 .args(["-C", &canon_str, "status", "--porcelain"])
                 .output()
                 .ok()
@@ -1790,7 +1790,7 @@ fn normalize_hermes_version_line(raw_line: &str) -> Option<String> {
 }
 
 fn probe_hermes_version(bin: &Path) -> Option<String> {
-    let out = std::process::Command::new(bin)
+    let out = crate::platform::headless_std_command(bin)
         .arg("--version")
         .output()
         .ok()?;
@@ -1997,6 +1997,7 @@ mod tests {
                 supports_safe_queue_flush: true,
                 board_cas_supported: true,
                 composer_draft_sync_supported: true,
+                supports_rich_side_sessions: true,
             };
             let listen_port = Arc::new(RwLock::new(6868));
             let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));

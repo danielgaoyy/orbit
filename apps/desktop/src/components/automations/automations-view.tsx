@@ -213,8 +213,10 @@ type FilterTab = "all" | "active" | "paused";
 
 function shortWorkspaceName(cwd: string): string {
   if (!cwd || cwd === "~") return "~";
-  const clean = cwd.replace(/\/+$/, "");
-  const idx = clean.lastIndexOf("/");
+  if (/^[A-Za-z]:[\\/]*$/.test(cwd)) return `${cwd[0].toUpperCase()}:/`;
+  const clean = cwd.replace(/[\\/]+$/, "");
+  if (!clean) return "/";
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
   return idx >= 0 ? clean.slice(idx + 1) || "/" : clean;
 }
 
@@ -588,7 +590,7 @@ export function AutomationsView() {
     const seen = new Set<string>();
     const push = (rawPath: string, label: string, branch: string | null) => {
       const clean = normalizeProjectPath(rawPath);
-      if (!clean || isBareHomeDir(clean) || clean.includes("/worktrees/")) return;
+      if (!clean || isBareHomeDir(clean) || clean.replace(/\\/g, "/").includes("/worktrees/")) return;
       if (seen.has(clean)) return;
       seen.add(clean);
       out.push({ path: clean, name: label || shortWorkspaceName(clean), branch });

@@ -100,6 +100,18 @@ public enum OrbitRenameTarget: Identifiable, Equatable {
     }
 }
 
+public struct SideQuestionStepItem: Identifiable, Equatable {
+    public let id: String
+    public var label: String
+    public var status: String
+
+    public init(id: String, label: String, status: String = "running") {
+        self.id = id
+        self.label = label
+        self.status = status
+    }
+}
+
 public struct SideQuestionEntry: Identifiable, Equatable {
     public let id: String
     public var requestId: String
@@ -107,6 +119,10 @@ public struct SideQuestionEntry: Identifiable, Equatable {
     public var answer: String
     public var error: String?
     public var isStreaming: Bool
+    public var isCancelled: Bool
+    public var steps: [SideQuestionStepItem]
+    public var writeBlocks: [String]
+    public var strategy: String?
     public let createdAt: Date
 
     public init(
@@ -116,6 +132,10 @@ public struct SideQuestionEntry: Identifiable, Equatable {
         answer: String = "",
         error: String? = nil,
         isStreaming: Bool = true,
+        isCancelled: Bool = false,
+        steps: [SideQuestionStepItem] = [],
+        writeBlocks: [String] = [],
+        strategy: String? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -124,6 +144,10 @@ public struct SideQuestionEntry: Identifiable, Equatable {
         self.answer = answer
         self.error = error
         self.isStreaming = isStreaming
+        self.isCancelled = isCancelled
+        self.steps = steps
+        self.writeBlocks = writeBlocks
+        self.strategy = strategy
         self.createdAt = createdAt
     }
 }
@@ -851,7 +875,16 @@ public final class OrbitIosStore: ObservableObject {
     @Published public internal(set) var fleetMeshSnapshot: [String: [ConnectedHostSummary]] = [:]
     @Published public internal(set) var routerBusy: Bool = false
     @Published public internal(set) var activeSessionUsage: SessionUsage? = nil
+    @Published public internal(set) var activeContextOccupancy: FfiContextOccupancyBreakdown? = nil
+    @Published public internal(set) var usageInsights: FfiUsageInsightsSnapshot? = nil
+    @Published public var usageInsightsDays: UInt32 = 30
     @Published public internal(set) var personalAgentDraftPrompt: String = ""
+    var contextOccupancyFetchEpoch: UInt64 = 0
+    var usageInsightsFetchEpoch: UInt64 = 0
+    var contextOccupancyPollTask: Task<Void, Never>? = nil
+    var lastOccupancyLatestSeq: UInt64 = 0
+    var lastOccupancyRunningState: Bool = false
+    var lastOccupancyFetchAtMs: Int64 = 0
 
     // Windowed tail-first pagination & off-main-thread core read/write pipeline
     public private(set) var stageHasOlderTurns: Bool {
@@ -864,7 +897,7 @@ public final class OrbitIosStore: ObservableObject {
     }
     private let coreReadQueue = DispatchQueue(label: "dev.orbit.ios.core-read", qos: .userInitiated)
     private let stageReadQueue = DispatchQueue(label: "dev.orbit.ios.stage-read", qos: .userInitiated)
-    private let coreWriteQueue = DispatchQueue(label: "dev.orbit.ios.core-write", qos: .userInitiated)
+    let coreWriteQueue = DispatchQueue(label: "dev.orbit.ios.core-write", qos: .userInitiated)
     private let draftPersistQueue = DispatchQueue(label: "dev.orbit.ios.draft-persist", qos: .utility)
     private var stageFetchEpoch: UInt64 = 0
     private var stageHydrateTimeoutTask: Task<Void, Never>?
@@ -928,6 +961,8 @@ public final class OrbitIosStore: ObservableObject {
     private var cachedFallbackCatalogs: [FfiProviderModelCatalog] = []
     private var lastMarkedSeenSeqByAgent: [String: UInt64] = [:]
     private var activeSideQuestionListeners: [String: WeakSideQuestionListenerBridge] = [:]
+    private var cancelledSideQuestionEntryIds: Set<String> = []
+    private var isPromotingSideQuestion: Bool = false
 
     private static let legacyPinnedThreadKeysDefaultsKey = "orbit.ios.pinnedThreadKeys"
     private static let migratedThreadPrefsDefaultsKey = "orbit.ios.migratedThreadPrefsV1"
@@ -1245,22 +1280,29 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     /// Single source of truth for foreground execution (matching Desktop `isAgentForegroundRunning`).
-    /// Background-only waiting states never mark a finished turn pending or show the red Stop button.
+    /// Background-only waiting states and pending approval waits never mark a finished turn spinning or show red Stop.
     public var isActiveAgentRunning: Bool {
-        isActiveAgentTurnBusy
+        activeAgent?.isForegroundRunning == true
+    }
+
+    /// True while a pending tool permission or clarifying question is blocking completion.
+    public var isActiveAgentAwaitingDecision: Bool {
+        if activeAgent?.isAwaitingPermission == true {
+            return true
+        }
+        if let stage = agentStage,
+           stage.hostId == selectedHostId,
+           (stage.agent == nil || stage.agent?.agentId == selectedAgentId),
+           (!stage.pendingPermissions.isEmpty || !stage.pendingQuestions.isEmpty) {
+            return true
+        }
+        return false
     }
 
     /// True while an active foreground turn or autonomous wakeup is executing, OR while a pending
     /// tool permission / clarifying question is blocking completion (so follow-ups enqueue safely).
     public var isActiveAgentTurnBusy: Bool {
-        if let stage = agentStage,
-           stage.hostId == selectedHostId,
-           stage.agent?.agentId == selectedAgentId,
-           (!stage.pendingPermissions.isEmpty || !stage.pendingQuestions.isEmpty) {
-            return true
-        }
-        guard let agent = activeAgent else { return false }
-        return agent.isForegroundRunning || agent.isAwaitingPermission
+        isActiveAgentRunning || isActiveAgentAwaitingDecision
     }
 
     /// True when the currently active session is the host's canonical Personal Agent.
@@ -1715,6 +1757,12 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    public var hasComposerPayload: Bool {
+        let hasText = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAttachments = !attachedContexts.isEmpty || !quotedDiffSnippets.isEmpty || slashDirective != nil
+        return hasText || hasAttachments
+    }
+
     public var canSubmitComposer: Bool {
         guard selectedHostId != nil, !hasUploadingAttachments else { return false }
         let hasText = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2167,6 +2215,28 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    private func defaultDraftCwd(forHostId hostId: String) -> String {
+        if selectedHostId == hostId, !activeCwd.isEmpty, activeCwd != "~" {
+            return OrbitPathLogic.normalizePath(activeCwd)
+        }
+        if let firstPinned = projects.first(where: { $0.hostId == hostId })?.directories.first,
+           !firstPinned.isEmpty {
+            return OrbitPathLogic.normalizePath(firstPinned)
+        }
+        if let firstWs = detail(forHostId: hostId)?.workspaces.first?.cwd,
+           !firstWs.isEmpty {
+            return OrbitPathLogic.normalizePath(firstWs)
+        }
+        if let firstRepo = detail(forHostId: hostId)?.discoveredProjects.first?.path,
+           !firstRepo.isEmpty {
+            return OrbitPathLogic.normalizePath(firstRepo)
+        }
+        if selectedHostId == hostId, !activeCwd.isEmpty {
+            return OrbitPathLogic.normalizePath(activeCwd)
+        }
+        return "~"
+    }
+
     private func handleRemoteComposerDraftChanged(hostId: String, scopeKey: String) {
         guard let core else { return }
         let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2188,7 +2258,28 @@ public final class OrbitIosStore: ObservableObject {
                             self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: vanished)
                         }
                     }
+                    let agentPrefix = "agent::\(cleanHost)::"
+                    let draftPrefix = "draft::\(cleanHost)::"
+                    let wsPrefix = "workspace::\(cleanHost)::"
+                    for localKey in Array(self.composerDraftsByScope.keys) {
+                        if localKey.hasPrefix(agentPrefix) {
+                            let aid = String(localKey.dropFirst(agentPrefix.count))
+                            if !aid.isEmpty && !aid.hasPrefix("opt_") && !liveScopes.contains(aid) {
+                                self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: aid)
+                            }
+                        } else if (localKey.hasPrefix(draftPrefix) || localKey.hasPrefix(wsPrefix)) && !liveScopes.contains("__draft__") {
+                            self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: "__draft__")
+                        }
+                    }
+                    if self.selectedHostId == cleanHost {
+                        if self.isDraftNewSession && !liveScopes.contains("__draft__") && !self.composerText.isEmpty {
+                            self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: "__draft__")
+                        } else if let aid = self.selectedAgentId, !aid.hasPrefix("opt_"), !liveScopes.contains(aid), !self.composerText.isEmpty {
+                            self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: aid)
+                        }
+                    }
                     self.remoteSyncedComposerScopesByHost[cleanHost] = liveScopes
+                    self.flushPersistedComposerDraftsNow()
                 }
                 return
             }
@@ -2200,6 +2291,7 @@ public final class OrbitIosStore: ObservableObject {
                     known.insert(cleanScope)
                     self.remoteSyncedComposerScopesByHost[cleanHost] = known
                     self.applyRemoteSyncedComposerDraft(hostId: cleanHost, draft: draft)
+                    self.flushPersistedComposerDraftsNow()
                 } else {
                     self.remoteSyncedComposerScopesByHost[cleanHost]?.remove(cleanScope)
                     self.applyRemoteClearedComposerDraft(hostId: cleanHost, scopeKey: cleanScope)
@@ -2216,22 +2308,47 @@ public final class OrbitIosStore: ObservableObject {
         let activeMatches = selectedHostId == cleanHost && (
             (isDraft && isDraftNewSession) || (!isDraft && selectedAgentId == wireScope)
         )
-        let targetLocalKey: String? = isDraft
-            ? (activeMatches ? currentComposerScopeKey() : nil)
-            : "agent::\(cleanHost)::\(wireScope)"
 
         isApplyingRemoteComposerDraft = true
         defer { isApplyingRemoteComposerDraft = false }
+
+        var didMutateMap = false
+        let clearEntryText: (String) -> Void = { [weak self] key in
+            guard let self, var existing = self.composerDraftsByScope[key] else { return }
+            if !existing.text.isEmpty {
+                existing.text = ""
+                didMutateMap = true
+            }
+            let stillHasAttachments = existing.slashDirective != nil
+                || !existing.attachedContexts.isEmpty
+                || !existing.quotedDiffSnippets.isEmpty
+                || !existing.registeredInlineMentions.isEmpty
+            if stillHasAttachments {
+                self.composerDraftsByScope[key] = existing
+            } else {
+                self.composerDraftsByScope.removeValue(forKey: key)
+                didMutateMap = true
+            }
+        }
 
         if activeMatches {
             if !composerText.isEmpty {
                 composerText = ""
             }
-        } else if let key = targetLocalKey {
-            if var existing = composerDraftsByScope[key], !existing.text.isEmpty {
-                existing.text = ""
-                composerDraftsByScope[key] = existing
+            let activeKey = activeComposerScopeKey.isEmpty ? currentComposerScopeKey() : activeComposerScopeKey
+            clearEntryText(activeKey)
+        }
+        if isDraft {
+            let draftPrefix = "draft::\(cleanHost)::"
+            let wsPrefix = "workspace::\(cleanHost)::"
+            for key in Array(composerDraftsByScope.keys) where key.hasPrefix(draftPrefix) || key.hasPrefix(wsPrefix) {
+                clearEntryText(key)
             }
+        } else if !activeMatches {
+            clearEntryText("agent::\(cleanHost)::\(wireScope)")
+        }
+        if didMutateMap {
+            flushPersistedComposerDraftsNow()
         }
     }
 
@@ -2244,7 +2361,7 @@ public final class OrbitIosStore: ObservableObject {
             (isDraft && isDraftNewSession) || (!isDraft && selectedAgentId == wireScope)
         )
         let targetLocalKey: String? = isDraft
-            ? (activeMatches ? currentComposerScopeKey() : "draft::\(cleanHost)::\(activeCwd)")
+            ? (activeMatches ? currentComposerScopeKey() : "draft::\(cleanHost)::\(defaultDraftCwd(forHostId: cleanHost))")
             : "agent::\(cleanHost)::\(wireScope)"
 
         isApplyingRemoteComposerDraft = true
@@ -2274,11 +2391,14 @@ public final class OrbitIosStore: ObservableObject {
                 draftSelectionsByHostProvider[draftModelKey(for: selectedProvider)] = (selectedModel, selectedEffort)
                 scheduleRefreshResolvedModelSelection()
             }
+            saveCurrentComposerDraft()
+            scheduleSaveAndPersistComposerDraft()
         } else if let key = targetLocalKey {
             if var existing = composerDraftsByScope[key] {
                 if existing.text != draft.text {
                     existing.text = draft.text
                     composerDraftsByScope[key] = existing
+                    scheduleSaveAndPersistComposerDraft()
                 }
             } else if !draft.text.isEmpty {
                 composerDraftsByScope[key] = OrbitScopeComposerDraft(
@@ -2288,6 +2408,7 @@ public final class OrbitIosStore: ObservableObject {
                     quotedDiffSnippets: [],
                     registeredInlineMentions: []
                 )
+                scheduleSaveAndPersistComposerDraft()
             }
         }
     }
@@ -2827,6 +2948,7 @@ public final class OrbitIosStore: ObservableObject {
             agentStageScopeKey = nil
             activeStageLoadError = nil
             isStageHydrating = false
+            resetActiveSessionOccupancyState(clearInsights: true)
             activeCwd = "~"
             activeExtraDirs = []
             draftUseWorktree = UserDefaults.standard.bool(forKey: Self.draftUseWorktreeDefaultsKey)
@@ -2848,7 +2970,12 @@ public final class OrbitIosStore: ObservableObject {
         UserDefaults.standard.set(hostId, forKey: Self.lastSelectedHostIdDefaultsKey)
         if changed {
             currentHostDetail = hostDetailsByHostId[hostId]
+            let resolvedInitialCwd = defaultDraftCwd(forHostId: hostId)
+            if !resolvedInitialCwd.isEmpty && resolvedInitialCwd != "~" {
+                updateActiveWorkspaceCwd(resolvedInitialCwd)
+            }
             restoreComposerDraftForCurrentScope()
+            hydrateRemoteSyncedComposerDraft(hostId: hostId, agentId: nil)
         }
         let shouldConnect = OrbitFormatters.shouldConnectHostOnRefresh(connectionState(forHostId: hostId))
         if let core {
@@ -2862,6 +2989,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         reloadHostDetail(hostId)
+        refreshUsageInsights()
         refreshSidebar()
         refreshGlobalPendingDecisions()
         scheduleRefreshResolvedModelSelection()
@@ -2901,7 +3029,8 @@ public final class OrbitIosStore: ObservableObject {
             hostDetailsByHostId[hostId] = detail
         }
 
-        // Migrate queued prompts and running state across optimistic -> permanent agent IDs
+        // Migrate queued prompts, running state, and composer drafts across optimistic -> permanent agent IDs
+        var didMigrateComposerDrafts = false
         for (oldAid, newAid) in detail.replacedOptimisticAgents {
             let oldKey = "\(hostId)::\(oldAid)"
             let newKey = "\(hostId)::\(newAid)"
@@ -2912,6 +3041,14 @@ public final class OrbitIosStore: ObservableObject {
             }
             if let wasRun = lastKnownRunningByAgentKey.removeValue(forKey: oldKey) {
                 lastKnownRunningByAgentKey[newKey] = wasRun
+            }
+            let oldDraftScope = "agent::\(hostId)::\(oldAid)"
+            let newDraftScope = "agent::\(hostId)::\(newAid)"
+            if let migratedDraft = composerDraftsByScope.removeValue(forKey: oldDraftScope) {
+                if composerDraftsByScope[newDraftScope] == nil {
+                    composerDraftsByScope[newDraftScope] = migratedDraft
+                }
+                didMigrateComposerDrafts = true
             }
         }
 
@@ -2970,7 +3107,18 @@ public final class OrbitIosStore: ObservableObject {
         // Seamlessly migrate optimistic agent ID when daemon assigns permanent ID
         if let currentAid = selectedAgentId,
            let replacementAid = detail.replacedOptimisticAgents[currentAid] {
+            let prevScope = activeComposerScopeKey
             selectedAgentId = replacementAid
+            let nextScope = currentComposerScopeKey()
+            if !prevScope.isEmpty && prevScope != nextScope,
+               let pendingDraft = composerDraftsByScope.removeValue(forKey: prevScope) {
+                if composerDraftsByScope[nextScope] == nil {
+                    composerDraftsByScope[nextScope] = pendingDraft
+                }
+            }
+            activeComposerScopeKey = nextScope
+            saveCurrentComposerDraft()
+            didMigrateComposerDrafts = true
             UserDefaults.standard.set(replacementAid, forKey: Self.lastSelectedAgentIdDefaultsKey)
             if let core {
                 coreWriteQueue.async {
@@ -2978,10 +3126,16 @@ public final class OrbitIosStore: ObservableObject {
                 }
             }
             reloadAgentStage(hostId: hostId, agentId: replacementAid)
+            refreshContextOccupancy(force: true)
+        }
+        if didMigrateComposerDrafts {
+            flushPersistedComposerDraftsNow()
         }
 
         // Sync default workspace CWD if unset or "~"
         if activeCwd == "~" || activeCwd.isEmpty {
+            let prevCwd = activeCwd
+            let prevDraftKey = "draft::\(hostId)::\(OrbitPathLogic.normalizePath(prevCwd))"
             if let firstPinned = projects.first(where: { $0.hostId == hostId })?.directories.first {
                 updateActiveWorkspaceCwd(firstPinned)
             } else if let firstWs = detail.workspaces.first?.cwd {
@@ -2989,7 +3143,26 @@ public final class OrbitIosStore: ObservableObject {
             } else if let firstRepo = detail.discoveredProjects.first?.path {
                 updateActiveWorkspaceCwd(firstRepo)
             }
+            if isDraftNewSession && activeCwd != prevCwd {
+                let nextKey = currentComposerScopeKey()
+                if hasComposerPayload {
+                    composerDraftsByScope.removeValue(forKey: prevDraftKey)
+                    activeComposerScopeKey = nextKey
+                    saveCurrentComposerDraft()
+                    flushPersistedComposerDraftsNow()
+                } else {
+                    if let migratedTildeDraft = composerDraftsByScope.removeValue(forKey: prevDraftKey),
+                       composerDraftsByScope[nextKey] == nil {
+                        composerDraftsByScope[nextKey] = migratedTildeDraft
+                        flushPersistedComposerDraftsNow()
+                    }
+                    restoreComposerDraftForCurrentScope()
+                }
+                hydrateRemoteSyncedComposerDraft(hostId: hostId, agentId: nil)
+            }
         }
+
+        observeActiveAgentOccupancySignals()
 
         // Ensure selectedProvider defaults to an available provider on host when in draft mode
         if isDraftNewSession, !detail.host.availableProviders.isEmpty,
@@ -3116,6 +3289,7 @@ public final class OrbitIosStore: ObservableObject {
             agentStageScopeKey = nil
             activeStageLoadError = nil
             isStageHydrating = true
+            resetActiveSessionOccupancyState(clearInsights: hostChanged)
             draftWorkspaceId = nil
             draftWorktreeRepoPath = nil
             activeWorkspaceFilePath = nil
@@ -3173,7 +3347,12 @@ public final class OrbitIosStore: ObservableObject {
         if agentChanged {
             restoreComposerDraftForCurrentScope()
             hydrateRemoteSyncedComposerDraft(hostId: hostId, agentId: agentId)
+            if hostChanged {
+                refreshUsageInsights()
+            }
         }
+        refreshContextOccupancy(force: true)
+        syncContextOccupancyPolling()
         refreshSidebar()
         hapticLight()
     }
@@ -3442,6 +3621,7 @@ public final class OrbitIosStore: ObservableObject {
                 || (stage.agent?.isAwaitingPermission ?? false)
             let isBusy = self.isActiveAgentTurnBusy || awaitingDecision
             self.evaluateAgentQueueDrain(hostId: hostId, agentId: agentId, isBusy: isBusy)
+            self.observeActiveAgentOccupancySignals()
         }
         self.refreshGlobalPendingDecisions()
     }
@@ -3464,6 +3644,7 @@ public final class OrbitIosStore: ObservableObject {
         agentStageScopeKey = nil
         isStageHydrating = false
         activeStageLoadError = nil
+        resetActiveSessionOccupancyState(clearInsights: false)
         activeWorkspaceFilePath = nil
         activeWorkspaceFileLine = nil
         activeWorkspaceFileEndLine = nil
@@ -3561,7 +3742,15 @@ public final class OrbitIosStore: ObservableObject {
     public func selectWorkspaceDirectory(_ cwd: String) {
         let clean = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        if isDraftNewSession {
+            saveCurrentComposerDraft()
+            flushPersistedComposerDraftsNow()
+        }
         updateActiveWorkspaceCwd(clean)
+        if isDraftNewSession {
+            restoreComposerDraftForCurrentScope()
+            hydrateRemoteSyncedComposerDraft(hostId: selectedHostId, agentId: nil)
+        }
         hapticLight()
     }
 
@@ -4005,6 +4194,7 @@ public final class OrbitIosStore: ObservableObject {
         coreWriteQueue.async {
             core.refreshQuotas(hostId: hid)
         }
+        refreshUsageInsights()
     }
 
     // MARK: - Model, Provider & Mode Configuration
@@ -4095,6 +4285,7 @@ public final class OrbitIosStore: ObservableObject {
                 }
                 Task { @MainActor [weak self] in
                     self?.reloadAgentStage(hostId: hid, agentId: aid)
+                    self?.refreshContextOccupancy(force: true)
                 }
             }
         }
@@ -4115,6 +4306,7 @@ public final class OrbitIosStore: ObservableObject {
                 core.setSessionMode(hostId: hid, agentId: aid, mode: mode)
                 Task { @MainActor [weak self] in
                     self?.reloadAgentStage(hostId: hid, agentId: aid)
+                    self?.refreshContextOccupancy(force: true)
                 }
             }
         }
@@ -4547,7 +4739,11 @@ public final class OrbitIosStore: ObservableObject {
         let hasAnyAttachments = !draftContexts.isEmpty || !draftQuotes.isEmpty || draftDirective != nil
         guard hasAnyText || hasAnyAttachments else { return }
 
-        if (isActiveAgentTurnBusy || (activeAgent?.isAwaitingPermission == true)), selectedAgentId != nil {
+        let isCompactCommand = draftDirective == .compact
+            || OrbitComposerLogic.matchesLeadingSlashCommand(draftText, command: "/compact")
+        if isActiveAgentTurnBusy,
+           selectedAgentId != nil,
+           (isActiveAgentAwaitingDecision || composerState.busySubmitMode != .steer || isCompactCommand) {
             enqueueComposerPrompt()
             return
         }
@@ -5117,10 +5313,21 @@ public final class OrbitIosStore: ObservableObject {
                             guard let self else { return }
                             let newId = createdId
                             if !newId.isEmpty {
+                                let prevScope = self.activeComposerScopeKey
                                 self.draftWorkspaceId = nil
                                 self.draftWorktreeRepoPath = nil
                                 self.lastKnownRunningByAgentKey["\(hid)::\(newId)"] = true
                                 self.selectedAgentId = newId
+                                let nextScope = self.currentComposerScopeKey()
+                                if !prevScope.isEmpty && prevScope != nextScope,
+                                   let pendingDraft = self.composerDraftsByScope.removeValue(forKey: prevScope) {
+                                    if self.composerDraftsByScope[nextScope] == nil {
+                                        self.composerDraftsByScope[nextScope] = pendingDraft
+                                    }
+                                }
+                                self.activeComposerScopeKey = nextScope
+                                self.saveCurrentComposerDraft()
+                                self.flushPersistedComposerDraftsNow()
                                 UserDefaults.standard.set(newId, forKey: Self.lastSelectedAgentIdDefaultsKey)
                                 self.appendOptimisticUserPromptIfNeeded(
                                     hostId: hid,
@@ -6142,16 +6349,7 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public var activePendingSubagentApprovals: [FfiAgentCard] {
-        guard let hid = selectedHostId,
-              let parentId = selectedAgentId,
-              let detail = detail(forHostId: hid) else { return [] }
-        return detail.agents.filter { child in
-            let sameHostParent = (child.parentHostId == nil || child.parentHostId == hid)
-            return sameHostParent
-                && child.parentAgentId == parentId
-                && child.isAwaitingPermission
-                && child.archivedAtRfc3339 == nil
-        }
+        activeManagedSubagents.filter { $0.isAwaitingPermission }
     }
 
     public var activeProjectGroup: FfiSidebarProjectGroup? {
@@ -6585,11 +6783,37 @@ public final class OrbitIosStore: ObservableObject {
 
     // MARK: - Subagents (Managed & Provider Native)
 
-    public var activeManagedSubagents: [FfiAgentCard] {
-        guard let aid = selectedAgentId, let detail = currentHostDetail else { return [] }
-        return detail.agents.filter { ag in
-            ag.parentAgentId == aid && ag.archivedAtRfc3339 == nil
+    public var activeManagedSubagentsWithHost: [(hostId: String, agent: FfiAgentCard)] {
+        guard let hid = selectedHostId, let aid = selectedAgentId else { return [] }
+        var sources: [(String, FfiHostDetail)] = []
+        if let cur = currentHostDetail {
+            sources.append((cur.host.hostId, cur))
         }
+        for (childHostId, detail) in hostDetailsByHostId where childHostId != currentHostDetail?.host.hostId {
+            sources.append((childHostId, detail))
+        }
+        var seen = Set<String>()
+        var children: [(hostId: String, agent: FfiAgentCard)] = []
+        for (childHostId, detail) in sources {
+            for ag in detail.agents {
+                guard (ag.parentHostId ?? childHostId) == hid,
+                      ag.parentAgentId == aid,
+                      ag.archivedAtRfc3339 == nil else { continue }
+                let key = "\(childHostId)::\(ag.agentId)"
+                if seen.insert(key).inserted {
+                    children.append((hostId: childHostId, agent: ag))
+                }
+            }
+        }
+        return children
+    }
+
+    public var activeManagedSubagents: [FfiAgentCard] {
+        activeManagedSubagentsWithHost.map(\.agent)
+    }
+
+    public func hostIdForManagedChild(_ childAgentId: String) -> String? {
+        activeManagedSubagentsWithHost.first(where: { $0.agent.agentId == childAgentId })?.hostId ?? selectedHostId
     }
 
     public var activeProviderSubagents: [FfiProviderSubagentDescriptor] {
@@ -6607,7 +6831,8 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func archiveManagedSubagent(_ childAgentId: String) {
-        archiveSession(childAgentId)
+        let childHostId = hostIdForManagedChild(childAgentId)
+        archiveSession(childAgentId, hostId: childHostId)
         let key = subagentArchiveKey(kind: "managed", id: childAgentId)
         archivedSubagentKeys.insert(key)
         UserDefaults.standard.set(Array(archivedSubagentKeys), forKey: Self.archivedSubagentsDefaultsKey)
@@ -6627,7 +6852,7 @@ public final class OrbitIosStore: ObservableObject {
             archiveManagedSubagent(child.agentId)
             count += 1
         }
-        for native in activeProviderSubagents where native.status != .running {
+        for native in activeProviderSubagents where !(isActiveAgentTurnBusy && native.status == .running) {
             let key = subagentArchiveKey(kind: "native", id: native.subagentId)
             if !archivedSubagentKeys.contains(key) {
                 archivedSubagentKeys.insert(key)
@@ -6930,9 +7155,14 @@ public final class OrbitIosStore: ObservableObject {
             agentId: selectedAgentId,
             cwd: activeCwd,
             provider: selectedProvider,
+            acpAgentId: activeAgent?.acpAgentId,
             model: selectedModel,
+            effort: selectedEffort,
+            fastMode: activeAgent?.fastMode ?? fastModeEnabled,
             question: question,
-            contextSummary: ""
+            contextSummary: "",
+            forceFreshFork: false,
+            entryId: entry.id
         )
         hapticLight()
 
@@ -6942,6 +7172,14 @@ public final class OrbitIosStore: ObservableObject {
                     try coreRef.askSideQuestion(req: req, listener: listener)
                 }.value
                 guard let self else { return }
+                if self.cancelledSideQuestionEntryIds.remove(entry.id) != nil {
+                    if !reqId.isEmpty {
+                        Task.detached(priority: .userInitiated) {
+                            _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+                        }
+                    }
+                    return
+                }
                 if var items = self.sideQuestionsByScope[scopeKey],
                    let idx = items.firstIndex(where: { $0.id == entry.id }) {
                     items[idx].requestId = reqId
@@ -6966,6 +7204,189 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    private static func wireProviderSlug(_ provider: FfiProviderKind) -> String {
+        switch provider {
+        case .antigravity: return "antigravity"
+        case .codex: return "codex"
+        case .claudeCode: return "claude_code"
+        case .openCode: return "opencode"
+        case .geminiCli: return "gemini_cli"
+        case .cursorAgent: return "cursor_agent"
+        case .copilot: return "copilot"
+        case .goose: return "goose"
+        case .pi: return "pi"
+        case .kimi: return "kimi"
+        case .cline: return "cline"
+        case .mistralVibe: return "mistral_vibe"
+        case .augment: return "augment"
+        case .acp: return "acp"
+        }
+    }
+
+    private static func wireEffortSlug(_ effort: FfiReasoningEffort) -> String {
+        switch effort {
+        case .off: return "off"
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        case .xhigh: return "xhigh"
+        case .max: return "max"
+        case .ultra: return "ultra"
+        }
+    }
+
+    public func hydrateAndWarmSideQuestion() {
+        guard let hid = selectedHostId, let coreRef = core else { return }
+        let scopeKey = activeSideQuestionScopeKey
+        let aid = selectedAgentId
+        let cwd = activeCwd
+        let providerSlug = Self.wireProviderSlug(selectedProvider)
+        let acpAgentId = activeAgent?.acpAgentId
+        let model = selectedModel
+        let effortSlug = selectedEffort.map(Self.wireEffortSlug)
+        let fastMode = activeAgent?.fastMode ?? fastModeEnabled
+
+        Task { @MainActor [weak self] in
+            let threadJson: String? = try? await Task.detached(priority: .utility) {
+                try coreRef.getSideQuestionThreadJson(hostId: hid, agentId: aid, cwd: cwd)
+            }.value
+            if let self, let raw = threadJson, let data = raw.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let rawEntries = obj["entries"] as? [[String: Any]] {
+                var parsed: [SideQuestionEntry] = []
+                for item in rawEntries {
+                    guard let entryId = item["entry_id"] as? String,
+                          let question = item["question"] as? String else { continue }
+                    let answer = item["answer"] as? String ?? ""
+                    let status = item["status"] as? String ?? "done"
+                    let err = item["error"] as? String
+                    let strat = item["strategy"] as? String
+                    let createdMs = (item["created_at_ms"] as? NSNumber)?.doubleValue ?? 0
+                    let createdAt = createdMs > 0 ? Date(timeIntervalSince1970: createdMs / 1000.0) : Date()
+                    var steps: [SideQuestionStepItem] = []
+                    if let rawSteps = item["steps"] as? [[String: Any]] {
+                        for st in rawSteps {
+                            if let sid = st["step_id"] as? String, let lbl = st["label"] as? String {
+                                steps.append(SideQuestionStepItem(
+                                    id: sid,
+                                    label: lbl,
+                                    status: st["status"] as? String ?? "completed"
+                                ))
+                            }
+                        }
+                    }
+                    var blocks: [String] = []
+                    if let rawBlocks = item["write_blocks"] as? [[String: Any]] {
+                        for wb in rawBlocks {
+                            if let tn = wb["tool_name"] as? String, let r = wb["reason"] as? String {
+                                blocks.append("\(tn): \(r)")
+                            }
+                        }
+                    }
+                    parsed.append(SideQuestionEntry(
+                        id: entryId,
+                        requestId: "",
+                        question: question,
+                        answer: answer,
+                        error: err,
+                        isStreaming: status == "streaming",
+                        isCancelled: status == "cancelled",
+                        steps: steps,
+                        writeBlocks: blocks,
+                        strategy: strat,
+                        createdAt: createdAt
+                    ))
+                }
+                let existingStreaming = (self.sideQuestionsByScope[scopeKey] ?? []).filter { $0.isStreaming }
+                let parsedIds = Set(parsed.map(\.id))
+                self.sideQuestionsByScope[scopeKey] = parsed + existingStreaming.filter { !parsedIds.contains($0.id) }
+            }
+
+            var warmBody: [String: Any] = [
+                "host_id": hid,
+                "cwd": cwd,
+                "provider": providerSlug,
+                "fast_mode": fastMode,
+            ]
+            if let aid { warmBody["agent_id"] = aid }
+            if let acpAgentId { warmBody["acp_agent_id"] = acpAgentId }
+            if let model { warmBody["model"] = model }
+            if let effortSlug { warmBody["effort"] = effortSlug }
+            if let payload = try? JSONSerialization.data(withJSONObject: warmBody),
+               let json = String(data: payload, encoding: .utf8) {
+                _ = try? await Task.detached(priority: .utility) {
+                    try coreRef.warmSideSessionJson(reqJson: json)
+                }.value
+            }
+        }
+    }
+
+    public func cancelSideQuestion() {
+        guard let hid = selectedHostId, let coreRef = core else { return }
+        let scopeKey = activeSideQuestionScopeKey
+        guard var items = sideQuestionsByScope[scopeKey] else { return }
+        var toCancel: [String] = []
+        for idx in items.indices where items[idx].isStreaming {
+            items[idx].isStreaming = false
+            items[idx].isCancelled = true
+            let reqId = items[idx].requestId
+            if !reqId.isEmpty {
+                toCancel.append(reqId)
+                activeSideQuestionRequestIds.remove(reqId)
+            } else {
+                cancelledSideQuestionEntryIds.insert(items[idx].id)
+            }
+            activeSideQuestionListeners.removeValue(forKey: items[idx].id)
+        }
+        sideQuestionsByScope[scopeKey] = items
+        hapticLight()
+        for reqId in toCancel {
+            Task.detached(priority: .userInitiated) {
+                _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+            }
+        }
+    }
+
+    public func promoteSideQuestionToSession(worktree: Bool = false) {
+        guard !isPromotingSideQuestion, let hid = selectedHostId, let coreRef = core else { return }
+        isPromotingSideQuestion = true
+        let aid = selectedAgentId
+        let cwd = activeCwd
+        var payload: [String: Any] = [
+            "host_id": hid,
+            "cwd": cwd,
+            "target": worktree ? ["kind": "new_worktree"] : ["kind": "same_directory"],
+        ]
+        if let aid { payload["agent_id"] = aid }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            isPromotingSideQuestion = false
+            return
+        }
+        hapticMedium()
+        Task { @MainActor [weak self] in
+            defer { self?.isPromotingSideQuestion = false }
+            do {
+                let resultJson: String = try await Task.detached(priority: .userInitiated) {
+                    try coreRef.promoteSideQuestionToSessionJson(reqJson: json)
+                }.value
+                guard let self else { return }
+                if let rData = resultJson.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: rData) as? [String: Any],
+                   let agentObj = obj["agent"] as? [String: Any],
+                   let newAgentId = agentObj["agent_id"] as? String {
+                    self.activeSheet = nil
+                    self.reloadHostDetail(hid)
+                    self.selectAgent(hostId: hid, agentId: newAgentId)
+                    self.showToast(worktree ? "Promoted in new Git worktree" : "Promoted to session")
+                }
+            } catch {
+                guard let self else { return }
+                self.showToast(OrbitErrorFormatter.humanize(error), isWarning: true)
+            }
+        }
+    }
+
     func handleSideQuestionEvent(scopeKey: String, entryId: String, event: FfiSideQuestionEvent) {
         guard var items = sideQuestionsByScope[scopeKey],
               let idx = items.firstIndex(where: { $0.id == entryId }) else {
@@ -6973,14 +7394,56 @@ public final class OrbitIosStore: ObservableObject {
         }
         switch event {
         case let .delta(_, textDelta):
+            guard items[idx].isStreaming && !items[idx].isCancelled else { return }
             items[idx].answer.append(textDelta)
-        case let .done(_, fullText, error):
+        case let .rich(_, eventJson):
+            guard items[idx].isStreaming && !items[idx].isCancelled else { return }
+            if let data = eventJson.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let kind = obj["kind"] as? String {
+                switch kind {
+                case "session_meta":
+                    if let strat = obj["strategy"] as? String {
+                        items[idx].strategy = strat
+                    }
+                case "step_started", "step_updated":
+                    if let stepObj = obj["step"] as? [String: Any],
+                       let sid = stepObj["step_id"] as? String,
+                       let lbl = stepObj["label"] as? String {
+                        let status = stepObj["status"] as? String ?? "running"
+                        if let existingIdx = items[idx].steps.firstIndex(where: { $0.id == sid }) {
+                            items[idx].steps[existingIdx].label = lbl
+                            items[idx].steps[existingIdx].status = status
+                        } else {
+                            items[idx].steps.append(SideQuestionStepItem(id: sid, label: lbl, status: status))
+                        }
+                    }
+                case "write_blocked":
+                    if let notice = obj["notice"] as? [String: Any],
+                       let toolName = notice["tool_name"] as? String,
+                       let reason = notice["reason"] as? String {
+                        let text = "\(toolName): \(reason)"
+                        if !items[idx].writeBlocks.contains(text) {
+                            items[idx].writeBlocks.append(text)
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+        case let .done(_, fullText, error, cancelled):
             let trimmedFull = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedFull.isEmpty {
                 items[idx].answer = fullText
             }
-            items[idx].error = error
+            if cancelled || items[idx].isCancelled {
+                items[idx].isCancelled = true
+                items[idx].error = nil
+            } else {
+                items[idx].error = error
+            }
             items[idx].isStreaming = false
+            cancelledSideQuestionEntryIds.remove(entryId)
             activeSideQuestionListeners.removeValue(forKey: entryId)
             if !items[idx].requestId.isEmpty {
                 activeSideQuestionRequestIds.remove(items[idx].requestId)
@@ -6991,12 +7454,27 @@ public final class OrbitIosStore: ObservableObject {
 
     public func clearSideQuestions() {
         let key = activeSideQuestionScopeKey
+        let hid = selectedHostId
+        let aid = selectedAgentId
+        let cwd = activeCwd
+        let coreRef = core
         if let existing = sideQuestionsByScope.removeValue(forKey: key) {
             for entry in existing {
                 activeSideQuestionListeners.removeValue(forKey: entry.id)
                 if !entry.requestId.isEmpty {
                     activeSideQuestionRequestIds.remove(entry.requestId)
+                    if let hid, let coreRef, entry.isStreaming {
+                        let reqId = entry.requestId
+                        Task.detached(priority: .utility) {
+                            _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+                        }
+                    }
                 }
+            }
+        }
+        if let hid, let coreRef {
+            Task.detached(priority: .utility) {
+                _ = try? coreRef.resetSideQuestionThread(hostId: hid, agentId: aid, cwd: cwd, clearHistory: true)
             }
         }
         hapticLight()
@@ -7017,7 +7495,7 @@ public final class OrbitIosStore: ObservableObject {
     // MARK: - Fleet Daemon Version & One-Click Over-the-Wire Update
 
     public var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.22"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.23"
     }
 
     public func isHostProtocolBehind(_ host: FfiHostCard) -> Bool {
@@ -7620,6 +8098,8 @@ public extension FfiAgentCard {
     /// True when the agent is idle in the foreground and only waiting on background tasks / timers.
     var isBackgroundWaiting: Bool {
         if hasBackgroundTasks { return true }
+        let lower = statusLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("waiting") { return true }
         return OrbitAgentLogic.isBackgroundWaitingStatusLabel(statusLabel)
     }
 

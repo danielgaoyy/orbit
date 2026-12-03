@@ -206,3 +206,9 @@ sidebar.deleteProjectRunningMany
 sidebar.filesOnDiskUntouched
 store.projectRenamed
 store.failedRenameProject
+
+# Side Question (/btw)
+sideQuestion.promoteAction
+sideQuestion.promoteToEdit
+sideQuestion.thinkingLabel
+sideQuestion.stoppedLabel

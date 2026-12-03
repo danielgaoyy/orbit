@@ -966,6 +966,9 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           [key]: directive,
         },
       }));
+      if (directive === "btw") {
+        void ctx.actions.warmSideQuestionSession();
+      }
     },
 
 

@@ -13,6 +13,7 @@ import {
   FileWarning,
   GitCompareArrows,
   Info,
+  MessageCircleQuestion,
   MessageSquarePlus,
   Pencil,
   RefreshCw,
@@ -595,6 +596,20 @@ export const FileViewerTab = memo(function FileViewerTab({
     codeVirtualizer,
   ]);
 
+  const handleAskSideQuestion = () => {
+    const selectedText = window.getSelection()?.toString()?.trim() ?? "";
+    const sourceText = isEditMode && draft ? draft.content : data?.content;
+    const raw =
+      selectedText ||
+      (isLogFile ? logLines.map((l) => l.plain).join("\n") : (sourceText ?? ""));
+    const excerpt = raw.trim().slice(0, 4000);
+    orbitActions.askSideQuestionWithQuote({
+      label: selectedText ? `${relPath} (selection)` : relPath,
+      path: relPath,
+      content: excerpt || `(empty file: ${relPath})`,
+    });
+  };
+
   const handleCopyContent = async () => {
     const sourceText = isEditMode && draft ? draft.content : data?.content;
     if (sourceText == null) return;
@@ -969,6 +984,16 @@ export const FileViewerTab = memo(function FileViewerTab({
                   </button>
                 </SimpleTooltip>
               )}
+              <SimpleTooltip label={t("sideQuestion.askAboutFile")}>
+                <button
+                  type="button"
+                  aria-label={t("sideQuestion.askAboutFile")}
+                  onClick={handleAskSideQuestion}
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-md transition-colors"
+                >
+                  <MessageCircleQuestion className="h-[13px] w-[13px]" />
+                </button>
+              </SimpleTooltip>
               <button
                 type="button"
                 title="Copy file contents"

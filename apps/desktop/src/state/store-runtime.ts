@@ -17,6 +17,8 @@ import type {
   ReasoningEffort,
   ReleaseUpdateInfo,
   SessionMode,
+  SideQuestionAttachment,
+  SideQuestionQuote,
   SlashDirective,
   UiZoomState,
 } from "@/lib/orbit-ipc";
@@ -31,6 +33,7 @@ import type {
   ReviewScope,
   SettingsSectionTarget,
   SidePanelOpenSource,
+  SideQuestionModelOverride,
   SimpleSyncGate,
   StagePullGate,
   TerminalSplitDirection,
@@ -66,7 +69,7 @@ export interface OrbitCrossSliceActions {
     includeDesktopApp?: boolean;
     onlyHostIds?: string[];
   }): Promise<void>;
-  reloadFleetAndHosts(initialBootstrap?: boolean): Promise<void>;
+  reloadFleetAndHosts(initialBootstrap?: boolean, fleetOverviewOnly?: boolean): Promise<void>;
   reloadHostDetail(hostId: string, includeFleetOverview?: boolean): Promise<void>;
   pullStageDelta(hostId: string, agentId: string, forceFull?: boolean): Promise<void>;
   loadEarlierStageTurns(
@@ -112,6 +115,7 @@ export interface OrbitCrossSliceActions {
   ensureWorkspaceFiles(hostId: string, cwd: string, force?: boolean): Promise<void>;
   addContextMention(item: ContextMentionItem): void;
   captureActiveTerminalTail(): { label: string; lineCount: number; content: string } | null;
+  submitComposer(steerImmediately?: boolean): Promise<void>;
   _submitComposerUnlocked(
     hostId: string,
     key: string,
@@ -270,6 +274,60 @@ export interface OrbitCrossSliceActions {
     source?: SidePanelOpenSource;
     activate?: boolean;
   }): void;
+  hydrateSideQuestionThread(
+    scopeOverride?: string,
+    targetOverride?: {
+      hostId: string;
+      agentId: string | null;
+      cwd: string;
+    },
+  ): Promise<void>;
+  warmSideQuestionSession(
+    scopeOverride?: string,
+    targetOverride?: {
+      hostId: string;
+      agentId: string | null;
+      cwd: string;
+      provider?: ProviderKind;
+      acpAgentId?: string | null;
+      model?: string | null;
+      effort?: ReasoningEffort | null;
+      fastMode?: boolean | null;
+    },
+  ): Promise<void>;
+  resetSideQuestionThread(
+    clearHistory: boolean,
+    scopeOverride?: string,
+    targetOverride?: {
+      hostId: string;
+      agentId: string | null;
+      cwd: string;
+    },
+  ): Promise<void>;
+  promoteSideQuestionToSession(opts?: {
+    scopeOverride?: string;
+    hostId?: string;
+    agentId?: string | null;
+    cwd?: string;
+    worktree?: boolean;
+    branch?: string | null;
+    baseRef?: string | null;
+    title?: string | null;
+    initialPrompt?: string | null;
+  }): Promise<string | null>;
+  setSideQuestionModelOverride(
+    override: SideQuestionModelOverride | null,
+    scopeOverride?: string,
+  ): void;
+  addSideQuestionQuote(quote: SideQuestionQuote, scopeOverride?: string): void;
+  removeSideQuestionQuote(index: number, scopeOverride?: string): void;
+  addSideQuestionAttachment(attachment: SideQuestionAttachment, scopeOverride?: string): void;
+  removeSideQuestionAttachment(index: number, scopeOverride?: string): void;
+  askSideQuestionWithQuote(quote: SideQuestionQuote, prompt?: string): void;
+  sendSideQuestionToMainChat(
+    text: string,
+    opts?: { sendImmediately?: boolean; scopeOverride?: string },
+  ): void;
   submitSideQuestion(
     rawQuestion?: string,
     targetOverride?: {
@@ -281,6 +339,7 @@ export interface OrbitCrossSliceActions {
       draftProvider?: ProviderKind;
       draftAcpAgentId?: string | null;
       draftModels?: Partial<Record<ProviderKind, string | null>>;
+      forceFreshFork?: boolean;
     },
   ): Promise<void>;
   openProviderSubagentTimeline(

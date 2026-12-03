@@ -1065,6 +1065,7 @@ fun StreamStageScreen(
                                                 stableKey = row.stableKey,
                                                 activeCwd = ui.activeCwd,
                                                 autoExpandForError = row.autoExpandForError,
+                                                isTurnActive = row.isTurnActive,
                                                 describeStep = { store.describeStep(it) },
                                                 onOpenDiffFile = { filePath -> onOpenDiffForFile(filePath) },
                                                 onQuoteDiffLine = { path, lineLabel, content ->

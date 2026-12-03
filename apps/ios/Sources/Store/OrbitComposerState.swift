@@ -180,9 +180,21 @@ public final class OrbitComposerState: ObservableObject {
             }
         }
     }
-    @Published public var attachedContexts: [ComposerContextItem] = []
+    @Published public var attachedContexts: [ComposerContextItem] = [] {
+        didSet {
+            if oldValue != attachedContexts {
+                onDraftMutated?()
+            }
+        }
+    }
     @Published public var registeredInlineMentions: [InlineMentionRegistration] = []
-    @Published public var quotedDiffSnippets: [QuotedDiffSnippet] = []
+    @Published public var quotedDiffSnippets: [QuotedDiffSnippet] = [] {
+        didSet {
+            if oldValue != quotedDiffSnippets {
+                onDraftMutated?()
+            }
+        }
+    }
     @Published public var focusNonce: Int = 0
     @Published public var blurNonce: Int = 0
     @Published public var busySubmitMode: OrbitBusySubmitMode = .queue {

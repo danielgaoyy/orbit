@@ -978,7 +978,6 @@ struct OmniComposerView: View {
                 // [Context Occupancy Ring + % Pill] (H-29, hidden on new drafts & Personal Agent)
                 ContextOccupancyPillView(store: store)
 
-                // [Access Permissions] Compact Popover (hidden on minimalist Personal Agent chat)
                 if !store.isActiveAgentPersonalAgent {
                     Button {
                         composer.requestBlur()

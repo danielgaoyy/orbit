@@ -17,6 +17,28 @@ pub const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 #[cfg(windows)]
 pub const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Build a `tokio::process::Command` configured with `CREATE_NO_WINDOW` on Windows so
+/// background `git`, `gh`, `ssh`, and LSP invocations never flash `conhost.exe` windows.
+pub fn headless_tokio_command<S: AsRef<std::ffi::OsStr>>(program: S) -> tokio::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(WIN_CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Build a `std::process::Command` configured with `CREATE_NO_WINDOW` on Windows.
+pub fn headless_std_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WIN_CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Resolve the current user's home directory portably across Unix (`HOME`) and Windows
 /// (`USERPROFILE`, `HOMEDRIVE` + `HOMEPATH`).
 pub fn resolve_user_home_dir() -> Option<PathBuf> {

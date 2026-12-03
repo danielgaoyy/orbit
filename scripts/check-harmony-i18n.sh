@@ -12,6 +12,7 @@ ENFORCED_ETS_PATHS=(
   "apps/harmony/entry/src/main/ets/components/common/OrbitAgentListItem.ets"
   "apps/harmony/entry/src/main/ets/components/common/OrbitCommonControls.ets"
   "apps/harmony/entry/src/main/ets/components/common/OrbitSubagentAvatar.ets"
+  "apps/harmony/entry/src/main/ets/components/composer/ContextOccupancyPill.ets"
   "apps/harmony/entry/src/main/ets/components/composer/ModelPickerSheet.ets"
   "apps/harmony/entry/src/main/ets/components/composer/OmniComposer.ets"
   "apps/harmony/entry/src/main/ets/components/sheets/AutomationsSheet.ets"

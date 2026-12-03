@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -1046,7 +1046,7 @@ impl LspClientSession {
         canonical_cwd: PathBuf,
         init_timeout: Duration,
     ) -> Result<Arc<Self>, String> {
-        let mut cmd = Command::new(&binary_path);
+        let mut cmd = crate::platform::headless_tokio_command(&binary_path);
         cmd.args(&config.args)
             .current_dir(&canonical_cwd)
             .stdin(Stdio::piped())

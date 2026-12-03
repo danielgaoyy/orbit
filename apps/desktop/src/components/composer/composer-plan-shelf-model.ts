@@ -3,6 +3,7 @@ import type { SessionPlanStepView, StageTurnView } from "../../lib/orbit-ipc.ts"
 export type PlanActivityMode =
   | "foreground"
   | "background_active"
+  | "timer_waiting"
   | "awaiting_decision"
   | "stopped";
 
@@ -25,13 +26,14 @@ export function resolvePlanActivityMode(input: PlanActivityInput): PlanActivityM
   if (
     input.hasBackgroundTasks ||
     input.hasRunningSubagents ||
-    input.hasArmedTimers ||
     (input.activeSubagentsCount ?? 0) > 0 ||
     (input.runningBackgroundTasksCount ?? 0) > 0 ||
-    (input.armedTimersCount ?? 0) > 0 ||
     input.hasActiveGoal
   ) {
     return "background_active";
+  }
+  if (input.hasArmedTimers || (input.armedTimersCount ?? 0) > 0) {
+    return "timer_waiting";
   }
   return "stopped";
 }
@@ -77,6 +79,10 @@ export function presentPlanStep(
       state = "running";
     } else if (mode === "awaiting_decision" && !isFromPreviousTurn) {
       state = "waiting";
+    } else if (mode === "timer_waiting" && !isFromPreviousTurn) {
+      // Pure conditional timer wait (no foreground turn, active subagents, or background tasks):
+      // keep the step calm without spinning as "running" or falsely marking "(paused)".
+      state = "pending";
     } else if (mode !== "stopped" && isFromPreviousTurn) {
       // Carried-over step during an active continuation turn stays neutral (neither spinning nor "(paused)").
       state = "pending";

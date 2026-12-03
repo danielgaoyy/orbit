@@ -138,7 +138,7 @@ impl From<CliProvider> for ProviderKind {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliMode {
     Default,
     Auto,
@@ -441,8 +441,9 @@ enum Commands {
         /// ACP registry agent ID when `--provider acp` is selected (e.g. `opencode`, `gemini-cli`, or custom ID).
         #[arg(long)]
         acp_agent: Option<String>,
-        #[arg(short, long, value_enum, default_value = "accept-edits")]
-        mode: CliMode,
+        /// Permission mode override (inherits calling parent session's mode when `ORBIT_AGENT_ID` is set; defaults to `accept-edits`).
+        #[arg(short, long, value_enum)]
+        mode: Option<CliMode>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long, value_enum)]
@@ -1873,6 +1874,79 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let client = connect_cli_server(&home_dir, &server, via_relay).await?;
             let mut sub_rx = client.subscribe();
 
+            let effective_mode = match mode {
+                Some(explicit) => SessionMode::from(explicit),
+                None if profile.is_some() => SessionMode::Default,
+                None => {
+                    if let Some(ref caller_id) = env_caller {
+                        let lookup_req_id = Uuid::new_v4();
+                        let caller_agent = match client
+                            .request(
+                                WireMessage::ListAgents {
+                                    request_id: lookup_req_id,
+                                    workspace_id: None,
+                                    include_archived: true,
+                                    include_background: true,
+                                    parent_agent_id: None,
+                                },
+                                Duration::from_secs(5),
+                                |w| {
+                                    matches!(
+                                        w,
+                                        WireMessage::AgentsSnapshot { request_id: r, .. }
+                                            | WireMessage::RpcError { request_id: Some(r), .. }
+                                            if *r == lookup_req_id
+                                    )
+                                },
+                            )
+                            .await
+                        {
+                            Ok(WireMessage::AgentsSnapshot { agents, .. }) => {
+                                agents.into_iter().find(|a| a.agent_id == *caller_id)
+                            }
+                            _ => None,
+                        };
+                        let account_default = if caller_agent
+                            .as_ref()
+                            .is_some_and(orbit_protocol::AgentSummary::is_personal_router)
+                        {
+                            let cfg_req_id = Uuid::new_v4();
+                            match client
+                                .request(
+                                    WireMessage::GetOrchestrationConfig {
+                                        request_id: cfg_req_id,
+                                    },
+                                    Duration::from_secs(5),
+                                    |w| {
+                                        matches!(
+                                            w,
+                                            WireMessage::OrchestrationConfigSnapshot {
+                                                request_id: r,
+                                                ..
+                                            } | WireMessage::RpcError {
+                                                request_id: Some(r),
+                                                ..
+                                            } if *r == cfg_req_id
+                                        )
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) => {
+                                    config.default_session_mode
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        resolve_cli_run_mode(None, false, caller_agent.as_ref(), account_default)
+                    } else {
+                        SessionMode::AcceptEdits
+                    }
+                }
+            };
+
             let req_id = Uuid::new_v4();
             let resp = client
                 .request(
@@ -1891,7 +1965,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         } else {
                             None
                         },
-                        mode: mode.into(),
+                        mode: effective_mode,
                         initial_prompt: prompt,
                         initial_display_prompt: None,
                         initial_badges: Vec::new(),
@@ -2532,6 +2606,11 @@ fn start_cloudflare_tunnel_service(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
     let child = cmd.spawn()?;
     let _ = std::fs::write(&pid_path, format!("{}\n", child.id()));
@@ -3554,6 +3633,31 @@ fn resolve_cli_send_behavior(
     }
 }
 
+fn resolve_cli_run_mode(
+    explicit_mode: Option<CliMode>,
+    has_profile: bool,
+    caller: Option<&orbit_protocol::AgentSummary>,
+    account_default_mode: Option<SessionMode>,
+) -> SessionMode {
+    if let Some(m) = explicit_mode {
+        return SessionMode::from(m);
+    }
+    if has_profile {
+        return SessionMode::Default;
+    }
+    let clean_account_default = account_default_mode.filter(|m| !matches!(m, SessionMode::Plan));
+    let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
+    if let Some(c) = caller {
+        if !caller_is_router {
+            return c.mode.clone();
+        }
+        return clean_account_default
+            .or_else(|| (!matches!(c.mode, SessionMode::Plan)).then(|| c.mode.clone()))
+            .unwrap_or(SessionMode::AcceptEdits);
+    }
+    clean_account_default.unwrap_or(SessionMode::AcceptEdits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3588,9 +3692,75 @@ mod tests {
             run_default.command,
             Commands::Run {
                 auto_approve: false,
+                mode: None,
                 ..
             }
         ));
+
+        let run_explicit_mode =
+            Cli::try_parse_from(["orbit", "run", "--mode", "full-access", "hello"])
+                .expect("run explicit mode");
+        assert!(matches!(
+            run_explicit_mode.command,
+            Commands::Run {
+                mode: Some(CliMode::FullAccess),
+                ..
+            }
+        ));
+
+        let now = chrono::Utc::now();
+        let parent_full = orbit_protocol::AgentSummary {
+            agent_id: "ag_p".into(),
+            workspace_id: "ws_p".into(),
+            cwd: "/tmp/repo".into(),
+            title: "Parent".into(),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            status: orbit_protocol::AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: std::collections::HashMap::new(),
+            attention: orbit_protocol::AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        assert_eq!(
+            resolve_cli_run_mode(None, false, Some(&parent_full), None),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            resolve_cli_run_mode(Some(CliMode::Plan), false, Some(&parent_full), None),
+            SessionMode::Plan
+        );
+        assert_eq!(
+            resolve_cli_run_mode(None, true, Some(&parent_full), None),
+            SessionMode::Default
+        );
+        assert_eq!(
+            resolve_cli_run_mode(None, false, None, None),
+            SessionMode::AcceptEdits
+        );
 
         let run_long =
             Cli::try_parse_from(["orbit", "run", "--auto-approve", "hello"]).expect("run long");

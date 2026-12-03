@@ -769,6 +769,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_conditional_timer(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_side_question(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_workflow_run(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_enable_manual_passphrase(
@@ -877,7 +879,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_artifact(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_side_question_thread_json(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_tool_call_diff(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_repos_inspection(
     ): Int
@@ -945,6 +953,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_project_order(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_promote_side_question_to_session_json(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_provider_subagent_timeline(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_push_registration_status(
@@ -988,6 +998,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reorder_queued_prompts(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_request_git_repos_inspection(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_side_question_thread(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal(
     ): Int
@@ -1097,6 +1109,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_upsert_project(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_warm_side_session_json(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_workspace_board(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_workspace_events(
@@ -1125,13 +1139,9 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft(
     ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy(
-    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_control_operation_status(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_sandbox_config(
-    ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_discard_files(
     ): Int
@@ -1347,6 +1357,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cancel_conditional_timer(`ptr`: Long,`hostId`: RustBuffer.ByValue,`timerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cancel_side_question(`ptr`: Long,`hostId`: RustBuffer.ByValue,`requestId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cancel_workflow_run(`ptr`: Long,`hostId`: RustBuffer.ByValue,`runId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_enable_manual_passphrase(`ptr`: Long,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1455,7 +1467,13 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_artifact(`ptr`: Long,`hostId`: RustBuffer.ByValue,`artifactId`: RustBuffer.ByValue,`version`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_side_question_thread_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_tool_call_diff(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`seq`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(`ptr`: Long,`hostId`: RustBuffer.ByValue,`days`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_repos_inspection(`ptr`: Long,`hostId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1523,6 +1541,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_project_order(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_promote_side_question_to_session_json(`ptr`: Long,`reqJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_provider_subagent_timeline(`ptr`: Long,`hostId`: RustBuffer.ByValue,`parentAgentId`: RustBuffer.ByValue,`subagentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_push_registration_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -1566,6 +1586,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reorder_queued_prompts(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`queueIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_request_git_repos_inspection(`ptr`: Long,`hostId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`extraDirs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reset_side_question_thread(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`clearHistory`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resize_terminal(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cols`: Short,`rows`: Short,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1675,6 +1697,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_upsert_project(`ptr`: Long,`projectId`: RustBuffer.ByValue,`hostId`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`directories`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_warm_side_session_json(`ptr`: Long,`reqJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_workspace_board(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_workspace_events(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1703,13 +1727,9 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_composer_draft(`ptr`: Long,`draftKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_control_operation_status(`ptr`: Long,`hostId`: RustBuffer.ByValue,`opId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_sandbox_config(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(`ptr`: Long,`hostId`: RustBuffer.ByValue,`days`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_discard_files(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`paths`: RustBuffer.ByValue,`includeUntracked`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2058,6 +2078,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_conditional_timer() and 0xFFFF) != 49397) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_side_question() and 0xFFFF) != 48402) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_workflow_run() and 0xFFFF) != 30638) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2220,7 +2243,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_artifact() and 0xFFFF) != 65066) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy() and 0xFFFF) != 59962) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_side_question_thread_json() and 0xFFFF) != 35420) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_tool_call_diff() and 0xFFFF) != 27316) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights() and 0xFFFF) != 41594) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_repos_inspection() and 0xFFFF) != 62271) {
@@ -2322,6 +2354,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_project_order() and 0xFFFF) != 21866) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_promote_side_question_to_session_json() and 0xFFFF) != 64647) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_provider_subagent_timeline() and 0xFFFF) != 12093) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2386,6 +2421,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_request_git_repos_inspection() and 0xFFFF) != 52199) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_side_question_thread() and 0xFFFF) != 2297) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal() and 0xFFFF) != 57060) {
@@ -2550,6 +2588,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_upsert_project() and 0xFFFF) != 43684) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_warm_side_session_json() and 0xFFFF) != 38939) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_workspace_board() and 0xFFFF) != 1727) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2592,16 +2633,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft() and 0xFFFF) != 61117) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy() and 0xFFFF) != 61576) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_control_operation_status() and 0xFFFF) != 36564) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_sandbox_config() and 0xFFFF) != 35735) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights() and 0xFFFF) != 35096) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_discard_files() and 0xFFFF) != 8194) {
@@ -3735,6 +3770,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `cancelConditionalTimer`(`hostId`: kotlin.String, `timerId`: kotlin.String): FfiConditionalTimerRecord
     
+    fun `cancelSideQuestion`(`hostId`: kotlin.String, `requestId`: kotlin.String)
+    
     fun `cancelWorkflowRun`(`hostId`: kotlin.String, `runId`: kotlin.String): FfiWorkflowRunRecord
     
     fun `cloudSyncEnableManualPassphrase`(`passphrase`: kotlin.String): FfiCloudSyncStatus
@@ -3843,7 +3880,13 @@ public interface OrbitMobileCoreInterface {
     
     fun `getArtifact`(`hostId`: kotlin.String, `artifactId`: kotlin.String, `version`: kotlin.UInt?): FfiArtifactDetail
     
+    fun `getContextOccupancy`(`hostId`: kotlin.String, `agentId`: kotlin.String): FfiContextOccupancyBreakdown
+    
+    fun `getSideQuestionThreadJson`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String): kotlin.String?
+    
     fun `getToolCallDiff`(`hostId`: kotlin.String, `agentId`: kotlin.String, `seq`: kotlin.ULong): List<FfiDiffFile>
+    
+    fun `getUsageInsights`(`hostId`: kotlin.String, `days`: kotlin.UInt): FfiUsageInsightsSnapshot
     
     fun `gitReposInspection`(`hostId`: kotlin.String, `path`: kotlin.String): FfiGitReposInspection?
     
@@ -3911,6 +3954,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `projectOrder`(): List<kotlin.String>
     
+    fun `promoteSideQuestionToSessionJson`(`reqJson`: kotlin.String): kotlin.String
+    
     fun `providerSubagentTimeline`(`hostId`: kotlin.String, `parentAgentId`: kotlin.String, `subagentId`: kotlin.String): List<FfiProviderSubagentEvent>
     
     fun `pushRegistrationStatus`(): FfiPushRegistrationStatus
@@ -3954,6 +3999,8 @@ public interface OrbitMobileCoreInterface {
     fun `reorderQueuedPrompts`(`hostId`: kotlin.String, `agentId`: kotlin.String, `queueIds`: List<kotlin.String>)
     
     fun `requestGitReposInspection`(`hostId`: kotlin.String, `path`: kotlin.String, `extraDirs`: List<kotlin.String>)
+    
+    fun `resetSideQuestionThread`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String, `clearHistory`: kotlin.Boolean)
     
     fun `resizeTerminal`(`hostId`: kotlin.String, `cols`: kotlin.UShort, `rows`: kotlin.UShort)
     
@@ -4063,6 +4110,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `upsertProject`(`projectId`: kotlin.String?, `hostId`: kotlin.String, `name`: kotlin.String, `directories`: List<kotlin.String>): FfiClientProject
     
+    fun `warmSideSessionJson`(`reqJson`: kotlin.String): kotlin.String
+    
     fun `workspaceBoard`(`hostId`: kotlin.String, `workspaceId`: kotlin.String): FfiWorkspaceBoardSnapshot?
     
     fun `workspaceEvents`(`hostId`: kotlin.String, `workspaceId`: kotlin.String): List<FfiWorkspaceEvent>
@@ -4091,13 +4140,9 @@ public interface OrbitMobileCoreInterface {
     
     fun `getComposerDraft`(`draftKey`: kotlin.String): kotlin.String?
     
-    fun `getContextOccupancy`(`hostId`: kotlin.String, `agentId`: kotlin.String): FfiContextOccupancyBreakdown
-    
     fun `getControlOperationStatus`(`hostId`: kotlin.String, `opId`: kotlin.String): FfiControlOperationStatus
     
     fun `getSandboxConfig`(`hostId`: kotlin.String): FfiSandboxPolicy?
-    
-    fun `getUsageInsights`(`hostId`: kotlin.String, `days`: kotlin.UInt): FfiUsageInsightsSnapshot
     
     fun `gitDiscardFiles`(`hostId`: kotlin.String, `cwd`: kotlin.String, `paths`: List<kotlin.String>, `includeUntracked`: kotlin.Boolean): GitMutationOutcome
     
@@ -4562,6 +4607,21 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     )
     }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `cancelSideQuestion`(`hostId`: kotlin.String, `requestId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cancel_side_question(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`requestId`),_status)
+}
+    }
+    
     
 
     
@@ -5381,6 +5441,39 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     
 
+    
+    @Throws(FfiOrbitException::class)override fun `getContextOccupancy`(`hostId`: kotlin.String, `agentId`: kotlin.String): FfiContextOccupancyBreakdown {
+            return FfiConverterTypeFfiContextOccupancyBreakdown.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `getSideQuestionThreadJson`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_side_question_thread_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterOptionalString.lower(`agentId`),
+        FfiConverterString.lower(`cwd`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `getToolCallDiff`(`hostId`: kotlin.String, `agentId`: kotlin.String, `seq`: kotlin.ULong): List<FfiDiffFile> {
             return FfiConverterSequenceTypeFfiDiffFile.lift(
     callWithHandle {
@@ -5391,6 +5484,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         FfiConverterString.lower(`hostId`),
         FfiConverterString.lower(`agentId`),
         FfiConverterULong.lower(`seq`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `getUsageInsights`(`hostId`: kotlin.String, `days`: kotlin.UInt): FfiUsageInsightsSnapshot {
+            return FfiConverterTypeFfiUsageInsightsSnapshot.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterUInt.lower(`days`),_status)
 }
     }
     )
@@ -5883,6 +5992,21 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     
 
+    
+    @Throws(FfiOrbitException::class)override fun `promoteSideQuestionToSessionJson`(`reqJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_promote_side_question_to_session_json(
+        it,
+        
+        FfiConverterString.lower(`reqJson`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `providerSubagentTimeline`(`hostId`: kotlin.String, `parentAgentId`: kotlin.String, `subagentId`: kotlin.String): List<FfiProviderSubagentEvent> {
             return FfiConverterSequenceTypeFfiProviderSubagentEvent.lift(
     callWithHandle {
@@ -6205,6 +6329,23 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         FfiConverterString.lower(`hostId`),
         FfiConverterString.lower(`path`),
         FfiConverterSequenceString.lower(`extraDirs`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `resetSideQuestionThread`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String, `clearHistory`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reset_side_question_thread(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterOptionalString.lower(`agentId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterBoolean.lower(`clearHistory`),_status)
 }
     }
     
@@ -7051,6 +7192,21 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     
 
+    
+    @Throws(FfiOrbitException::class)override fun `warmSideSessionJson`(`reqJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_warm_side_session_json(
+        it,
+        
+        FfiConverterString.lower(`reqJson`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `workspaceBoard`(`hostId`: kotlin.String, `workspaceId`: kotlin.String): FfiWorkspaceBoardSnapshot? {
             return FfiConverterOptionalTypeFfiWorkspaceBoardSnapshot.lift(
     callWithHandle {
@@ -7266,22 +7422,6 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
 
     
-    @Throws(FfiOrbitException::class)override fun `getContextOccupancy`(`hostId`: kotlin.String, `agentId`: kotlin.String): FfiContextOccupancyBreakdown {
-            return FfiConverterTypeFfiContextOccupancyBreakdown.lift(
-    callWithHandle {
-    uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(
-        it,
-        
-        FfiConverterString.lower(`hostId`),
-        FfiConverterString.lower(`agentId`),_status)
-}
-    }
-    )
-    }
-    
-
-    
     @Throws(FfiOrbitException::class)override fun `getControlOperationStatus`(`hostId`: kotlin.String, `opId`: kotlin.String): FfiControlOperationStatus {
             return FfiConverterTypeFfiControlOperationStatus.lift(
     callWithHandle {
@@ -7306,22 +7446,6 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         it,
         
         FfiConverterString.lower(`hostId`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    @Throws(FfiOrbitException::class)override fun `getUsageInsights`(`hostId`: kotlin.String, `days`: kotlin.UInt): FfiUsageInsightsSnapshot {
-            return FfiConverterTypeFfiUsageInsightsSnapshot.lift(
-    callWithHandle {
-    uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(
-        it,
-        
-        FfiConverterString.lower(`hostId`),
-        FfiConverterUInt.lower(`days`),_status)
 }
     }
     )
@@ -10530,11 +10654,21 @@ data class FfiAskSideQuestionRequest (
     , 
     var `provider`: FfiProviderKind
     , 
+    var `acpAgentId`: kotlin.String?
+    , 
     var `model`: kotlin.String?
+    , 
+    var `effort`: FfiReasoningEffort?
+    , 
+    var `fastMode`: kotlin.Boolean?
     , 
     var `question`: kotlin.String
     , 
     var `contextSummary`: kotlin.String
+    , 
+    var `forceFreshFork`: kotlin.Boolean
+    , 
+    var `entryId`: kotlin.String?
     
 ){
     
@@ -10556,8 +10690,13 @@ public object FfiConverterTypeFfiAskSideQuestionRequest: FfiConverterRustBuffer<
             FfiConverterString.read(buf),
             FfiConverterTypeFfiProviderKind.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiReasoningEffort.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -10566,9 +10705,14 @@ public object FfiConverterTypeFfiAskSideQuestionRequest: FfiConverterRustBuffer<
             FfiConverterOptionalString.allocationSize(value.`agentId`) +
             FfiConverterString.allocationSize(value.`cwd`) +
             FfiConverterTypeFfiProviderKind.allocationSize(value.`provider`) +
+            FfiConverterOptionalString.allocationSize(value.`acpAgentId`) +
             FfiConverterOptionalString.allocationSize(value.`model`) +
+            FfiConverterOptionalTypeFfiReasoningEffort.allocationSize(value.`effort`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`fastMode`) +
             FfiConverterString.allocationSize(value.`question`) +
-            FfiConverterString.allocationSize(value.`contextSummary`)
+            FfiConverterString.allocationSize(value.`contextSummary`) +
+            FfiConverterBoolean.allocationSize(value.`forceFreshFork`) +
+            FfiConverterOptionalString.allocationSize(value.`entryId`)
     )
 
     override fun write(value: FfiAskSideQuestionRequest, buf: ByteBuffer) {
@@ -10576,9 +10720,14 @@ public object FfiConverterTypeFfiAskSideQuestionRequest: FfiConverterRustBuffer<
             FfiConverterOptionalString.write(value.`agentId`, buf)
             FfiConverterString.write(value.`cwd`, buf)
             FfiConverterTypeFfiProviderKind.write(value.`provider`, buf)
+            FfiConverterOptionalString.write(value.`acpAgentId`, buf)
             FfiConverterOptionalString.write(value.`model`, buf)
+            FfiConverterOptionalTypeFfiReasoningEffort.write(value.`effort`, buf)
+            FfiConverterOptionalBoolean.write(value.`fastMode`, buf)
             FfiConverterString.write(value.`question`, buf)
             FfiConverterString.write(value.`contextSummary`, buf)
+            FfiConverterBoolean.write(value.`forceFreshFork`, buf)
+            FfiConverterOptionalString.write(value.`entryId`, buf)
     }
 }
 
@@ -19681,6 +19830,8 @@ data class FfiUsageDailyPoint (
     , 
     var `cacheReadTokens`: kotlin.ULong
     , 
+    var `cacheWriteTokens`: kotlin.ULong
+    , 
     var `costUsd`: kotlin.Double
     , 
     var `turns`: kotlin.UInt
@@ -19704,6 +19855,7 @@ public object FfiConverterTypeFfiUsageDailyPoint: FfiConverterRustBuffer<FfiUsag
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterUInt.read(buf),
         )
@@ -19714,6 +19866,7 @@ public object FfiConverterTypeFfiUsageDailyPoint: FfiConverterRustBuffer<FfiUsag
             FfiConverterULong.allocationSize(value.`inputTokens`) +
             FfiConverterULong.allocationSize(value.`outputTokens`) +
             FfiConverterULong.allocationSize(value.`cacheReadTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheWriteTokens`) +
             FfiConverterDouble.allocationSize(value.`costUsd`) +
             FfiConverterUInt.allocationSize(value.`turns`)
     )
@@ -19723,6 +19876,7 @@ public object FfiConverterTypeFfiUsageDailyPoint: FfiConverterRustBuffer<FfiUsag
             FfiConverterULong.write(value.`inputTokens`, buf)
             FfiConverterULong.write(value.`outputTokens`, buf)
             FfiConverterULong.write(value.`cacheReadTokens`, buf)
+            FfiConverterULong.write(value.`cacheWriteTokens`, buf)
             FfiConverterDouble.write(value.`costUsd`, buf)
             FfiConverterUInt.write(value.`turns`, buf)
     }
@@ -19742,6 +19896,8 @@ data class FfiUsageInsightsSnapshot (
     var `totalOutputTokens`: kotlin.ULong
     , 
     var `totalCacheReadTokens`: kotlin.ULong
+    , 
+    var `totalCacheWriteTokens`: kotlin.ULong
     , 
     var `totalTurns`: kotlin.UInt
     , 
@@ -19774,6 +19930,7 @@ public object FfiConverterTypeFfiUsageInsightsSnapshot: FfiConverterRustBuffer<F
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterSequenceTypeFfiUsageDailyPoint.read(buf),
             FfiConverterSequenceTypeFfiUsageModelBreakdown.read(buf),
@@ -19789,6 +19946,7 @@ public object FfiConverterTypeFfiUsageInsightsSnapshot: FfiConverterRustBuffer<F
             FfiConverterULong.allocationSize(value.`totalInputTokens`) +
             FfiConverterULong.allocationSize(value.`totalOutputTokens`) +
             FfiConverterULong.allocationSize(value.`totalCacheReadTokens`) +
+            FfiConverterULong.allocationSize(value.`totalCacheWriteTokens`) +
             FfiConverterUInt.allocationSize(value.`totalTurns`) +
             FfiConverterSequenceTypeFfiUsageDailyPoint.allocationSize(value.`daily`) +
             FfiConverterSequenceTypeFfiUsageModelBreakdown.allocationSize(value.`byModel`) +
@@ -19803,6 +19961,7 @@ public object FfiConverterTypeFfiUsageInsightsSnapshot: FfiConverterRustBuffer<F
             FfiConverterULong.write(value.`totalInputTokens`, buf)
             FfiConverterULong.write(value.`totalOutputTokens`, buf)
             FfiConverterULong.write(value.`totalCacheReadTokens`, buf)
+            FfiConverterULong.write(value.`totalCacheWriteTokens`, buf)
             FfiConverterUInt.write(value.`totalTurns`, buf)
             FfiConverterSequenceTypeFfiUsageDailyPoint.write(value.`daily`, buf)
             FfiConverterSequenceTypeFfiUsageModelBreakdown.write(value.`byModel`, buf)
@@ -19823,6 +19982,8 @@ data class FfiUsageModelBreakdown (
     var `outputTokens`: kotlin.ULong
     , 
     var `cacheReadTokens`: kotlin.ULong
+    , 
+    var `cacheWriteTokens`: kotlin.ULong
     , 
     var `costUsd`: kotlin.Double
     , 
@@ -19848,6 +20009,7 @@ public object FfiConverterTypeFfiUsageModelBreakdown: FfiConverterRustBuffer<Ffi
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterUInt.read(buf),
         )
@@ -19859,6 +20021,7 @@ public object FfiConverterTypeFfiUsageModelBreakdown: FfiConverterRustBuffer<Ffi
             FfiConverterULong.allocationSize(value.`inputTokens`) +
             FfiConverterULong.allocationSize(value.`outputTokens`) +
             FfiConverterULong.allocationSize(value.`cacheReadTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheWriteTokens`) +
             FfiConverterDouble.allocationSize(value.`costUsd`) +
             FfiConverterUInt.allocationSize(value.`turns`)
     )
@@ -19869,6 +20032,7 @@ public object FfiConverterTypeFfiUsageModelBreakdown: FfiConverterRustBuffer<Ffi
             FfiConverterULong.write(value.`inputTokens`, buf)
             FfiConverterULong.write(value.`outputTokens`, buf)
             FfiConverterULong.write(value.`cacheReadTokens`, buf)
+            FfiConverterULong.write(value.`cacheWriteTokens`, buf)
             FfiConverterDouble.write(value.`costUsd`, buf)
             FfiConverterUInt.write(value.`turns`, buf)
     }
@@ -26346,7 +26510,18 @@ sealed class FfiSideQuestionEvent {
     data class Done(
         val `requestId`: kotlin.String, 
         val `fullText`: kotlin.String, 
-        val `error`: kotlin.String?) : FfiSideQuestionEvent()
+        val `error`: kotlin.String?, 
+        val `cancelled`: kotlin.Boolean) : FfiSideQuestionEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class Rich(
+        val `requestId`: kotlin.String, 
+        val `eventJson`: kotlin.String) : FfiSideQuestionEvent()
         
     {
         
@@ -26378,6 +26553,11 @@ public object FfiConverterTypeFfiSideQuestionEvent : FfiConverterRustBuffer<FfiS
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalString.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            3 -> FfiSideQuestionEvent.Rich(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -26399,6 +26579,15 @@ public object FfiConverterTypeFfiSideQuestionEvent : FfiConverterRustBuffer<FfiS
                 + FfiConverterString.allocationSize(value.`requestId`)
                 + FfiConverterString.allocationSize(value.`fullText`)
                 + FfiConverterOptionalString.allocationSize(value.`error`)
+                + FfiConverterBoolean.allocationSize(value.`cancelled`)
+            )
+        }
+        is FfiSideQuestionEvent.Rich -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`requestId`)
+                + FfiConverterString.allocationSize(value.`eventJson`)
             )
         }
     }
@@ -26416,6 +26605,13 @@ public object FfiConverterTypeFfiSideQuestionEvent : FfiConverterRustBuffer<FfiS
                 FfiConverterString.write(value.`requestId`, buf)
                 FfiConverterString.write(value.`fullText`, buf)
                 FfiConverterOptionalString.write(value.`error`, buf)
+                FfiConverterBoolean.write(value.`cancelled`, buf)
+                Unit
+            }
+            is FfiSideQuestionEvent.Rich -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`requestId`, buf)
+                FfiConverterString.write(value.`eventJson`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

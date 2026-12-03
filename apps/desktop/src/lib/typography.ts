@@ -388,7 +388,19 @@ export function applyTypography(resolved: ResolvedTypography): void {
     }
   }
 
+  const snapshotVars: Record<string, string> = {};
   for (const [key, value] of Object.entries(resolved.cssVars)) {
+    const isPlatformDefaultFontVar =
+      (key === "--orbit-font-ui" && value === ORBIT_UI_DEFAULT_STACK) ||
+      (key === "--orbit-font-code" && value === ORBIT_CODE_DEFAULT_STACK);
+    if (isPlatformDefaultFontVar) {
+      if (lastAppliedTypographyVars.has(key) || style.getPropertyValue(key)) {
+        style.removeProperty(key);
+      }
+      lastAppliedTypographyVars.delete(key);
+      continue;
+    }
+    snapshotVars[key] = value;
     if (lastAppliedTypographyVars.get(key) !== value || style.getPropertyValue(key) !== value) {
       style.setProperty(key, value);
       lastAppliedTypographyVars.set(key, value);
@@ -399,7 +411,7 @@ export function applyTypography(resolved: ResolvedTypography): void {
     try {
       window.localStorage.setItem(
         TYPOGRAPHY_SNAPSHOT_STORAGE_KEY,
-        JSON.stringify(resolved.cssVars),
+        JSON.stringify(snapshotVars),
       );
     } catch {
       // Ignore storage quota errors

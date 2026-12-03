@@ -138,9 +138,11 @@ function stepStatusLabel(status: WorkflowStepStatus): string {
 }
 
 function shortCwd(cwd: string): string {
-  if (!cwd) return "~";
-  const clean = cwd.replace(/\/+$/, "");
-  const idx = clean.lastIndexOf("/");
+  if (!cwd || cwd === "~") return "~";
+  if (/^[A-Za-z]:[\\/]*$/.test(cwd)) return `${cwd[0].toUpperCase()}:/`;
+  const clean = cwd.replace(/[\\/]+$/, "");
+  if (!clean) return "/";
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
   return idx >= 0 ? clean.slice(idx + 1) || "/" : clean;
 }
 

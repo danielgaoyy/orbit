@@ -75,12 +75,18 @@ type Reply = {
   reject: (err: Error) => void;
   timer: number;
 };
+type SideStreamSink = {
+  onEvent: (ev: Record<string, unknown>) => void;
+  accumulated: string;
+  lastParseAt: number;
+};
 interface Host {
   profile: Profile;
   model: HostModel;
   subscriptions: Set<string>;
   workspaceFiles: Map<string, string[]>;
   pending: Map<string, Reply>;
+  pendingSideStreams: Map<string, SideStreamSink>;
   socket?: WebSocket;
   noise?: Noise;
   connecting?: Promise<void>;
@@ -166,6 +172,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
       subscriptions: new Set(),
       workspaceFiles: new Map(),
       pending: new Map(),
+      pendingSideStreams: new Map(),
       writes: Promise.resolve(),
     };
   }
@@ -362,6 +369,19 @@ export class WasmWebBackend implements OrbitTransportBackend {
             req.reject(err);
           }
           h.pending.clear();
+          for (const [reqId, sink] of h.pendingSideStreams.entries()) {
+            sink.onEvent({
+              kind: "done",
+              request_id: reqId,
+              full_text: sink.accumulated,
+              error: err.message,
+              cancelled: false,
+              blocks: sink.accumulated.trim()
+                ? this.wasm.render_markdown_blocks(sink.accumulated, false)
+                : [],
+            });
+          }
+          h.pendingSideStreams.clear();
           if (h.active && phase === "online") {
             h.model.connection("disconnected", err.message);
             this.notify(h);
@@ -448,7 +468,128 @@ export class WasmWebBackend implements OrbitTransportBackend {
               cwd: String(cwd),
             });
           }
+          if (
+            msg.op === "provider_subagents_snapshot" ||
+            msg.op === "provider_subagent_updated"
+          ) {
+            const parentAgentId =
+              msg.op === "provider_subagents_snapshot"
+                ? typeof msg.parent_agent_id === "string"
+                  ? msg.parent_agent_id
+                  : ""
+                : typeof (msg.subagent as { parent_agent_id?: unknown } | undefined)
+                      ?.parent_agent_id === "string"
+                  ? ((msg.subagent as { parent_agent_id: string }).parent_agent_id)
+                  : "";
+            if (parentAgentId) {
+              this.handler?.({
+                kind: "timeline_changed",
+                revision: ++this.revision,
+                host_id: h.profile.host_id,
+                agent_id: parentAgentId,
+              });
+            }
+          }
           if (changed != null) this.notify(h, changed);
+          if (msg.request_id && h.pendingSideStreams.has(msg.request_id)) {
+            const rid = msg.request_id;
+            const sink = h.pendingSideStreams.get(rid);
+            if (sink) {
+              if (msg.op === "side_question_event" && msg.event && typeof msg.event === "object") {
+                const ev = msg.event as Record<string, unknown>;
+                const kind = String(ev.kind ?? "");
+                if (kind === "session_meta") {
+                  sink.onEvent({
+                    kind: "session_meta",
+                    request_id: rid,
+                    scope_key: msg.scope_key,
+                    side_thread_id: msg.side_thread_id,
+                    entry_id: msg.entry_id,
+                    strategy: ev.strategy,
+                    synced_parent_seq: ev.synced_parent_seq ?? 0,
+                    parent_latest_seq: ev.parent_latest_seq ?? 0,
+                    cache_eligible: Boolean(ev.cache_eligible),
+                    effective_provider: ev.effective_provider,
+                    effective_acp_agent_id: ev.effective_acp_agent_id ?? null,
+                    effective_model: ev.effective_model ?? null,
+                    warm_reused: Boolean(ev.warm_reused),
+                  });
+                } else if (kind === "thinking_delta") {
+                  sink.onEvent({
+                    kind: "thinking_delta",
+                    request_id: rid,
+                    text_delta: String(ev.text_delta ?? ""),
+                  });
+                } else if (kind === "step_started") {
+                  sink.onEvent({ kind: "step_started", request_id: rid, step: ev.step });
+                } else if (kind === "step_updated") {
+                  sink.onEvent({ kind: "step_updated", request_id: rid, step: ev.step });
+                } else if (kind === "write_blocked") {
+                  sink.onEvent({ kind: "write_blocked", request_id: rid, notice: ev.notice });
+                } else if (kind === "text_delta") {
+                  const delta = String(ev.text_delta ?? "");
+                  sink.accumulated += delta;
+                  sink.onEvent({ kind: "delta", request_id: rid, text_delta: delta });
+                  const now = performance.now();
+                  if (now - sink.lastParseAt >= 85 && sink.accumulated.trim()) {
+                    sink.lastParseAt = now;
+                    const blocks = this.wasm.render_markdown_blocks(sink.accumulated, true);
+                    sink.onEvent({ kind: "blocks", request_id: rid, blocks });
+                  }
+                } else if (kind === "done") {
+                  h.pendingSideStreams.delete(rid);
+                  const full = String(ev.full_text ?? "") || sink.accumulated;
+                  sink.onEvent({
+                    kind: "done",
+                    request_id: rid,
+                    full_text: full,
+                    error: ev.error ?? null,
+                    cancelled: Boolean(ev.cancelled),
+                    usage: ev.usage ?? null,
+                    blocks: full.trim() ? this.wasm.render_markdown_blocks(full, false) : [],
+                  });
+                }
+                return;
+              }
+              if (msg.op === "side_question_delta") {
+                const delta = String(msg.text_delta ?? "");
+                sink.accumulated += delta;
+                sink.onEvent({ kind: "delta", request_id: rid, text_delta: delta });
+                const now = performance.now();
+                if (now - sink.lastParseAt >= 85 && sink.accumulated.trim()) {
+                  sink.lastParseAt = now;
+                  const blocks = this.wasm.render_markdown_blocks(sink.accumulated, true);
+                  sink.onEvent({ kind: "blocks", request_id: rid, blocks });
+                }
+                return;
+              }
+              if (msg.op === "side_question_done") {
+                h.pendingSideStreams.delete(rid);
+                const full = String(msg.full_text ?? "") || sink.accumulated;
+                sink.onEvent({
+                  kind: "done",
+                  request_id: rid,
+                  full_text: full,
+                  error: msg.error ?? null,
+                  cancelled: false,
+                  blocks: full.trim() ? this.wasm.render_markdown_blocks(full, false) : [],
+                });
+                return;
+              }
+              if (msg.op === "rpc_error") {
+                h.pendingSideStreams.delete(rid);
+                sink.onEvent({
+                  kind: "done",
+                  request_id: rid,
+                  full_text: sink.accumulated,
+                  error: String(msg.message ?? "Side question failed"),
+                  cancelled: false,
+                  blocks: [],
+                });
+                return;
+              }
+            }
+          }
           const req = msg.request_id && h.pending.get(msg.request_id);
           if (req && msg.request_id) {
             h.pending.delete(msg.request_id);
@@ -521,9 +662,14 @@ export class WasmWebBackend implements OrbitTransportBackend {
       "list_models",
       "list_provider_models",
       "list_pending_permissions",
+      "list_conditional_timers",
       "list_goal_runs",
     ])
-      this.send(h, { op, request_id: crypto.randomUUID() });
+      this.send(h, {
+        op,
+        ...(op === "list_conditional_timers" ? { include_resolved: true } : {}),
+        request_id: crypto.randomUUID(),
+      });
   }
   private async timeline(h: Host, id: string) {
     h.subscriptions.add(id);
@@ -1201,12 +1347,170 @@ export class WasmWebBackend implements OrbitTransportBackend {
         });
         return;
       }
+      case "get_usage_insights": {
+        const days = Math.min(90, Math.max(1, Math.floor(Number(a.days ?? 7)) || 7));
+        const reply = await this.rpc(h, "get_usage_insights", { days }, 15000);
+        return reply.snapshot;
+      }
+      case "get_context_occupancy": {
+        if (agent.startsWith("opt_")) {
+          return {
+            agent_id: agent,
+            model: "",
+            context_window_tokens: 0,
+            total_used_tokens: 0,
+            occupancy_percent: 0,
+            segments: [],
+          };
+        }
+        const reply = await this.rpc(
+          h,
+          "get_context_occupancy",
+          { agent_id: agent },
+          15000,
+        );
+        return reply.breakdown;
+      }
       case "list_personal_agent_activity": {
         const reply = await this.rpc(h, "list_personal_agent_activity", {
           limit: Number(a.limit ?? 50),
           since_ms: a.sinceMs ?? null,
         });
         return reply.entries ?? [];
+      }
+      case "ask_side_question": {
+        await this.connect(h);
+        const card = h.model.card() as HostCardView & {
+          supports_rich_side_sessions?: boolean;
+        };
+        const reqId = crypto.randomUUID();
+        const ch = a.onEvent as { onmessage?: (ev: Record<string, unknown>) => void } | undefined;
+        h.pendingSideStreams.set(reqId, {
+          onEvent: (ev) => ch?.onmessage?.(ev),
+          accumulated: "",
+          lastParseAt: 0,
+        });
+        try {
+          this.send(h, {
+            op: "ask_side_question",
+            request_id: reqId,
+            agent_id: a.agentId ?? null,
+            cwd: String(a.cwd ?? "~"),
+            provider: String(a.provider ?? "claude_code"),
+            acp_agent_id: a.acpAgentId ?? null,
+            model: a.model ?? null,
+            effort: a.effort ?? null,
+            fast_mode: a.fastMode ?? null,
+            question: String(a.question ?? ""),
+            context_summary: String(a.contextSummary ?? ""),
+            attachments: Array.isArray(a.attachments) ? a.attachments : [],
+            quotes: Array.isArray(a.quotes) ? a.quotes : [],
+            force_fresh_fork: Boolean(a.forceFreshFork),
+            entry_id: a.entryId ?? null,
+            rich_events: Boolean(card.supports_rich_side_sessions),
+          });
+        } catch (err) {
+          h.pendingSideStreams.delete(reqId);
+          throw err;
+        }
+        return reqId;
+      }
+      case "warm_side_session": {
+        const card = h.model.card() as HostCardView & {
+          supports_rich_side_sessions?: boolean;
+        };
+        if (!card.supports_rich_side_sessions) {
+          return {
+            scope_key: a.agentId ? `agent:${String(a.agentId)}` : `draft:${String(a.cwd ?? "~")}`,
+            strategy: "context_snapshot",
+            synced_parent_seq: 0,
+            warm: false,
+          };
+        }
+        const reply = await this.rpc(h, "warm_side_session", {
+          agent_id: a.agentId ?? null,
+          cwd: String(a.cwd ?? "~"),
+          provider: String(a.provider ?? "claude_code"),
+          acp_agent_id: a.acpAgentId ?? null,
+          model: a.model ?? null,
+          effort: a.effort ?? null,
+          fast_mode: a.fastMode ?? null,
+        });
+        return {
+          scope_key: String(reply.scope_key ?? ""),
+          strategy: String(reply.strategy ?? "context_snapshot"),
+          synced_parent_seq: Number(reply.synced_parent_seq ?? 0),
+          warm: Boolean(reply.warm),
+        };
+      }
+      case "cancel_side_question": {
+        const card = h.model.card() as HostCardView & {
+          supports_rich_side_sessions?: boolean;
+        };
+        const targetId = String(a.requestId ?? "");
+        if (!card.supports_rich_side_sessions || !targetId) return;
+        await this.rpc(h, "cancel_side_question", {
+          target_request_id: targetId,
+        });
+        return;
+      }
+      case "get_side_question_thread": {
+        const card = h.model.card() as HostCardView & {
+          supports_rich_side_sessions?: boolean;
+        };
+        if (!card.supports_rich_side_sessions) return null;
+        const reply = await this.rpc(h, "get_side_question_thread", {
+          agent_id: a.agentId ?? null,
+          cwd: String(a.cwd ?? "~"),
+        });
+        const thread = reply.thread as
+          | (Record<string, unknown> & { entries?: Array<Record<string, unknown>> })
+          | null
+          | undefined;
+        if (!thread) return null;
+        const entries = (thread.entries ?? []).map((e) => {
+          const answer = String(e.answer ?? "");
+          return {
+            ...e,
+            blocks: answer.trim()
+              ? this.wasm.render_markdown_blocks(answer, e.status === "streaming")
+              : [],
+          };
+        });
+        return { ...thread, entries };
+      }
+      case "reset_side_question_thread": {
+        const card = h.model.card() as HostCardView & {
+          supports_rich_side_sessions?: boolean;
+        };
+        if (!card.supports_rich_side_sessions) return;
+        await this.rpc(h, "reset_side_question_thread", {
+          agent_id: a.agentId ?? null,
+          cwd: String(a.cwd ?? "~"),
+          clear_history: Boolean(a.clearHistory),
+        });
+        return;
+      }
+      case "promote_side_question_to_session": {
+        const target =
+          a.worktree || a.branch || a.baseRef
+            ? {
+                kind: "new_worktree",
+                branch: a.branch ?? null,
+                base_ref: a.baseRef ?? null,
+              }
+            : { kind: "same_directory" };
+        const reply = await this.rpc(h, "promote_side_question_to_session", {
+          agent_id: a.agentId ?? null,
+          cwd: String(a.cwd ?? "~"),
+          target,
+          title: a.title ?? null,
+          initial_prompt: a.initialPrompt ?? null,
+        });
+        return {
+          agent: reply.agent,
+          workspace: reply.workspace ?? null,
+        };
       }
     }
     throw new Error("This action is unavailable in Orbit Web (" + cmd + ")");

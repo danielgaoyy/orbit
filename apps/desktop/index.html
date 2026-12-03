@@ -7,6 +7,16 @@
     <script>
       (function () {
         try {
+          var plat = (navigator && (navigator.platform || navigator.userAgent)) || "";
+          if (/Mac|iPhone|iPad|iPod/i.test(plat)) {
+            document.documentElement.classList.add("orbit-mac");
+          } else if (/Win/i.test(plat)) {
+            document.documentElement.classList.add("orbit-windows");
+          } else if (/Linux/i.test(plat)) {
+            document.documentElement.classList.add("orbit-linux");
+          }
+        } catch (_) {}
+        try {
           var raw = localStorage.getItem("orbit.desktop.prefs.v3");
           var pref = raw ? JSON.parse(raw).theme : "system";
           var isDark =

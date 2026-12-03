@@ -4292,7 +4292,12 @@ internal fun SettingsUsageQuotasSubpage(
                                             label = stringResource(R.string.w2_settings_usage_tokens_turns),
                                             value = stringResource(
                                                 R.string.w2_settings_usage_tokens_turns_val,
-                                                formatTokenCompact(snap.totalInputTokens + snap.totalOutputTokens),
+                                                formatTokenCompact(
+                                                    snap.totalInputTokens +
+                                                        snap.totalOutputTokens +
+                                                        snap.totalCacheReadTokens +
+                                                        snap.totalCacheWriteTokens
+                                                ),
                                                 snap.totalTurns.toInt(),
                                             ),
                                         )
@@ -4330,7 +4335,7 @@ internal fun SettingsUsageQuotasSubpage(
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
                                                         Text(
-                                                            text = "${formatRawProviderSlug(row.provider)} · ${formatTokenCompact(row.inputTokens + row.outputTokens)}",
+                                                            text = "${formatRawProviderSlug(row.provider)} · ${formatTokenCompact(row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens)}",
                                                             style = typography.meta,
                                                             color = colors.fgMuted,
                                                         )
@@ -4469,7 +4474,7 @@ internal fun SettingsUsageQuotasSubpage(
                                             recent.forEachIndexed { idx, pt ->
                                                 OrbitSettingsKeyValueRow(
                                                     label = pt.date,
-                                                    value = "${formatTokenCompact(pt.inputTokens + pt.outputTokens)} · ${formatUsdAmount(pt.costUsd)}",
+                                                    value = "${formatTokenCompact(pt.inputTokens + pt.outputTokens + pt.cacheReadTokens + pt.cacheWriteTokens)} · ${formatUsdAmount(pt.costUsd)}",
                                                 )
                                                 if (idx < recent.lastIndex) {
                                                     OrbitSettingsCardDivider()

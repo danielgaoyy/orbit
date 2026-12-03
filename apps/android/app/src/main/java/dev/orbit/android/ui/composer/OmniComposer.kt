@@ -1696,7 +1696,7 @@ fun OmniComposer(
 
                     // Single-Slot Stationary Circular Action (`32.dp` circle inside `48.dp` touch target + 300ms menu)
                     ComposerAction(
-                        hasDraft = draft.canSend,
+                        hasDraft = draft.canSend || draft.isStagingAttachment,
                         running = isAgentRunning,
                         enabled = hasHost,
                         onDictated = {

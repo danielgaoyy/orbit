@@ -16,6 +16,7 @@ import type {
   TerminalSummary,
   TimelineItemView,
 } from "../../lib/orbit-ipc.ts";
+import { isAgentBackgroundWaiting } from "../../lib/agent-status.ts";
 import { normalizeCwdForCompare } from "../../lib/stage-cache.ts";
 import {
   type ResolvedSubagentItem,
@@ -28,17 +29,6 @@ import {
   assignSubagentCharacters,
 } from "../../lib/subagent-avatar.ts";
 import type { OrbitUiState, TerminalTabSession } from "../store-types.ts";
-
-function isAgentBackgroundWaiting(
-  agent: Pick<AgentCardView, "has_background_tasks" | "status_label"> | null | undefined,
-): boolean {
-  if (!agent) return false;
-  if (typeof agent.has_background_tasks === "boolean") {
-    return agent.has_background_tasks;
-  }
-  const lbl = agent.status_label.trim();
-  return /^running\s*\(.*background task/i.test(lbl) || /^background task$/i.test(lbl);
-}
 
 export interface SessionSubagentWithAvatar extends ResolvedSubagentItem {
   readonly character: SubagentCharacterSpec;
@@ -89,6 +79,7 @@ export function selectSessionSubagents(
     insightsSubagents,
     hostDetails: state.hostDetails,
     fleetHosts: state.fleet.hosts,
+    archivedThreads: state.archivedThreads,
   });
 
   if (resolved.length === 0) return EMPTY_SUBAGENT_SUMMARY;

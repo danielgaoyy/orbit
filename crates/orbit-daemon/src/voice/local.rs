@@ -58,6 +58,8 @@ fn tempdir() -> Result<tempfile::TempDir> {
 }
 
 async fn run(mut cmd: Command, input: &[u8], capture_stderr: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    #[cfg(windows)]
+    cmd.creation_flags(crate::platform::WIN_CREATE_NO_WINDOW);
     cmd.kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

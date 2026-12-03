@@ -898,6 +898,7 @@ export interface HostCardView {
   pending_approval_count: number;
   supports_server_queue?: boolean;
   board_cas_supported?: boolean;
+  supports_rich_side_sessions?: boolean;
   mesh_participate?: boolean;
 }
 
@@ -1515,109 +1516,14 @@ export interface AgentCardView {
   queued_prompts?: QueuedPromptView[];
 }
 
-/**
- * Returns true when an agent's foreground turn has finished and it is only keeping track of
- * asynchronous background tasks (e.g. a dev server or long-running build).
- * Includes a legacy fallback for older remote daemons that don't yet emit `has_background_tasks`.
- */
-export function isAgentBackgroundWaiting(
-  agent: Pick<AgentCardView, "has_background_tasks" | "status_label"> | null | undefined,
-): boolean {
-  if (!agent) return false;
-  if (typeof agent.has_background_tasks === "boolean") {
-    return agent.has_background_tasks;
-  }
-  const lbl = agent.status_label.trim();
-  return (
-    /^waiting\b/i.test(lbl) ||
-    /^running\s*\(.*background task/i.test(lbl) ||
-    /^background task$/i.test(lbl)
-  );
-}
-
-/**
- * Returns true ONLY when a foreground turn or active autonomous wakeup is actively executing.
- * Background-only waiting states never block sending new user prompts or draining prompt queues.
- */
-export function isAgentForegroundRunning(
-  agent:
-    | Pick<AgentCardView, "is_running" | "has_background_tasks" | "status_label">
-    | null
-    | undefined,
-): boolean {
-  if (!agent) return false;
-  return Boolean(agent.is_running) && !isAgentBackgroundWaiting(agent);
-}
-
-export type PromptDispatchMode =
-  | "send_idle"
-  | "steer"
-  | "enqueue_server"
-  | "enqueue_local";
-
-/**
- * Returns true when an agent's current turn is actively executing in the foreground or blocked
- * on an unanswered approval/question card. Pure background-waiting (`has_background_tasks: true`,
- * `is_running: false`) and idle parents with running subagents (`has_running_subagents: true`,
- * `is_running: false`) are NOT turn-busy and accept prompts directly.
- */
-export function isAgentTurnBusy(
-  agent:
-    | Pick<
-        AgentCardView,
-        "is_running" | "has_background_tasks" | "status_label" | "is_awaiting_permission"
-      >
-    | null
-    | undefined,
-): boolean {
-  return isAgentForegroundRunning(agent) || Boolean(agent?.is_awaiting_permission);
-}
-
-/**
- * Unified send/queue/steer dispatch contract shared across OmniComposer, Voice commands,
- * inline code edits, `/compact`, Personal Agent Control View, and live watch panes.
- *
- * Option A permission-gate contract: while `agent.is_awaiting_permission` is true, prompt
- * submission MUST ALWAYS enqueue safely (never steer or interrupt), regardless of `wantsSteer`.
- */
-export function resolvePromptDispatchMode(
-  agent:
-    | Pick<
-        AgentCardView,
-        "is_running" | "has_background_tasks" | "status_label" | "is_awaiting_permission"
-      >
-    | null
-    | undefined,
-  supportsServerQueue: boolean,
-  wantsSteer: boolean,
-): PromptDispatchMode {
-  const foregroundRunning = isAgentForegroundRunning(agent);
-  const awaitingPermission = Boolean(agent?.is_awaiting_permission);
-  if (!foregroundRunning && !awaitingPermission) {
-    return "send_idle";
-  }
-  if (wantsSteer && !awaitingPermission) {
-    return "steer";
-  }
-  return supportsServerQueue ? "enqueue_server" : "enqueue_local";
-}
-
-/**
- * Returns true when an agent currently has armed background timers/schedules/conditional waits
- * while otherwise idle (so UI can show a restrained AlarmClock glyph without a spinner).
- */
-export function isAgentTimerWaiting(
-  agent:
-    | Pick<AgentCardView, "has_armed_timers" | "has_background_tasks" | "status_label">
-    | null
-    | undefined,
-): boolean {
-  if (!agent) return false;
-  if (typeof agent.has_armed_timers === "boolean") {
-    return agent.has_armed_timers;
-  }
-  return isAgentBackgroundWaiting(agent);
-}
+export {
+  type PromptDispatchMode,
+  isAgentBackgroundWaiting,
+  isAgentForegroundRunning,
+  isAgentTimerWaiting,
+  isAgentTurnBusy,
+  resolvePromptDispatchMode,
+} from "./agent-status.ts";
 
 export interface QuotaWindow {
   label: string;
@@ -2696,7 +2602,149 @@ export function detectDiagramKind(language: string, source: string): DiagramKind
   return null;
 }
 
+export type SideQuestionContextStrategy =
+  | "native_fork"
+  | "context_snapshot"
+  | "workspace_only";
+
+export type SideQuestionStepKind =
+  | "tool"
+  | "read"
+  | "search"
+  | "shell"
+  | "web"
+  | "mcp"
+  | "thinking";
+
+export type SideQuestionStepStatus = "running" | "completed" | "failed" | "blocked";
+
+export interface SideQuestionStepRecord {
+  step_id: string;
+  kind: SideQuestionStepKind;
+  label: string;
+  path?: string | null;
+  command?: string | null;
+  detail?: string | null;
+  status: SideQuestionStepStatus;
+}
+
+export interface SideQuestionAttachment {
+  path: string;
+  display_name?: string | null;
+  mime_type?: string | null;
+}
+
+export interface SideQuestionQuote {
+  label: string;
+  content: string;
+  path?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+}
+
+export interface SideQuestionWriteBlockNotice {
+  tool_name: string;
+  reason: string;
+}
+
+export interface SideQuestionUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_creation_tokens?: number | null;
+}
+
+export type SideQuestionEntryStatus = "streaming" | "done" | "error" | "cancelled";
+
+export interface SideQuestionEntryView {
+  entry_id: string;
+  seq: number;
+  question: string;
+  attachments?: SideQuestionAttachment[];
+  quotes?: SideQuestionQuote[];
+  answer: string;
+  blocks?: RichBlockView[];
+  thinking?: string | null;
+  steps?: SideQuestionStepRecord[];
+  write_blocks?: SideQuestionWriteBlockNotice[];
+  status: SideQuestionEntryStatus;
+  error?: string | null;
+  provider: ProviderKind;
+  acp_agent_id?: string | null;
+  provider_label: string;
+  model?: string | null;
+  strategy: SideQuestionContextStrategy;
+  synced_parent_seq: number;
+  usage?: SideQuestionUsage | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface SideQuestionThreadView {
+  side_thread_id: string;
+  scope_key: string;
+  parent_agent_id?: string | null;
+  cwd: string;
+  provider: ProviderKind;
+  acp_agent_id?: string | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  strategy: SideQuestionContextStrategy;
+  synced_parent_seq: number;
+  parent_latest_seq: number;
+  warm: boolean;
+  entries: SideQuestionEntryView[];
+  updated_at_ms: number;
+}
+
+export interface WarmSideSessionResultView {
+  scope_key: string;
+  strategy: SideQuestionContextStrategy;
+  synced_parent_seq: number;
+  warm: boolean;
+}
+
 export type SideQuestionStreamEvent =
+  | {
+      kind: "session_meta";
+      request_id: string;
+      scope_key: string;
+      side_thread_id: string;
+      entry_id: string;
+      strategy: SideQuestionContextStrategy;
+      synced_parent_seq: number;
+      parent_latest_seq: number;
+      cache_eligible: boolean;
+      effective_provider: ProviderKind;
+      effective_acp_agent_id?: string | null;
+      effective_model?: string | null;
+      warm_reused?: boolean;
+    }
+  | {
+      kind: "thinking_delta";
+      request_id: string;
+      text_delta: string;
+    }
+  | {
+      kind: "step_started";
+      request_id: string;
+      step: SideQuestionStepRecord;
+    }
+  | {
+      kind: "step_updated";
+      request_id: string;
+      step: SideQuestionStepRecord;
+    }
+  | {
+      kind: "write_blocked";
+      request_id: string;
+      notice: SideQuestionWriteBlockNotice;
+    }
+  | {
+      kind: "blocks";
+      request_id: string;
+      blocks: RichBlockView[];
+    }
   | {
       kind: "delta";
       request_id: string;
@@ -2707,6 +2755,9 @@ export type SideQuestionStreamEvent =
       request_id: string;
       full_text: string;
       error: string | null;
+      cancelled?: boolean;
+      usage?: SideQuestionUsage | null;
+      blocks?: RichBlockView[];
     };
 
 export interface SshHostItem {
@@ -3286,6 +3337,7 @@ export interface UsageDailyPoint {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -3296,6 +3348,7 @@ export interface UsageModelBreakdown {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -3340,6 +3393,7 @@ export interface UsageInsightsSnapshot {
   total_input_tokens: number;
   total_output_tokens: number;
   total_cache_read_tokens: number;
+  total_cache_write_tokens?: number;
   total_turns: number;
   daily: UsageDailyPoint[];
   by_model: UsageModelBreakdown[];
@@ -7100,9 +7154,16 @@ export const orbitIpc = {
       agentId: string | null;
       cwd: string;
       provider: ProviderKind;
+      acpAgentId?: string | null;
       model: string | null;
+      effort?: ReasoningEffort | null;
+      fastMode?: boolean | null;
       question: string;
-      contextSummary: string;
+      contextSummary?: string;
+      attachments?: SideQuestionAttachment[];
+      quotes?: SideQuestionQuote[];
+      forceFreshFork?: boolean;
+      entryId?: string | null;
     },
     onEvent: (ev: SideQuestionStreamEvent) => void,
   ): Promise<string> => {
@@ -7112,24 +7173,123 @@ export const orbitIpc = {
         onEvent({
           kind: "done",
           request_id: id,
-          full_text: "Side questions require the Orbit desktop runtime.",
+          full_text: "Side questions require an active Orbit runtime.",
           error: null,
         });
       }, 150);
       return id;
     }
-    if (!isTauriRuntime()) throw new Error("Side questions are unavailable in Orbit Web");
-    const ch = new Channel<SideQuestionStreamEvent>();
-    ch.onmessage = onEvent;
+    const ch = isTauriRuntime()
+      ? (() => {
+          const channel = new Channel<SideQuestionStreamEvent>();
+          channel.onmessage = onEvent;
+          return channel;
+        })()
+      : { onmessage: onEvent };
     return invoke<string>("ask_side_question", {
       hostId: params.hostId,
       agentId: params.agentId,
       cwd: params.cwd,
       provider: params.provider,
+      acpAgentId: params.acpAgentId ?? null,
       model: params.model,
+      effort: params.effort ?? null,
+      fastMode: params.fastMode ?? null,
       question: params.question,
-      contextSummary: params.contextSummary,
+      contextSummary: params.contextSummary ?? "",
+      attachments: params.attachments ?? [],
+      quotes: params.quotes ?? [],
+      forceFreshFork: Boolean(params.forceFreshFork),
+      entryId: params.entryId ?? null,
       onEvent: ch,
+    });
+  },
+
+  warmSideSession: async (params: {
+    hostId: string;
+    agentId: string | null;
+    cwd: string;
+    provider: ProviderKind;
+    acpAgentId?: string | null;
+    model?: string | null;
+    effort?: ReasoningEffort | null;
+    fastMode?: boolean | null;
+  }): Promise<WarmSideSessionResultView> => {
+    if (!transport()) {
+      return {
+        scope_key: params.agentId ? `agent:${params.agentId}` : `draft:${params.cwd}`,
+        strategy: "context_snapshot",
+        synced_parent_seq: 0,
+        warm: false,
+      };
+    }
+    return invoke<WarmSideSessionResultView>("warm_side_session", {
+      hostId: params.hostId,
+      agentId: params.agentId,
+      cwd: params.cwd,
+      provider: params.provider,
+      acpAgentId: params.acpAgentId ?? null,
+      model: params.model ?? null,
+      effort: params.effort ?? null,
+      fastMode: params.fastMode ?? null,
+    });
+  },
+
+  cancelSideQuestion: async (hostId: string, requestId: string): Promise<void> => {
+    if (!transport()) return;
+    await invoke<void>("cancel_side_question", { hostId, requestId });
+  },
+
+  getSideQuestionThread: async (
+    hostId: string,
+    agentId: string | null,
+    cwd: string,
+  ): Promise<SideQuestionThreadView | null> => {
+    if (!transport()) return null;
+    return invoke<SideQuestionThreadView | null>("get_side_question_thread", {
+      hostId,
+      agentId,
+      cwd,
+    });
+  },
+
+  resetSideQuestionThread: async (
+    hostId: string,
+    agentId: string | null,
+    cwd: string,
+    clearHistory: boolean,
+  ): Promise<void> => {
+    if (!transport()) return;
+    await invoke<void>("reset_side_question_thread", {
+      hostId,
+      agentId,
+      cwd,
+      clearHistory,
+    });
+  },
+
+  promoteSideQuestionToSession: async (params: {
+    hostId: string;
+    agentId: string | null;
+    cwd: string;
+    worktree?: boolean;
+    branch?: string | null;
+    baseRef?: string | null;
+    title?: string | null;
+    initialPrompt?: string | null;
+  }): Promise<ForkAgentResultView> => {
+    if (!transport()) {
+      throw new Error("Promote requires an active Orbit runtime.");
+    }
+    return invoke<ForkAgentResultView>("promote_side_question_to_session", {
+      hostId: params.hostId,
+      agentId: params.agentId,
+      cwd: params.cwd,
+      worktree: Boolean(params.worktree),
+      branch: params.branch ?? null,
+      baseRef: params.baseRef ?? null,
+      title: params.title ?? null,
+      initialPrompt: params.initialPrompt ?? null,
     });
   },
 
@@ -7232,7 +7392,7 @@ export const orbitIpc = {
   },
 
   getAppVersion: async (): Promise<string> => {
-    if (!transport()) return "0.11.22";
+    if (!transport()) return "0.11.23";
     return invoke<string>("get_app_version");
   },
 
@@ -7487,6 +7647,7 @@ export const orbitIpc = {
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cache_read_tokens: 0,
+        total_cache_write_tokens: 0,
         total_turns: 0,
         daily: [],
         by_model: [],
@@ -8002,6 +8163,11 @@ export const orbitIpc = {
       return { ...DEFAULT_UI_ZOOM_STATE };
     }
     return invoke<UiZoomState>("get_ui_zoom");
+  },
+
+  setWindowTheme: async (theme: "light" | "dark" | null): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("set_window_theme", { theme });
   },
 
   stepUiZoom: async (

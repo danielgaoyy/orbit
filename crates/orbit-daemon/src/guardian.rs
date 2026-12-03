@@ -2868,8 +2868,39 @@ fn is_safe_read_only_git(args: &[String], workspace_cwd: &str) -> bool {
     };
     let rest = &args[idx + 1..];
     match sub.as_str() {
-        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame" | "describe"
-        | "shortlog" => true,
+        "diff" | "log" | "show" => {
+            let mut after_double_dash = false;
+            for arg in rest {
+                if !after_double_dash {
+                    if arg == "--" {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    let lower = arg.to_ascii_lowercase();
+                    // Reject arbitrary file write (`--output`), external program execution
+                    // (`--ext-diff`, `--textconv`), and out-of-workspace reads (`--no-index`).
+                    if lower == "--output"
+                        || lower.starts_with("--output=")
+                        || lower == "--ext-diff"
+                        || lower == "--textconv"
+                        || lower == "--no-index"
+                    {
+                        return false;
+                    }
+                    // Reject path-like arguments escaping workspace even before `--`.
+                    if !arg.starts_with('-')
+                        && (arg.starts_with('/') || arg.starts_with("~/") || arg.contains(".."))
+                        && !is_path_within_workspace(arg, workspace_cwd)
+                    {
+                        return false;
+                    }
+                } else if !is_path_within_workspace(arg, workspace_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "status" | "rev-parse" | "ls-files" | "blame" | "describe" | "shortlog" => true,
         "branch" => rest.iter().all(|a| {
             matches!(
                 a.as_str(),
@@ -3298,6 +3329,132 @@ pub fn pick_auto_deny_decision(allowed_decisions: &[String]) -> String {
         }
     }
     "deny".to_string()
+}
+
+/// Deterministic strict read-only policy evaluator for `/btw` side sessions.
+///
+/// Reuses Guardian's P0-2 hardened shell, git, symlink, and sensitive-path classifiers with
+/// `allow_read_only_tools = true` and `allow_workspace_tests = false`, additionally tightening
+/// Orbit MCP tools so mutating actions (`workspace_board(update)`, `orbit_memory(remember)`,
+/// `orbit_goal(*)`, `orbit_tool_search(call)`) are unconditionally rejected while safe read-only
+/// inspection and web lookups auto-allow with zero human approval popups.
+pub fn evaluate_side_read_only_tool(
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    workspace_cwd: &str,
+) -> Result<(), String> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let args_json = serde_json::to_string(tool_input).unwrap_or_else(|_| "{}".to_string());
+
+    if contains_sensitive_secret_reference(&args_json) {
+        return Err(format!(
+            "Read-only /btw blocked sensitive credential or secret access in `{tool_name}`"
+        ));
+    }
+
+    // Explicitly gate Orbit MCP tools strictly to read-only actions.
+    match lower.as_str() {
+        "mcp__orbit__workspace_board" | "orbit/workspace_board" => {
+            let action = tool_input
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("read");
+            if action.eq_ignore_ascii_case("read") {
+                return Ok(());
+            }
+            return Err(format!(
+                "Read-only /btw session: `{tool_name}` action `{action}` is disabled. Promote to a full session to edit BOARD.md."
+            ));
+        }
+        "mcp__orbit__orbit_memory" | "orbit/orbit_memory" => {
+            let action = tool_input
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if action.eq_ignore_ascii_case("recall") {
+                return Ok(());
+            }
+            return Err(format!(
+                "Read-only /btw session: `{tool_name}` action `{action}` is disabled."
+            ));
+        }
+        "mcp__orbit__orbit_tool_search" | "orbit/orbit_tool_search" => {
+            let action = tool_input
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if action.eq_ignore_ascii_case("search") {
+                return Ok(());
+            }
+            return Err(
+                "Read-only /btw session: mutating deferred tool calls are disabled.".to_string(),
+            );
+        }
+        "mcp__orbit__orbit_goal"
+        | "orbit/orbit_goal"
+        | "mcp__orbit__orbit_plugin"
+        | "orbit/orbit_plugin" => {
+            return Err(format!(
+                "Read-only /btw session: `{tool_name}` is disabled."
+            ));
+        }
+        "mcp__orbit__workspace_peers"
+        | "mcp__orbit__list_hosts"
+        | "mcp__orbit__list_projects"
+        | "mcp__orbit__inspect_project_context"
+        | "mcp__orbit__orbit_lsp"
+        | "orbit/workspace_peers"
+        | "orbit/list_hosts"
+        | "orbit/list_projects"
+        | "orbit/inspect_project_context"
+        | "orbit/orbit_lsp" => {
+            return Ok(());
+        }
+        "websearch" | "web_search" | "search_web" => {
+            return Ok(());
+        }
+        "webfetch" | "web_fetch" | "read_url_content" => {
+            let url = tool_input
+                .get("url")
+                .or_else(|| tool_input.get("Url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if url.contains("127.0.0.1")
+                || url.contains("localhost")
+                || url.contains("[::1]")
+                || url.contains("0.0.0.0")
+                || url.contains("169.254.")
+                || url.starts_with("file://")
+            {
+                return Err(format!(
+                    "Read-only /btw session blocked local/metadata URL fetch in `{tool_name}`."
+                ));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let strict_ro_cfg = GuardianPolicyConfig {
+        allow_read_only_tools: true,
+        allow_workspace_tests: false,
+        auto_approve_max_risk: GuardianRiskLevel::Low,
+        ..GuardianPolicyConfig::default()
+    };
+
+    let result = classify_generic_tool(tool_name, &args_json, workspace_cwd, &strict_ro_cfg);
+    match result.outcome {
+        Tier1Outcome::Final(a) if a.decision == GuardianDecision::AutoAllow => Ok(()),
+        Tier1Outcome::Final(a) => Err(format!(
+            "Read-only /btw session: {}. Promote this side thread to a full session to make edits or run mutating commands.",
+            a.reason
+        )),
+        Tier1Outcome::NeedsTier2 { reason, .. } => Err(format!(
+            "Read-only /btw session: {reason}. Promote this side thread to a full session to run this action."
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -4106,5 +4263,149 @@ mod tests {
         assert_eq!(mode_json, "\"auto\"");
         let back: SessionMode = serde_json::from_str(&mode_json).expect("deserialize");
         assert_eq!(back, SessionMode::Auto);
+    }
+
+    #[test]
+    fn side_read_only_gate_allows_safe_inspection_and_blocks_writes_and_bypasses() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit-side-ro-gate-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let ws = tmp.to_string_lossy().to_string();
+
+        // Allowed read-only inspection & read-only git/rg shell
+        assert!(
+            evaluate_side_read_only_tool(
+                "Read",
+                &serde_json::json!({ "file_path": format!("{ws}/src/main.rs") }),
+                &ws
+            )
+            .is_ok()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git diff --stat" }),
+                &ws
+            )
+            .is_ok()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "rg ask_side_question src" }),
+                &ws
+            )
+            .is_ok()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "WebSearch",
+                &serde_json::json!({ "query": "rust tokio select biased" }),
+                &ws
+            )
+            .is_ok()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "mcp__orbit__workspace_board",
+                &serde_json::json!({ "action": "read" }),
+                &ws
+            )
+            .is_ok()
+        );
+
+        // Blocked writes, mutations, shell bypasses, and secret reads
+        assert!(
+            evaluate_side_read_only_tool(
+                "Edit",
+                &serde_json::json!({ "file_path": format!("{ws}/src/main.rs") }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git commit -m test" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "cargo test" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "cat .e'n'v" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "mcp__orbit__workspace_board",
+                &serde_json::json!({ "action": "update", "content": "mutated" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git diff --output=/tmp/pwned" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git log --output=/tmp/pwned" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git diff --ext-diff" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git diff --no-index /etc/passwd /dev/null" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "WebFetch",
+                &serde_json::json!({ "url": "http://127.0.0.1:6868/mcp/agents" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "mcp__orbit__orbit_memory",
+                &serde_json::json!({ "action": "remember", "content": "x" }),
+                &ws
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

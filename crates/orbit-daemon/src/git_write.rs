@@ -28,7 +28,9 @@ use std::time::Duration;
 
 use orbit_protocol::{GitCommitResult, GitCreatePrResult, GitMutationOutcome, GitPushResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(test)]
+use tokio::process::Command;
 
 use crate::workspace_files::is_path_inside_git;
 
@@ -159,7 +161,7 @@ pub(crate) async fn run_git_output(
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output, GitWriteError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::platform::headless_tokio_command("git");
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -179,7 +181,7 @@ async fn run_git_with_stdin(
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output, GitWriteError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::platform::headless_tokio_command("git");
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1725,7 +1727,7 @@ pub async fn create_pull_request(
         None => None,
     };
 
-    let mut cmd = Command::new("gh");
+    let mut cmd = crate::platform::headless_tokio_command("gh");
     cmd.arg("pr")
         .arg("create")
         .arg(format!("--title={trimmed_title}"))

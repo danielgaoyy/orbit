@@ -65,6 +65,7 @@ import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitSidebarProjectSort
 import dev.orbit.android.store.OrbitSidebarThreadFilter
 import dev.orbit.android.store.OrbitUiState
+import dev.orbit.android.store.isBackgroundWaiting
 import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.ui.theme.OrbitColors
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
@@ -218,7 +219,9 @@ fun FleetDrawerContent(
         if (hostId == null) {
             emptyList()
         } else {
-            ui.sidebarView?.projects.orEmpty().filter { it.hostId == hostId }
+            ui.sidebarView?.projects.orEmpty().filter {
+                it.hostId == hostId && !(it.isHomeWorkspace && it.conversations.isEmpty())
+            }
         }
     }
 
@@ -1569,8 +1572,8 @@ private fun ProjectTreeHeaderRow(
  * - `minHeight = 40.dp`
  * - Line 1 (14sp Medium): single-line title + compact trailing elapsed meta (12sp muted, tabular-nums)
  * - Line 2 (12sp): `[OrbitProviderIcon 11.dp][Model][Effort]` + optional `· [Status]` / `· [Workspace]`
- * - Left 4-state status gutter: Awaiting Permission (warning) > Foreground Running (compact spinner) >
- *   Unread (7dp blue dot) > empty (zero idle gray dots).
+ * - Left 5-state status gutter: Awaiting Permission (warning) > Foreground Running (compact spinner) >
+ *   Unread (7dp blue dot) > Armed Timer / Background Waiting (clock) > Worktree (branch) > empty (zero idle gray dots).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1580,7 +1583,7 @@ private fun ConversationTreeRow(
     selected: Boolean,
     isUnread: Boolean,
     isPinned: Boolean,
-    isWorktree: Boolean,
+    isWorktree: Boolean = false,
     showWorkspaceHint: Boolean,
     indentStart: Dp,
     onSelect: () -> Unit,
@@ -1614,6 +1617,13 @@ private fun ConversationTreeRow(
             agent.lastHumanPromptAtRfc3339?.takeIf { it.isNotBlank() } ?: agent.updatedAtRfc3339,
         )
     }
+
+    val hasWorktree = isWorktree || !agent.worktreeBranch.isNullOrBlank()
+    val hasArmedTimerOrWaiting = agent.isBackgroundWaiting() || agent.hasArmedTimers
+    val gutterOccupiedByStatus = agent.isAwaitingPermission ||
+        agent.isForegroundRunning() ||
+        isUnread ||
+        hasArmedTimerOrWaiting
 
     val statusText: String? = when {
         agent.isAwaitingPermission -> stringResource(R.string.wave1_shell_sidebar_status_approval)
@@ -1655,7 +1665,7 @@ private fun ConversationTreeRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Left 4-state status gutter: Awaiting > Running > Unread (7dp blue) > ArmedTimer/Worktree/Empty
+            // Left 5-state status gutter: Awaiting > Running > Unread (7dp blue) > ArmedTimer/Waiting > Worktree > Empty
             Box(
                 modifier = Modifier.width(16.dp),
                 contentAlignment = Alignment.Center,
@@ -1693,7 +1703,7 @@ private fun ConversationTreeRow(
                                 .background(colors.info),
                         )
                     }
-                    agent.hasArmedTimers -> {
+                    hasArmedTimerOrWaiting -> {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.AlarmClock,
                             contentDescription = null,
@@ -1701,7 +1711,7 @@ private fun ConversationTreeRow(
                             size = 12.dp,
                         )
                     }
-                    isWorktree -> {
+                    hasWorktree -> {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.GitBranch,
                             contentDescription = null,
@@ -1718,7 +1728,7 @@ private fun ConversationTreeRow(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // Line 1: 14sp Medium single-line title + compact trailing elapsed meta (12sp muted)
+                // Line 1: 14sp Medium single-line title + optional worktree badge + compact trailing elapsed meta (12sp muted)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1736,6 +1746,14 @@ private fun ConversationTreeRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (hasWorktree && gutterOccupiedByStatus) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.GitBranch,
+                            contentDescription = null,
+                            tint = colors.fgMuted,
+                            size = 11.dp,
+                        )
+                    }
                     if (compactTime.isNotEmpty()) {
                         Text(
                             text = compactTime,

@@ -15,6 +15,7 @@ import {
   compareSemver,
   isAgentForegroundRunning,
   normalizeSemver,
+  orbitIpc,
 } from "@/lib/orbit-ipc";
 import { isBareHomeDir } from "@/lib/projects";
 import { sanitizeCustomKeybindings } from "@/lib/shortcut-registry";
@@ -220,8 +221,10 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
 }
 
 let themeSwitchRafId: number | null = null;
+let activeThemeMode: ThemeMode = "system";
+let lastSyncedWindowTheme: "light" | "dark" | "system" | undefined;
 
-export function applyDocumentTheme(resolved: ResolvedTheme): void {
+function applyDocumentThemeDom(resolved: ResolvedTheme): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   const shouldBeDark = resolved === "dark";
@@ -270,6 +273,35 @@ export function applyDocumentTheme(resolved: ResolvedTheme): void {
   } else {
     root.classList.remove("orbit-theme-switching");
   }
+}
+
+export function applyDocumentTheme(
+  resolved: ResolvedTheme,
+  mode?: ThemeMode,
+  onSystemThemeUnlocked?: (freshResolved: ResolvedTheme) => void,
+): void {
+  if (mode !== undefined) {
+    activeThemeMode = mode;
+  }
+  const targetWindowTheme: "light" | "dark" | null =
+    activeThemeMode === "system" ? null : resolved;
+  const syncKey = targetWindowTheme ?? "system";
+  if (typeof document !== "undefined" && lastSyncedWindowTheme !== syncKey) {
+    lastSyncedWindowTheme = syncKey;
+    const req = orbitIpc?.setWindowTheme?.(targetWindowTheme);
+    if (req) {
+      void req
+        .then(() => {
+          if (targetWindowTheme === null && activeThemeMode === "system") {
+            const fresh = detectSystemTheme();
+            applyDocumentThemeDom(fresh);
+            onSystemThemeUnlocked?.(fresh);
+          }
+        })
+        .catch(() => undefined);
+    }
+  }
+  applyDocumentThemeDom(resolved);
 }
 
 export function hasVisibleActiveTerminal(s: {
@@ -653,6 +685,10 @@ export function createDefaultInitialState(
     pendingUnsavedFileAction: null,
     sideQuestionsByScope: {},
     sideQuestionDrafts: initialDrafts.sideQuestionDrafts,
+    sideQuestionMetaByScope: {},
+    sideQuestionModelOverrideByScope: {},
+    sideQuestionQuotesByScope: {},
+    sideQuestionAttachmentsByScope: {},
     sideQuestionFocusNonce: 0,
     sidePanelLaunchpadFocusNonce: 0,
 

@@ -4505,9 +4505,14 @@ pub struct FfiAskSideQuestionRequest {
     pub agent_id: Option<String>,
     pub cwd: String,
     pub provider: FfiProviderKind,
+    pub acp_agent_id: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<FfiReasoningEffort>,
+    pub fast_mode: Option<bool>,
     pub question: String,
     pub context_summary: String,
+    pub force_fresh_fork: bool,
+    pub entry_id: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -4520,6 +4525,11 @@ pub enum FfiSideQuestionEvent {
         request_id: String,
         full_text: String,
         error: Option<String>,
+        cancelled: bool,
+    },
+    Rich {
+        request_id: String,
+        event_json: String,
     },
 }
 
@@ -4537,11 +4547,31 @@ impl From<SideQuestionStreamEvent> for FfiSideQuestionEvent {
                 request_id,
                 full_text,
                 error,
+                cancelled,
+                ..
             } => Self::Done {
                 request_id,
                 full_text,
                 error,
+                cancelled,
             },
+            other => {
+                let request_id = match &other {
+                    SideQuestionStreamEvent::SessionMeta { request_id, .. }
+                    | SideQuestionStreamEvent::ThinkingDelta { request_id, .. }
+                    | SideQuestionStreamEvent::StepStarted { request_id, .. }
+                    | SideQuestionStreamEvent::StepUpdated { request_id, .. }
+                    | SideQuestionStreamEvent::WriteBlocked { request_id, .. }
+                    | SideQuestionStreamEvent::Blocks { request_id, .. } => request_id.clone(),
+                    SideQuestionStreamEvent::Delta { request_id, .. }
+                    | SideQuestionStreamEvent::Done { request_id, .. } => request_id.clone(),
+                };
+                let event_json = serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string());
+                Self::Rich {
+                    request_id,
+                    event_json,
+                }
+            }
         }
     }
 }
@@ -6539,15 +6569,93 @@ impl OrbitMobileCore {
                     agent_id: req.agent_id,
                     cwd: req.cwd,
                     provider: req.provider.into(),
+                    acp_agent_id: req.acp_agent_id,
                     model: req.model,
+                    effort: req.effort.map(Into::into),
+                    fast_mode: req.fast_mode,
                     question: req.question,
                     context_summary,
+                    attachments: Vec::new(),
+                    quotes: Vec::new(),
+                    force_fresh_fork: req.force_fresh_fork,
+                    entry_id: req.entry_id,
                 },
                 move |ev| {
                     listener.on_side_question_event(ev.into());
                 },
             )
             .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
+    pub fn cancel_side_question(
+        &self,
+        host_id: String,
+        request_id: String,
+    ) -> Result<(), FfiOrbitError> {
+        self.inner
+            .cancel_side_question_blocking(&host_id, &request_id)
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
+    pub fn warm_side_session_json(&self, req_json: String) -> Result<String, FfiOrbitError> {
+        let req: orbit_client_core::app_core::WarmSideSessionRequest =
+            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
+        let res = self
+            .inner
+            .warm_side_session_blocking(req)
+            .map_err(|detail| FfiOrbitError::Core { detail })?;
+        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn get_side_question_thread_json(
+        &self,
+        host_id: String,
+        agent_id: Option<String>,
+        cwd: String,
+    ) -> Result<Option<String>, FfiOrbitError> {
+        let res = self
+            .inner
+            .get_side_question_thread_blocking(&host_id, agent_id, cwd)
+            .map_err(|detail| FfiOrbitError::Core { detail })?;
+        res.map(|t| {
+            serde_json::to_string(&t).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
+        })
+        .transpose()
+    }
+
+    pub fn reset_side_question_thread(
+        &self,
+        host_id: String,
+        agent_id: Option<String>,
+        cwd: String,
+        clear_history: bool,
+    ) -> Result<(), FfiOrbitError> {
+        self.inner
+            .reset_side_question_thread_blocking(&host_id, agent_id, cwd, clear_history)
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
+    pub fn promote_side_question_to_session_json(
+        &self,
+        req_json: String,
+    ) -> Result<String, FfiOrbitError> {
+        let req: orbit_client_core::app_core::PromoteSideQuestionRequest =
+            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
+        let res = self
+            .inner
+            .promote_side_question_to_session_blocking(req)
+            .map_err(|detail| FfiOrbitError::Core { detail })?;
+        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
     }
 
     pub fn on_app_foreground(&self) {
@@ -7375,6 +7483,40 @@ impl OrbitMobileCore {
         .map_err(|detail| FfiOrbitError::Core { detail })
     }
 
+    // --- Usage Insights & Live Context Occupancy ---
+
+    pub fn get_usage_insights(
+        &self,
+        host_id: String,
+        days: u32,
+    ) -> Result<FfiUsageInsightsSnapshot, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let clamped_days = days.clamp(1, 90);
+        self.inner
+            .run_mobile_rpc(
+                self.inner
+                    .get_usage_insights_on_host(&host_id, clamped_days),
+            )
+            .map(Into::into)
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
+    pub fn get_context_occupancy(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> Result<FfiContextOccupancyBreakdown, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let agent_id = harmony_parity::normalize_required_id(&agent_id, "agent_id")?;
+        self.inner
+            .run_mobile_rpc(
+                self.inner
+                    .get_context_occupancy_on_host(&host_id, &agent_id),
+            )
+            .map(Into::into)
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
     // --- Mobile Push Token Registration Bridge ---
 
     pub fn register_push_token(
@@ -7396,6 +7538,179 @@ impl OrbitMobileCore {
 
     pub fn push_registration_status(&self) -> FfiPushRegistrationStatus {
         self.inner.push_registration_status().into()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiUsageDailyPoint {
+    pub date: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub turns: u32,
+}
+
+impl From<orbit_protocol::UsageDailyPoint> for FfiUsageDailyPoint {
+    fn from(v: orbit_protocol::UsageDailyPoint) -> Self {
+        Self {
+            date: v.date,
+            input_tokens: v.input_tokens,
+            output_tokens: v.output_tokens,
+            cache_read_tokens: v.cache_read_tokens,
+            cache_write_tokens: v.cache_write_tokens,
+            cost_usd: v.cost_usd,
+            turns: v.turns,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiUsageModelBreakdown {
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub turns: u32,
+}
+
+impl From<orbit_protocol::UsageModelBreakdown> for FfiUsageModelBreakdown {
+    fn from(v: orbit_protocol::UsageModelBreakdown) -> Self {
+        Self {
+            provider: v.provider,
+            model: v.model,
+            input_tokens: v.input_tokens,
+            output_tokens: v.output_tokens,
+            cache_read_tokens: v.cache_read_tokens,
+            cache_write_tokens: v.cache_write_tokens,
+            cost_usd: v.cost_usd,
+            turns: v.turns,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiUsageProjectBreakdown {
+    pub workspace_cwd: String,
+    pub cost_usd: f64,
+    pub total_tokens: u64,
+    pub turns: u32,
+}
+
+impl From<orbit_protocol::UsageProjectBreakdown> for FfiUsageProjectBreakdown {
+    fn from(v: orbit_protocol::UsageProjectBreakdown) -> Self {
+        Self {
+            workspace_cwd: v.workspace_cwd,
+            cost_usd: v.cost_usd,
+            total_tokens: v.total_tokens,
+            turns: v.turns,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiQuotaDepletionForecast {
+    pub provider: String,
+    pub window_label: String,
+    pub remaining_percent: f64,
+    pub burn_rate_pct_per_hour: f64,
+    pub estimated_depletion_secs: Option<u64>,
+    pub resets_in_secs: Option<u64>,
+    pub likely_to_exhaust_before_reset: bool,
+}
+
+impl From<orbit_protocol::QuotaDepletionForecast> for FfiQuotaDepletionForecast {
+    fn from(v: orbit_protocol::QuotaDepletionForecast) -> Self {
+        Self {
+            provider: v.provider,
+            window_label: v.window_label,
+            remaining_percent: v.remaining_percent,
+            burn_rate_pct_per_hour: v.burn_rate_pct_per_hour,
+            estimated_depletion_secs: v.estimated_depletion_secs,
+            resets_in_secs: v.resets_in_secs,
+            likely_to_exhaust_before_reset: v.likely_to_exhaust_before_reset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiUsageInsightsSnapshot {
+    pub days: u32,
+    pub total_cost_usd: f64,
+    pub total_cache_savings_usd: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
+    pub total_turns: u32,
+    pub daily: Vec<FfiUsageDailyPoint>,
+    pub by_model: Vec<FfiUsageModelBreakdown>,
+    pub by_project: Vec<FfiUsageProjectBreakdown>,
+    pub forecasts: Vec<FfiQuotaDepletionForecast>,
+}
+
+impl From<orbit_protocol::UsageInsightsSnapshot> for FfiUsageInsightsSnapshot {
+    fn from(v: orbit_protocol::UsageInsightsSnapshot) -> Self {
+        Self {
+            days: v.days,
+            total_cost_usd: v.total_cost_usd,
+            total_cache_savings_usd: v.total_cache_savings_usd,
+            total_input_tokens: v.total_input_tokens,
+            total_output_tokens: v.total_output_tokens,
+            total_cache_read_tokens: v.total_cache_read_tokens,
+            total_cache_write_tokens: v.total_cache_write_tokens,
+            total_turns: v.total_turns,
+            daily: v.daily.into_iter().map(Into::into).collect(),
+            by_model: v.by_model.into_iter().map(Into::into).collect(),
+            by_project: v.by_project.into_iter().map(Into::into).collect(),
+            forecasts: v.forecasts.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiContextSegment {
+    pub category: String,
+    pub label: String,
+    pub tokens: u64,
+    pub percent: f64,
+}
+
+impl From<orbit_protocol::ContextSegment> for FfiContextSegment {
+    fn from(v: orbit_protocol::ContextSegment) -> Self {
+        Self {
+            category: v.category,
+            label: v.label,
+            tokens: v.tokens,
+            percent: v.percent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiContextOccupancyBreakdown {
+    pub agent_id: String,
+    pub model: String,
+    pub context_window_tokens: u64,
+    pub total_used_tokens: u64,
+    pub occupancy_percent: f64,
+    pub segments: Vec<FfiContextSegment>,
+}
+
+impl From<orbit_protocol::ContextOccupancyBreakdown> for FfiContextOccupancyBreakdown {
+    fn from(v: orbit_protocol::ContextOccupancyBreakdown) -> Self {
+        Self {
+            agent_id: v.agent_id,
+            model: v.model,
+            context_window_tokens: v.context_window_tokens,
+            total_used_tokens: v.total_used_tokens,
+            occupancy_percent: v.occupancy_percent,
+            segments: v.segments.into_iter().map(Into::into).collect(),
+        }
     }
 }
 

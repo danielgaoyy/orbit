@@ -28,6 +28,7 @@ use orbit_protocol::{
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -162,7 +163,7 @@ async fn run_git_no_pathspec(
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output, GitWriteError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::platform::headless_tokio_command("git");
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -181,7 +182,7 @@ async fn run_git_noninteractive(
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output, GitWriteError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::platform::headless_tokio_command("git");
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1812,7 +1813,7 @@ async fn fetch_pr_review_threads_graphql(
     repo: &str,
     number: u64,
 ) -> Option<Vec<GitPrReviewComment>> {
-    let mut cmd = Command::new("gh");
+    let mut cmd = crate::platform::headless_tokio_command("gh");
     cmd.args([
         "api",
         "graphql",
@@ -2107,7 +2108,7 @@ fn parse_pr_view_json(
 pub async fn git_pr_status(cwd: &Path) -> Result<GitPrStatus, GitWriteError> {
     let ctx = resolve_git_repo_context(cwd).await?;
 
-    let mut cmd = Command::new("gh");
+    let mut cmd = crate::platform::headless_tokio_command("gh");
     cmd.args([
         "pr",
         "view",

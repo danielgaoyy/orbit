@@ -227,9 +227,14 @@ describe("sidebar-model pure derivation & invariants", () => {
       status_label: "Waiting for 1 timer",
     });
 
+    const parentSettled = makeAgent("parent_settled", "Settled parent", {
+      is_running: false,
+      status_label: "Idle",
+    });
+
     const hostDetails: Record<string, HostDetailView> = {
       h1: {
-        agents: [childRunning, childDone, childTimerWaiting, childLegacyTimerWaiting],
+        agents: [childRunning, childDone, childTimerWaiting, childLegacyTimerWaiting, parentSettled],
         provider_subagents: {
           parent_c: [{ subagent_id: "ps_1", status: "running" }],
           parent_d: [{ subagent_id: "ps_2", status: "completed" }],
@@ -241,6 +246,7 @@ describe("sidebar-model pure derivation & invariants", () => {
       "h1::parent_b": [{ child_agent_id: "child_done" }],
       "h1::parent_d": [{ provider_subagent_id: "ps_2" }],
       "h1::parent_e": [{ provider_subagent_id: "ps_unknown" }],
+      "h1::parent_settled": [{ child_agent_id: "ag_archived_child_missing_from_snapshot" }],
     });
 
     assert.equal(runningKeys.has("h1::parent_a"), true);
@@ -248,6 +254,7 @@ describe("sidebar-model pure derivation & invariants", () => {
     assert.equal(runningKeys.has("h1::parent_c"), true);
     assert.equal(runningKeys.has("h1::parent_d"), false);
     assert.equal(runningKeys.has("h1::parent_e"), true);
+    assert.equal(runningKeys.has("h1::parent_settled"), false);
     assert.equal(runningKeys.has("h1::parent_timer"), false);
     assert.equal(runningKeys.has("h1::parent_legacy_timer"), false);
   });
@@ -494,5 +501,55 @@ describe("sidebar-model pure derivation & invariants", () => {
       sortedGroups.map((g) => g.workspace_id),
       ["ws_alpha", "ws_beta", "ws_empty"],
     );
+  });
+
+  it("propagates multi-hop running descendants and ignores archived or closed/errored subagent lineage", () => {
+    const root = makeAgent("root_ag", "Root");
+    const mid = makeAgent("mid_ag", "Mid Subagent", {
+      parent_agent_id: "root_ag",
+      is_running: false,
+      status_label: "Idle",
+    });
+    const leafRunning = makeAgent("leaf_ag", "Leaf Subagent", {
+      parent_agent_id: "mid_ag",
+      is_running: true,
+      status_label: "Running",
+    });
+    const locallyArchivedChild = makeAgent("archived_local_child", "Archived Child", {
+      parent_agent_id: "parent_arch",
+      is_running: true,
+      status_label: "Running",
+    });
+    const erroredParent = {
+      ...makeAgent("parent_err", "Errored Parent"),
+      status: { state: "error" },
+    } as unknown as AgentCardView;
+
+    const hostDetails: Record<string, HostDetailView> = {
+      h1: {
+        agents: [root, mid, leafRunning, locallyArchivedChild, erroredParent],
+        provider_subagents: {
+          parent_err: [{ subagent_id: "ps_stale", status: "running" }],
+        },
+      } as unknown as HostDetailView,
+    };
+
+    const runningKeys = buildRunningParentThreadKeys(
+      hostDetails,
+      {
+        "h1::archived_local_child": {
+          key: "h1::archived_local_child",
+          hostId: "h1",
+          agentId: "archived_local_child",
+          archivedAtMs: 1,
+        },
+      },
+      { "h1::parent_arch": [{ child_agent_id: "archived_local_child" }] },
+    );
+
+    assert.equal(runningKeys.has("h1::mid_ag"), true);
+    assert.equal(runningKeys.has("h1::root_ag"), true);
+    assert.equal(runningKeys.has("h1::parent_arch"), false);
+    assert.equal(runningKeys.has("h1::parent_err"), false);
   });
 });

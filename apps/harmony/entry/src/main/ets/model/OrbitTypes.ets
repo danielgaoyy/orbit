@@ -100,6 +100,7 @@ export interface HostCardDto {
   supports_safe_queue_flush?: boolean;
   board_cas_supported?: boolean;
   composer_draft_sync_supported?: boolean;
+  supports_rich_side_sessions?: boolean;
   is_local?: boolean;
   mesh_participate?: boolean;
 }
@@ -1641,21 +1642,103 @@ export function orbitTextHashSig(text: string): string {
   return `${text.length}:${hash.toString(16)}`;
 }
 
+export interface SideQuestionStepDto {
+  step_id: string;
+  kind?: string;
+  label: string;
+  path?: string | null;
+  command?: string | null;
+  detail?: string | null;
+  status: string;
+}
+
+export interface SideQuestionWriteBlockDto {
+  tool_name: string;
+  reason: string;
+}
+
+export interface SideQuestionEntryDto {
+  entry_id: string;
+  seq: number;
+  question: string;
+  answer: string;
+  thinking?: string | null;
+  steps?: SideQuestionStepDto[];
+  write_blocks?: SideQuestionWriteBlockDto[];
+  status: string;
+  error?: string | null;
+  provider: string;
+  acp_agent_id?: string | null;
+  provider_label: string;
+  model?: string | null;
+  strategy?: string;
+  synced_parent_seq?: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface SideQuestionThreadDto {
+  side_thread_id: string;
+  scope_key: string;
+  parent_agent_id?: string | null;
+  cwd: string;
+  provider: string;
+  acp_agent_id?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  strategy?: string;
+  synced_parent_seq?: number;
+  parent_latest_seq?: number;
+  warm?: boolean;
+  entries: SideQuestionEntryDto[];
+  updated_at_ms: number;
+}
+
+export interface WarmSideSessionRequestDto {
+  host_id: string;
+  agent_id: string | null;
+  cwd: string;
+  provider: string;
+  acp_agent_id?: string | null;
+  model: string | null;
+  effort?: string | null;
+  fast_mode?: boolean | null;
+}
+
+export interface PromoteSideQuestionRequestDto {
+  host_id: string;
+  agent_id: string | null;
+  cwd: string;
+  target: ForkTargetDto;
+  title?: string | null;
+  initial_prompt?: string | null;
+}
+
 export interface AskSideQuestionRequestDto {
   host_id: string;
   agent_id: string | null;
   cwd: string;
   provider: string;
+  acp_agent_id?: string | null;
   model: string | null;
+  effort?: string | null;
+  fast_mode?: boolean | null;
   question: string;
   context_summary: string | null;
+  force_fresh_fork?: boolean;
+  entry_id?: string | null;
 }
 
 export interface SideQuestionEventDto {
+  kind?: string;
   request_id?: string;
   text_delta?: string;
   full_text?: string;
   error?: string | null;
+  cancelled?: boolean;
+  strategy?: string;
+  step?: SideQuestionStepDto;
+  notice?: SideQuestionWriteBlockDto;
 }
 
 export interface RenderDiagramRequestDto {
@@ -2265,37 +2348,66 @@ export function formatPermissionDecisionLabel(decision: string): string {
   return decision;
 }
 
+function stripWindowsVerbatimPrefix(rawPath: string): string {
+  if (rawPath.startsWith('\\\\?\\UNC\\') || rawPath.startsWith('\\\\?\\unc\\')) {
+    return `\\\\${rawPath.substring(8)}`;
+  }
+  if (rawPath.startsWith('\\\\?\\')) {
+    return rawPath.substring(4);
+  }
+  return rawPath;
+}
+
 export function basenameOfPath(rawPath: string): string {
-  if (rawPath.length === 0) {
+  if (rawPath.trim().length === 0) {
     return '~';
   }
-  if (rawPath === '~' || rawPath === '/') {
-    return rawPath;
+  const unprefixed = stripWindowsVerbatimPrefix(rawPath);
+  if (unprefixed === '~' || unprefixed === '/' || unprefixed === '\\') {
+    return unprefixed;
   }
-  let trimmed = rawPath;
-  while (trimmed.length > 1 && trimmed.endsWith('/')) {
-    trimmed = trimmed.substring(0, trimmed.length - 1);
+  if (/^[A-Za-z]:[\\/]*$/.test(unprefixed)) {
+    return unprefixed.length >= 3 ? unprefixed.substring(0, 3) : unprefixed;
   }
-  const idx = trimmed.lastIndexOf('/');
-  if (idx >= 0 && idx < trimmed.length - 1) {
-    return trimmed.substring(idx + 1);
+  let normalized = unprefixed.replace(/\\/g, '/');
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.substring(0, normalized.length - 1);
   }
-  return trimmed;
+  const idx = normalized.lastIndexOf('/');
+  if (idx >= 0 && idx < normalized.length - 1) {
+    return normalized.substring(idx + 1);
+  }
+  return normalized;
+}
+
+export function shortPath(rawPath: string): string {
+  return basenameOfPath(rawPath);
 }
 
 export function compactPath(rawPath: string): string {
-  const trimmed = rawPath.trim();
-  if (trimmed.length === 0 || trimmed === '~') {
+  if (rawPath.trim().length === 0 || rawPath.trim() === '~') {
     return '~';
   }
-  let clean = trimmed;
+  const unprefixed = stripWindowsVerbatimPrefix(rawPath);
+  if (unprefixed === '/' || unprefixed === '\\') {
+    return unprefixed;
+  }
+  let clean = unprefixed.replace(/\\/g, '/');
   while (clean.length > 1 && clean.endsWith('/')) {
     clean = clean.substring(0, clean.length - 1);
   }
-  const parts = clean.split('/').filter((seg: string) => seg.length > 0);
-  if (clean.startsWith('/') && parts.length >= 2 && (parts[0] === 'Users' || parts[0] === 'home')) {
-    const rest = parts.slice(2);
-    return rest.length === 0 ? '~' : `~/${rest.join('/')}`;
+  if (/^[A-Za-z]:$/.test(clean)) {
+    return `${clean}/`;
+  }
+  const winHomeMatch = /^[A-Za-z]:\/users\/[^/]+(?:\/(.*))?$/i.exec(clean);
+  if (winHomeMatch !== null) {
+    const rest = winHomeMatch[1] ?? '';
+    return rest.length === 0 ? '~' : `~/${rest}`;
+  }
+  const posixHomeMatch = /^\/(?:Users|home)\/[^/]+(?:\/(.*))?$/.exec(clean);
+  if (posixHomeMatch !== null) {
+    const rest = posixHomeMatch[1] ?? '';
+    return rest.length === 0 ? '~' : `~/${rest}`;
   }
   return clean;
 }
@@ -4134,6 +4246,7 @@ export interface UsageDailyPointDto {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -4144,6 +4257,7 @@ export interface UsageModelBreakdownDto {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -4172,6 +4286,7 @@ export interface UsageInsightsSnapshotDto {
   total_input_tokens: number;
   total_output_tokens: number;
   total_cache_read_tokens: number;
+  total_cache_write_tokens?: number;
   total_turns: number;
   daily: UsageDailyPointDto[];
   by_model: UsageModelBreakdownDto[];

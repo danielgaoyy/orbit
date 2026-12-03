@@ -15,8 +15,12 @@ import {
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { useI18n } from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
-import { isMacDesktop, isTauriRuntime, orbitIpc } from "@/lib/orbit-ipc";
-import { matchDesktopZoomAction, resolveTypography } from "@/lib/typography";
+import { isMacDesktop, isTauriRuntime, isWindowsDesktop, orbitIpc } from "@/lib/orbit-ipc";
+import {
+  ORBIT_TERMINAL_DEFAULT_STACK,
+  matchDesktopZoomAction,
+  resolveTypography,
+} from "@/lib/typography";
 import {
   type Osc133CommandBlock,
   type Osc133Tracker,
@@ -41,6 +45,13 @@ import type { TerminalSplitDirection } from "@/state/orbit-store";
 
 const URL_REGEX = /https?:\/\/[^\s"'<>()[\]]+/g;
 const FILE_LINE_REGEX = /(?:^|[\s("'`])([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)(?::(\d+))?/g;
+
+function resolveEffectiveTerminalFontFamily(fontFamily: string): string {
+  if (fontFamily === ORBIT_TERMINAL_DEFAULT_STACK && isWindowsDesktop()) {
+    return '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, "Microsoft YaHei UI", monospace';
+  }
+  return fontFamily;
+}
 
 export function XtermPane({
   hostId,
@@ -79,10 +90,13 @@ export function XtermPane({
   const terminalCursorStyle = useOrbitSelector((s) => s.terminalCursorStyle);
   const terminalScrollback = useOrbitSelector((s) => s.terminalScrollback);
   const terminalThemeMode = useOrbitSelector((s) => s.terminalThemeMode);
-  const terminalTypography = useMemo(
-    () => resolveTypography({ codeFontSize, codeFontId, codeFontCustom }).terminal,
-    [codeFontSize, codeFontId, codeFontCustom],
-  );
+  const terminalTypography = useMemo(() => {
+    const base = resolveTypography({ codeFontSize, codeFontId, codeFontCustom }).terminal;
+    return {
+      ...base,
+      fontFamily: resolveEffectiveTerminalFontFamily(base.fontFamily),
+    };
+  }, [codeFontSize, codeFontId, codeFontCustom]);
 
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -330,7 +344,7 @@ export function XtermPane({
     const term = new Terminal({
       cursorBlink: true,
       cursorStyle: snap.terminalCursorStyle,
-      fontFamily: initialTermTypography.fontFamily,
+      fontFamily: resolveEffectiveTerminalFontFamily(initialTermTypography.fontFamily),
       fontSize: initialTermTypography.fontSize,
       lineHeight: initialTermTypography.lineHeight,
       scrollback: snap.terminalScrollback,

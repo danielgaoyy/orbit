@@ -20,6 +20,7 @@ pub mod plugins;
 pub mod push;
 pub mod router;
 pub mod rules;
+pub mod side_question;
 pub mod skills;
 pub mod timers;
 pub mod triggers;
@@ -46,6 +47,7 @@ pub use plugins::*;
 pub use push::*;
 pub use router::*;
 pub use rules::*;
+pub use side_question::*;
 pub use skills::*;
 pub use timers::*;
 pub use triggers::*;
@@ -554,6 +556,12 @@ pub struct HostInfo {
     /// Older daemons omit this field, which deserializes as `false`.
     #[serde(default, skip_serializing_if = "wire_is_false")]
     pub composer_draft_sync_supported: bool,
+    /// True when the daemon supports warm read-only `/btw` side sessions (`WarmSideSession`,
+    /// `CancelSideQuestion`, `GetSideQuestionThread`, `ResetSideQuestionThread`,
+    /// `PromoteSideQuestionToSession`, and structured `SideQuestionEvent` streaming).
+    /// Older daemons omit this field, which deserializes as `false`.
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_rich_side_sessions: bool,
 }
 
 /// Hard UTF-8 byte cap for a single live-synced composer draft (64 KiB) to bound RAM and relay traffic.
@@ -3240,7 +3248,7 @@ pub enum WireMessage {
         size_bytes: Option<u64>,
     },
 
-    // Ephemeral Side Question (/btw — zero-tool, read-only, zero main-thread history pollution)
+    // Ephemeral Side Question (/btw — warm, read-only, zero main-thread history pollution)
     AskSideQuestion {
         request_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3248,10 +3256,90 @@ pub enum WireMessage {
         cwd: String,
         provider: ProviderKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fast_mode: Option<bool>,
         question: String,
         #[serde(default)]
         context_summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<SideQuestionAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        quotes: Vec<SideQuestionQuote>,
+        #[serde(default, skip_serializing_if = "wire_is_false")]
+        force_fresh_fork: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "wire_is_false")]
+        rich_events: bool,
+    },
+    WarmSideSession {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        cwd: String,
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fast_mode: Option<bool>,
+    },
+    SideSessionWarmed {
+        request_id: Uuid,
+        scope_key: String,
+        strategy: SideQuestionContextStrategy,
+        synced_parent_seq: u64,
+        warm: bool,
+    },
+    CancelSideQuestion {
+        request_id: Uuid,
+        target_request_id: Uuid,
+    },
+    GetSideQuestionThread {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        cwd: String,
+    },
+    SideQuestionThreadLoaded {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<SideQuestionThreadSnapshot>,
+    },
+    ResetSideQuestionThread {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        cwd: String,
+        #[serde(default)]
+        clear_history: bool,
+    },
+    PromoteSideQuestionToSession {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        cwd: String,
+        #[serde(default)]
+        target: ForkTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+    },
+    SideQuestionEvent {
+        request_id: Uuid,
+        scope_key: String,
+        side_thread_id: String,
+        entry_id: String,
+        event: SideQuestionEventPayload,
     },
     SideQuestionDelta {
         request_id: Uuid,
@@ -5295,9 +5383,17 @@ mod tests {
             agent_id: Some("ag_1".into()),
             cwd: "/workspace/orbit".into(),
             provider: ProviderKind::ClaudeCode,
+            acp_agent_id: None,
             model: Some("sonnet".into()),
+            effort: None,
+            fast_mode: None,
             question: "Why did we use RwLock here?".into(),
             context_summary: "Active turn editing orbit-client-core.".into(),
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            force_fresh_fork: false,
+            entry_id: Some("sqe_1".into()),
+            rich_events: true,
         };
         let encoded2 = side_req.encode_zstd(3).expect("encode side question");
         match WireMessage::decode_zstd(&encoded2).expect("decode side question") {
@@ -5305,14 +5401,55 @@ mod tests {
                 request_id,
                 provider,
                 question,
+                rich_events,
                 ..
             } => {
                 assert_eq!(request_id, req_id);
                 assert_eq!(provider, ProviderKind::ClaudeCode);
                 assert_eq!(question, "Why did we use RwLock here?");
+                assert!(rich_events);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+
+        // Legacy AskSideQuestion JSON without new optional fields must decode cleanly.
+        let legacy_side_req: WireMessage = serde_json::from_value(serde_json::json!({
+            "op": "ask_side_question",
+            "request_id": req_id,
+            "cwd": "/workspace/orbit",
+            "provider": "claude_code",
+            "question": "Legacy question"
+        }))
+        .expect("decode legacy ask_side_question");
+        assert!(matches!(
+            legacy_side_req,
+            WireMessage::AskSideQuestion {
+                rich_events: false,
+                force_fresh_fork: false,
+                ..
+            }
+        ));
+
+        let side_ev = WireMessage::SideQuestionEvent {
+            request_id: req_id,
+            scope_key: "agent:ag_1".into(),
+            side_thread_id: "sqt_1".into(),
+            entry_id: "sqe_1".into(),
+            event: SideQuestionEventPayload::WriteBlocked {
+                notice: SideQuestionWriteBlockNotice {
+                    tool_name: "Edit".into(),
+                    reason: "Read-only /btw session".into(),
+                },
+            },
+        };
+        let encoded_ev = side_ev.encode_zstd(3).expect("encode side event");
+        assert!(matches!(
+            WireMessage::decode_zstd(&encoded_ev).expect("decode side event"),
+            WireMessage::SideQuestionEvent {
+                event: SideQuestionEventPayload::WriteBlocked { .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -6356,12 +6493,14 @@ mod tests {
                     total_input_tokens: 1_250_000,
                     total_output_tokens: 185_000,
                     total_cache_read_tokens: 920_000,
+                    total_cache_write_tokens: 45_000,
                     total_turns: 42,
                     daily: vec![UsageDailyPoint {
                         date: "2026-11-22".into(),
                         input_tokens: 120_000,
                         output_tokens: 24_000,
                         cache_read_tokens: 80_000,
+                        cache_write_tokens: 5_000,
                         cost_usd: 1.42,
                         turns: 5,
                     }],
@@ -6371,6 +6510,7 @@ mod tests {
                         input_tokens: 800_000,
                         output_tokens: 120_000,
                         cache_read_tokens: 600_000,
+                        cache_write_tokens: 30_000,
                         cost_usd: 4.38,
                         turns: 25,
                     }],

@@ -917,6 +917,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func cancelConditionalTimer(hostId: String, timerId: String) throws  -> FfiConditionalTimerRecord
     
+    func cancelSideQuestion(hostId: String, requestId: String) throws 
+    
     func cancelWorkflowRun(hostId: String, runId: String) throws  -> FfiWorkflowRunRecord
     
     func cloudSyncEnableManualPassphrase(passphrase: String) throws  -> FfiCloudSyncStatus
@@ -1025,7 +1027,13 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func getArtifact(hostId: String, artifactId: String, version: UInt32?) throws  -> FfiArtifactDetail
     
+    func getContextOccupancy(hostId: String, agentId: String) throws  -> FfiContextOccupancyBreakdown
+    
+    func getSideQuestionThreadJson(hostId: String, agentId: String?, cwd: String) throws  -> String?
+    
     func getToolCallDiff(hostId: String, agentId: String, seq: UInt64)  -> [FfiDiffFile]
+    
+    func getUsageInsights(hostId: String, days: UInt32) throws  -> FfiUsageInsightsSnapshot
     
     func gitReposInspection(hostId: String, path: String)  -> FfiGitReposInspection?
     
@@ -1093,6 +1101,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func projectOrder()  -> [String]
     
+    func promoteSideQuestionToSessionJson(reqJson: String) throws  -> String
+    
     func providerSubagentTimeline(hostId: String, parentAgentId: String, subagentId: String)  -> [FfiProviderSubagentEvent]
     
     func pushRegistrationStatus()  -> FfiPushRegistrationStatus
@@ -1136,6 +1146,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func reorderQueuedPrompts(hostId: String, agentId: String, queueIds: [String]) 
     
     func requestGitReposInspection(hostId: String, path: String, extraDirs: [String]) 
+    
+    func resetSideQuestionThread(hostId: String, agentId: String?, cwd: String, clearHistory: Bool) throws 
     
     func resizeTerminal(hostId: String, cols: UInt16, rows: UInt16) 
     
@@ -1245,6 +1257,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func upsertProject(projectId: String?, hostId: String, name: String, directories: [String]) throws  -> FfiClientProject
     
+    func warmSideSessionJson(reqJson: String) throws  -> String
+    
     func workspaceBoard(hostId: String, workspaceId: String)  -> FfiWorkspaceBoardSnapshot?
     
     func workspaceEvents(hostId: String, workspaceId: String)  -> [FfiWorkspaceEvent]
@@ -1273,13 +1287,9 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func getComposerDraft(draftKey: String) throws  -> String?
     
-    func getContextOccupancy(hostId: String, agentId: String) throws  -> FfiContextOccupancyBreakdown
-    
     func getControlOperationStatus(hostId: String, opId: String) throws  -> FfiControlOperationStatus
     
     func getSandboxConfig(hostId: String) throws  -> FfiSandboxPolicy?
-    
-    func getUsageInsights(hostId: String, days: UInt32) throws  -> FfiUsageInsightsSnapshot
     
     func gitDiscardFiles(hostId: String, cwd: String, paths: [String], includeUntracked: Bool) throws  -> GitMutationOutcome
     
@@ -1668,6 +1678,16 @@ open func cancelConditionalTimer(hostId: String, timerId: String)throws  -> FfiC
         FfiConverterString.lower(timerId),uniffiCallStatus
     )
 })
+}
+    
+open func cancelSideQuestion(hostId: String, requestId: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cancel_side_question(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(requestId),uniffiCallStatus
+    )
+}
 }
     
 open func cancelWorkflowRun(hostId: String, runId: String)throws  -> FfiWorkflowRunRecord  {
@@ -2247,6 +2267,29 @@ open func getArtifact(hostId: String, artifactId: String, version: UInt32?)throw
 })
 }
     
+open func getContextOccupancy(hostId: String, agentId: String)throws  -> FfiContextOccupancyBreakdown  {
+    return try  FfiConverterTypeFfiContextOccupancyBreakdown_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),uniffiCallStatus
+    )
+})
+}
+    
+open func getSideQuestionThreadJson(hostId: String, agentId: String?, cwd: String)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_side_question_thread_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(agentId),
+        FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
 open func getToolCallDiff(hostId: String, agentId: String, seq: UInt64) -> [FfiDiffFile]  {
     return try!  FfiConverterSequenceTypeFfiDiffFile.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2255,6 +2298,17 @@ open func getToolCallDiff(hostId: String, agentId: String, seq: UInt64) -> [FfiD
         FfiConverterString.lower(hostId),
         FfiConverterString.lower(agentId),
         FfiConverterUInt64.lower(seq),uniffiCallStatus
+    )
+})
+}
+    
+open func getUsageInsights(hostId: String, days: UInt32)throws  -> FfiUsageInsightsSnapshot  {
+    return try  FfiConverterTypeFfiUsageInsightsSnapshot_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterUInt32.lower(days),uniffiCallStatus
     )
 })
 }
@@ -2604,6 +2658,16 @@ open func projectOrder() -> [String]  {
 })
 }
     
+open func promoteSideQuestionToSessionJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_promote_side_question_to_session_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
 open func providerSubagentTimeline(hostId: String, parentAgentId: String, subagentId: String) -> [FfiProviderSubagentEvent]  {
     return try!  FfiConverterSequenceTypeFfiProviderSubagentEvent.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2830,6 +2894,18 @@ open func requestGitReposInspection(hostId: String, path: String, extraDirs: [St
         FfiConverterString.lower(hostId),
         FfiConverterString.lower(path),
         FfiConverterSequenceString.lower(extraDirs),uniffiCallStatus
+    )
+}
+}
+    
+open func resetSideQuestionThread(hostId: String, agentId: String?, cwd: String, clearHistory: Bool)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reset_side_question_thread(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(agentId),
+        FfiConverterString.lower(cwd),
+        FfiConverterBool.lower(clearHistory),uniffiCallStatus
     )
 }
 }
@@ -3443,6 +3519,16 @@ open func upsertProject(projectId: String?, hostId: String, name: String, direct
 })
 }
     
+open func warmSideSessionJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_warm_side_session_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
 open func workspaceBoard(hostId: String, workspaceId: String) -> FfiWorkspaceBoardSnapshot?  {
     return try!  FfiConverterOptionTypeFfiWorkspaceBoardSnapshot.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3592,17 +3678,6 @@ open func getComposerDraft(draftKey: String)throws  -> String?  {
 })
 }
     
-open func getContextOccupancy(hostId: String, agentId: String)throws  -> FfiContextOccupancyBreakdown  {
-    return try  FfiConverterTypeFfiContextOccupancyBreakdown_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
-        uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(hostId),
-        FfiConverterString.lower(agentId),uniffiCallStatus
-    )
-})
-}
-    
 open func getControlOperationStatus(hostId: String, opId: String)throws  -> FfiControlOperationStatus  {
     return try  FfiConverterTypeFfiControlOperationStatus_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -3620,17 +3695,6 @@ open func getSandboxConfig(hostId: String)throws  -> FfiSandboxPolicy?  {
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_sandbox_config(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(hostId),uniffiCallStatus
-    )
-})
-}
-    
-open func getUsageInsights(hostId: String, days: UInt32)throws  -> FfiUsageInsightsSnapshot  {
-    return try  FfiConverterTypeFfiUsageInsightsSnapshot_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
-        uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(hostId),
-        FfiConverterUInt32.lower(days),uniffiCallStatus
     )
 })
 }
@@ -6483,20 +6547,30 @@ public struct FfiAskSideQuestionRequest: Equatable, Hashable {
     public var agentId: String?
     public var cwd: String
     public var provider: FfiProviderKind
+    public var acpAgentId: String?
     public var model: String?
+    public var effort: FfiReasoningEffort?
+    public var fastMode: Bool?
     public var question: String
     public var contextSummary: String
+    public var forceFreshFork: Bool
+    public var entryId: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String, agentId: String?, cwd: String, provider: FfiProviderKind, model: String?, question: String, contextSummary: String) {
+    public init(hostId: String, agentId: String?, cwd: String, provider: FfiProviderKind, acpAgentId: String?, model: String?, effort: FfiReasoningEffort?, fastMode: Bool?, question: String, contextSummary: String, forceFreshFork: Bool, entryId: String?) {
         self.hostId = hostId
         self.agentId = agentId
         self.cwd = cwd
         self.provider = provider
+        self.acpAgentId = acpAgentId
         self.model = model
+        self.effort = effort
+        self.fastMode = fastMode
         self.question = question
         self.contextSummary = contextSummary
+        self.forceFreshFork = forceFreshFork
+        self.entryId = entryId
     }
 
     
@@ -6519,9 +6593,14 @@ public struct FfiConverterTypeFfiAskSideQuestionRequest: FfiConverterRustBuffer 
                 agentId: FfiConverterOptionString.read(from: &buf), 
                 cwd: FfiConverterString.read(from: &buf), 
                 provider: FfiConverterTypeFfiProviderKind.read(from: &buf), 
+                acpAgentId: FfiConverterOptionString.read(from: &buf), 
                 model: FfiConverterOptionString.read(from: &buf), 
+                effort: FfiConverterOptionTypeFfiReasoningEffort.read(from: &buf), 
+                fastMode: FfiConverterOptionBool.read(from: &buf), 
                 question: FfiConverterString.read(from: &buf), 
-                contextSummary: FfiConverterString.read(from: &buf)
+                contextSummary: FfiConverterString.read(from: &buf), 
+                forceFreshFork: FfiConverterBool.read(from: &buf), 
+                entryId: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -6530,9 +6609,14 @@ public struct FfiConverterTypeFfiAskSideQuestionRequest: FfiConverterRustBuffer 
         FfiConverterOptionString.write(value.agentId, into: &buf)
         FfiConverterString.write(value.cwd, into: &buf)
         FfiConverterTypeFfiProviderKind.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.acpAgentId, into: &buf)
         FfiConverterOptionString.write(value.model, into: &buf)
+        FfiConverterOptionTypeFfiReasoningEffort.write(value.effort, into: &buf)
+        FfiConverterOptionBool.write(value.fastMode, into: &buf)
         FfiConverterString.write(value.question, into: &buf)
         FfiConverterString.write(value.contextSummary, into: &buf)
+        FfiConverterBool.write(value.forceFreshFork, into: &buf)
+        FfiConverterOptionString.write(value.entryId, into: &buf)
     }
 }
 
@@ -17155,16 +17239,18 @@ public struct FfiUsageDailyPoint: Equatable, Hashable {
     public var inputTokens: UInt64
     public var outputTokens: UInt64
     public var cacheReadTokens: UInt64
+    public var cacheWriteTokens: UInt64
     public var costUsd: Double
     public var turns: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(date: String, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, costUsd: Double, turns: UInt32) {
+    public init(date: String, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, costUsd: Double, turns: UInt32) {
         self.date = date
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
         self.costUsd = costUsd
         self.turns = turns
     }
@@ -17189,6 +17275,7 @@ public struct FfiConverterTypeFfiUsageDailyPoint: FfiConverterRustBuffer {
                 inputTokens: FfiConverterUInt64.read(from: &buf), 
                 outputTokens: FfiConverterUInt64.read(from: &buf), 
                 cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
                 costUsd: FfiConverterDouble.read(from: &buf), 
                 turns: FfiConverterUInt32.read(from: &buf)
         )
@@ -17199,6 +17286,7 @@ public struct FfiConverterTypeFfiUsageDailyPoint: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.inputTokens, into: &buf)
         FfiConverterUInt64.write(value.outputTokens, into: &buf)
         FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
         FfiConverterDouble.write(value.costUsd, into: &buf)
         FfiConverterUInt32.write(value.turns, into: &buf)
     }
@@ -17227,6 +17315,7 @@ public struct FfiUsageInsightsSnapshot: Equatable, Hashable {
     public var totalInputTokens: UInt64
     public var totalOutputTokens: UInt64
     public var totalCacheReadTokens: UInt64
+    public var totalCacheWriteTokens: UInt64
     public var totalTurns: UInt32
     public var daily: [FfiUsageDailyPoint]
     public var byModel: [FfiUsageModelBreakdown]
@@ -17235,13 +17324,14 @@ public struct FfiUsageInsightsSnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(days: UInt32, totalCostUsd: Double, totalCacheSavingsUsd: Double, totalInputTokens: UInt64, totalOutputTokens: UInt64, totalCacheReadTokens: UInt64, totalTurns: UInt32, daily: [FfiUsageDailyPoint], byModel: [FfiUsageModelBreakdown], byProject: [FfiUsageProjectBreakdown], forecasts: [FfiQuotaDepletionForecast]) {
+    public init(days: UInt32, totalCostUsd: Double, totalCacheSavingsUsd: Double, totalInputTokens: UInt64, totalOutputTokens: UInt64, totalCacheReadTokens: UInt64, totalCacheWriteTokens: UInt64, totalTurns: UInt32, daily: [FfiUsageDailyPoint], byModel: [FfiUsageModelBreakdown], byProject: [FfiUsageProjectBreakdown], forecasts: [FfiQuotaDepletionForecast]) {
         self.days = days
         self.totalCostUsd = totalCostUsd
         self.totalCacheSavingsUsd = totalCacheSavingsUsd
         self.totalInputTokens = totalInputTokens
         self.totalOutputTokens = totalOutputTokens
         self.totalCacheReadTokens = totalCacheReadTokens
+        self.totalCacheWriteTokens = totalCacheWriteTokens
         self.totalTurns = totalTurns
         self.daily = daily
         self.byModel = byModel
@@ -17271,6 +17361,7 @@ public struct FfiConverterTypeFfiUsageInsightsSnapshot: FfiConverterRustBuffer {
                 totalInputTokens: FfiConverterUInt64.read(from: &buf), 
                 totalOutputTokens: FfiConverterUInt64.read(from: &buf), 
                 totalCacheReadTokens: FfiConverterUInt64.read(from: &buf), 
+                totalCacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
                 totalTurns: FfiConverterUInt32.read(from: &buf), 
                 daily: FfiConverterSequenceTypeFfiUsageDailyPoint.read(from: &buf), 
                 byModel: FfiConverterSequenceTypeFfiUsageModelBreakdown.read(from: &buf), 
@@ -17286,6 +17377,7 @@ public struct FfiConverterTypeFfiUsageInsightsSnapshot: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.totalInputTokens, into: &buf)
         FfiConverterUInt64.write(value.totalOutputTokens, into: &buf)
         FfiConverterUInt64.write(value.totalCacheReadTokens, into: &buf)
+        FfiConverterUInt64.write(value.totalCacheWriteTokens, into: &buf)
         FfiConverterUInt32.write(value.totalTurns, into: &buf)
         FfiConverterSequenceTypeFfiUsageDailyPoint.write(value.daily, into: &buf)
         FfiConverterSequenceTypeFfiUsageModelBreakdown.write(value.byModel, into: &buf)
@@ -17316,17 +17408,19 @@ public struct FfiUsageModelBreakdown: Equatable, Hashable {
     public var inputTokens: UInt64
     public var outputTokens: UInt64
     public var cacheReadTokens: UInt64
+    public var cacheWriteTokens: UInt64
     public var costUsd: Double
     public var turns: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(provider: String, model: String, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, costUsd: Double, turns: UInt32) {
+    public init(provider: String, model: String, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, costUsd: Double, turns: UInt32) {
         self.provider = provider
         self.model = model
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
         self.costUsd = costUsd
         self.turns = turns
     }
@@ -17352,6 +17446,7 @@ public struct FfiConverterTypeFfiUsageModelBreakdown: FfiConverterRustBuffer {
                 inputTokens: FfiConverterUInt64.read(from: &buf), 
                 outputTokens: FfiConverterUInt64.read(from: &buf), 
                 cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
                 costUsd: FfiConverterDouble.read(from: &buf), 
                 turns: FfiConverterUInt32.read(from: &buf)
         )
@@ -17363,6 +17458,7 @@ public struct FfiConverterTypeFfiUsageModelBreakdown: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.inputTokens, into: &buf)
         FfiConverterUInt64.write(value.outputTokens, into: &buf)
         FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
         FfiConverterDouble.write(value.costUsd, into: &buf)
         FfiConverterUInt32.write(value.turns, into: &buf)
     }
@@ -25870,7 +25966,9 @@ public enum FfiSideQuestionEvent: Equatable, Hashable {
     
     case delta(requestId: String, textDelta: String
     )
-    case done(requestId: String, fullText: String, error: String?
+    case done(requestId: String, fullText: String, error: String?, cancelled: Bool
+    )
+    case rich(requestId: String, eventJson: String
     )
 
 
@@ -25896,7 +25994,10 @@ public struct FfiConverterTypeFfiSideQuestionEvent: FfiConverterRustBuffer {
         case 1: return .delta(requestId: try FfiConverterString.read(from: &buf), textDelta: try FfiConverterString.read(from: &buf)
         )
         
-        case 2: return .done(requestId: try FfiConverterString.read(from: &buf), fullText: try FfiConverterString.read(from: &buf), error: try FfiConverterOptionString.read(from: &buf)
+        case 2: return .done(requestId: try FfiConverterString.read(from: &buf), fullText: try FfiConverterString.read(from: &buf), error: try FfiConverterOptionString.read(from: &buf), cancelled: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 3: return .rich(requestId: try FfiConverterString.read(from: &buf), eventJson: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -25913,11 +26014,18 @@ public struct FfiConverterTypeFfiSideQuestionEvent: FfiConverterRustBuffer {
             FfiConverterString.write(textDelta, into: &buf)
             
         
-        case let .done(requestId,fullText,error):
+        case let .done(requestId,fullText,error,cancelled):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(requestId, into: &buf)
             FfiConverterString.write(fullText, into: &buf)
             FfiConverterOptionString.write(error, into: &buf)
+            FfiConverterBool.write(cancelled, into: &buf)
+            
+        
+        case let .rich(requestId,eventJson):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(requestId, into: &buf)
+            FfiConverterString.write(eventJson, into: &buf)
             
         }
     }
@@ -34246,6 +34354,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_conditional_timer() != 49397) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_side_question() != 48402) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_workflow_run() != 30638) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -34408,7 +34519,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_artifact() != 65066) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy() != 59962) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_side_question_thread_json() != 35420) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_tool_call_diff() != 27316) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights() != 41594) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_repos_inspection() != 62271) {
@@ -34510,6 +34630,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_project_order() != 21866) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_promote_side_question_to_session_json() != 64647) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_provider_subagent_timeline() != 12093) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -34574,6 +34697,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_request_git_repos_inspection() != 52199) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_side_question_thread() != 2297) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal() != 57060) {
@@ -34738,6 +34864,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_upsert_project() != 43684) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_warm_side_session_json() != 38939) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_workspace_board() != 1727) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -34780,16 +34909,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft() != 61117) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy() != 61576) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_control_operation_status() != 36564) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_sandbox_config() != 35735) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights() != 35096) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_discard_files() != 8194) {

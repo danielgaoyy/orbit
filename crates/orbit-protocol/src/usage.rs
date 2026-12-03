@@ -26,6 +26,8 @@ pub struct UsageDailyPoint {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub cost_usd: f64,
     pub turns: u32,
 }
@@ -38,6 +40,8 @@ pub struct UsageModelBreakdown {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub cost_usd: f64,
     pub turns: u32,
 }
@@ -95,6 +99,8 @@ pub struct UsageInsightsSnapshot {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
+    #[serde(default)]
+    pub total_cache_write_tokens: u64,
     pub total_turns: u32,
     #[serde(default)]
     pub daily: Vec<UsageDailyPoint>,

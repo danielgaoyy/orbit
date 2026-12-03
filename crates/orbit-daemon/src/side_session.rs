@@ -1,0 +1,1189 @@
+//! Daemon-managed warm `/btw` Side Session Pool, predictive pre-warm, real cancellation,
+//! SQLite persistence, and one-click Promote-to-Session orchestration.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use orbit_protocol::{
+    AgentSummary, ForkTarget, ProviderKind, ReasoningEffort, SessionMode, SideQuestionAttachment,
+    SideQuestionContextStrategy, SideQuestionEntryRecord, SideQuestionEntryStatus,
+    SideQuestionEventPayload, SideQuestionQuote, SideQuestionStepRecord,
+    SideQuestionThreadSnapshot, SideQuestionUsage, SideQuestionWriteBlockNotice, WorkspaceSummary,
+    WorktreeCreateMode, canonical_side_question_scope_key,
+};
+use orbit_providers::side_session::{
+    SharedCodexSideServer, SideReadOnlyPolicy, SideTurnEvent, WarmSideLaunchConfig,
+    WarmSideSessionHandle, WarmSideTurnRequest, spawn_warm_side_session,
+};
+use orbit_store::{OrbitStore, SIDE_QUESTION_RETENTION_MS, UpsertSideQuestionThreadInput};
+use serde_json::json;
+use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc};
+use tracing::debug;
+use uuid::Uuid;
+
+use crate::manager::{AgentOrchestrator, CreateAgentSpec, ForkAgentSpec};
+use crate::side_context::{
+    build_daemon_side_context_from_store, build_promotion_initial_prompt,
+    build_warm_side_turn_prompt, capture_workspace_git_brief,
+};
+
+const MAX_WARM_SIDE_SESSIONS: usize = 3;
+const IDLE_PREWARMED_TTL: Duration = Duration::from_secs(120);
+const IDLE_ACTIVE_TTL: Duration = Duration::from_secs(600);
+const SIDE_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Guardian-backed strict read-only policy injected into all daemon-spawned `/btw` workers.
+struct GuardianSideReadOnlyPolicy;
+
+impl SideReadOnlyPolicy for GuardianSideReadOnlyPolicy {
+    fn check_tool(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        cwd: &Path,
+    ) -> Result<(), String> {
+        crate::guardian::evaluate_side_read_only_tool(tool_name, input, &cwd.to_string_lossy())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WarmWorkerKey {
+    provider: ProviderKind,
+    acp_agent_id: Option<String>,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    fast_mode: bool,
+    cwd: PathBuf,
+}
+
+struct WarmPoolEntry {
+    worker_key: WarmWorkerKey,
+    handle: Arc<WarmSideSessionHandle>,
+    synced_parent_seq: u64,
+    turns_completed: u64,
+    last_used: Instant,
+    /// Per-scope serialization lock so follow-up turns on the same side thread execute in order.
+    turn_lock: Arc<AsyncMutex<()>>,
+}
+
+/// Request parameters for executing a `/btw` turn through [`SideSessionManager`].
+#[derive(Debug, Clone)]
+pub struct DaemonAskSideQuestionParams {
+    pub request_id: Uuid,
+    pub agent_id: Option<String>,
+    pub cwd: String,
+    pub provider: ProviderKind,
+    pub acp_agent_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<ReasoningEffort>,
+    pub fast_mode: Option<bool>,
+    pub question: String,
+    pub attachments: Vec<SideQuestionAttachment>,
+    pub quotes: Vec<SideQuestionQuote>,
+    pub force_fresh_fork: bool,
+    pub entry_id: Option<String>,
+}
+
+/// Terminal outcome returned by [`SideSessionManager::ask_side_question`].
+#[derive(Debug, Clone)]
+pub struct SideAskOutcome {
+    pub scope_key: String,
+    pub side_thread_id: String,
+    pub entry_id: String,
+    pub full_text: String,
+    pub cancelled: bool,
+    pub usage: Option<SideQuestionUsage>,
+}
+
+/// Result returned when pre-warming a `/btw` side session (0 LLM tokens consumed).
+#[derive(Debug, Clone)]
+pub struct WarmSideResult {
+    pub scope_key: String,
+    pub strategy: SideQuestionContextStrategy,
+    pub synced_parent_seq: u64,
+    pub warm: bool,
+}
+
+/// Daemon-wide manager for warm `/btw` side sessions, shared Codex app-server multiplexer,
+/// real cancellation handles, isolated SQLite persistence, and Promote-to-Session upgrades.
+pub struct SideSessionManager {
+    home_dir: PathBuf,
+    store: Arc<OrbitStore>,
+    orchestrator: Arc<AgentOrchestrator>,
+    listen_port: Arc<RwLock<u16>>,
+    mcp_token: String,
+    orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
+    sessions: AsyncMutex<HashMap<String, WarmPoolEntry>>,
+    spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    shared_codex: AsyncMutex<Option<Arc<SharedCodexSideServer>>>,
+    in_flight: AsyncMutex<HashMap<Uuid, Arc<WarmSideSessionHandle>>>,
+}
+
+impl SideSessionManager {
+    pub fn new(
+        home_dir: PathBuf,
+        store: Arc<OrbitStore>,
+        orchestrator: Arc<AgentOrchestrator>,
+        listen_port: Arc<RwLock<u16>>,
+        mcp_token: String,
+        orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
+    ) -> Arc<Self> {
+        let mgr = Arc::new(Self {
+            home_dir,
+            store,
+            orchestrator,
+            listen_port,
+            mcp_token,
+            orch_config,
+            sessions: AsyncMutex::new(HashMap::new()),
+            spawn_locks: AsyncMutex::new(HashMap::new()),
+            shared_codex: AsyncMutex::new(None),
+            in_flight: AsyncMutex::new(HashMap::new()),
+        });
+        Self::spawn_idle_reaper(Arc::clone(&mgr));
+        mgr
+    }
+
+    fn spawn_idle_reaper(mgr: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                mgr.reap_idle_workers().await;
+            }
+        });
+    }
+
+    async fn reap_idle_workers(&self) {
+        let mut evicted: Vec<Arc<WarmSideSessionHandle>> = Vec::new();
+        {
+            let mut pool = self.sessions.lock().await;
+            let keys: Vec<String> = pool
+                .iter()
+                .filter_map(|(k, entry)| {
+                    if !entry.handle.is_alive() {
+                        return Some(k.clone());
+                    }
+                    let ttl = if entry.turns_completed == 0 {
+                        IDLE_PREWARMED_TTL
+                    } else {
+                        IDLE_ACTIVE_TTL
+                    };
+                    (entry.last_used.elapsed() > ttl).then(|| k.clone())
+                })
+                .collect();
+            for k in keys {
+                if let Some(entry) = pool.remove(&k) {
+                    evicted.push(entry.handle);
+                }
+            }
+        }
+        for handle in evicted {
+            if let Ok(owned) = Arc::try_unwrap(handle) {
+                owned.shutdown().await;
+            }
+        }
+
+        // Reap idle host-shared Codex side app-server when no Codex side sessions remain.
+        let has_codex = {
+            let pool = self.sessions.lock().await;
+            pool.values()
+                .any(|e| e.worker_key.provider == ProviderKind::Codex && e.handle.is_alive())
+        };
+        if !has_codex {
+            let mut guard = self.shared_codex.lock().await;
+            if let Some(ref srv) = *guard
+                && (!srv.is_alive() || srv.last_used_elapsed().await > IDLE_ACTIVE_TTL)
+            {
+                srv.shutdown_now();
+                *guard = None;
+            }
+        }
+
+        // Best-effort prune of expired (>7d) persisted side threads outside timeline_events.
+        let cutoff = Utc::now().timestamp_millis() - SIDE_QUESTION_RETENTION_MS;
+        let store = Arc::clone(&self.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.prune_expired_side_question_threads(cutoff);
+        })
+        .await;
+    }
+
+    /// Resolve effective `(cwd, provider, acp_agent_id, model, effort, fast_mode, parent_summary, parent_persistence_ref)`
+    /// for a side session, inheriting missing fields cleanly from the parent agent when present.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_target_context(
+        &self,
+        agent_id: Option<&str>,
+        requested_cwd: &str,
+        requested_provider: ProviderKind,
+        requested_acp_agent_id: Option<&str>,
+        requested_model: Option<&str>,
+        requested_effort: Option<ReasoningEffort>,
+        requested_fast_mode: Option<bool>,
+    ) -> ResolvedSideTarget {
+        let store = Arc::clone(&self.store);
+        let aid_owned = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let (parent, parent_pref, parent_extra_dirs) = tokio::task::spawn_blocking(move || {
+            let Some(ref aid) = aid_owned else {
+                return (None, None, Vec::new());
+            };
+            let ag = store.get_agent(aid).ok().flatten();
+            let pref = store
+                .get_persistence_ref(aid)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            let extra = store.get_agent_extra_dirs(aid).unwrap_or_default();
+            (ag, pref, extra)
+        })
+        .await
+        .unwrap_or((None, None, Vec::new()));
+
+        let effective_cwd_str = parent
+            .as_ref()
+            .map(|a| a.cwd.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| requested_cwd.to_string());
+        let resolved_cwd = crate::expand_host_path(&effective_cwd_str);
+
+        let effective_provider = requested_provider;
+        let effective_acp = requested_acp_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                parent
+                    .as_ref()
+                    .filter(|p| p.provider == effective_provider)
+                    .and_then(|p| p.acp_agent_id.clone())
+            });
+
+        let same_provider_as_parent = parent
+            .as_ref()
+            .is_some_and(|p| p.provider == effective_provider && p.acp_agent_id == effective_acp);
+
+        let effective_model = requested_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                if same_provider_as_parent {
+                    parent.as_ref().and_then(|p| p.model.clone())
+                } else {
+                    None
+                }
+            });
+
+        let effective_effort = requested_effort.or_else(|| {
+            if same_provider_as_parent {
+                parent.as_ref().and_then(|p| p.effort)
+            } else {
+                None
+            }
+        });
+        let effective_fast_mode = requested_fast_mode.unwrap_or_else(|| {
+            same_provider_as_parent && parent.as_ref().is_some_and(|p| p.fast_mode)
+        });
+
+        // Native upstream session fork is eligible whenever the side session targets the SAME
+        // provider/ACP-agent as the parent AND the parent holds an upstream `persistence_ref`.
+        let fork_from_session_id = if same_provider_as_parent {
+            parent_pref
+        } else {
+            None
+        };
+
+        let mut extra_dirs: Vec<PathBuf> = parent_extra_dirs
+            .into_iter()
+            .map(|d| crate::expand_host_path(&d))
+            .collect();
+        let attachments_dir = self.home_dir.join("attachments");
+        if attachments_dir.is_dir() && !extra_dirs.contains(&attachments_dir) {
+            extra_dirs.push(attachments_dir);
+        }
+
+        let scope_key = canonical_side_question_scope_key(
+            parent.as_ref().map(|p| p.agent_id.as_str()).or(agent_id),
+            &effective_cwd_str,
+        );
+
+        ResolvedSideTarget {
+            scope_key,
+            parent,
+            cwd_str: effective_cwd_str,
+            cwd_path: resolved_cwd,
+            extra_dirs,
+            provider: effective_provider,
+            acp_agent_id: effective_acp,
+            model: effective_model,
+            effort: effective_effort,
+            fast_mode: effective_fast_mode,
+            fork_from_session_id,
+        }
+    }
+
+    async fn get_or_spawn_codex_server(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+    ) -> Result<Arc<SharedCodexSideServer>, String> {
+        let mut guard = self.shared_codex.lock().await;
+        if let Some(ref existing) = *guard
+            && existing.is_alive()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let fresh = Arc::new(SharedCodexSideServer::spawn(executable, cwd).await?);
+        *guard = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    async fn create_claude_side_mcp_config(
+        &self,
+        parent_agent_id: Option<&str>,
+    ) -> Option<PathBuf> {
+        let orch_cfg = self.orch_config.read().await.clone();
+        if !orch_cfg.mcp_inject_enabled {
+            return None;
+        }
+        let daemon_port = *self.listen_port.read().await;
+        if daemon_port == 0 {
+            return None;
+        }
+        let runtime_dir = self.home_dir.join("runtime");
+        if orbit_shim::ensure_private_dir(&runtime_dir).is_err() {
+            return None;
+        }
+        let caller_qs = parent_agent_id
+            .map(|aid| format!("?caller_agent_id={aid}"))
+            .unwrap_or_default();
+        let mcp_json = json!({
+            "mcpServers": {
+                "orbit": {
+                    "type": "http",
+                    "url": format!("http://127.0.0.1:{daemon_port}/mcp/agents{caller_qs}"),
+                    "headers": {
+                        "Authorization": format!("Bearer {}", self.mcp_token)
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let abs_dir = std::fs::canonicalize(&runtime_dir).unwrap_or(runtime_dir);
+        let path = abs_dir.join(format!("claude-side-mcp-{}.json", Uuid::new_v4().simple()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+        }
+        if file.write_all(mcp_json.as_bytes()).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(path)
+    }
+
+    async fn scope_spawn_lock(&self, scope_key: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.spawn_locks.lock().await;
+        Arc::clone(
+            map.entry(scope_key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    async fn get_or_spawn_worker(
+        &self,
+        target: &ResolvedSideTarget,
+        force_fresh: bool,
+    ) -> Result<
+        (
+            Arc<WarmSideSessionHandle>,
+            Arc<AsyncMutex<()>>,
+            u64,
+            bool,
+            bool,
+        ),
+        String,
+    > {
+        let key = WarmWorkerKey {
+            provider: target.provider,
+            acp_agent_id: target.acp_agent_id.clone(),
+            model: target.model.clone(),
+            effort: target.effort,
+            fast_mode: target.fast_mode,
+            cwd: target.cwd_path.clone(),
+        };
+
+        // Serialize worker lookup + spawn per scope so concurrent warm/ask requests never
+        // double-spawn or leak orphaned processes.
+        let spawn_mutex = self.scope_spawn_lock(&target.scope_key).await;
+        let _spawn_guard = spawn_mutex.lock().await;
+
+        // Fast path: reuse an existing live warm worker for this scope & config.
+        let mut replaced_old: Option<Arc<WarmSideSessionHandle>> = None;
+        {
+            let mut pool = self.sessions.lock().await;
+            if let Some(entry) = pool.get_mut(&target.scope_key) {
+                if !force_fresh && entry.handle.is_alive() && entry.worker_key == key {
+                    entry.last_used = Instant::now();
+                    let is_first = entry.turns_completed == 0;
+                    return Ok((
+                        Arc::clone(&entry.handle),
+                        Arc::clone(&entry.turn_lock),
+                        entry.synced_parent_seq,
+                        true,
+                        is_first,
+                    ));
+                }
+                if let Some(old) = pool.remove(&target.scope_key) {
+                    replaced_old = Some(old.handle);
+                }
+            }
+        }
+        if let Some(old) = replaced_old {
+            old.cancel_active();
+            if let Ok(owned) = Arc::try_unwrap(old) {
+                owned.shutdown().await;
+            }
+        }
+
+        // Resolve provider executable & ACP spec cleanly via existing orchestrator helper.
+        let (executable, acp_spec) = self
+            .orchestrator
+            .resolve_launch_executable(target.provider, target.acp_agent_id.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Mirror parent's Claude MCP config so Anthropic Prompt Cache tool prefix matches 100%.
+        let claude_mcp_path = if target.provider == ProviderKind::ClaudeCode
+            && target.fork_from_session_id.is_some()
+        {
+            self.create_claude_side_mcp_config(target.parent.as_ref().map(|p| p.agent_id.as_str()))
+                .await
+        } else {
+            None
+        };
+        let cleanup_paths: Vec<PathBuf> = claude_mcp_path.iter().cloned().collect();
+        let cleanup_on_err = cleanup_paths.clone();
+
+        let codex_srv = if target.provider == ProviderKind::Codex {
+            match self
+                .get_or_spawn_codex_server(&executable, &target.cwd_path)
+                .await
+            {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    for p in &cleanup_on_err {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        let parent_seq_at_fork = target.parent.as_ref().map(|p| p.latest_seq).unwrap_or(0);
+        let launch_cfg = WarmSideLaunchConfig {
+            provider: target.provider,
+            acp_agent_id: target.acp_agent_id.clone(),
+            acp_spec,
+            executable,
+            cwd: target.cwd_path.clone(),
+            extra_dirs: target.extra_dirs.clone(),
+            model: target.model.clone(),
+            effort: target.effort,
+            fast_mode: target.fast_mode,
+            fork_from_session_id: target.fork_from_session_id.clone(),
+            claude_mcp_config_path: claude_mcp_path,
+            cleanup_paths,
+            has_parent_agent: target.parent.is_some(),
+            read_only_policy: Arc::new(GuardianSideReadOnlyPolicy),
+        };
+
+        let spawned = match spawn_warm_side_session(launch_cfg, codex_srv).await {
+            Ok(h) => h,
+            Err(err) => {
+                for p in &cleanup_on_err {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+        let handle = Arc::new(spawned);
+        let turn_lock = Arc::new(AsyncMutex::new(()));
+        let synced_seq = if handle.meta.strategy == SideQuestionContextStrategy::NativeFork {
+            parent_seq_at_fork
+        } else {
+            0
+        };
+
+        // Insert into LRU-bounded pool (prefer evicting oldest idle worker first).
+        let mut evicted: Option<Arc<WarmSideSessionHandle>> = None;
+        {
+            let mut pool = self.sessions.lock().await;
+            if pool.len() >= MAX_WARM_SIDE_SESSIONS {
+                let oldest_key = pool
+                    .iter()
+                    .filter(|(_, e)| e.turn_lock.try_lock().is_ok())
+                    .min_by_key(|(_, e)| e.last_used)
+                    .or_else(|| pool.iter().min_by_key(|(_, e)| e.last_used))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key
+                    && let Some(old) = pool.remove(&k)
+                {
+                    evicted = Some(old.handle);
+                }
+            }
+            pool.insert(
+                target.scope_key.clone(),
+                WarmPoolEntry {
+                    worker_key: key,
+                    handle: Arc::clone(&handle),
+                    synced_parent_seq: synced_seq,
+                    turns_completed: 0,
+                    last_used: Instant::now(),
+                    turn_lock: Arc::clone(&turn_lock),
+                },
+            );
+        }
+        if let Some(old) = evicted {
+            old.cancel_active();
+            if let Ok(owned) = Arc::try_unwrap(old) {
+                owned.shutdown().await;
+            }
+        }
+
+        Ok((handle, turn_lock, synced_seq, false, true))
+    }
+
+    /// Predictive zero-token pre-warm triggered when the user opens `/btw` or types `/btw `.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn warm_session(
+        &self,
+        agent_id: Option<&str>,
+        cwd: &str,
+        provider: ProviderKind,
+        acp_agent_id: Option<&str>,
+        model: Option<&str>,
+        effort: Option<ReasoningEffort>,
+        fast_mode: Option<bool>,
+    ) -> Result<WarmSideResult, String> {
+        let target = self
+            .resolve_target_context(
+                agent_id,
+                cwd,
+                provider,
+                acp_agent_id,
+                model,
+                effort,
+                fast_mode,
+            )
+            .await;
+        let (handle, _, synced_seq, _, _) = self.get_or_spawn_worker(&target, false).await?;
+        Ok(WarmSideResult {
+            scope_key: target.scope_key,
+            strategy: handle.meta.strategy,
+            synced_parent_seq: synced_seq,
+            warm: handle.is_alive(),
+        })
+    }
+
+    /// Real end-to-end cancellation of an active `/btw` turn (stops upstream provider immediately).
+    pub async fn cancel_request(&self, target_request_id: Uuid) -> bool {
+        let handle = self.in_flight.lock().await.get(&target_request_id).cloned();
+        if let Some(h) = handle {
+            h.cancel_active();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Load the persisted `/btw` side thread snapshot for cross-device / reload hydration.
+    pub async fn get_thread(
+        &self,
+        agent_id: Option<&str>,
+        cwd: &str,
+    ) -> Result<Option<SideQuestionThreadSnapshot>, String> {
+        let scope_key = canonical_side_question_scope_key(agent_id, cwd);
+        let warm = {
+            let pool = self.sessions.lock().await;
+            pool.get(&scope_key).is_some_and(|e| e.handle.is_alive())
+        };
+        let store = Arc::clone(&self.store);
+        let aid = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let parent_latest_seq = aid
+                .as_deref()
+                .and_then(|id| store.get_agent(id).ok().flatten())
+                .map(|a| a.latest_seq)
+                .unwrap_or(0);
+            store
+                .get_side_question_thread_by_scope(&scope_key, parent_latest_seq, warm)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("Failed joining side thread load task: {e}"))?
+    }
+
+    /// Reset (re-fork fresh on next turn) and optionally clear persisted history for a `/btw` scope.
+    pub async fn reset_thread(
+        &self,
+        agent_id: Option<&str>,
+        cwd: &str,
+        clear_history: bool,
+    ) -> Result<(), String> {
+        let scope_key = canonical_side_question_scope_key(agent_id, cwd);
+        let removed = self.sessions.lock().await.remove(&scope_key);
+        if let Some(entry) = removed {
+            entry.handle.cancel_active();
+            if let Ok(owned) = Arc::try_unwrap(entry.handle) {
+                owned.shutdown().await;
+            }
+        }
+        if clear_history {
+            let store = Arc::clone(&self.store);
+            let sk = scope_key.clone();
+            tokio::task::spawn_blocking(move || store.delete_side_question_thread_by_scope(&sk))
+                .await
+                .map_err(|e| format!("Failed joining side thread delete task: {e}"))?
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Promote a `/btw` side thread into a full, read-write Orbit session (same dir or new worktree),
+    /// inheriting the parent conversation's permission mode and carrying over all `/btw` findings!
+    pub async fn promote_to_session(
+        &self,
+        agent_id: Option<&str>,
+        cwd: &str,
+        target: ForkTarget,
+        title: Option<String>,
+        initial_prompt: Option<String>,
+    ) -> Result<(AgentSummary, Option<WorkspaceSummary>), String> {
+        let thread = self.get_thread(agent_id, cwd).await?;
+        let entries = thread.as_ref().map(|t| t.entries.as_slice()).unwrap_or(&[]);
+        let handoff_prompt = build_promotion_initial_prompt(entries, initial_prompt.as_deref());
+
+        let parent_id = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| thread.as_ref().and_then(|t| t.parent_agent_id.as_deref()));
+
+        if let Some(source_aid) = parent_id {
+            let outcome = self
+                .orchestrator
+                .fork_agent(ForkAgentSpec {
+                    source_agent_id: source_aid.to_string(),
+                    up_to_seq: None,
+                    target,
+                    title,
+                    initial_prompt: Some(handoff_prompt),
+                    initial_prompt_from_human: true,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok((outcome.agent, outcome.workspace));
+        }
+
+        // Draft `/btw` thread (no parent conversation yet): create a fresh full session.
+        let effective_provider = thread
+            .as_ref()
+            .map(|t| t.provider)
+            .unwrap_or(ProviderKind::ClaudeCode);
+        let effective_acp = thread.as_ref().and_then(|t| t.acp_agent_id.clone());
+        let effective_model = thread.as_ref().and_then(|t| t.model.clone());
+        let effective_effort = thread.as_ref().and_then(|t| t.effort);
+        let default_mode = self
+            .orch_config
+            .read()
+            .await
+            .default_session_mode
+            .clone()
+            .filter(|m| !matches!(m, SessionMode::Plan))
+            .unwrap_or(SessionMode::AcceptEdits);
+        let (worktree, branch, base_ref) = match target {
+            ForkTarget::SameDirectory => (false, None, None),
+            ForkTarget::NewWorktree { branch, base_ref } => (true, branch, base_ref),
+        };
+        let created = self
+            .orchestrator
+            .create_and_start_agent(CreateAgentSpec {
+                cwd: cwd.to_string(),
+                extra_dirs: Vec::new(),
+                title,
+                provider: effective_provider,
+                model: effective_model,
+                effort: effective_effort,
+                fast_mode: None,
+                mode: default_mode,
+                initial_prompt: handoff_prompt,
+                initial_display_prompt: None,
+                initial_badges: Vec::new(),
+                worktree,
+                workspace_id: None,
+                parent_agent_id: None,
+                parent_host_id: None,
+                initial_prompt_source: None,
+                initial_prompt_from_human: true,
+                profile_id: None,
+                background: false,
+                auto_archive: false,
+                base_ref,
+                worktree_mode: WorktreeCreateMode::BranchOff,
+                branch,
+                pr_number: None,
+                handle: None,
+                auto_cluster: None,
+                acp_agent_id: effective_acp,
+                mesh_scope: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((created, None))
+    }
+
+    /// Execute one `/btw` turn on a warm resident side worker with full SQLite context,
+    /// incremental main-thread delta sync, structured event streaming, and isolated persistence.
+    ///
+    /// Streams non-terminal events (`SessionMeta`, `ThinkingDelta`, `StepStarted`, `StepUpdated`,
+    /// `TextDelta`, `WriteBlocked`) on `event_tx` and returns the terminal [`SideAskOutcome`] so
+    /// the caller emits the single authoritative terminal wire frame (`Done`).
+    pub async fn ask_side_question(
+        &self,
+        params: DaemonAskSideQuestionParams,
+        event_tx: mpsc::UnboundedSender<(String, String, String, SideQuestionEventPayload)>,
+    ) -> Result<SideAskOutcome, String> {
+        let question = params.question.trim().to_string();
+        if question.is_empty() {
+            return Err("Side question cannot be empty".to_string());
+        }
+
+        let target = self
+            .resolve_target_context(
+                params.agent_id.as_deref(),
+                &params.cwd,
+                params.provider,
+                params.acp_agent_id.as_deref(),
+                params.model.as_deref(),
+                params.effort,
+                params.fast_mode,
+            )
+            .await;
+
+        let (handle, turn_lock, prev_synced_seq, warm_reused, is_first_turn_on_worker) = self
+            .get_or_spawn_worker(&target, params.force_fresh_fork)
+            .await?;
+
+        // Serialize turns within the same scope so multi-turn stdin frames never interleave.
+        let _turn_guard = turn_lock.lock().await;
+
+        // Load prior side-thread entries (for persistence & recovery if worker respawned).
+        let now_ms = Utc::now().timestamp_millis();
+        let parent_latest_seq = target.parent.as_ref().map(|p| p.latest_seq).unwrap_or(0);
+        let parent_busy = target
+            .parent
+            .as_ref()
+            .is_some_and(|p| p.status.is_foreground_busy());
+
+        let existing_thread = self
+            .get_thread(
+                target.parent.as_ref().map(|p| p.agent_id.as_str()),
+                &target.cwd_str,
+            )
+            .await
+            .ok()
+            .flatten();
+        let side_thread_id = existing_thread
+            .as_ref()
+            .map(|t| t.side_thread_id.clone())
+            .unwrap_or_else(|| format!("sqt_{}", Uuid::new_v4().simple()));
+        let prior_entries = existing_thread
+            .as_ref()
+            .map(|t| t.entries.clone())
+            .unwrap_or_default();
+        let entry_id = params
+            .entry_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sqe_{}", Uuid::new_v4().simple()));
+
+        // Capture host git status & authoritative SQLite context / delta in parallel.
+        let git_brief = capture_workspace_git_brief(&target.cwd_path).await;
+        let strategy = handle.meta.strategy;
+        let store_ctx = Arc::clone(&self.store);
+        let aid_ctx = target.parent.as_ref().map(|p| p.agent_id.clone());
+        let cwd_ctx = target.cwd_str.clone();
+        let git_for_ctx = git_brief.clone();
+
+        let (full_context_block, delta_block, new_synced_seq) =
+            tokio::task::spawn_blocking(move || {
+                if strategy == SideQuestionContextStrategy::NativeFork {
+                    // On native fork: only pack live delta if parent moved past fork point or is busy!
+                    if prev_synced_seq > 0 && parent_latest_seq > prev_synced_seq {
+                        let (delta, max_s) = build_daemon_side_context_from_store(
+                            &store_ctx,
+                            aid_ctx.as_deref(),
+                            &cwd_ctx,
+                            &git_for_ctx,
+                            prev_synced_seq,
+                        );
+                        (String::new(), delta, max_s)
+                    } else if parent_busy && is_first_turn_on_worker {
+                        // Include the latest few live streaming events when parent is mid-turn.
+                        let after = parent_latest_seq.saturating_sub(6);
+                        let (delta, max_s) = build_daemon_side_context_from_store(
+                            &store_ctx,
+                            aid_ctx.as_deref(),
+                            &cwd_ctx,
+                            &git_for_ctx,
+                            after,
+                        );
+                        (String::new(), delta, max_s)
+                    } else {
+                        (
+                            String::new(),
+                            String::new(),
+                            parent_latest_seq.max(prev_synced_seq),
+                        )
+                    }
+                } else if is_first_turn_on_worker {
+                    let (full, max_s) = build_daemon_side_context_from_store(
+                        &store_ctx,
+                        aid_ctx.as_deref(),
+                        &cwd_ctx,
+                        &git_for_ctx,
+                        0,
+                    );
+                    (full, String::new(), max_s)
+                } else if parent_latest_seq > prev_synced_seq {
+                    let (delta, max_s) = build_daemon_side_context_from_store(
+                        &store_ctx,
+                        aid_ctx.as_deref(),
+                        &cwd_ctx,
+                        &git_for_ctx,
+                        prev_synced_seq,
+                    );
+                    (String::new(), delta, max_s)
+                } else {
+                    (String::new(), String::new(), prev_synced_seq)
+                }
+            })
+            .await
+            .unwrap_or_else(|_| (String::new(), String::new(), parent_latest_seq));
+
+        let provider_label = if handle.meta.effective_provider == ProviderKind::Acp {
+            handle
+                .meta
+                .effective_acp_agent_id
+                .clone()
+                .unwrap_or_else(|| handle.meta.effective_provider.display_name().to_string())
+        } else {
+            handle.meta.effective_provider.display_name().to_string()
+        };
+
+        // Persist thread header + initial streaming entry so reconnects see it immediately.
+        let side_thread_id = {
+            let store_p = Arc::clone(&self.store);
+            let tid_p = side_thread_id.clone();
+            let scope_p = target.scope_key.clone();
+            let parent_p = target.parent.as_ref().map(|p| p.agent_id.clone());
+            let cwd_p = target.cwd_str.clone();
+            let eff_prov = handle.meta.effective_provider;
+            let eff_acp = handle.meta.effective_acp_agent_id.clone();
+            let eff_model = handle.meta.effective_model.clone();
+            let eff_effort = target.effort;
+            let init_entry = SideQuestionEntryRecord {
+                entry_id: entry_id.clone(),
+                seq: 0,
+                question: question.clone(),
+                attachments: params.attachments.clone(),
+                quotes: params.quotes.clone(),
+                answer: String::new(),
+                thinking: None,
+                steps: Vec::new(),
+                write_blocks: Vec::new(),
+                status: SideQuestionEntryStatus::Streaming,
+                error: None,
+                provider: eff_prov,
+                acp_agent_id: eff_acp.clone(),
+                provider_label: provider_label.clone(),
+                model: eff_model.clone(),
+                strategy,
+                synced_parent_seq: new_synced_seq,
+                usage: None,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            tokio::task::spawn_blocking(move || {
+                match store_p.upsert_side_question_thread(UpsertSideQuestionThreadInput {
+                    side_thread_id: &tid_p,
+                    scope_key: &scope_p,
+                    parent_agent_id: parent_p.as_deref(),
+                    cwd: &cwd_p,
+                    provider: eff_prov,
+                    acp_agent_id: eff_acp.as_deref(),
+                    model: eff_model.as_deref(),
+                    effort: eff_effort,
+                    strategy,
+                    synced_parent_seq: new_synced_seq,
+                    updated_at_ms: now_ms,
+                }) {
+                    Ok(actual_tid) => {
+                        let _ = store_p.upsert_side_question_entry(&actual_tid, &init_entry);
+                        actual_tid
+                    }
+                    Err(_) => tid_p,
+                }
+            })
+            .await
+            .unwrap_or(side_thread_id)
+        };
+
+        // Emit SessionMeta immediately so UI displays exact provenance (`NativeFork` / `Synced`).
+        let _ = event_tx.send((
+            target.scope_key.clone(),
+            side_thread_id.clone(),
+            entry_id.clone(),
+            SideQuestionEventPayload::SessionMeta {
+                strategy,
+                synced_parent_seq: new_synced_seq,
+                parent_latest_seq: parent_latest_seq.max(new_synced_seq),
+                cache_eligible: handle.meta.cache_eligible,
+                effective_provider: handle.meta.effective_provider,
+                effective_acp_agent_id: handle.meta.effective_acp_agent_id.clone(),
+                effective_model: handle.meta.effective_model.clone(),
+                warm_reused,
+            },
+        ));
+
+        let prompt = build_warm_side_turn_prompt(
+            &question,
+            strategy,
+            is_first_turn_on_worker,
+            &full_context_block,
+            &delta_block,
+            &prior_entries,
+            &params.quotes,
+        );
+        let attachment_paths: Vec<PathBuf> = params
+            .attachments
+            .iter()
+            .map(|a| crate::expand_host_path(&a.path))
+            .collect();
+
+        // Register in-flight request handle so `CancelSideQuestion` can interrupt immediately.
+        self.in_flight
+            .lock()
+            .await
+            .insert(params.request_id, Arc::clone(&handle));
+
+        let (turn_ev_tx, mut turn_ev_rx) = mpsc::unbounded_channel::<SideTurnEvent>();
+        let forward_scope = target.scope_key.clone();
+        let forward_tid = side_thread_id.clone();
+        let forward_eid = entry_id.clone();
+        let forward_out = event_tx.clone();
+
+        // Forward events while accumulating steps/thinking/write_blocks for SQLite persistence.
+        let collect_task = tokio::spawn(async move {
+            let mut thinking = String::new();
+            let mut steps: Vec<SideQuestionStepRecord> = Vec::new();
+            let mut write_blocks: Vec<SideQuestionWriteBlockNotice> = Vec::new();
+            while let Some(ev) = turn_ev_rx.recv().await {
+                let wire_payload = match ev {
+                    SideTurnEvent::ThinkingDelta(d) => {
+                        thinking.push_str(&d);
+                        SideQuestionEventPayload::ThinkingDelta { text_delta: d }
+                    }
+                    SideTurnEvent::StepStarted(step) => {
+                        steps.push(step.clone());
+                        SideQuestionEventPayload::StepStarted { step }
+                    }
+                    SideTurnEvent::StepUpdated(step) => {
+                        if let Some(existing) = steps.iter_mut().find(|s| s.step_id == step.step_id)
+                        {
+                            *existing = step.clone();
+                        } else {
+                            steps.push(step.clone());
+                        }
+                        SideQuestionEventPayload::StepUpdated { step }
+                    }
+                    SideTurnEvent::TextDelta(d) => {
+                        SideQuestionEventPayload::TextDelta { text_delta: d }
+                    }
+                    SideTurnEvent::WriteBlocked(notice) => {
+                        write_blocks.push(notice.clone());
+                        SideQuestionEventPayload::WriteBlocked { notice }
+                    }
+                };
+                let _ = forward_out.send((
+                    forward_scope.clone(),
+                    forward_tid.clone(),
+                    forward_eid.clone(),
+                    wire_payload,
+                ));
+            }
+            (thinking, steps, write_blocks)
+        });
+
+        let turn_res = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt,
+                    attachment_paths,
+                    model: target.model.clone(),
+                    effort: target.effort,
+                    timeout: SIDE_TURN_TIMEOUT,
+                },
+                turn_ev_tx,
+            )
+            .await;
+
+        self.in_flight.lock().await.remove(&params.request_id);
+        let (thinking_acc, steps_acc, write_blocks_acc) = collect_task
+            .await
+            .unwrap_or_else(|_| (String::new(), Vec::new(), Vec::new()));
+
+        // Update warm pool watermark on success; drop dead worker on error.
+        {
+            let mut pool = self.sessions.lock().await;
+            if let Some(entry) = pool.get_mut(&target.scope_key) {
+                if turn_res.is_ok() && entry.handle.is_alive() {
+                    entry.synced_parent_seq = entry.synced_parent_seq.max(new_synced_seq);
+                    entry.turns_completed = entry.turns_completed.saturating_add(1);
+                    entry.last_used = Instant::now();
+                } else if !entry.handle.is_alive() {
+                    pool.remove(&target.scope_key);
+                }
+            }
+        }
+
+        let finished_ms = Utc::now().timestamp_millis();
+        let (final_text, final_status, final_err, cancelled, usage) = match &turn_res {
+            Ok(outcome) => (
+                outcome.full_text.clone(),
+                if outcome.cancelled {
+                    SideQuestionEntryStatus::Cancelled
+                } else {
+                    SideQuestionEntryStatus::Done
+                },
+                None,
+                outcome.cancelled,
+                outcome.usage.clone(),
+            ),
+            Err(err) => (
+                String::new(),
+                SideQuestionEntryStatus::Error,
+                Some(err.clone()),
+                false,
+                None,
+            ),
+        };
+
+        // Persist finalized entry into SQLite `side_question_entries`.
+        {
+            let store_f = Arc::clone(&self.store);
+            let tid_f = side_thread_id.clone();
+            let done_entry = SideQuestionEntryRecord {
+                entry_id: entry_id.clone(),
+                seq: 0,
+                question,
+                attachments: params.attachments,
+                quotes: params.quotes,
+                answer: final_text.clone(),
+                thinking: (!thinking_acc.trim().is_empty()).then_some(thinking_acc),
+                steps: steps_acc,
+                write_blocks: write_blocks_acc,
+                status: final_status,
+                error: final_err.clone(),
+                provider: handle.meta.effective_provider,
+                acp_agent_id: handle.meta.effective_acp_agent_id.clone(),
+                provider_label,
+                model: handle.meta.effective_model.clone(),
+                strategy,
+                synced_parent_seq: new_synced_seq,
+                usage: usage.clone(),
+                created_at_ms: now_ms,
+                updated_at_ms: finished_ms,
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store_f.upsert_side_question_entry(&tid_f, &done_entry);
+            })
+            .await;
+        }
+
+        match turn_res {
+            Ok(_) => Ok(SideAskOutcome {
+                scope_key: target.scope_key,
+                side_thread_id,
+                entry_id,
+                full_text: final_text,
+                cancelled,
+                usage,
+            }),
+            Err(err) => {
+                debug!(error = %err, "warm /btw side turn finished with error");
+                Err(err)
+            }
+        }
+    }
+
+    /// Cleanly terminate all warm side workers on daemon shutdown.
+    pub async fn shutdown_all(&self) {
+        let entries: Vec<WarmPoolEntry> =
+            self.sessions.lock().await.drain().map(|(_, v)| v).collect();
+        for entry in entries {
+            entry.handle.cancel_active();
+            if let Ok(owned) = Arc::try_unwrap(entry.handle) {
+                owned.shutdown().await;
+            }
+        }
+        if let Some(srv) = self.shared_codex.lock().await.take() {
+            srv.shutdown_now();
+        }
+    }
+}
+
+struct ResolvedSideTarget {
+    scope_key: String,
+    parent: Option<AgentSummary>,
+    cwd_str: String,
+    cwd_path: PathBuf,
+    extra_dirs: Vec<PathBuf>,
+    provider: ProviderKind,
+    acp_agent_id: Option<String>,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    fast_mode: bool,
+    fork_from_session_id: Option<String>,
+}

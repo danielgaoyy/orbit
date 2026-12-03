@@ -74,7 +74,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
     custom_direct_endpoint: null,
     via_ssh_tunnel: false,
     last_ping_ms: 1,
-    daemon_version: "0.11.22",
+    daemon_version: "0.11.23",
     os_arch: "darwin/aarch64",
     daemon_pubkey_b64: "",
     direct_endpoints: ["127.0.0.1:6868"],
@@ -180,6 +180,9 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
           window.smokeZoomCalls.push({ cmd, args });
           return buildZoomState(mockZoomPercent);
         }
+        case "set_window_theme": {
+          return null;
+        }
         case "step_ui_zoom": {
           window.smokeZoomCalls.push({ cmd, args });
           const delta = args.delta === 1 ? 1 : args.delta === -1 ? -1 : 0;
@@ -201,9 +204,9 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "subscribe_core_events":
           return null;
         case "get_bridge_info":
-          return { protocol_version: 2, core_version: "0.11.22", capabilities: [] };
+          return { protocol_version: 2, core_version: "0.11.23", capabilities: [] };
         case "get_app_version":
-          return "0.11.22";
+          return "0.11.23";
         case "export_host_pairing_uri":
           return "orbit://pair/smoke-fixture";
         case "render_qr_svg":
@@ -567,8 +570,8 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             agent_id: args.agentId ?? "ag_smoke_1",
             model: "default",
             context_window_tokens: 200000,
-            used_tokens: 0,
-            occupancy_pct: 0,
+            total_used_tokens: 0,
+            occupancy_percent: 0,
             segments: [],
           };
         case "get_guardian_config":

@@ -3088,7 +3088,7 @@ struct OrbitSettingsUsageQuotasPage: View {
                 OrbitHairline().padding(.leading, OrbitSpacing.lg)
                 usageMetricRow(label: OrbitL10n.tr("Cache Savings"), value: formatUsd(snap.totalCacheSavingsUsd), valueColor: palette.direct)
                 OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens
+                let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens &+ snap.totalCacheReadTokens &+ snap.totalCacheWriteTokens
                 usageMetricRow(
                     label: OrbitL10n.tr("Tokens & Turns"),
                     value: "\(formatTokenCompact(totalTokens)) · \(snap.totalTurns) turns",
@@ -3111,7 +3111,7 @@ struct OrbitSettingsUsageQuotasPage: View {
                                 .font(OrbitTypography.subhead(.medium))
                                 .foregroundStyle(palette.fgPrimary)
                                 .lineLimit(1)
-                            Text("\(row.provider) · \(formatTokenCompact(row.inputTokens &+ row.outputTokens))")
+                            Text("\(row.provider) · \(formatTokenCompact(row.inputTokens &+ row.outputTokens &+ row.cacheReadTokens &+ row.cacheWriteTokens))")
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.fgMuted)
                         }

@@ -148,6 +148,8 @@ export type {
   SidePanelTab,
   SidePanelTabKind,
   SideQuestionEntry,
+  SideQuestionModelOverride,
+  SideQuestionScopeMeta,
   SidebarProjectSort,
   SidebarThreadFilter,
   SlashDirective,
@@ -177,7 +179,11 @@ const hmrData = viteHot?.data;
 const initialPrefs = loadPrefs();
 const initialTheme: ThemeMode = initialPrefs.theme ?? preferenceDefaults.theme;
 const initialResolvedTheme: ResolvedTheme = resolveTheme(initialTheme);
-applyDocumentTheme(initialResolvedTheme);
+applyDocumentTheme(initialResolvedTheme, initialTheme, (fresh) => {
+  if (kernel.getState().theme === "system" && kernel.getState().resolvedTheme !== fresh) {
+    setState((s) => (s.theme === "system" ? { ...s, resolvedTheme: fresh } : s));
+  }
+});
 applyTypography(resolveTypography(initialPrefs));
 if (typeof document !== "undefined") {
   if (isMacDesktop()) {
@@ -891,7 +897,7 @@ function subscribeCoreEvents(): Promise<void> {
       if (disposed) return;
       const snap = kernel.getState();
       if (ev.kind === "fleet_changed") {
-        scheduleCoalescedGate(fleetSyncGate, () => orbitActions.reloadFleetAndHosts(false));
+        scheduleCoalescedGate(fleetSyncGate, () => orbitActions.reloadFleetAndHosts(false, true));
       } else if (ev.kind === "host_changed") {
         let gate = hostSyncGates.get(ev.host_id);
         if (!gate) {
@@ -1118,7 +1124,7 @@ if (typeof window !== "undefined" && window.matchMedia) {
   themeMediaListener = () => {
     if (kernel.getState().theme === "system") {
       const nextResolved = detectSystemTheme();
-      applyDocumentTheme(nextResolved);
+      applyDocumentTheme(nextResolved, "system");
       setState((s) => ({ ...s, resolvedTheme: nextResolved }));
     }
   };

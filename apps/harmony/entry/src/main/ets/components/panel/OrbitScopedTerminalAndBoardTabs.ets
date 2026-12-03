@@ -1858,7 +1858,9 @@ export struct OrbitScopedBoardTabView {
               if (this.boardData !== null && this.boardData.content.trim().length > 0) {
                 RichMarkdownView({
                   blocks: this.store.parseMarkdownBlocksForPreview(this.boardData.content),
-                  fallbackText: this.boardData.content
+                  fallbackText: this.boardData.content,
+                  hostId: this.tab.hostId,
+                  cwd: this.boardData.workspace?.cwd ?? (this.tab.cwd ?? '')
                 })
               } else {
                 Text($r('app.string.board_empty_notice'))

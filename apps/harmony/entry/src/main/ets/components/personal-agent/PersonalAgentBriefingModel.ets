@@ -12,7 +12,14 @@ import {
   ResolvePermissionsBatchResultDto,
   RouterHostCapabilitiesDto
 } from '../../model/OrbitTypes';
-import { mapBriefingStateToListStatus } from '../../model/OrbitAgentDisplayModel';
+import {
+  isAgentTimerOrBackgroundWaiting,
+  mapBriefingStateToListStatus
+} from '../../model/OrbitAgentDisplayModel';
+import {
+  isAgentBackgroundWaiting,
+  isAgentForegroundRunning
+} from '../composer/ComposerDispatchLogic';
 
 export interface PersonalAgentIdentityRef {
   readonly hostId: string;
@@ -627,16 +634,33 @@ export function resolveEffectiveBriefingWorkerStatus(
     typeof liveAgent.status?.source === 'string' &&
     liveAgent.status.source.trim().startsWith('waiting:');
 
+  const isTimerOrBgWaiting = isAgentTimerOrBackgroundWaiting(liveAgent);
+  const isBgWaiting =
+    liveAgent.is_background_waiting === true ||
+    isAgentBackgroundWaiting(liveAgent.has_background_tasks, liveAgent.status_label);
+
   const isForegroundRunning =
-    liveAgent.has_background_tasks !== true &&
     !isWakeupWaiting &&
-    (liveState === 'initializing' ||
-      liveState === 'running' ||
-      liveState === 'autonomous_wakeup' ||
-      (liveState.length === 0 && liveAgent.is_running));
+    (typeof liveAgent.is_foreground_running === 'boolean'
+      ? liveAgent.is_foreground_running
+      : !isBgWaiting &&
+        (isAgentForegroundRunning(
+          liveAgent.is_running,
+          liveAgent.has_background_tasks,
+          liveAgent.status_label
+        ) ||
+          liveState === 'initializing' ||
+          liveState === 'running' ||
+          liveState === 'autonomous_wakeup'));
 
   if (isForegroundRunning) {
     return 'running';
+  }
+  if (isLiveAgentCanceled(liveAgent)) {
+    return 'canceled';
+  }
+  if (isTimerOrBgWaiting) {
+    return 'idle';
   }
   // Preserve running state when this worker owns an active provider-native subagent
   // (`has_running_subagents === true` with no active managed descendant projected separately).
@@ -646,12 +670,6 @@ export function resolveEffectiveBriefingWorkerStatus(
     worker.state === 'running'
   ) {
     return 'running';
-  }
-  if (isLiveAgentCanceled(liveAgent)) {
-    return 'canceled';
-  }
-  if (liveAgent.has_background_tasks === true || liveAgent.has_armed_timers === true || isWakeupWaiting) {
-    return 'idle';
   }
   if (liveAgent.latest_seq > 0 || worker.state === 'done') {
     return 'completed';

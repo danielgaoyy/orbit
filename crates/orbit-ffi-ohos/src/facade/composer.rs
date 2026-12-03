@@ -2,8 +2,12 @@ use super::{
     OhosCoreFacade, block_on_core_rpc, effort_to_slug, parse_badges_json, parse_client_platform,
     parse_effort_opt, parse_mode_str, parse_provider_str, parse_string_vec_json,
 };
-use crate::dto::{OhosAskSideQuestionPayload, OhosSendPromptWithBehaviorPayload};
-use orbit_client_core::app_core::{AskSideQuestionRequest, CreateAgentRequest};
+use crate::dto::{
+    OhosAskSideQuestionPayload, OhosSendPromptWithBehaviorPayload, OhosWarmSideSessionPayload,
+};
+use orbit_client_core::app_core::{
+    AskSideQuestionRequest, CreateAgentRequest, PromoteSideQuestionRequest, WarmSideSessionRequest,
+};
 use orbit_client_core::catalog::{
     default_effort_description as core_default_effort_description,
     fallback_provider_catalog as core_fallback_provider_catalog,
@@ -390,9 +394,16 @@ impl OhosCoreFacade {
                 agent_id: payload.agent_id,
                 cwd: payload.cwd,
                 provider: parse_provider_str(&payload.provider),
+                acp_agent_id: payload.acp_agent_id,
                 model: payload.model,
+                effort: parse_effort_opt(payload.effort.as_deref()),
+                fast_mode: payload.fast_mode,
                 question: payload.question,
                 context_summary,
+                attachments: payload.attachments,
+                quotes: payload.quotes,
+                force_fresh_fork: payload.force_fresh_fork,
+                entry_id: payload.entry_id,
             },
             move |ev| {
                 if let Ok(json) = serde_json::to_string(&ev) {
@@ -400,5 +411,64 @@ impl OhosCoreFacade {
                 }
             },
         )
+    }
+
+    pub fn warm_side_session_json(&self, req_json: &str) -> Result<String, String> {
+        let payload: OhosWarmSideSessionPayload =
+            serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+        let req = WarmSideSessionRequest {
+            host_id: payload.host_id,
+            agent_id: payload.agent_id,
+            cwd: payload.cwd,
+            provider: parse_provider_str(&payload.provider),
+            acp_agent_id: payload.acp_agent_id,
+            model: payload.model,
+            effort: parse_effort_opt(payload.effort.as_deref()),
+            fast_mode: payload.fast_mode,
+        };
+        let res = self.inner.warm_side_session_blocking(req)?;
+        serde_json::to_string(&res).map_err(|e| e.to_string())
+    }
+
+    pub fn cancel_side_question(&self, host_id: &str, request_id: &str) -> Result<(), String> {
+        self.inner
+            .cancel_side_question_blocking(host_id, request_id)
+    }
+
+    pub fn get_side_question_thread_json(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        cwd: &str,
+    ) -> Result<Option<String>, String> {
+        let res = self.inner.get_side_question_thread_blocking(
+            host_id,
+            agent_id.map(ToOwned::to_owned),
+            cwd.to_string(),
+        )?;
+        res.map(|t| serde_json::to_string(&t).map_err(|e| e.to_string()))
+            .transpose()
+    }
+
+    pub fn reset_side_question_thread(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        cwd: &str,
+        clear_history: bool,
+    ) -> Result<(), String> {
+        self.inner.reset_side_question_thread_blocking(
+            host_id,
+            agent_id.map(ToOwned::to_owned),
+            cwd.to_string(),
+            clear_history,
+        )
+    }
+
+    pub fn promote_side_question_to_session_json(&self, req_json: &str) -> Result<String, String> {
+        let req: PromoteSideQuestionRequest =
+            serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+        let res = self.inner.promote_side_question_to_session_blocking(req)?;
+        serde_json::to_string(&res).map_err(|e| e.to_string())
     }
 }

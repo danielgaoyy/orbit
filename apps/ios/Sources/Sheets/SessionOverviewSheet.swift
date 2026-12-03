@@ -109,10 +109,11 @@ struct SessionOverviewPanel: View {
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
 
+            let totalInputTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
             HStack(spacing: OrbitSpacing.md) {
                 usageMetric(label: "Turns", value: "\(usage.turns)")
                 OrbitHairline(axis: .vertical).frame(height: 26)
-                usageMetric(label: "In / Out", value: "\(formatTokenCount(usage.inputTokens)) / \(formatTokenCount(usage.outputTokens))")
+                usageMetric(label: "In / Out", value: "\(formatTokenCount(totalInputTokens)) / \(formatTokenCount(usage.outputTokens))")
                 OrbitHairline(axis: .vertical).frame(height: 26)
                 usageMetric(label: "Est. Cost", value: String(format: "$%.3f", usage.estimatedCostUsd))
             }

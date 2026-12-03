@@ -46477,6 +46477,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             supports_safe_queue_flush: true,
             board_cas_supported: true,
             composer_draft_sync_supported: true,
+            supports_rich_side_sessions: true,
         };
         let connected = crate::connected_hosts::ConnectedHostsManager::new(
             host_info.host_id.clone(),

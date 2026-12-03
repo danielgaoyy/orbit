@@ -1142,6 +1142,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         const remappedDiffQuotes = remapScopedRecord(s.diffQuotes);
         const remappedSideQuestionsByScope = remapScopedRecord(s.sideQuestionsByScope);
         const remappedSideQuestionDrafts = remapScopedRecord(s.sideQuestionDrafts);
+        const remappedSideQuestionMeta = remapScopedRecord(s.sideQuestionMetaByScope);
+        const remappedSideQuestionOverrides = remapScopedRecord(s.sideQuestionModelOverrideByScope);
+        const remappedSideQuestionQuotes = remapScopedRecord(s.sideQuestionQuotesByScope);
+        const remappedSideQuestionAttachments = remapScopedRecord(s.sideQuestionAttachmentsByScope);
 
         const nextHostId = overview
           ? (s.selectedHostId ?? overview.hosts[0]?.host_id ?? null)
@@ -1152,12 +1156,20 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             : s;
         if (
           remappedSideQuestionsByScope !== s.sideQuestionsByScope ||
-          remappedSideQuestionDrafts !== s.sideQuestionDrafts
+          remappedSideQuestionDrafts !== s.sideQuestionDrafts ||
+          remappedSideQuestionMeta !== s.sideQuestionMetaByScope ||
+          remappedSideQuestionOverrides !== s.sideQuestionModelOverrideByScope ||
+          remappedSideQuestionQuotes !== s.sideQuestionQuotesByScope ||
+          remappedSideQuestionAttachments !== s.sideQuestionAttachmentsByScope
         ) {
           scoped = {
             ...scoped,
             sideQuestionsByScope: remappedSideQuestionsByScope,
             sideQuestionDrafts: remappedSideQuestionDrafts,
+            sideQuestionMetaByScope: remappedSideQuestionMeta,
+            sideQuestionModelOverrideByScope: remappedSideQuestionOverrides,
+            sideQuestionQuotesByScope: remappedSideQuestionQuotes,
+            sideQuestionAttachmentsByScope: remappedSideQuestionAttachments,
           };
         }
         if (remotelyArchivedAgents.keys.size > 0) {
@@ -1229,6 +1241,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             remotelyArchivedDraftKeys.size > 0
               ? omitRecordKeys(scoped.sideQuestionDrafts, remotelyArchivedDraftKeys)
               : scoped.sideQuestionDrafts,
+          sideQuestionMetaByScope: scoped.sideQuestionMetaByScope,
+          sideQuestionModelOverrideByScope: scoped.sideQuestionModelOverrideByScope,
+          sideQuestionQuotesByScope: scoped.sideQuestionQuotesByScope,
+          sideQuestionAttachmentsByScope: scoped.sideQuestionAttachmentsByScope,
         };
       });
 
@@ -2432,6 +2448,16 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             queuedPrompts: omitRecordKeys(s.queuedPrompts, deletedThreadKeys),
             sideQuestionsByScope: omitRecordKeys(s.sideQuestionsByScope, deletedThreadKeys),
             sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, deletedThreadKeys),
+            sideQuestionMetaByScope: omitRecordKeys(s.sideQuestionMetaByScope, deletedThreadKeys),
+            sideQuestionModelOverrideByScope: omitRecordKeys(
+              s.sideQuestionModelOverrideByScope,
+              deletedThreadKeys,
+            ),
+            sideQuestionQuotesByScope: omitRecordKeys(s.sideQuestionQuotesByScope, deletedThreadKeys),
+            sideQuestionAttachmentsByScope: omitRecordKeys(
+              s.sideQuestionAttachmentsByScope,
+              deletedThreadKeys,
+            ),
             sessionCreatedPrs: omitRecordKeys(s.sessionCreatedPrs, deletedThreadKeys),
             rewoundSessions: omitRecordKeys(s.rewoundSessions, deletedThreadKeys),
           };
@@ -2655,6 +2681,14 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           delete nextSideQ[tKey];
           const nextSideQDrafts = { ...s.sideQuestionDrafts };
           delete nextSideQDrafts[tKey];
+          const nextSideQMeta = { ...s.sideQuestionMetaByScope };
+          delete nextSideQMeta[tKey];
+          const nextSideQOverrides = { ...s.sideQuestionModelOverrideByScope };
+          delete nextSideQOverrides[tKey];
+          const nextSideQQuotes = { ...s.sideQuestionQuotesByScope };
+          delete nextSideQQuotes[tKey];
+          const nextSideQAttachments = { ...s.sideQuestionAttachmentsByScope };
+          delete nextSideQAttachments[tKey];
           const nextCreatedPrs = { ...s.sessionCreatedPrs };
           delete nextCreatedPrs[tKey];
           const nextRewound = { ...s.rewoundSessions };
@@ -2694,6 +2728,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             queuedPrompts: nextQueued,
             sideQuestionsByScope: nextSideQ,
             sideQuestionDrafts: nextSideQDrafts,
+            sideQuestionMetaByScope: nextSideQMeta,
+            sideQuestionModelOverrideByScope: nextSideQOverrides,
+            sideQuestionQuotesByScope: nextSideQQuotes,
+            sideQuestionAttachmentsByScope: nextSideQAttachments,
             sessionCreatedPrs: nextCreatedPrs,
             rewoundSessions: nextRewound,
             ...(wasSelected ? { selectedAgentId: null, isDraftNewSession: true } : {}),

@@ -820,6 +820,43 @@ export class OrbitCoreBridge
     });
   }
 
+  public async warmSideSessionJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('warmSideSessionJson', async (): Promise<string> => {
+      return await this.core.warmSideSessionJson(reqJson);
+    });
+  }
+
+  public async cancelSideQuestion(hostId: string, requestId: string): Promise<void> {
+    await this.traceVoidAsync('cancelSideQuestion', async (): Promise<void> => {
+      await this.core.cancelSideQuestion(hostId, requestId);
+    });
+  }
+
+  public async getSideQuestionThreadJson(
+    hostId: string,
+    agentId: string | null | undefined,
+    cwd: string
+  ): Promise<string | null> {
+    return await this.core.getSideQuestionThreadJson(hostId, agentId, cwd);
+  }
+
+  public async resetSideQuestionThread(
+    hostId: string,
+    agentId: string | null | undefined,
+    cwd: string,
+    clearHistory: boolean
+  ): Promise<void> {
+    await this.traceVoidAsync('resetSideQuestionThread', async (): Promise<void> => {
+      await this.core.resetSideQuestionThread(hostId, agentId, cwd, clearHistory);
+    });
+  }
+
+  public async promoteSideQuestionToSessionJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('promoteSideQuestionToSessionJson', async (): Promise<string> => {
+      return await this.core.promoteSideQuestionToSessionJson(reqJson);
+    });
+  }
+
   public detectDiagramKind(language: string, source: string): string | null {
     return this.traceNullableStringSync('detectDiagramKind', (): string | null => {
       return this.core.detectDiagramKind(language, source);

@@ -2374,6 +2374,7 @@ mod direct_auth_tests {
                             board_cas_supported: false,
                             supports_safe_queue_flush: false,
                             composer_draft_sync_supported: false,
+                            supports_rich_side_sessions: false,
                         },
                     };
                     let json = serde_json::to_string(&welcome).expect("welcome json");
@@ -2454,6 +2455,7 @@ mod direct_auth_tests {
                                 board_cas_supported: false,
                                 supports_safe_queue_flush: false,
                                 composer_draft_sync_supported: false,
+                                supports_rich_side_sessions: false,
                             },
                         };
                         let json = serde_json::to_string(&welcome).expect("welcome json");

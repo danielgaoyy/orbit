@@ -230,6 +230,11 @@ export class OrbitHarmonyCore {
   setAccountDefaultMode(mode: string, updatedAtMs?: number | null): void;
   sendPromptWithBehaviorJson(reqJson: string): Promise<void>;
   getControlOperationStatusJson(hostId: string, opId: string): Promise<string>;
+  warmSideSessionJson(reqJson: string): Promise<string>;
+  cancelSideQuestion(hostId: string, requestId: string): Promise<void>;
+  getSideQuestionThreadJson(hostId: string, agentId: string | null | undefined, cwd: string): Promise<string | null>;
+  resetSideQuestionThread(hostId: string, agentId: string | null | undefined, cwd: string, clearHistory: boolean): Promise<void>;
+  promoteSideQuestionToSessionJson(reqJson: string): Promise<string>;
   syncComposerDraftJson(reqJson: string): void;
   syncedComposerDraftJson(hostId: string, scopeKey: string): string | null;
   listSyncedComposerDraftsJson(hostId: string): string;

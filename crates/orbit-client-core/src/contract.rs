@@ -18,7 +18,10 @@ pub use crate::export::{
     ExportAgentMeta, ExportFormat, ExportOptions, ExportedTranscript, ExtractedCodeBlock,
 };
 use crate::sidebar::{SidebarProjectSort, SidebarThreadFilter};
-pub use crate::viewmodel::{AgentCardView, AskSideQuestionRequest};
+pub use crate::viewmodel::{
+    AgentCardView, AskSideQuestionRequest, PromoteSideQuestionRequest, SideQuestionEntryView,
+    SideQuestionThreadView, WarmSideSessionRequest, WarmSideSessionResultView,
+};
 
 pub const CLIENT_BRIDGE_PROTOCOL_VERSION: u32 = 2;
 

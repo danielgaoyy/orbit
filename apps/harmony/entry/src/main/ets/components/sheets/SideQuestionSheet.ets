@@ -42,6 +42,30 @@ export struct SideQuestionSheet {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
+        if (this.store.sideQuestionStreaming) {
+          Button('Stop', { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
+            )
+            .height(32)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.store.cancelScopedSideQuestion(this.store.sidePanelStore.activeScopeKey);
+            })
+        }
+
+        if (this.store.sideQuestionAnswer.length > 0) {
+          Button('Promote', { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
+            )
+            .height(32)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.store.promoteScopedSideQuestionToSession(this.store.sidePanelStore.activeScopeKey, false);
+            })
+        }
+
         if (this.store.sideQuestionAnswer.length > 0) {
           Button('Copy', { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(

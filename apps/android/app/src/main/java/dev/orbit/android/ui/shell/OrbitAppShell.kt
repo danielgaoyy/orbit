@@ -824,6 +824,9 @@ fun OrbitAppShell(
                     onPromoteToComposer = { store.promoteSideQuestionToComposer(it) },
                     onCopiedAnswer = { store.showToast("Copied answer") },
                     onDismiss = { activeSheet = ActiveModalSheet.NONE },
+                    onCancel = { store.cancelSideQuestion() },
+                    onPromoteToSession = { wt -> store.promoteSideQuestionToSession(wt) },
+                    onOpen = { store.hydrateAndWarmSideQuestion() },
                 )
             }
 

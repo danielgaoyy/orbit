@@ -12,6 +12,7 @@ pub mod permission_rules;
 pub mod push;
 pub mod search;
 mod secrets;
+pub mod side_question;
 pub mod timers;
 pub mod triggers;
 pub mod usage;
@@ -29,6 +30,9 @@ pub use permission_rules::{
 pub use push::{StoredPushDevice, StoredPushPreferences};
 pub use search::{
     DaemonMessageSearchHit, FtsBackfillProgress, MessageSearchHit, build_fts5_match_query,
+};
+pub use side_question::{
+    MAX_ENTRIES_PER_SIDE_THREAD, SIDE_QUESTION_RETENTION_MS, UpsertSideQuestionThreadInput,
 };
 pub use triggers::{
     DEFAULT_RECENT_DELIVERIES_LIMIT, StoredEventTrigger, UpsertEventTriggerParams,
@@ -1866,6 +1870,7 @@ impl OrbitStore {
         guardian::migrate_guardian_schema(&conn)?;
         permission_rules::migrate_permission_rules_schema(&conn)?;
         goals::migrate_goals_schema(&conn)?;
+        side_question::migrate_side_question_schema(&conn)?;
         triggers::migrate_event_triggers_schema(&conn)?;
         workflows::migrate_workflows_schema(&conn)?;
         im_channels::migrate_im_channels_schema(&conn)?;
@@ -7873,6 +7878,10 @@ impl OrbitStore {
         )?;
         tx.execute(
             "DELETE FROM shim_control_operations WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM side_question_threads WHERE parent_agent_id = ?1",
             params![agent_id],
         )?;
         tx.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])?;

@@ -100,6 +100,18 @@ public enum OrbitRenameTarget: Identifiable, Equatable {
     }
 }
 
+public struct SideQuestionStepItem: Identifiable, Equatable {
+    public let id: String
+    public var label: String
+    public var status: String
+
+    public init(id: String, label: String, status: String = "running") {
+        self.id = id
+        self.label = label
+        self.status = status
+    }
+}
+
 public struct SideQuestionEntry: Identifiable, Equatable {
     public let id: String
     public var requestId: String
@@ -107,6 +119,10 @@ public struct SideQuestionEntry: Identifiable, Equatable {
     public var answer: String
     public var error: String?
     public var isStreaming: Bool
+    public var isCancelled: Bool
+    public var steps: [SideQuestionStepItem]
+    public var writeBlocks: [String]
+    public var strategy: String?
     public let createdAt: Date
 
     public init(
@@ -116,6 +132,10 @@ public struct SideQuestionEntry: Identifiable, Equatable {
         answer: String = "",
         error: String? = nil,
         isStreaming: Bool = true,
+        isCancelled: Bool = false,
+        steps: [SideQuestionStepItem] = [],
+        writeBlocks: [String] = [],
+        strategy: String? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -124,6 +144,10 @@ public struct SideQuestionEntry: Identifiable, Equatable {
         self.answer = answer
         self.error = error
         self.isStreaming = isStreaming
+        self.isCancelled = isCancelled
+        self.steps = steps
+        self.writeBlocks = writeBlocks
+        self.strategy = strategy
         self.createdAt = createdAt
     }
 }
@@ -6747,6 +6771,8 @@ public final class OrbitIosStore: ObservableObject {
         }
         if let q = question?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
             submitSideQuestion(q)
+        } else {
+            hydrateAndWarmSideQuestion()
         }
     }
 
@@ -6942,6 +6968,164 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    private static func wireProviderSlug(_ provider: FfiProviderKind) -> String {
+        switch provider {
+        case .antigravity: return "antigravity"
+        case .codex: return "codex"
+        case .claudeCode: return "claude_code"
+        case .openCode: return "opencode"
+        case .geminiCli: return "gemini_cli"
+        case .cursorAgent: return "cursor_agent"
+        case .copilot: return "copilot"
+        case .goose: return "goose"
+        case .pi: return "pi"
+        case .kimi: return "kimi"
+        case .cline: return "cline"
+        case .mistralVibe: return "mistral_vibe"
+        case .augment: return "augment"
+        case .acp: return "acp"
+        }
+    }
+
+    public func hydrateAndWarmSideQuestion() {
+        guard let hid = selectedHostId, let coreRef = core else { return }
+        let scopeKey = activeSideQuestionScopeKey
+        let aid = selectedAgentId
+        let cwd = activeCwd
+        let providerSlug = Self.wireProviderSlug(selectedProvider)
+        let model = selectedModel
+
+        Task { @MainActor [weak self] in
+            let threadJson: String? = try? await Task.detached(priority: .utility) {
+                try coreRef.getSideQuestionThreadJson(hostId: hid, agentId: aid, cwd: cwd)
+            }.value
+            if let self, let raw = threadJson, let data = raw.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let rawEntries = obj["entries"] as? [[String: Any]] {
+                var parsed: [SideQuestionEntry] = []
+                for item in rawEntries {
+                    guard let entryId = item["entry_id"] as? String,
+                          let question = item["question"] as? String else { continue }
+                    let answer = item["answer"] as? String ?? ""
+                    let status = item["status"] as? String ?? "done"
+                    let err = item["error"] as? String
+                    let strat = item["strategy"] as? String
+                    let createdMs = (item["created_at_ms"] as? NSNumber)?.doubleValue ?? 0
+                    let createdAt = createdMs > 0 ? Date(timeIntervalSince1970: createdMs / 1000.0) : Date()
+                    var steps: [SideQuestionStepItem] = []
+                    if let rawSteps = item["steps"] as? [[String: Any]] {
+                        for st in rawSteps {
+                            if let sid = st["step_id"] as? String, let lbl = st["label"] as? String {
+                                steps.append(SideQuestionStepItem(
+                                    id: sid,
+                                    label: lbl,
+                                    status: st["status"] as? String ?? "completed"
+                                ))
+                            }
+                        }
+                    }
+                    var blocks: [String] = []
+                    if let rawBlocks = item["write_blocks"] as? [[String: Any]] {
+                        for wb in rawBlocks {
+                            if let tn = wb["tool_name"] as? String, let r = wb["reason"] as? String {
+                                blocks.append("\(tn): \(r)")
+                            }
+                        }
+                    }
+                    parsed.append(SideQuestionEntry(
+                        id: entryId,
+                        requestId: "",
+                        question: question,
+                        answer: answer,
+                        error: err,
+                        isStreaming: status == "streaming",
+                        isCancelled: status == "cancelled",
+                        steps: steps,
+                        writeBlocks: blocks,
+                        strategy: strat,
+                        createdAt: createdAt
+                    ))
+                }
+                let existingStreaming = (self.sideQuestionsByScope[scopeKey] ?? []).filter { $0.isStreaming }
+                let parsedIds = Set(parsed.map(\.id))
+                self.sideQuestionsByScope[scopeKey] = parsed + existingStreaming.filter { !parsedIds.contains($0.id) }
+            }
+
+            var warmBody: [String: Any] = [
+                "host_id": hid,
+                "cwd": cwd,
+                "provider": providerSlug,
+            ]
+            if let aid { warmBody["agent_id"] = aid }
+            if let model { warmBody["model"] = model }
+            if let payload = try? JSONSerialization.data(withJSONObject: warmBody),
+               let json = String(data: payload, encoding: .utf8) {
+                _ = try? await Task.detached(priority: .utility) {
+                    try coreRef.warmSideSessionJson(reqJson: json)
+                }.value
+            }
+        }
+    }
+
+    public func cancelSideQuestion() {
+        guard let hid = selectedHostId, let coreRef = core else { return }
+        let scopeKey = activeSideQuestionScopeKey
+        guard var items = sideQuestionsByScope[scopeKey] else { return }
+        var toCancel: [String] = []
+        for idx in items.indices where items[idx].isStreaming {
+            items[idx].isStreaming = false
+            items[idx].isCancelled = true
+            let reqId = items[idx].requestId
+            if !reqId.isEmpty {
+                toCancel.append(reqId)
+                activeSideQuestionRequestIds.remove(reqId)
+            }
+            activeSideQuestionListeners.removeValue(forKey: items[idx].id)
+        }
+        sideQuestionsByScope[scopeKey] = items
+        hapticLight()
+        for reqId in toCancel {
+            Task.detached(priority: .userInitiated) {
+                _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+            }
+        }
+    }
+
+    public func promoteSideQuestionToSession(worktree: Bool = false) {
+        guard let hid = selectedHostId, let coreRef = core else { return }
+        let aid = selectedAgentId
+        let cwd = activeCwd
+        var payload: [String: Any] = [
+            "host_id": hid,
+            "cwd": cwd,
+            "target": worktree ? ["kind": "new_worktree"] : ["kind": "same_directory"],
+        ]
+        if let aid { payload["agent_id"] = aid }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        hapticMedium()
+        Task { @MainActor [weak self] in
+            do {
+                let resultJson: String = try await Task.detached(priority: .userInitiated) {
+                    try coreRef.promoteSideQuestionToSessionJson(reqJson: json)
+                }.value
+                guard let self else { return }
+                if let rData = resultJson.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: rData) as? [String: Any],
+                   let agentObj = obj["agent"] as? [String: Any],
+                   let newAgentId = agentObj["agent_id"] as? String {
+                    self.activeSheet = nil
+                    self.reloadHostDetail(hid)
+                    self.selectAgent(hostId: hid, agentId: newAgentId)
+                    self.showToast(worktree ? "Promoted in new Git worktree" : "Promoted to session")
+                }
+            } catch {
+                guard let self else { return }
+                self.showToast(OrbitErrorFormatter.humanize(error), isWarning: true)
+            }
+        }
+    }
+
     func handleSideQuestionEvent(scopeKey: String, entryId: String, event: FfiSideQuestionEvent) {
         guard var items = sideQuestionsByScope[scopeKey],
               let idx = items.firstIndex(where: { $0.id == entryId }) else {
@@ -6950,12 +7134,51 @@ public final class OrbitIosStore: ObservableObject {
         switch event {
         case let .delta(_, textDelta):
             items[idx].answer.append(textDelta)
+        case let .rich(_, eventJson):
+            if let data = eventJson.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let kind = obj["kind"] as? String {
+                switch kind {
+                case "session_meta":
+                    if let strat = obj["strategy"] as? String {
+                        items[idx].strategy = strat
+                    }
+                case "step_started", "step_updated":
+                    if let stepObj = obj["step"] as? [String: Any],
+                       let sid = stepObj["step_id"] as? String,
+                       let lbl = stepObj["label"] as? String {
+                        let status = stepObj["status"] as? String ?? "running"
+                        if let existingIdx = items[idx].steps.firstIndex(where: { $0.id == sid }) {
+                            items[idx].steps[existingIdx].label = lbl
+                            items[idx].steps[existingIdx].status = status
+                        } else {
+                            items[idx].steps.append(SideQuestionStepItem(id: sid, label: lbl, status: status))
+                        }
+                    }
+                case "write_blocked":
+                    if let notice = obj["notice"] as? [String: Any],
+                       let toolName = notice["tool_name"] as? String,
+                       let reason = notice["reason"] as? String {
+                        let text = "\(toolName): \(reason)"
+                        if !items[idx].writeBlocks.contains(text) {
+                            items[idx].writeBlocks.append(text)
+                        }
+                    }
+                default:
+                    break
+                }
+            }
         case let .done(_, fullText, error):
             let trimmedFull = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedFull.isEmpty {
                 items[idx].answer = fullText
             }
-            items[idx].error = error
+            if error == "Cancelled" {
+                items[idx].isCancelled = true
+                items[idx].error = nil
+            } else {
+                items[idx].error = error
+            }
             items[idx].isStreaming = false
             activeSideQuestionListeners.removeValue(forKey: entryId)
             if !items[idx].requestId.isEmpty {
@@ -6967,12 +7190,27 @@ public final class OrbitIosStore: ObservableObject {
 
     public func clearSideQuestions() {
         let key = activeSideQuestionScopeKey
+        let hid = selectedHostId
+        let aid = selectedAgentId
+        let cwd = activeCwd
+        let coreRef = core
         if let existing = sideQuestionsByScope.removeValue(forKey: key) {
             for entry in existing {
                 activeSideQuestionListeners.removeValue(forKey: entry.id)
                 if !entry.requestId.isEmpty {
                     activeSideQuestionRequestIds.remove(entry.requestId)
+                    if let hid, let coreRef, entry.isStreaming {
+                        let reqId = entry.requestId
+                        Task.detached(priority: .utility) {
+                            _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+                        }
+                    }
                 }
+            }
+        }
+        if let hid, let coreRef {
+            Task.detached(priority: .utility) {
+                _ = try? coreRef.resetSideQuestionThread(hostId: hid, agentId: aid, cwd: cwd, clearHistory: true)
             }
         }
         hapticLight()

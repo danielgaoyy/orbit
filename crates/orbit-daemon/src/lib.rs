@@ -46,6 +46,8 @@ pub mod push;
 pub mod rules;
 mod sandbox;
 pub mod scheduler;
+pub mod side_context;
+pub mod side_session;
 pub mod skills;
 pub mod skills_manager;
 pub mod symbols;
@@ -94,8 +96,8 @@ use orbit_protocol::{
     TerminalBinaryFrame, WireMessage,
 };
 use orbit_providers::{
-    SideQuestionSpec, catalogs_to_model_map, discover_installed_providers,
-    probe_all_provider_models, probe_provider_quotas_with_options, run_side_question,
+    catalogs_to_model_map, discover_installed_providers, probe_all_provider_models,
+    probe_provider_quotas_with_options,
 };
 use orbit_relay_transport::{
     MAX_RELAY_CONTROL_WS_FRAME_BYTES, RelayConnector, normalize_relay_url, redact_relay_url,
@@ -603,6 +605,7 @@ pub struct DaemonRuntime {
     pub workspace_watcher: Arc<crate::workspace_watcher::WorkspaceWatcherManager>,
     pub lsp: Arc<LspManager>,
     pub browser: Arc<BrowserManager>,
+    pub side_sessions: Arc<crate::side_session::SideSessionManager>,
     pub hooks: Arc<HooksEngine>,
     pub im_channels: Arc<ImChannelBridge>,
     pub personal_router: Arc<crate::personal_router::PersonalRouterManager>,
@@ -923,9 +926,18 @@ impl DaemonRuntime {
             supports_safe_queue_flush: true,
             board_cas_supported: true,
             composer_draft_sync_supported: true,
+            supports_rich_side_sessions: true,
         };
 
         let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
+        let side_sessions = crate::side_session::SideSessionManager::new(
+            home_dir.to_path_buf(),
+            store.clone(),
+            orchestrator.clone(),
+            listen_port.clone(),
+            mcp_token.clone(),
+            orch_config.clone(),
+        );
         let personal_router = crate::personal_router::PersonalRouterManager::new(
             home_dir.to_path_buf(),
             host_info.clone(),
@@ -1036,6 +1048,7 @@ impl DaemonRuntime {
             workspace_watcher,
             lsp,
             browser,
+            side_sessions,
             hooks,
             im_channels,
             personal_router,
@@ -1731,6 +1744,7 @@ pub async fn run_daemon_until_with_web(
         runtime_shutdown.push.shutdown_all().await;
         runtime_shutdown.lsp.shutdown_all().await;
         runtime_shutdown.browser.shutdown_all().await;
+        runtime_shutdown.side_sessions.shutdown_all().await;
         runtime_shutdown.keep_awake.shutdown();
         if let Some(exporter) = runtime_shutdown.exporter.get() {
             exporter.flush_and_shutdown().await;
@@ -11557,34 +11571,210 @@ async fn handle_wire_rpc(
             });
             None
         }
-        WireMessage::AskSideQuestion {
+        WireMessage::WarmSideSession {
             request_id,
-            agent_id: _,
+            agent_id,
             cwd,
             provider,
+            acp_agent_id,
             model,
-            question,
-            context_summary,
+            effort,
+            fast_mode,
         } => {
             let tx = out_tx.clone();
             let zstd = *use_zstd;
+            let side_sessions = Arc::clone(&runtime.side_sessions);
+            let handle = tokio::spawn(async move {
+                let reply = match side_sessions
+                    .warm_session(
+                        agent_id.as_deref(),
+                        &cwd,
+                        provider,
+                        acp_agent_id.as_deref(),
+                        model.as_deref(),
+                        effort,
+                        fast_mode,
+                    )
+                    .await
+                {
+                    Ok(res) => WireMessage::SideSessionWarmed {
+                        request_id,
+                        scope_key: res.scope_key,
+                        strategy: res.strategy,
+                        synced_parent_seq: res.synced_parent_seq,
+                        warm: res.warm,
+                    },
+                    Err(e) => rpc_err(request_id, "warm_side_session_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            active_session_tasks.push(handle.abort_handle());
+            None
+        }
+        WireMessage::CancelSideQuestion {
+            request_id,
+            target_request_id,
+        } => {
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            let side_sessions = Arc::clone(&runtime.side_sessions);
+            tokio::spawn(async move {
+                let _ = side_sessions.cancel_request(target_request_id).await;
+                let _ = tx
+                    .send(SessionFrame::Wire {
+                        msg: WireMessage::Ack { request_id },
+                        zstd,
+                    })
+                    .await;
+            });
+            None
+        }
+        WireMessage::GetSideQuestionThread {
+            request_id,
+            agent_id,
+            cwd,
+        } => {
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            let side_sessions = Arc::clone(&runtime.side_sessions);
+            tokio::spawn(async move {
+                let reply = match side_sessions.get_thread(agent_id.as_deref(), &cwd).await {
+                    Ok(thread) => WireMessage::SideQuestionThreadLoaded { request_id, thread },
+                    Err(e) => rpc_err(request_id, "get_side_question_thread_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::ResetSideQuestionThread {
+            request_id,
+            agent_id,
+            cwd,
+            clear_history,
+        } => {
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            let side_sessions = Arc::clone(&runtime.side_sessions);
+            tokio::spawn(async move {
+                let reply = match side_sessions
+                    .reset_thread(agent_id.as_deref(), &cwd, clear_history)
+                    .await
+                {
+                    Ok(()) => WireMessage::Ack { request_id },
+                    Err(e) => rpc_err(request_id, "reset_side_question_thread_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::PromoteSideQuestionToSession {
+            request_id,
+            agent_id,
+            cwd,
+            target,
+            title,
+            initial_prompt,
+        } => {
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            let side_sessions = Arc::clone(&runtime.side_sessions);
+            tokio::spawn(async move {
+                let reply = match side_sessions
+                    .promote_to_session(agent_id.as_deref(), &cwd, target, title, initial_prompt)
+                    .await
+                {
+                    Ok((agent, workspace)) => WireMessage::AgentForked {
+                        request_id,
+                        agent,
+                        workspace,
+                    },
+                    Err(e) => rpc_err(request_id, "promote_side_question_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::AskSideQuestion {
+            request_id,
+            agent_id,
+            cwd,
+            provider,
+            acp_agent_id,
+            model,
+            effort,
+            fast_mode,
+            question,
+            context_summary: _,
+            attachments,
+            quotes,
+            force_fresh_fork,
+            entry_id,
+            rich_events,
+        } => {
+            struct CancelSideOnDrop {
+                side_sessions: Arc<crate::side_session::SideSessionManager>,
+                request_id: Uuid,
+                completed: bool,
+            }
+            impl Drop for CancelSideOnDrop {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        let mgr = Arc::clone(&self.side_sessions);
+                        let rid = self.request_id;
+                        tokio::spawn(async move {
+                            let _ = mgr.cancel_request(rid).await;
+                        });
+                    }
+                }
+            }
+
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
             let keep_awake = runtime.keep_awake.clone();
+            let side_sessions = Arc::clone(&runtime.side_sessions);
+            let fallback_scope =
+                orbit_protocol::canonical_side_question_scope_key(agent_id.as_deref(), &cwd);
+            let fallback_entry_id = entry_id
+                .clone()
+                .unwrap_or_else(|| format!("sqe_{}", Uuid::new_v4().simple()));
             let handle = tokio::spawn(async move {
                 let _keep_awake_lease =
                     keep_awake.acquire_lease(format!("side_question:{request_id}"));
-                let resolved_cwd = expand_host_path(&cwd);
-                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
+                let mut cancel_guard = CancelSideOnDrop {
+                    side_sessions: Arc::clone(&side_sessions),
+                    request_id,
+                    completed: false,
+                };
+                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<(
+                    String,
+                    String,
+                    String,
+                    orbit_protocol::SideQuestionEventPayload,
+                )>();
                 let forward_tx = tx.clone();
                 let forward_task = tokio::spawn(async move {
-                    while let Some(chunk) = delta_rx.recv().await {
+                    while let Some((scope_key, side_thread_id, eid, event)) = ev_rx.recv().await {
+                        let wire = if rich_events {
+                            WireMessage::SideQuestionEvent {
+                                request_id,
+                                scope_key,
+                                side_thread_id,
+                                entry_id: eid,
+                                event,
+                            }
+                        } else if let orbit_protocol::SideQuestionEventPayload::TextDelta {
+                            text_delta,
+                        } = event
+                        {
+                            WireMessage::SideQuestionDelta {
+                                request_id,
+                                text_delta,
+                            }
+                        } else {
+                            continue;
+                        };
                         if forward_tx
-                            .send(SessionFrame::Wire {
-                                msg: WireMessage::SideQuestionDelta {
-                                    request_id,
-                                    text_delta: chunk,
-                                },
-                                zstd,
-                            })
+                            .send(SessionFrame::Wire { msg: wire, zstd })
                             .await
                             .is_err()
                         {
@@ -11593,31 +11783,73 @@ async fn handle_wire_rpc(
                     }
                 });
 
-                let result = run_side_question(
-                    SideQuestionSpec {
-                        provider,
-                        cwd: resolved_cwd,
-                        model,
-                        question,
-                        context_summary,
-                    },
-                    delta_tx,
-                )
-                .await;
-
+                let result = side_sessions
+                    .ask_side_question(
+                        crate::side_session::DaemonAskSideQuestionParams {
+                            request_id,
+                            agent_id,
+                            cwd,
+                            provider,
+                            acp_agent_id,
+                            model,
+                            effort,
+                            fast_mode,
+                            question,
+                            attachments,
+                            quotes,
+                            force_fresh_fork,
+                            entry_id: Some(fallback_entry_id.clone()),
+                        },
+                        ev_tx,
+                    )
+                    .await;
+                cancel_guard.completed = true;
                 let _ = forward_task.await;
 
-                let done_msg = match result {
-                    Ok(full_text) => WireMessage::SideQuestionDone {
-                        request_id,
-                        full_text,
-                        error: None,
-                    },
-                    Err(err) => WireMessage::SideQuestionDone {
-                        request_id,
-                        full_text: String::new(),
-                        error: Some(err),
-                    },
+                let done_msg = if rich_events {
+                    match result {
+                        Ok(outcome) => WireMessage::SideQuestionEvent {
+                            request_id,
+                            scope_key: outcome.scope_key,
+                            side_thread_id: outcome.side_thread_id,
+                            entry_id: outcome.entry_id,
+                            event: orbit_protocol::SideQuestionEventPayload::Done {
+                                full_text: outcome.full_text,
+                                error: None,
+                                cancelled: outcome.cancelled,
+                                usage: outcome.usage,
+                            },
+                        },
+                        Err(err) => WireMessage::SideQuestionEvent {
+                            request_id,
+                            scope_key: fallback_scope,
+                            side_thread_id: String::new(),
+                            entry_id: fallback_entry_id,
+                            event: orbit_protocol::SideQuestionEventPayload::Done {
+                                full_text: String::new(),
+                                error: Some(err),
+                                cancelled: false,
+                                usage: None,
+                            },
+                        },
+                    }
+                } else {
+                    match result {
+                        Ok(outcome) => WireMessage::SideQuestionDone {
+                            request_id,
+                            full_text: outcome.full_text,
+                            error: if outcome.cancelled && outcome.full_text.trim().is_empty() {
+                                Some("Cancelled".to_string())
+                            } else {
+                                None
+                            },
+                        },
+                        Err(err) => WireMessage::SideQuestionDone {
+                            request_id,
+                            full_text: String::new(),
+                            error: Some(err),
+                        },
+                    }
                 };
                 let _ = tx
                     .send(SessionFrame::Wire {

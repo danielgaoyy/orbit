@@ -653,6 +653,10 @@ export function createDefaultInitialState(
     pendingUnsavedFileAction: null,
     sideQuestionsByScope: {},
     sideQuestionDrafts: initialDrafts.sideQuestionDrafts,
+    sideQuestionMetaByScope: {},
+    sideQuestionModelOverrideByScope: {},
+    sideQuestionQuotesByScope: {},
+    sideQuestionAttachmentsByScope: {},
     sideQuestionFocusNonce: 0,
     sidePanelLaunchpadFocusNonce: 0,
 

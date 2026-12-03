@@ -13,6 +13,7 @@ import {
   GitCommitHorizontal,
   GitPullRequest,
   Loader2,
+  MessageCircleQuestion,
   Minus,
   Plus,
   RefreshCw,
@@ -399,6 +400,37 @@ export const ReviewTab = memo(function ReviewTab({
   const handleQuoteLine = useCallback((path: string, ln: number | null, code: string) => {
     orbitActions.quoteDiffLineToComposer(path, ln, code);
   }, []);
+
+  const handleAskSideQuestionAboutDiff = useCallback(() => {
+    const activeFiles =
+      selectedDiffPath
+        ? displayedDiffFiles.filter((f) => f.path === selectedDiffPath)
+        : displayedDiffFiles;
+    const label = selectedDiffPath
+      ? `diff:${selectedDiffPath}`
+      : `diff (${displayedDiffFiles.length} files)`;
+    let snippet = "";
+    if (!selectedDiffPath && reviewScope === "working_tree" && gitReview?.raw_diff) {
+      snippet = gitReview.raw_diff.slice(0, 4000);
+    } else {
+      snippet = activeFiles
+        .slice(0, 6)
+        .map((f) => {
+          const lines = f.lines
+            .slice(0, 80)
+            .map((l) => `${l.kind === "added" ? "+" : l.kind === "removed" ? "-" : " "}${l.content}`)
+            .join("\n");
+          return `--- ${f.path} (+${f.additions}/-${f.deletions})\n${lines}`;
+        })
+        .join("\n\n")
+        .slice(0, 4000);
+    }
+    orbitActions.askSideQuestionWithQuote({
+      label,
+      path: selectedDiffPath ?? activeFiles[0]?.path ?? null,
+      content: snippet || `(diff with ${displayedDiffFiles.length} changed files)`,
+    });
+  }, [selectedDiffPath, displayedDiffFiles, reviewScope, gitReview?.raw_diff]);
 
   const handleOpenFile = useCallback(
     (path: string, focusLine?: number | null) => {
@@ -1184,6 +1216,18 @@ export const ReviewTab = memo(function ReviewTab({
             >
               <Send className="h-[11px] w-[11px]" />
               <span>{t("sidePanel.reviewCount", { count: draftComments.length })}</span>
+            </button>
+          )}
+
+          {displayedDiffFiles.length > 0 && (
+            <button
+              type="button"
+              title={t("sideQuestion.askAboutDiff")}
+              aria-label={t("sideQuestion.askAboutDiff")}
+              onClick={handleAskSideQuestionAboutDiff}
+              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-lg transition-colors"
+            >
+              <MessageCircleQuestion className="h-[13.5px] w-[13.5px]" />
             </button>
           )}
 

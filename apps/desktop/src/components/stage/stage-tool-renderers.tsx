@@ -11,6 +11,7 @@ import {
   FileText,
   GitBranch,
   Globe,
+  MessageCircleQuestion,
   MessageSquareText,
   Search,
   Terminal as TerminalIcon,
@@ -767,7 +768,30 @@ export const StepItemRow = memo(function StepItemRow({
         }
       : undefined;
 
-  const actions = (openTarget || canOpenFileInDiff || canOpenFileDirect) && (
+  const handleAskAboutFailure = isError
+    ? () => {
+        let detailContent = item.summary_title;
+        if (item.detail.kind === "shell") {
+          const exitPart =
+            item.detail.exit_code !== null ? ` (exit ${item.detail.exit_code})` : "";
+          const outPart = item.detail.output_preview
+            ? `\n\n${item.detail.output_preview.slice(0, 3200)}`
+            : "";
+          detailContent = `$ ${item.detail.command}${exitPart}${outPart}`;
+        } else if (item.detail.kind === "generic") {
+          detailContent = `${item.detail.tool_name}\n${item.detail.arguments_json.slice(0, 2000)}`;
+        } else if (item.detail.kind === "file_edit") {
+          detailContent = `${item.detail.path}\n${(item.detail.unified_diff ?? "").slice(0, 2000)}`;
+        }
+        orbitActions.askSideQuestionWithQuote({
+          label: `${desc.verb}${displayTarget ? ` ${displayTarget}` : ""}`,
+          path: openFilePath ?? null,
+          content: detailContent,
+        });
+      }
+    : undefined;
+
+  const actions = (openTarget || canOpenFileInDiff || canOpenFileDirect || handleAskAboutFailure) && (
     <>
       {displayTarget && openTarget && (
         <button
@@ -811,6 +835,17 @@ export const StepItemRow = memo(function StepItemRow({
           className={quickActionClass}
         >
           <FileSymlink className="size-3.5" />
+        </button>
+      )}
+      {handleAskAboutFailure && (
+        <button
+          type="button"
+          aria-label={t("sideQuestion.askAboutFailure")}
+          title={t("sideQuestion.askAboutFailure")}
+          onClick={handleAskAboutFailure}
+          className={quickActionClass}
+        >
+          <MessageCircleQuestion className="size-3.5" />
         </button>
       )}
       {resolvedSubagentMatch && (

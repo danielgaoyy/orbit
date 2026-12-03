@@ -148,6 +148,8 @@ export type {
   SidePanelTab,
   SidePanelTabKind,
   SideQuestionEntry,
+  SideQuestionModelOverride,
+  SideQuestionScopeMeta,
   SidebarProjectSort,
   SidebarThreadFilter,
   SlashDirective,

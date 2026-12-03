@@ -127,6 +127,7 @@ impl WasmHost {
                 h.host.supports_safe_queue_flush = host.supports_safe_queue_flush;
                 h.host.board_cas_supported = host.board_cas_supported;
                 h.host.composer_draft_sync_supported = host.composer_draft_sync_supported;
+                h.host.supports_rich_side_sessions = host.supports_rich_side_sessions;
                 // Reset cached revision watermarks on reconnect so a daemon restart resetting
                 // in-memory `next_rev` to 1 never gets rejected as stale.
                 for draft in self.synced_composer_drafts.values_mut() {

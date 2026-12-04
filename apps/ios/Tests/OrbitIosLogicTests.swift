@@ -1064,7 +1064,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             try checkEqual(target.path, "/Users/dev/orbit/README.md")
             try checkEqual(target.line, 42)
         } else {
-            throw LogicTestError("Expected file:// Markdown link to parse as .filePath")
+            try checkTrue(false, "Expected file:// Markdown link to parse as .filePath")
         }
         try checkEqual(OrbitMarkdownLinkLogic.parseLink("README:12"), .unknown("README:12"))
         try checkEqual(OrbitMarkdownLinkLogic.parseLink("README:L12"), .unknown("README:L12"))
@@ -1073,7 +1073,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             try checkEqual(target.path, "/tmp/a.swift")
             try checkEqual(target.line, 12)
         } else {
-            throw LogicTestError("Expected vscode://file/... Markdown link to parse as .filePath")
+            try checkTrue(false, "Expected vscode://file/... Markdown link to parse as .filePath")
         }
         try checkEqual(OrbitMarkdownLinkLogic.parseLink("vscode://settings"), .unknown("vscode://settings"))
         for bad in ["", "   ", "mailto:", "tel:", "javascript:alert(1)", "data:text/html,x", "blob:https://a/1", "file:///tmp/a", "about:blank", "intent://scan/#Intent;end", "content://com.example/1", "android.resource://app/raw/x", "README:12", "README:L12", "word:body", "vscode://file/tmp/a.swift"] {

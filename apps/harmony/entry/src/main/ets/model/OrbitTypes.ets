@@ -1387,6 +1387,25 @@ export interface SidebarConversationDto {
   seen_seq: number;
 }
 
+export interface SidebarWorkspaceGroupDto {
+  workspace_id: string;
+  title: string;
+  mission_goal?: string | null;
+  cwd: string;
+  git_branch: string | null;
+  is_worktree: boolean;
+  board_revision?: number;
+  has_conflict?: boolean;
+  peer_count: number;
+  running_count: number;
+  unread_count: number;
+  is_multi_agent: boolean;
+  is_curated?: boolean;
+  scope_key?: string;
+  is_collapsed?: boolean;
+  conversations: SidebarConversationDto[];
+}
+
 export interface SidebarProjectGroupDto {
   id: string;
   host_id: string;
@@ -1400,6 +1419,7 @@ export interface SidebarProjectGroupDto {
   scope_key?: string;
   is_collapsed?: boolean;
   conversations: SidebarConversationDto[];
+  workspaces?: SidebarWorkspaceGroupDto[];
   workspace_ids?: string[];
 }
 

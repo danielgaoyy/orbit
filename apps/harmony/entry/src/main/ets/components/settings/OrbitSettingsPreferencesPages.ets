@@ -310,10 +310,10 @@ export struct OrbitSettingsGeneralPage {
                     Text(this.permissionModeLabel(row.value))
                       .attributeModifier(
                         orbitTextSubhead(
-                          normalizeModeSlug(this.store.composerMode) === row.value
+                          normalizeModeSlug(this.store.defaultPermissionMode) === row.value
                             ? this.store.palette.accentPrimary
                             : this.store.palette.fgPrimary,
-                          normalizeModeSlug(this.store.composerMode) === row.value
+                          normalizeModeSlug(this.store.defaultPermissionMode) === row.value
                             ? FontWeight.Medium
                             : FontWeight.Regular
                         )
@@ -322,7 +322,7 @@ export struct OrbitSettingsGeneralPage {
                       .layoutWeight(1)
                       .textAlign(TextAlign.Start)
 
-                    if (normalizeModeSlug(this.store.composerMode) === row.value) {
+                    if (normalizeModeSlug(this.store.defaultPermissionMode) === row.value) {
                       OrbitIcon({
                         icon: $r('app.media.ic_lucide_check'),
                         iconSize: 15,

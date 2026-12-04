@@ -1887,11 +1887,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
             let effective_mode = match mode {
                 Some(explicit) => SessionMode::from(explicit),
-                None if profile.is_some() => SessionMode::Default,
                 None => {
-                    if let Some(ref caller_id) = env_caller {
+                    let caller_agent = if let Some(ref caller_id) = env_caller {
                         let lookup_req_id = Uuid::new_v4();
-                        let caller_agent = match client
+                        match client
                             .request(
                                 WireMessage::ListAgents {
                                     request_id: lookup_req_id,
@@ -1916,45 +1915,74 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                                 agents.into_iter().find(|a| a.agent_id == *caller_id)
                             }
                             _ => None,
-                        };
-                        let account_default = if caller_agent
-                            .as_ref()
-                            .is_some_and(orbit_protocol::AgentSummary::is_personal_router)
-                        {
-                            let cfg_req_id = Uuid::new_v4();
-                            match client
-                                .request(
-                                    WireMessage::GetOrchestrationConfig {
-                                        request_id: cfg_req_id,
-                                    },
-                                    Duration::from_secs(5),
-                                    |w| {
-                                        matches!(
-                                            w,
-                                            WireMessage::OrchestrationConfigSnapshot {
-                                                request_id: r,
-                                                ..
-                                            } | WireMessage::RpcError {
-                                                request_id: Some(r),
-                                                ..
-                                            } if *r == cfg_req_id
-                                        )
-                                    },
-                                )
-                                .await
-                            {
-                                Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) => {
-                                    config.default_session_mode
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        resolve_cli_run_mode(None, false, caller_agent.as_ref(), account_default)
+                        }
                     } else {
-                        SessionMode::AcceptEdits
-                    }
+                        None
+                    };
+                    let account_default = {
+                        let cfg_req_id = Uuid::new_v4();
+                        match client
+                            .request(
+                                WireMessage::GetOrchestrationConfig {
+                                    request_id: cfg_req_id,
+                                },
+                                Duration::from_secs(5),
+                                |w| {
+                                    matches!(
+                                        w,
+                                        WireMessage::OrchestrationConfigSnapshot {
+                                            request_id: r,
+                                            ..
+                                        } | WireMessage::RpcError {
+                                            request_id: Some(r),
+                                            ..
+                                        } if *r == cfg_req_id
+                                    )
+                                },
+                            )
+                            .await
+                        {
+                            Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) => {
+                                config.default_session_mode
+                            }
+                            _ => None,
+                        }
+                    };
+                    let profile_mode = if let Some(ref pid) = profile {
+                        let prof_req_id = Uuid::new_v4();
+                        match client
+                            .request(
+                                WireMessage::ListProfiles {
+                                    request_id: prof_req_id,
+                                },
+                                Duration::from_secs(5),
+                                |w| {
+                                    matches!(
+                                        w,
+                                        WireMessage::ProfilesSnapshot { request_id: r, .. }
+                                            | WireMessage::RpcError { request_id: Some(r), .. }
+                                            if *r == prof_req_id
+                                    )
+                                },
+                            )
+                            .await
+                        {
+                            Ok(WireMessage::ProfilesSnapshot { profiles, .. }) => profiles
+                                .into_iter()
+                                .find(|p| p.profile_id == *pid || p.name == *pid)
+                                .map(|p| p.mode),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    resolve_cli_run_mode(
+                        None,
+                        profile_mode,
+                        profile.is_some(),
+                        caller_agent.as_ref(),
+                        account_default,
+                    )
                 }
             };
 
@@ -3646,6 +3674,7 @@ fn resolve_cli_send_behavior(
 
 fn resolve_cli_run_mode(
     explicit_mode: Option<CliMode>,
+    profile_mode: Option<SessionMode>,
     has_profile: bool,
     caller: Option<&orbit_protocol::AgentSummary>,
     account_default_mode: Option<SessionMode>,
@@ -3653,20 +3682,29 @@ fn resolve_cli_run_mode(
     if let Some(m) = explicit_mode {
         return SessionMode::from(m);
     }
-    if has_profile {
-        return SessionMode::Default;
-    }
     let clean_account_default = account_default_mode.filter(|m| !matches!(m, SessionMode::Plan));
     let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
-    if let Some(c) = caller {
+    let baseline = if let Some(c) = caller {
         if !caller_is_router {
-            return c.mode.clone();
+            c.mode.clone()
+        } else {
+            clean_account_default
+                .or_else(|| (!matches!(c.mode, SessionMode::Plan)).then(|| c.mode.clone()))
+                .unwrap_or(SessionMode::AcceptEdits)
         }
-        return clean_account_default
-            .or_else(|| (!matches!(c.mode, SessionMode::Plan)).then(|| c.mode.clone()))
-            .unwrap_or(SessionMode::AcceptEdits);
+    } else {
+        clean_account_default.unwrap_or(SessionMode::AcceptEdits)
+    };
+    if has_profile {
+        if matches!(profile_mode, Some(SessionMode::Plan)) {
+            return SessionMode::Plan;
+        }
+        if matches!(baseline, SessionMode::FullAccess) {
+            return SessionMode::FullAccess;
+        }
+        return profile_mode.unwrap_or(SessionMode::Default);
     }
-    clean_account_default.unwrap_or(SessionMode::AcceptEdits)
+    baseline
 }
 
 #[cfg(test)]
@@ -3758,19 +3796,46 @@ mod tests {
             has_pending_async_work: false,
         };
         assert_eq!(
-            resolve_cli_run_mode(None, false, Some(&parent_full), None),
+            resolve_cli_run_mode(None, None, false, Some(&parent_full), None),
             SessionMode::FullAccess
         );
         assert_eq!(
-            resolve_cli_run_mode(Some(CliMode::Plan), false, Some(&parent_full), None),
+            resolve_cli_run_mode(Some(CliMode::Plan), None, false, Some(&parent_full), None),
             SessionMode::Plan
         );
+        // Non-Plan profile under FullAccess parent does NOT downgrade FullAccess.
         assert_eq!(
-            resolve_cli_run_mode(None, true, Some(&parent_full), None),
+            resolve_cli_run_mode(
+                None,
+                Some(SessionMode::AcceptEdits),
+                true,
+                Some(&parent_full),
+                None
+            ),
+            SessionMode::FullAccess
+        );
+        // Plan profile still stays read-only even under FullAccess parent.
+        assert_eq!(
+            resolve_cli_run_mode(
+                None,
+                Some(SessionMode::Plan),
+                true,
+                Some(&parent_full),
+                None
+            ),
+            SessionMode::Plan
+        );
+        // External caller without parent inherits account default FullAccess.
+        assert_eq!(
+            resolve_cli_run_mode(None, None, false, None, Some(SessionMode::FullAccess)),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            resolve_cli_run_mode(None, None, true, None, None),
             SessionMode::Default
         );
         assert_eq!(
-            resolve_cli_run_mode(None, false, None, None),
+            resolve_cli_run_mode(None, None, false, None, None),
             SessionMode::AcceptEdits
         );
 

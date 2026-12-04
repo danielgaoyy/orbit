@@ -297,7 +297,9 @@ struct PlanReviewCardView: View {
         .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.08), radius: 8, y: 2)
         .onAppear {
             editedMarkdown = plan.planMarkdown
-            targetMode = store.selectedMode == .plan ? .acceptEdits : OrbitFormatters.normalizePermissionMode(store.selectedMode)
+            targetMode = store.selectedMode == .plan
+                ? store.defaultPermissionMode
+                : OrbitFormatters.normalizePermissionMode(store.selectedMode)
         }
         .onChange(of: plan.requestId) { _ in
             editedMarkdown = plan.planMarkdown

@@ -84,11 +84,13 @@ it("builds accurate submission payloads for Approve & Build, Request Changes, an
   const original = "# Plan\n- Step 1";
   const unmodified = createInitialPlanDraft(original);
 
+  // Leave targetMode null so daemon restores pre-plan mode or account default_session_mode
+  // instead of downgrading Full Access sessions to Always Ask ("default").
   assert.deepEqual(buildPlanApprovalSubmitPayload("approve_and_build", original, unmodified), {
     action: "approve_and_build",
     editedPlanMarkdown: null,
     feedback: null,
-    targetMode: "default",
+    targetMode: null,
   });
 
   const edited = {
@@ -100,8 +102,18 @@ it("builds accurate submission payloads for Approve & Build, Request Changes, an
     action: "approve_and_build",
     editedPlanMarkdown: "# Plan\n- Step 1\n- Step 2",
     feedback: "Prioritize migration safety",
-    targetMode: "default",
+    targetMode: null,
   });
+
+  assert.deepEqual(
+    buildPlanApprovalSubmitPayload("approve_and_build", original, unmodified, "full_access"),
+    {
+      action: "approve_and_build",
+      editedPlanMarkdown: null,
+      feedback: null,
+      targetMode: "full_access",
+    },
+  );
 
   // Request Changes keeps targetMode null so session stays in SessionMode::Plan
   assert.equal(canSubmitPlanChanges(original, unmodified), false);

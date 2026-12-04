@@ -2772,6 +2772,9 @@ private struct OrbitCreateAutomationPage: View {
             wfCwd = defaultCwd
             schedProvider = store.selectedProvider
             wfProvider = store.selectedProvider
+            let inheritedMode = store.defaultPermissionMode
+            schedMode = inheritedMode
+            wfMode = inheritedMode
             hasHydrated = true
         }
     }
@@ -3371,6 +3374,7 @@ private struct OrbitCreateAutomationPage: View {
                 .foregroundStyle(palette.fgPrimary)
             Spacer()
             Picker("", selection: selection) {
+                Text(OrbitL10n.tr("Accept Edits")).tag(FfiSessionMode.acceptEdits)
                 Text(OrbitL10n.tr("Auto")).tag(FfiSessionMode.auto)
                 Text(OrbitL10n.tr("Default")).tag(FfiSessionMode.default)
                 Text(OrbitL10n.tr("Plan")).tag(FfiSessionMode.plan)

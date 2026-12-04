@@ -56,9 +56,13 @@ function providerShortName(provider: ProviderKind): string {
 
 type PresetSessionMode = "auto" | "accept_edits" | "plan" | "full_access" | "default";
 
-function inheritCollaboratorMode(parentMode: SessionMode | undefined): SessionMode {
-  if (!parentMode || parentMode === "plan") return "accept_edits";
-  return parentMode;
+function inheritCollaboratorMode(
+  parentMode: SessionMode | undefined,
+  accountDefaultMode: SessionMode | undefined,
+): SessionMode {
+  if (parentMode && parentMode !== "plan") return parentMode;
+  if (accountDefaultMode && accountDefaultMode !== "plan") return accountDefaultMode;
+  return "accept_edits";
 }
 
 function pickAlternateProvider(
@@ -127,6 +131,7 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
     s.selectedHostId ? (s.hostDetails[s.selectedHostId] ?? null) : null,
   );
   const gitReposCache = useOrbitSelector((s) => s.gitReposCache);
+  const draftMode = useOrbitSelector((s) => s.draftMode);
 
   const [groupSwitcherOpen, setGroupSwitcherOpen] = useState(false);
   const [groupRenameDraft, setGroupRenameDraft] = useState("");
@@ -138,7 +143,9 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
   const [customPrompt, setCustomPrompt] = useState("");
   const [customHandle, setCustomHandle] = useState("");
   const [customProvider, setCustomProvider] = useState<ProviderKind | null>(null);
-  const [customMode, setCustomMode] = useState<SessionMode>("accept_edits");
+  const [customMode, setCustomMode] = useState<SessionMode>(() =>
+    inheritCollaboratorMode(undefined, draftMode),
+  );
   const [customWorktree, setCustomWorktree] = useState(false);
   const [spawning, setSpawning] = useState(false);
 
@@ -235,9 +242,9 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
   const activeAgentMode = activeAgent?.mode;
   useEffect(() => {
     if (spawnOpen && activeAgentId) {
-      setCustomMode(inheritCollaboratorMode(activeAgentMode));
+      setCustomMode(inheritCollaboratorMode(activeAgentMode, draftMode));
     }
-  }, [spawnOpen, activeAgentId, activeAgentMode]);
+  }, [spawnOpen, activeAgentId, activeAgentMode, draftMode]);
 
   // Progressive disclosure: standalone single conversations and subagents render 0px here.
   if (
@@ -334,7 +341,7 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
             cwd: worktreeCwd,
             extra_dirs: worktreeCwd !== rootCwd ? [rootCwd] : [],
             provider: effectiveCustomProvider,
-            mode: inheritCollaboratorMode(activeAgent.mode),
+            mode: inheritCollaboratorMode(activeAgent.mode, draftMode),
             worktree_branch: "auto",
             handle: "worker",
             initial_prompt: `Join this group in an isolated worktree. Start by reading the shared notes (workspace_board_read) and peer context (@${peerLabel}) so you understand the goal and avoid duplicating work, then report readiness.`,

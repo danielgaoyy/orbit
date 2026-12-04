@@ -265,7 +265,7 @@ pub fn list_tool_definitions_for_caller(
                             "model": { "type": "string" },
                             "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                             "fast_mode": { "type": "boolean" },
-                            "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"], "description": "Omit to inherit default/caller mode." },
+                            "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit to inherit; 'ask'=prompt." },
                             "profile_id": { "type": "string" },
                             "worktree": { "type": "boolean" },
                             "branch": { "type": "string" },
@@ -1163,7 +1163,7 @@ async fn execute_tool_inner(
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
             let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
             let mode = resolve_spawned_session_mode(
-                opt_str(args, "mode").map(|s| parse_session_mode(&s)),
+                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
                 local_profile.as_ref().map(|p| p.mode.clone()),
                 caller.as_ref(),
                 account_default_mode,
@@ -2511,7 +2511,7 @@ async fn execute_tool_inner(
             let effort = opt_str(args, "effort").and_then(|s| ReasoningEffort::from_slug(&s));
             let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
             let mode = resolve_spawned_session_mode(
-                opt_str(args, "mode").map(|s| parse_session_mode(&s)),
+                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
                 None,
                 caller
                     .as_ref()
@@ -3697,7 +3697,7 @@ async fn execute_tool_inner_collab(
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
             let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
             let mode = resolve_spawned_session_mode(
-                opt_str(args, "mode").map(|s| parse_session_mode(&s)),
+                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
                 local_profile.as_ref().map(|p| p.mode.clone()),
                 caller.as_ref(),
                 account_default_mode,
@@ -5365,15 +5365,23 @@ async fn execute_tool_inner_ops(
                 (ProviderKind::ClaudeCode, None)
             };
             let model = opt_str(args, "model").or(inline_model);
-            let requested_mode = opt_str(args, "mode")
-                .map(|s| parse_session_mode(&s))
-                .unwrap_or_else(|| {
-                    caller
-                        .as_ref()
-                        .map(|c| c.mode.clone())
-                        .unwrap_or(SessionMode::AcceptEdits)
-                });
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            let requested_mode = resolve_spawned_session_mode(
+                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
+                None,
+                caller.as_ref(),
+                account_default_mode.clone(),
+            );
             let mode = match caller.as_ref() {
+                Some(c) if c.is_personal_router() => {
+                    let ceiling = resolve_spawned_session_mode(
+                        SpawnModeRequest::Inherit,
+                        None,
+                        Some(c),
+                        account_default_mode,
+                    );
+                    clamp_workflow_session_mode(&ceiling, requested_mode)
+                }
                 Some(c) => clamp_workflow_session_mode(&c.mode, requested_mode),
                 None => requested_mode,
             };
@@ -5463,15 +5471,27 @@ async fn execute_tool_inner_ops(
             } else {
                 ProviderKind::ClaudeCode
             };
-            let requested_mode = opt_str(args, "default_mode")
-                .map(|s| parse_session_mode(&s))
-                .unwrap_or_else(|| {
-                    caller
-                        .as_ref()
-                        .map(|c| c.mode.clone())
-                        .unwrap_or(SessionMode::AcceptEdits)
-                });
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            let requested_mode = resolve_spawned_session_mode(
+                parse_spawn_mode_arg(
+                    opt_str(args, "default_mode")
+                        .or_else(|| opt_str(args, "mode"))
+                        .as_deref(),
+                ),
+                None,
+                caller.as_ref(),
+                account_default_mode.clone(),
+            );
             let default_mode = match caller.as_ref() {
+                Some(c) if c.is_personal_router() => {
+                    let ceiling = resolve_spawned_session_mode(
+                        SpawnModeRequest::Inherit,
+                        None,
+                        Some(c),
+                        account_default_mode,
+                    );
+                    clamp_workflow_session_mode(&ceiling, requested_mode)
+                }
                 Some(c) => clamp_workflow_session_mode(&c.mode, requested_mode),
                 None => requested_mode,
             };
@@ -5545,15 +5565,23 @@ async fn execute_tool_inner_ops(
                 .ok_or_else(|| anyhow::anyhow!("missing required parameter `candidates`"))?;
             let candidates: Vec<BestOfNCandidateSpec> = serde_json::from_value(raw_candidates)
                 .map_err(|e| anyhow::anyhow!("invalid `candidates` array: {e}"))?;
-            let requested_mode = opt_str(args, "mode")
-                .map(|s| parse_session_mode(&s))
-                .unwrap_or_else(|| {
-                    caller
-                        .as_ref()
-                        .map(|c| c.mode.clone())
-                        .unwrap_or(SessionMode::AcceptEdits)
-                });
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            let requested_mode = resolve_spawned_session_mode(
+                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
+                None,
+                caller.as_ref(),
+                account_default_mode.clone(),
+            );
             let mode = match caller.as_ref() {
+                Some(c) if c.is_personal_router() => {
+                    let ceiling = resolve_spawned_session_mode(
+                        SpawnModeRequest::Inherit,
+                        None,
+                        Some(c),
+                        account_default_mode,
+                    );
+                    clamp_workflow_session_mode(&ceiling, requested_mode)
+                }
                 Some(c) => clamp_workflow_session_mode(&c.mode, requested_mode),
                 None => requested_mode,
             };
@@ -6151,51 +6179,99 @@ fn parse_provider_and_model(raw: &str) -> anyhow::Result<(ProviderKind, Option<S
     Ok((provider, model_part))
 }
 
-/// Resolve the effective `SessionMode` when spawning a new agent/peer/schedule via Orbit MCP.
+/// Parsed `mode` parameter for agent/peer/schedule/workflow spawn tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpawnModeRequest {
+    /// Omitted or explicitly `"inherit"`.
+    Inherit,
+    /// Caller passed `"default"`, which LLMs frequently mistake for "inherit default"
+    /// even though Orbit's `SessionMode::Default` means Always Ask.
+    AmbiguousDefault,
+    /// Caller explicitly selected a concrete permission mode (e.g. `"plan"`, `"ask"`, `"auto"`).
+    Explicit(SessionMode),
+}
+
+pub(crate) fn parse_spawn_mode_arg(raw: Option<&str>) -> SpawnModeRequest {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SpawnModeRequest::Inherit;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "inherit" => SpawnModeRequest::Inherit,
+        "default" => SpawnModeRequest::AmbiguousDefault,
+        "ask" | "always_ask" | "always-ask" => SpawnModeRequest::Explicit(SessionMode::Default),
+        "auto" | "guardian" => SpawnModeRequest::Explicit(SessionMode::Auto),
+        "plan" => SpawnModeRequest::Explicit(SessionMode::Plan),
+        "accept_edits" | "accept-edits" => SpawnModeRequest::Explicit(SessionMode::AcceptEdits),
+        "full_access" | "full-access" | "bypass" => {
+            SpawnModeRequest::Explicit(SessionMode::FullAccess)
+        }
+        other => SpawnModeRequest::Explicit(SessionMode::Custom(other.to_string())),
+    }
+}
+
+/// Resolve the effective `SessionMode` when spawning a new agent/peer/schedule/workflow via Orbit MCP.
 ///
 /// Precedence:
-/// 1. Explicit `mode` argument supplied by the caller (e.g. `"plan"` for a read-only reviewer).
-/// 2. Selected `AgentProfile.mode` when `profile_id` is explicitly supplied.
-/// 3. For regular `Conversation` / `Subagent` callers: inherit `caller.mode` so child subagents
-///    and workspace peers keep the parent session's active permission mode (e.g. `FullAccess`).
-/// 4. Account-wide `default_session_mode` (excluding transient `Plan`), which governs top-level
-///    `Conversation`s dispatched by `PersonalRouter` or external callers without a caller session.
-/// 5. For `PersonalRouter` when no account-wide default is persisted yet: inherit the router's
-///    own non-`Plan` mode.
-/// 6. Fallback `SessionMode::AcceptEdits`.
+/// 1. Explicit `mode` argument supplied by the caller (`"plan"`, `"ask"`, `"auto"`,
+///    `"accept_edits"`, `"full_access"`, or custom).
+/// 2. Ambiguous `"default"` string: under a `FullAccess` parent/global baseline, treat as inherit
+///    so models that pass `"default"` expecting "use default" do not silently downgrade to
+///    Always Ask (callers wanting Always Ask explicitly pass `"ask"`). Outside `FullAccess`,
+///    preserve legacy `SessionMode::Default`.
+/// 3. Selected `AgentProfile.mode`: explicit read-only `Plan` profiles ALWAYS apply; non-`Plan`
+///    profile defaults (such as `"accept_edits"`) do NOT silently downgrade a `FullAccess`
+///    parent/global baseline.
+/// 4. Baseline mode:
+///    - Regular `Conversation` / `Subagent` callers inherit `caller.mode`.
+///    - `PersonalRouter` uses account-wide `default_session_mode` (excluding transient `Plan`),
+///      falling back to its own non-`Plan` mode, then `SessionMode::AcceptEdits`.
+///    - External callers without a caller session use account-wide `default_session_mode`
+///      (excluding `Plan`), else `SessionMode::AcceptEdits`.
 pub(crate) fn resolve_spawned_session_mode(
-    explicit_mode: Option<SessionMode>,
+    explicit_mode: SpawnModeRequest,
     profile_mode: Option<SessionMode>,
     caller: Option<&orbit_protocol::AgentSummary>,
     account_default_mode: Option<SessionMode>,
 ) -> SessionMode {
     let clean_account_default = account_default_mode.filter(|m| !matches!(m, SessionMode::Plan));
     let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
-    let inherited_caller_mode = caller.and_then(|c| {
+    let baseline = if let Some(c) = caller {
         if caller_is_router {
-            None
+            clean_account_default
+                .or_else(|| (!matches!(c.mode, SessionMode::Plan)).then(|| c.mode.clone()))
+                .unwrap_or(SessionMode::AcceptEdits)
         } else {
-            Some(c.mode.clone())
+            c.mode.clone()
         }
-    });
-    let router_fallback_mode = caller.and_then(|c| {
-        if caller_is_router && !matches!(c.mode, SessionMode::Plan) {
-            Some(c.mode.clone())
-        } else {
-            None
+    } else {
+        clean_account_default.unwrap_or(SessionMode::AcceptEdits)
+    };
+
+    match explicit_mode {
+        SpawnModeRequest::Explicit(m) => return m,
+        SpawnModeRequest::AmbiguousDefault => {
+            if !matches!(baseline, SessionMode::FullAccess) {
+                return SessionMode::Default;
+            }
         }
-    });
-    explicit_mode
-        .or(profile_mode)
-        .or(inherited_caller_mode)
-        .or(clean_account_default)
-        .or(router_fallback_mode)
-        .unwrap_or(SessionMode::AcceptEdits)
+        SpawnModeRequest::Inherit => {}
+    }
+
+    if let Some(pm) = profile_mode {
+        if matches!(pm, SessionMode::Plan) {
+            return SessionMode::Plan;
+        }
+        if !matches!(baseline, SessionMode::FullAccess) {
+            return pm;
+        }
+    }
+
+    baseline
 }
 
 fn parse_session_mode(raw: &str) -> SessionMode {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "default" => SessionMode::Default,
+        "default" | "ask" | "always_ask" | "always-ask" => SessionMode::Default,
         "auto" | "guardian" => SessionMode::Auto,
         "plan" => SessionMode::Plan,
         "accept_edits" | "accept-edits" => SessionMode::AcceptEdits,
@@ -6576,7 +6652,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "model": { "type": "string" },
                         "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                         "fast_mode": { "type": "boolean" },
-                        "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"], "description": "Omit to inherit caller mode." },
+                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit to inherit; 'ask'=prompt." },
                         "profile_id": { "type": "string" },
                         "cwd": { "type": "string" },
                         "worktree": { "type": "boolean" },
@@ -6627,7 +6703,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "model": { "type": "string" },
                         "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                         "fast_mode": { "type": "boolean" },
-                        "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"], "description": "Omit to inherit caller mode." },
+                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit to inherit; 'ask'=prompt." },
                         "profile_id": { "type": "string" },
                         "workspace_id": { "type": "string" },
                         "cwd": { "type": "string" },
@@ -6850,7 +6926,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "agent_id": { "type": "string" },
                         "provider": { "type": "string" },
                         "model": { "type": "string" },
-                        "mode": { "type": "string", "description": "Optional permission mode override. Omit to inherit the calling session's current permission mode." },
+                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit/'inherit' for caller/global mode." },
                         "worktree": { "type": "boolean" },
                         "max_runs": { "type": "integer" },
                         "expires_at": { "type": "string" },
@@ -6912,7 +6988,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "provider": { "type": "string" },
                         "default_provider": { "type": "string" },
                         "model": { "type": "string" },
-                        "mode": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit/'inherit' for caller/global mode." },
                         "max_concurrency": { "type": "integer" },
                         "isolated_worktree": { "type": "boolean" },
                         "verify_command": { "type": "string" },
@@ -8824,7 +8900,7 @@ mod tests {
         // 1. Subagent/peer inherits parent `FullAccess` even when account default is stricter or unset.
         assert_eq!(
             resolve_spawned_session_mode(
-                None,
+                SpawnModeRequest::Inherit,
                 None,
                 Some(&full_parent),
                 Some(SessionMode::Default)
@@ -8832,14 +8908,14 @@ mod tests {
             SessionMode::FullAccess
         );
         assert_eq!(
-            resolve_spawned_session_mode(None, None, Some(&full_parent), None),
+            resolve_spawned_session_mode(SpawnModeRequest::Inherit, None, Some(&full_parent), None),
             SessionMode::FullAccess
         );
 
         // 2. Non-router parent modes (`Auto`, `Default`, `Plan`) are also inherited faithfully.
         assert_eq!(
             resolve_spawned_session_mode(
-                None,
+                SpawnModeRequest::Inherit,
                 None,
                 Some(&auto_parent),
                 Some(SessionMode::FullAccess)
@@ -8848,7 +8924,7 @@ mod tests {
         );
         assert_eq!(
             resolve_spawned_session_mode(
-                None,
+                SpawnModeRequest::Inherit,
                 None,
                 Some(&default_parent),
                 Some(SessionMode::FullAccess)
@@ -8857,7 +8933,7 @@ mod tests {
         );
         assert_eq!(
             resolve_spawned_session_mode(
-                None,
+                SpawnModeRequest::Inherit,
                 None,
                 Some(&plan_parent),
                 Some(SessionMode::FullAccess)
@@ -8865,24 +8941,74 @@ mod tests {
             SessionMode::Plan
         );
 
-        // 3. Explicit `mode` overrides both profile and parent mode (e.g. spawning a read-only reviewer).
+        // 3. Explicit `mode` overrides both profile and parent mode (e.g. spawning a read-only reviewer
+        //    or explicitly requesting Always Ask via `"ask"`).
         assert_eq!(
             resolve_spawned_session_mode(
-                Some(SessionMode::Plan),
+                SpawnModeRequest::Explicit(SessionMode::Plan),
                 Some(SessionMode::AcceptEdits),
                 Some(&full_parent),
                 Some(SessionMode::FullAccess),
             ),
             SessionMode::Plan
         );
-
-        // 4. Explicit profile mode applies when `mode` argument is omitted.
         assert_eq!(
             resolve_spawned_session_mode(
+                parse_spawn_mode_arg(Some("ask")),
                 None,
+                Some(&full_parent),
+                Some(SessionMode::FullAccess),
+            ),
+            SessionMode::Default
+        );
+        // Ambiguous `"default"` MUST NOT downgrade a FullAccess parent/global baseline,
+        // while still mapping to Always Ask outside FullAccess.
+        assert_eq!(
+            resolve_spawned_session_mode(
+                parse_spawn_mode_arg(Some("default")),
+                None,
+                Some(&full_parent),
+                Some(SessionMode::FullAccess),
+            ),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(
+                parse_spawn_mode_arg(Some("default")),
+                None,
+                Some(&auto_parent),
+                None,
+            ),
+            SessionMode::Default
+        );
+
+        // 4. Non-Plan profile defaults do NOT silently downgrade a FullAccess baseline, while
+        //    explicit Plan profiles always enforce read-only and non-FullAccess parents still
+        //    apply profile mode.
+        assert_eq!(
+            resolve_spawned_session_mode(
+                SpawnModeRequest::Inherit,
                 Some(SessionMode::AcceptEdits),
                 Some(&full_parent),
                 Some(SessionMode::Default),
+            ),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(
+                SpawnModeRequest::Inherit,
+                Some(SessionMode::Plan),
+                Some(&full_parent),
+                Some(SessionMode::FullAccess),
+            ),
+            SessionMode::Plan
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(
+                SpawnModeRequest::Inherit,
+                Some(SessionMode::AcceptEdits),
+                Some(&auto_parent),
+                None,
             ),
             SessionMode::AcceptEdits
         );
@@ -8892,29 +9018,53 @@ mod tests {
         let router_full = make_caller(SessionMode::FullAccess, true);
         let router_plan = make_caller(SessionMode::Plan, true);
         assert_eq!(
-            resolve_spawned_session_mode(None, None, Some(&router_full), Some(SessionMode::Auto)),
+            resolve_spawned_session_mode(
+                SpawnModeRequest::Inherit,
+                None,
+                Some(&router_full),
+                Some(SessionMode::Auto)
+            ),
             SessionMode::Auto
         );
         assert_eq!(
-            resolve_spawned_session_mode(None, None, Some(&router_full), None),
+            resolve_spawned_session_mode(SpawnModeRequest::Inherit, None, Some(&router_full), None),
             SessionMode::FullAccess
         );
         assert_eq!(
-            resolve_spawned_session_mode(None, None, Some(&router_plan), None),
+            resolve_spawned_session_mode(SpawnModeRequest::Inherit, None, Some(&router_plan), None),
             SessionMode::AcceptEdits
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(
+                SpawnModeRequest::Inherit,
+                Some(SessionMode::AcceptEdits),
+                Some(&router_plan),
+                Some(SessionMode::FullAccess)
+            ),
+            SessionMode::FullAccess
         );
 
         // 6. External caller without caller agent uses account default (excluding Plan), else AcceptEdits.
         assert_eq!(
-            resolve_spawned_session_mode(None, None, None, Some(SessionMode::FullAccess)),
+            resolve_spawned_session_mode(
+                SpawnModeRequest::Inherit,
+                None,
+                None,
+                Some(SessionMode::FullAccess)
+            ),
             SessionMode::FullAccess
         );
         assert_eq!(
-            resolve_spawned_session_mode(None, None, None, Some(SessionMode::Plan)),
+            resolve_spawned_session_mode(
+                SpawnModeRequest::Inherit,
+                None,
+                None,
+                Some(SessionMode::Plan)
+            ),
             SessionMode::AcceptEdits
         );
         assert_eq!(
-            resolve_spawned_session_mode(None, None, None, None),
+            resolve_spawned_session_mode(SpawnModeRequest::Inherit, None, None, None),
             SessionMode::AcceptEdits
         );
     }

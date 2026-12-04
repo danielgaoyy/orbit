@@ -27,7 +27,7 @@ use std::sync::{OnceLock, RwLock};
 
 use orbit_protocol::{
     ModelOption, ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot,
-    ReasoningEffort,
+    ReasoningEffort, SessionMode,
 };
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
@@ -982,36 +982,88 @@ impl AcpPermissionOptions {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         }
-        fn opt_kind(o: &serde_json::Value) -> Option<&str> {
+        fn opt_kind_norm(o: &serde_json::Value) -> Option<String> {
             o.get("kind")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase().replace('-', "_"))
         }
+
+        let is_known_allow_once_kind = |k: &str| {
+            matches!(
+                k,
+                "allow_once" | "allowonce" | "allow" | "approve" | "approve_once" | "yes"
+            )
+        };
+        let is_known_allow_always_kind = |k: &str| {
+            matches!(
+                k,
+                "allow_always"
+                    | "allowalways"
+                    | "allow_session"
+                    | "allow_forever"
+                    | "approve_always"
+                    | "always"
+            )
+        };
+        let is_known_reject_once_kind = |k: &str| {
+            matches!(
+                k,
+                "reject_once" | "rejectonce" | "reject" | "deny" | "deny_once" | "cancel" | "no"
+            )
+        };
+        let is_known_reject_always_kind = |k: &str| {
+            matches!(
+                k,
+                "reject_always" | "rejectalways" | "deny_always" | "never"
+            )
+        };
 
         let mut allow_once = options
             .iter()
-            .find(|o| opt_kind(o) == Some("allow_once"))
+            .find(|o| {
+                opt_kind_norm(o)
+                    .as_deref()
+                    .is_some_and(is_known_allow_once_kind)
+            })
             .and_then(opt_id);
         let mut allow_always = options
             .iter()
-            .find(|o| opt_kind(o) == Some("allow_always"))
+            .find(|o| {
+                opt_kind_norm(o)
+                    .as_deref()
+                    .is_some_and(is_known_allow_always_kind)
+            })
             .and_then(opt_id);
         let mut deny = options
             .iter()
-            .find(|o| opt_kind(o) == Some("reject_once"))
+            .find(|o| {
+                opt_kind_norm(o)
+                    .as_deref()
+                    .is_some_and(is_known_reject_once_kind)
+            })
             .and_then(opt_id)
             .or_else(|| {
                 options
                     .iter()
-                    .find(|o| opt_kind(o) == Some("reject_always"))
+                    .find(|o| {
+                        opt_kind_norm(o)
+                            .as_deref()
+                            .is_some_and(is_known_reject_always_kind)
+                    })
                     .and_then(opt_id)
             });
 
-        // Substring fallback applies ONLY to legacy options that omit `kind`,
-        // and NEVER lets `allow_once` match an option mentioning "always".
+        // Substring fallback applies to legacy options that omit `kind` or use unrecognized
+        // custom `kind` values, and NEVER lets `allow_once` match an option mentioning "always".
         for o in options {
-            if opt_kind(o).is_some() {
+            if let Some(ref k) = opt_kind_norm(o)
+                && (is_known_allow_once_kind(k)
+                    || is_known_allow_always_kind(k)
+                    || is_known_reject_once_kind(k)
+                    || is_known_reject_always_kind(k))
+            {
                 continue;
             }
             let Some(id) = opt_id(o) else {
@@ -1112,6 +1164,97 @@ impl AcpPermissionOptions {
     pub(crate) fn question_option_id(&self) -> &str {
         self.allow_once.as_deref().unwrap_or("allow_once")
     }
+}
+
+/// Shared canonical mapping from Orbit's `SessionMode` to an ACP server's `modeId`.
+///
+/// When `available_modes` is non-empty and none of the candidates match, returns `None` so callers
+/// keep Orbit's requested mode locally (e.g. `FullAccess` client-side auto-approval) without
+/// sending an unsupported `modeId` that the ACP peer would reject.
+pub(crate) fn resolve_acp_wire_mode_id(
+    mode: &SessionMode,
+    available_modes: &[String],
+) -> Option<String> {
+    if let SessionMode::Custom(raw) = mode {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let candidates: &[&str] = match mode {
+        // Auto (Guardian) maps to approval-gating mode so Orbit's daemon receives permission requests.
+        SessionMode::Default | SessionMode::Auto => &["default", "ask", "standard", "normal"],
+        SessionMode::Plan => &["plan", "architect", "readonly", "read-only"],
+        SessionMode::AcceptEdits => &[
+            "accept-edits",
+            "accept_edits",
+            "acceptEdits",
+            "auto-edit",
+            "auto_edit",
+            "code",
+            "edit",
+        ],
+        SessionMode::FullAccess => &[
+            "bypassPermissions",
+            "bypass-permissions",
+            "bypass_permissions",
+            "full-access",
+            "full_access",
+            "fullAccess",
+            "danger-full-access",
+            "yolo",
+            "dontAsk",
+            "dont-ask",
+            "dont_ask",
+            "allow-all",
+            "allow_all",
+            "unrestricted",
+            "auto-approve",
+            "auto_approve",
+            "autonomous",
+            "trust",
+            "auto",
+        ],
+        SessionMode::Custom(_) => &[],
+    };
+
+    if !available_modes.is_empty() {
+        for cand in candidates {
+            if let Some(matched) = available_modes
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case(cand))
+            {
+                return Some(matched.clone());
+            }
+        }
+        return None;
+    }
+
+    candidates.first().map(|s| (*s).to_string())
+}
+
+/// Shared canonical parser for ACP `current_mode_update` mode IDs across first-class and generic
+/// ACP drivers.
+pub(crate) fn parse_acp_wire_mode_id(mode_id: &str) -> SessionMode {
+    match mode_id.trim().to_ascii_lowercase().as_str() {
+        "default" | "ask" | "standard" | "normal" => SessionMode::Default,
+        "plan" | "architect" | "readonly" | "read-only" => SessionMode::Plan,
+        "accept-edits" | "accept_edits" | "acceptedits" | "auto-edit" | "auto_edit" | "code"
+        | "edit" => SessionMode::AcceptEdits,
+        "bypasspermissions" | "bypass-permissions" | "bypass_permissions" | "full-access"
+        | "full_access" | "fullaccess" | "danger-full-access" | "yolo" | "dontask" | "dont-ask"
+        | "dont_ask" | "allow-all" | "allow_all" | "unrestricted" | "auto-approve"
+        | "auto_approve" | "autonomous" | "trust" => SessionMode::FullAccess,
+        other => SessionMode::Custom(other.to_string()),
+    }
+}
+
+/// Whether an unsolicited ACP `current_mode_update` notification should overwrite the driver's
+/// local `SessionMode`.
+///
+/// Both `SessionMode::Auto` (Orbit Guardian) and `SessionMode::FullAccess` (Orbit auto-approve)
+/// are client-enforced permission policies that many ACP peers cannot represent natively (echoing
+/// `"default"`, `"build"`, `"agent"`, `"code"`, etc.); never let an echo silently downgrade them.
+pub(crate) fn should_apply_acp_mode_update(current: &SessionMode) -> bool {
+    !matches!(current, SessionMode::Auto | SessionMode::FullAccess)
 }
 
 /// Extract an explicit shell working directory from ACP `rawInput`, checking all known field names.
@@ -1944,5 +2087,79 @@ mod capability_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_permission_options_parse_normalizes_variants_without_escalating_allow_once() {
+        let camel = vec![
+            serde_json::json!({ "optionId": "once_1", "kind": "allowOnce" }),
+            serde_json::json!({ "optionId": "always_1", "kind": "allowAlways" }),
+            serde_json::json!({ "optionId": "deny_1", "kind": "rejectOnce" }),
+        ];
+        let parsed = AcpPermissionOptions::parse(&camel);
+        assert_eq!(parsed.allow_once.as_deref(), Some("once_1"));
+        assert_eq!(parsed.allow_always.as_deref(), Some("always_1"));
+        assert_eq!(parsed.deny.as_deref(), Some("deny_1"));
+
+        let hyphen = vec![
+            serde_json::json!({ "optionId": "yes_1", "kind": "allow-once" }),
+            serde_json::json!({ "optionId": "sess_1", "kind": "allow-session" }),
+            serde_json::json!({ "optionId": "no_1", "kind": "deny-once" }),
+        ];
+        let parsed_h = AcpPermissionOptions::parse(&hyphen);
+        assert_eq!(parsed_h.allow_once.as_deref(), Some("yes_1"));
+        assert_eq!(parsed_h.allow_always.as_deref(), Some("sess_1"));
+        assert_eq!(parsed_h.deny.as_deref(), Some("no_1"));
+
+        // Custom unrecognized `kind` falls back to optionId/name while strictly refusing to map
+        // any "always" option into `allow_once`.
+        let custom_always_only = vec![
+            serde_json::json!({ "optionId": "perm_always", "kind": "vendor_custom", "name": "Always allow" }),
+            serde_json::json!({ "optionId": "perm_cancel", "kind": "vendor_custom", "name": "Cancel" }),
+        ];
+        let parsed_c = AcpPermissionOptions::parse(&custom_always_only);
+        assert_eq!(parsed_c.allow_once, None);
+        assert_eq!(parsed_c.allow_always.as_deref(), Some("perm_always"));
+        assert_eq!(parsed_c.deny.as_deref(), Some("perm_cancel"));
+        assert_eq!(
+            parsed_c.outcome_for_decision("allow"),
+            serde_json::json!({ "outcome": "cancelled" })
+        );
+        assert_eq!(
+            parsed_c.outcome_for_decision("allow_always"),
+            serde_json::json!({ "outcome": "selected", "optionId": "perm_always" })
+        );
+    }
+
+    #[test]
+    fn acp_wire_mode_mapping_and_update_guard_protect_full_access_and_auto() {
+        let modes_limited = vec!["default".to_string(), "build".to_string()];
+        // Unsupported FullAccess returns None so callers keep local_only_mode without failed RPC.
+        assert_eq!(
+            resolve_acp_wire_mode_id(&SessionMode::FullAccess, &modes_limited),
+            None
+        );
+
+        let modes_yolo = vec!["default".to_string(), "YOLO".to_string()];
+        assert_eq!(
+            resolve_acp_wire_mode_id(&SessionMode::FullAccess, &modes_yolo).as_deref(),
+            Some("YOLO")
+        );
+        assert_eq!(parse_acp_wire_mode_id("YOLO"), SessionMode::FullAccess);
+        assert_eq!(
+            parse_acp_wire_mode_id("auto-approve"),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            parse_acp_wire_mode_id("bypassPermissions"),
+            SessionMode::FullAccess
+        );
+
+        // Both Auto (Guardian) and FullAccess MUST resist unsolicited current_mode_update echoes.
+        assert!(!should_apply_acp_mode_update(&SessionMode::FullAccess));
+        assert!(!should_apply_acp_mode_update(&SessionMode::Auto));
+        assert!(should_apply_acp_mode_update(&SessionMode::Default));
+        assert!(should_apply_acp_mode_update(&SessionMode::AcceptEdits));
+        assert!(should_apply_acp_mode_update(&SessionMode::Plan));
     }
 }

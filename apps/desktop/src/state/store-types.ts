@@ -563,6 +563,7 @@ export interface OrbitUiState {
   draftEffort: ReasoningEffort;
   draftFastMode: boolean;
   draftMode: SessionMode;
+  draftModeUpdatedAtMs: number;
   draftProfileId: string | null;
   draftUseWorktree: boolean;
   draftWorktreeBranch: string;
@@ -880,6 +881,7 @@ export interface PersistedPrefs {
   draftEffort?: ReasoningEffort;
   draftFastMode?: boolean;
   draftMode?: SessionMode;
+  draftModeUpdatedAtMs?: number;
   draftUseWorktree?: boolean;
   promptHistory?: string[];
 }

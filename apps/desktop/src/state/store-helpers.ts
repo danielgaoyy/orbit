@@ -206,6 +206,7 @@ export function buildPersistedPrefsPayload(snap: OrbitUiState): PersistedPrefs {
     draftEffort: snap.draftEffort,
     draftFastMode: snap.draftFastMode,
     draftMode: snap.draftMode,
+    draftModeUpdatedAtMs: snap.draftModeUpdatedAtMs,
     draftUseWorktree: snap.draftUseWorktree,
     promptHistory: snap.promptHistory.slice(-30),
   };
@@ -643,6 +644,16 @@ export function createDefaultInitialState(
       initialPrefs.draftMode && initialPrefs.draftMode !== "plan"
         ? initialPrefs.draftMode
         : preferenceDefaults.draftMode,
+    draftModeUpdatedAtMs:
+      typeof initialPrefs.draftModeUpdatedAtMs === "number" &&
+      Number.isFinite(initialPrefs.draftModeUpdatedAtMs) &&
+      initialPrefs.draftModeUpdatedAtMs > 0
+        ? Math.trunc(initialPrefs.draftModeUpdatedAtMs)
+        : initialPrefs.draftMode &&
+            initialPrefs.draftMode !== "plan" &&
+            initialPrefs.draftMode !== preferenceDefaults.draftMode
+          ? Date.now()
+          : 0,
     draftProfileId: null,
     draftUseWorktree: initialPrefs.draftUseWorktree ?? preferenceDefaults.draftUseWorktree,
     draftWorktreeBranch: "",

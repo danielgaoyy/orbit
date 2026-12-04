@@ -56,7 +56,7 @@ export struct PlanReviewCard {
   private async submitResolution(
     pending: PendingPlanApprovalDto,
     action: string,
-    targetMode: string
+    targetMode: string | null
   ): Promise<void> {
     if (this.isResolving) {
       return;
@@ -235,7 +235,7 @@ export struct PlanReviewCard {
           .layoutWeight(1)
           .enabled(!this.isResolving)
           .onClick(() => {
-            this.submitResolution(pending, 'approve_and_build', 'accept_edits');
+            this.submitResolution(pending, 'approve_and_build', null);
           })
 
         Button($r('app.string.plan_request_changes'), { type: ButtonType.Capsule, stateEffect: true })

@@ -37,7 +37,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { Textarea } from "@/components/ui/textarea";
-import { orbitActions } from "@/state/orbit-store";
+import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
 
 type LauncherMode = "best_of_n" | "batch_csv" | "dag";
@@ -161,10 +161,18 @@ export const WorkflowsPanel = memo(function WorkflowsPanel({
   projectChoices,
   runs,
 }: WorkflowsPanelProps) {
+  const draftMode = useOrbitSelector((s) => s.draftMode);
+  const defaultWorkflowMode: SimpleSessionMode =
+    draftMode === "auto" ||
+    draftMode === "accept_edits" ||
+    draftMode === "full_access" ||
+    draftMode === "default"
+      ? draftMode
+      : "accept_edits";
   const [launcherMode, setLauncherMode] = useState<LauncherMode>("best_of_n");
   const [cwd, setCwd] = useState(defaultCwd || projectChoices[0]?.path || "");
   const [runName, setRunName] = useState("");
-  const [mode, setMode] = useState<SimpleSessionMode>("accept_edits");
+  const [mode, setMode] = useState<SimpleSessionMode>(defaultWorkflowMode);
   const [launching, setLaunching] = useState(false);
 
   // Best-of-N Arena state

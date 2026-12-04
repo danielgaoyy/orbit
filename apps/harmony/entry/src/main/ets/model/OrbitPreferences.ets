@@ -27,6 +27,8 @@ const KEY_SIDE_PANEL_WIDTH_VP: string = 'orbit.harmony.v2.panel_width_vp';
 const KEY_PUSH_PREFS_BY_HOST: string = 'orbit.harmony.v2.push_prefs_by_host_json';
 const KEY_PA_LAST_VISIT_MAP: string = 'orbit.harmony.v2.pa_last_visit_map_json';
 const KEY_HOST_DEFAULT_AGENT_PREFS: string = 'orbit.harmony.v2.host_default_agent_prefs_json';
+const KEY_DEFAULT_PERMISSION_MODE: string = 'orbit.harmony.v2.default_permission_mode';
+const KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS: string = 'orbit.harmony.v2.default_permission_mode_updated_at_ms';
 
 export interface OrbitHostDefaultAgentPrefs {
   provider: string;
@@ -414,6 +416,47 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
       });
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save active turn send behavior', err as Object);
+    }
+  }
+
+  public getDefaultPermissionMode(): string {
+    if (!this.hasStorage()) {
+      return '';
+    }
+    const raw = this.readStringSync(KEY_DEFAULT_PERMISSION_MODE, '').trim().toLowerCase();
+    if (raw === 'default' || raw === 'auto' || raw === 'accept_edits' || raw === 'full_access') {
+      return raw;
+    }
+    return '';
+  }
+
+  public getDefaultPermissionModeUpdatedAtMs(): number {
+    if (!this.hasStorage()) {
+      return 0;
+    }
+    const raw = this.readStringSync(KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS, '').trim();
+    if (raw.length === 0) {
+      return 0;
+    }
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  }
+
+  public saveDefaultPermissionMode(mode: string, updatedAtMs: number): void {
+    if (!this.hasStorage()) {
+      return;
+    }
+    const clean = mode.trim().toLowerCase();
+    if (clean !== 'default' && clean !== 'auto' && clean !== 'accept_edits' && clean !== 'full_access') {
+      return;
+    }
+    this.writeStringSync(KEY_DEFAULT_PERMISSION_MODE, clean, 'default permission mode');
+    if (Number.isFinite(updatedAtMs) && updatedAtMs > 0) {
+      this.writeStringSync(
+        KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS,
+        String(Math.floor(updatedAtMs)),
+        'default permission mode timestamp'
+      );
     }
   }
 

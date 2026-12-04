@@ -641,7 +641,7 @@ function PermissionApprovalCard({
             {
               editedPlanMarkdown: null,
               feedback: null,
-              targetMode: isDeny ? null : "default",
+              targetMode: null,
             },
           );
         } else {

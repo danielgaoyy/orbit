@@ -269,8 +269,9 @@ pub enum ScheduleAction {
         model: Option<String>,
         #[arg(long)]
         profile: Option<String>,
-        #[arg(short, long, value_enum, default_value = "accept-edits")]
-        mode: CliMode,
+        /// Permission mode override (inherits calling session / host default permission mode when omitted).
+        #[arg(short, long, value_enum)]
+        mode: Option<CliMode>,
         #[arg(long)]
         worktree: bool,
         #[arg(long)]
@@ -353,8 +354,9 @@ pub enum ProfileAction {
         /// Enable Fast output mode by default for agents using this profile.
         #[arg(long)]
         fast: bool,
-        #[arg(short, long, value_enum, default_value = "accept-edits")]
-        mode: CliMode,
+        /// Default permission mode for agents using this profile (inherits host default when omitted).
+        #[arg(short, long, value_enum)]
+        mode: Option<CliMode>,
         #[arg(long, default_value = "")]
         when_to_use: String,
         #[arg(long)]
@@ -528,6 +530,59 @@ pub(crate) async fn send_rpc(
         anyhow::bail!("[{code}] {message}");
     }
     Ok(resp)
+}
+
+async fn resolve_default_cli_mode(
+    client: &HostSessionHandle,
+    explicit_mode: Option<CliMode>,
+    inherit_caller: bool,
+) -> SessionMode {
+    if let Some(m) = explicit_mode {
+        return SessionMode::from(m);
+    }
+    if inherit_caller
+        && let Some(caller_id) = std::env::var("ORBIT_AGENT_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    {
+        let req_id = Uuid::new_v4();
+        if let Ok(WireMessage::AgentsSnapshot { agents, .. }) = send_rpc(
+            client,
+            req_id,
+            WireMessage::ListAgents {
+                request_id: req_id,
+                workspace_id: None,
+                include_archived: true,
+                include_background: true,
+                parent_agent_id: None,
+            },
+            5,
+        )
+        .await
+            && let Some(caller) = agents.into_iter().find(|a| a.agent_id == caller_id)
+            && !caller.is_personal_router()
+            && !matches!(caller.mode, SessionMode::Plan)
+        {
+            return caller.mode;
+        }
+    }
+    let cfg_req_id = Uuid::new_v4();
+    if let Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) = send_rpc(
+        client,
+        cfg_req_id,
+        WireMessage::GetOrchestrationConfig {
+            request_id: cfg_req_id,
+        },
+        5,
+    )
+    .await
+        && let Some(default_mode) = config
+            .default_session_mode
+            .filter(|m| !matches!(m, SessionMode::Plan))
+    {
+        return default_mode;
+    }
+    SessionMode::AcceptEdits
 }
 
 fn print_out(json_mode: bool, value: &serde_json::Value, human: &str) {
@@ -1410,6 +1465,7 @@ pub async fn cmd_schedule(
             max_runs,
             mesh_id,
         } => {
+            let effective_mode = resolve_default_cli_mode(&client, mode, true).await;
             let req_id = Uuid::new_v4();
             let target = ScheduleTarget::NewAgent(ScheduleNewAgentConfig {
                 cwd,
@@ -1420,7 +1476,7 @@ pub async fn cmd_schedule(
                 effort: None,
                 fast_mode: false,
                 profile_id: profile,
-                mode: mode.into(),
+                mode: effective_mode,
                 worktree,
                 base_ref: None,
                 background: false,
@@ -1793,6 +1849,7 @@ pub async fn cmd_profile(
             disabled_tools,
             disable_mcp,
         } => {
+            let effective_mode = resolve_default_cli_mode(&client, mode, false).await;
             let now = chrono::Utc::now();
             let profile = AgentProfile {
                 profile_id: id.unwrap_or_else(|| {
@@ -1804,7 +1861,7 @@ pub async fn cmd_profile(
                 model,
                 effort: effort.map(Into::into),
                 fast_mode: fast,
-                mode: SessionMode::from(mode),
+                mode: effective_mode,
                 when_to_use,
                 system_prompt_append: system_prompt,
                 mcp_policy: McpToolPolicy {

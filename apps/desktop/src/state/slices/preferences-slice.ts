@@ -667,6 +667,12 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
                 ui.default_session_mode === "full_access"
                   ? ui.default_session_mode
                   : s.draftMode,
+              draftModeUpdatedAtMs:
+                typeof ui.updated_at_ms === "number" &&
+                Number.isFinite(ui.updated_at_ms) &&
+                ui.updated_at_ms > s.draftModeUpdatedAtMs
+                  ? Math.trunc(ui.updated_at_ms)
+                  : s.draftModeUpdatedAtMs,
               draftProvider: effectiveProvider,
               draftModels: nextDraftModels,
               draftEffort: syncedEffort ?? s.draftEffort,
@@ -711,86 +717,92 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
             }
           });
         }
-        setState(
-          (s) => ({
-            ...s,
-            locale: nextLocale ?? s.locale,
-            theme: nextTheme ?? s.theme,
-            resolvedTheme: nextTheme ? resolveTheme(nextTheme) : s.resolvedTheme,
-            enterToSend: typeof prefs.enterToSend === "boolean" ? prefs.enterToSend : s.enterToSend,
-            activeTurnSendBehavior:
-              prefs.activeTurnSendBehavior === "steer" || prefs.activeTurnSendBehavior === "queue"
-                ? prefs.activeTurnSendBehavior
-                : s.activeTurnSendBehavior,
-            notifyOnApproval:
-              typeof prefs.notifyOnApproval === "boolean"
-                ? prefs.notifyOnApproval
-                : s.notifyOnApproval,
-            notifyOnTurnComplete:
-              typeof prefs.notifyOnTurnComplete === "boolean"
-                ? prefs.notifyOnTurnComplete
-                : s.notifyOnTurnComplete,
-            notifyOnAgentError:
-              typeof prefs.notifyOnAgentError === "boolean"
-                ? prefs.notifyOnAgentError
-                : s.notifyOnAgentError,
-            notifyOnGoalFinished:
-              typeof prefs.notifyOnGoalFinished === "boolean"
-                ? prefs.notifyOnGoalFinished
-                : s.notifyOnGoalFinished,
-            notifySoundEnabled:
-              typeof prefs.notifySoundEnabled === "boolean"
-                ? prefs.notifySoundEnabled
-                : s.notifySoundEnabled,
-            notifyQuietHoursEnabled:
-              typeof prefs.notifyQuietHoursEnabled === "boolean"
-                ? prefs.notifyQuietHoursEnabled
-                : s.notifyQuietHoursEnabled,
-            notifyQuietStartHour:
-              typeof prefs.notifyQuietStartHour === "number"
-                ? Math.min(23, Math.max(0, Math.round(prefs.notifyQuietStartHour)))
-                : s.notifyQuietStartHour,
-            notifyQuietEndHour:
-              typeof prefs.notifyQuietEndHour === "number"
-                ? Math.min(23, Math.max(0, Math.round(prefs.notifyQuietEndHour)))
-                : s.notifyQuietEndHour,
-            coalesceExploration:
-              typeof prefs.coalesceExploration === "boolean"
-                ? prefs.coalesceExploration
-                : s.coalesceExploration,
-            worktreeBranchPrefix:
-              typeof prefs.worktreeBranchPrefix === "string"
-                ? prefs.worktreeBranchPrefix
-                : s.worktreeBranchPrefix,
-            draftUseWorktree:
-              typeof prefs.draftUseWorktree === "boolean"
-                ? prefs.draftUseWorktree
-                : s.draftUseWorktree,
-            draftMode:
-              prefs.draftMode === "default" ||
-              prefs.draftMode === "auto" ||
-              prefs.draftMode === "accept_edits" ||
-              prefs.draftMode === "full_access"
-                ? prefs.draftMode
-                : s.draftMode,
-            customKeybindings:
-              prefs.customKeybindings && typeof prefs.customKeybindings === "object"
-                ? sanitizeCustomKeybindings(prefs.customKeybindings)
-                : s.customKeybindings,
-          }),
-          true,
-        );
         const cloudUpdatedAt =
           typeof prefs.draftModeUpdatedAtMs === "number" && Number.isFinite(prefs.draftModeUpdatedAtMs)
             ? Math.trunc(prefs.draftModeUpdatedAtMs)
             : 0;
-        if (
+        const validCloudDraftMode =
           prefs.draftMode === "default" ||
           prefs.draftMode === "auto" ||
           prefs.draftMode === "accept_edits" ||
           prefs.draftMode === "full_access"
-        ) {
-          void orbitIpc.setAccountDefaultMode(prefs.draftMode, cloudUpdatedAt);
+            ? prefs.draftMode
+            : null;
+        setState(
+          (s) => {
+            const acceptCloudMode =
+              validCloudDraftMode !== null &&
+              (cloudUpdatedAt > 0
+                ? cloudUpdatedAt >= s.draftModeUpdatedAtMs
+                : s.draftModeUpdatedAtMs === 0);
+            return {
+              ...s,
+              locale: nextLocale ?? s.locale,
+              theme: nextTheme ?? s.theme,
+              resolvedTheme: nextTheme ? resolveTheme(nextTheme) : s.resolvedTheme,
+              enterToSend: typeof prefs.enterToSend === "boolean" ? prefs.enterToSend : s.enterToSend,
+              activeTurnSendBehavior:
+                prefs.activeTurnSendBehavior === "steer" || prefs.activeTurnSendBehavior === "queue"
+                  ? prefs.activeTurnSendBehavior
+                  : s.activeTurnSendBehavior,
+              notifyOnApproval:
+                typeof prefs.notifyOnApproval === "boolean"
+                  ? prefs.notifyOnApproval
+                  : s.notifyOnApproval,
+              notifyOnTurnComplete:
+                typeof prefs.notifyOnTurnComplete === "boolean"
+                  ? prefs.notifyOnTurnComplete
+                  : s.notifyOnTurnComplete,
+              notifyOnAgentError:
+                typeof prefs.notifyOnAgentError === "boolean"
+                  ? prefs.notifyOnAgentError
+                  : s.notifyOnAgentError,
+              notifyOnGoalFinished:
+                typeof prefs.notifyOnGoalFinished === "boolean"
+                  ? prefs.notifyOnGoalFinished
+                  : s.notifyOnGoalFinished,
+              notifySoundEnabled:
+                typeof prefs.notifySoundEnabled === "boolean"
+                  ? prefs.notifySoundEnabled
+                  : s.notifySoundEnabled,
+              notifyQuietHoursEnabled:
+                typeof prefs.notifyQuietHoursEnabled === "boolean"
+                  ? prefs.notifyQuietHoursEnabled
+                  : s.notifyQuietHoursEnabled,
+              notifyQuietStartHour:
+                typeof prefs.notifyQuietStartHour === "number"
+                  ? Math.min(23, Math.max(0, Math.round(prefs.notifyQuietStartHour)))
+                  : s.notifyQuietStartHour,
+              notifyQuietEndHour:
+                typeof prefs.notifyQuietEndHour === "number"
+                  ? Math.min(23, Math.max(0, Math.round(prefs.notifyQuietEndHour)))
+                  : s.notifyQuietEndHour,
+              coalesceExploration:
+                typeof prefs.coalesceExploration === "boolean"
+                  ? prefs.coalesceExploration
+                  : s.coalesceExploration,
+              worktreeBranchPrefix:
+                typeof prefs.worktreeBranchPrefix === "string"
+                  ? prefs.worktreeBranchPrefix
+                  : s.worktreeBranchPrefix,
+              draftUseWorktree:
+                typeof prefs.draftUseWorktree === "boolean"
+                  ? prefs.draftUseWorktree
+                  : s.draftUseWorktree,
+              draftMode: acceptCloudMode ? validCloudDraftMode : s.draftMode,
+              draftModeUpdatedAtMs:
+                acceptCloudMode && cloudUpdatedAt > 0 ? cloudUpdatedAt : s.draftModeUpdatedAtMs,
+              customKeybindings:
+                prefs.customKeybindings && typeof prefs.customKeybindings === "object"
+                  ? sanitizeCustomKeybindings(prefs.customKeybindings)
+                  : s.customKeybindings,
+            };
+          },
+          true,
+        );
+        if (validCloudDraftMode !== null) {
+          const snap = getState();
+          void orbitIpc.setAccountDefaultMode(snap.draftMode, snap.draftModeUpdatedAtMs);
         }
       } catch {
         // Ignore preference hydration errors

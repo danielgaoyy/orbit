@@ -619,53 +619,11 @@ fn should_retry_gemini_acp_flag(provider: ProviderKind, err: &str) -> bool {
 }
 
 fn resolve_acp_mode_id(mode: &SessionMode, available_modes: &[String]) -> Option<String> {
-    let candidates: &[&str] = match mode {
-        // Auto (Guardian) maps to approval-gating mode so Orbit's daemon receives permission requests.
-        SessionMode::Default | SessionMode::Auto => &["default", "ask", "standard"],
-        SessionMode::Plan => &["plan", "architect", "readonly", "read-only"],
-        SessionMode::AcceptEdits => &[
-            "accept-edits",
-            "accept_edits",
-            "acceptEdits",
-            "code",
-            "auto",
-        ],
-        SessionMode::FullAccess => &[
-            "bypassPermissions",
-            "full-access",
-            "full_access",
-            "yolo",
-            "dontAsk",
-            "auto",
-        ],
-        SessionMode::Custom(c) => return Some(c.clone()),
-    };
-
-    if !available_modes.is_empty() {
-        for cand in candidates {
-            if let Some(found) = available_modes
-                .iter()
-                .find(|m| m.eq_ignore_ascii_case(cand))
-            {
-                return Some(found.clone());
-            }
-        }
-        return None;
-    }
-
-    candidates.first().map(|s| (*s).to_string())
+    crate::resolve_acp_wire_mode_id(mode, available_modes)
 }
 
 fn parse_acp_mode_id(mode_id: &str) -> SessionMode {
-    match mode_id.trim().to_ascii_lowercase().as_str() {
-        "default" | "ask" | "standard" => SessionMode::Default,
-        "plan" | "architect" | "readonly" | "read-only" => SessionMode::Plan,
-        "accept-edits" | "accept_edits" | "acceptedits" | "code" => SessionMode::AcceptEdits,
-        "bypasspermissions" | "full-access" | "full_access" | "yolo" | "dontask" => {
-            SessionMode::FullAccess
-        }
-        other => SessionMode::Custom(other.to_string()),
-    }
+    crate::parse_acp_wire_mode_id(mode_id)
 }
 
 fn acp_effort_wire_value(effort: ReasoningEffort) -> &'static str {
@@ -4863,7 +4821,7 @@ async fn handle_acp_session_update(
                 .or_else(|| update.get("modeId"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                && !matches!(*mode, SessionMode::Auto)
+                && crate::should_apply_acp_mode_update(mode)
             {
                 *mode = parse_acp_mode_id(mode_id);
             }
@@ -6579,5 +6537,151 @@ done
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_provider_full_access_survives_mode_update_echo_and_auto_approves() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_acp_full_access_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let log_file = tmp.join("acp_full_access.log");
+        let sock_path = tmp.join("acp_full_access.sock");
+
+        // Mock ACP server that:
+        // 1. Only advertises `["default", "build"]` (no native bypass mode)
+        // 2. Emits an unsolicited `current_mode_update: "default"` during the turn
+        // 3. Immediately sends `session/request_permission` with camelCase `kind: "allowOnce"`
+        let mock_script = write_mock_script(
+            &tmp,
+            "mock_acp_full.sh",
+            &format!(
+                r#"#!/bin/sh
+LOG="{}"
+extract_id() {{
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(extract_id "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true}}}}}}"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"acp-fa-1\",\"modes\":{{\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"build\"}}]}}}}}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      PROMPT_ID="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-fa-1","update":{{"sessionUpdate":"current_mode_update","currentModeId":"default"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4242,"method":"session/request_permission","params":{{"sessionId":"acp-fa-1","toolCall":{{"toolCallId":"tc_fa","kind":"execute","title":"Run build","rawInput":{{"command":"cargo check"}}}},"options":[{{"optionId":"opt_camel_once","kind":"allowOnce"}},{{"optionId":"opt_camel_deny","kind":"rejectOnce"}}]}} }}'
+      ;;
+    *'"id":4242'*'"opt_camel_once"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-fa-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"FullAccess auto-approved!"}}}}}}}}'
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$PROMPT_ID,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      ;;
+  esac
+done
+"#,
+                log_file.display()
+            ),
+        );
+
+        let seq_tracker = Arc::new(AtomicU64::new(0));
+        let mut cfg = make_acp_cfg(
+            ProviderKind::OpenCode,
+            "ag_acp_fa",
+            &mock_script,
+            &sock_path,
+            &tmp,
+            Arc::clone(&seq_tracker),
+        );
+        cfg.mode = SessionMode::FullAccess;
+        cfg.mcp_spec = None;
+        cfg.model = None;
+
+        let spec = ShimSpawnSpec {
+            sandbox: None,
+            egress_proxy_url: None,
+            shim_id: "acp_fa_test".into(),
+            mode: ShimMode::Stdio,
+            program: mock_script.to_string_lossy().to_string(),
+            args: vec![],
+            cwd: tmp.clone(),
+            env: HashMap::new(),
+            cleanup_paths: Vec::new(),
+        };
+        let (shim_handle, shim_client) = start_inprocess_shim(sock_path.clone(), spec).await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let actor = tokio::spawn(run_acp_actor(cfg, shim_client, false, cmd_rx, evt_tx));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(DriverEvent::StatusChanged(AgentStatus::Idle))) =
+                tokio::time::timeout(Duration::from_secs(2), evt_rx.recv()).await
+            {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fa".into(),
+                prompt: "run check".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send prompt");
+
+        let mut saw_permission_prompt = false;
+        let mut final_text = String::new();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), evt_rx.recv()).await
+            {
+                match ev {
+                    DriverEvent::PermissionRequest { .. } => {
+                        saw_permission_prompt = true;
+                    }
+                    DriverEvent::AssistantText {
+                        text,
+                        streaming: false,
+                        ..
+                    } => {
+                        final_text = text;
+                    }
+                    DriverEvent::StatusChanged(AgentStatus::Idle) => break,
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            !saw_permission_prompt,
+            "FullAccess ACP provider must NOT surface PermissionRequest after unsolicited current_mode_update echo"
+        );
+        assert_eq!(final_text, "FullAccess auto-approved!");
+
+        let log_contents = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            !log_contents.contains("\"method\":\"session/set_mode\""),
+            "must not send unsupported session/set_mode when peer only advertises default/build"
+        );
+        assert!(
+            log_contents.contains("\"optionId\":\"opt_camel_once\""),
+            "expected immediate wire auto-approval using opt_camel_once, got: {log_contents}"
+        );
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        shim_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -32,11 +32,17 @@ fn codex_startup_mutex() -> &'static AsyncMutex<()> {
     LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
-fn build_codex_launch_args(fast_mode: bool) -> Vec<String> {
+fn build_codex_launch_args(fast_mode: bool, mode: &SessionMode) -> Vec<String> {
     let mut args = vec!["app-server".to_string()];
     if fast_mode {
         args.push("-c".to_string());
         args.push("service_tier=\"fast\"".to_string());
+    }
+    if matches!(mode, SessionMode::FullAccess) {
+        args.push("-c".to_string());
+        args.push("approval_policy=\"never\"".to_string());
+        args.push("-c".to_string());
+        args.push("sandbox_mode=\"danger-full-access\"".to_string());
     }
     args
 }
@@ -70,11 +76,16 @@ fn build_codex_thread_resume_params(
     tid: &str,
     model: Option<&str>,
     fast_mode: bool,
+    approval_policy: &str,
+    start_sandbox: &str,
     inner_config: &serde_json::Map<String, Value>,
 ) -> Value {
     let mut params = json!({
         "threadId": tid,
-        "excludeTurns": true
+        "excludeTurns": true,
+        "approvalPolicy": approval_policy,
+        "sandbox": start_sandbox,
+        "approvalsReviewer": "user"
     });
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         params["model"] = Value::String(m.to_string());
@@ -184,7 +195,7 @@ pub async fn spawn_codex_session(
             shim_id: format!("codex_{}", cfg.agent_id),
             mode: ShimMode::Stdio,
             program: cfg.executable.to_string_lossy().to_string(),
-            args: build_codex_launch_args(cfg.fast_mode),
+            args: build_codex_launch_args(cfg.fast_mode, &cfg.mode),
             cwd: cfg.cwd.clone(),
             env,
             cleanup_paths: Vec::new(),
@@ -277,9 +288,57 @@ pub async fn spawn_codex_session(
     })
 }
 
+#[derive(Debug, Clone)]
+enum PendingCodexApprovalKind {
+    Standard,
+    PermissionsGrant { permissions: Value },
+    LegacyReview,
+}
+
+impl PendingCodexApprovalKind {
+    fn from_routing(route: &Value) -> Self {
+        match route.get("kind").and_then(Value::as_str) {
+            Some("permissions_grant") => Self::PermissionsGrant {
+                permissions: route
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            },
+            Some("legacy_review") => Self::LegacyReview,
+            _ => Self::Standard,
+        }
+    }
+
+    fn response_result(&self, decision: &str) -> Value {
+        match self {
+            Self::Standard => {
+                let wire_dec = match decision {
+                    "allow" | "allow_always" => "accept",
+                    _ => "decline",
+                };
+                json!({ "decision": wire_dec })
+            }
+            Self::PermissionsGrant { permissions } => match decision {
+                "allow_always" => json!({ "permissions": permissions, "scope": "session" }),
+                "allow" => json!({ "permissions": permissions, "scope": "turn" }),
+                _ => json!({ "permissions": {}, "scope": "turn" }),
+            },
+            Self::LegacyReview => {
+                let wire_dec = match decision {
+                    "allow_always" => "approved_for_session",
+                    "allow" => "approved",
+                    _ => "abort",
+                };
+                json!({ "decision": wire_dec })
+            }
+        }
+    }
+}
+
 struct PendingCodexApproval {
     rpc_id: u64,
     source_shim_seq: u64,
+    kind: PendingCodexApprovalKind,
 }
 
 struct PendingCodexQuestion {
@@ -428,6 +487,8 @@ async fn run_codex_actor_with_readiness(
                     tid,
                     cfg.model.as_deref(),
                     cfg.fast_mode,
+                    approval_policy,
+                    start_sandbox,
                     &inner_config,
                 );
                 json!({
@@ -725,6 +786,7 @@ async fn run_codex_actor_with_readiness(
                     PendingCodexApproval {
                         rpc_id,
                         source_shim_seq: p.source_shim_seq,
+                        kind: PendingCodexApprovalKind::from_routing(&route),
                     },
                 );
                 if !pending_gate_order.contains(&p.request_id) {
@@ -2049,13 +2111,9 @@ async fn run_codex_actor_with_readiness(
                         delivery_receipt,
                     } => {
                         if let Some(app) = pending_approvals.remove(&request_id) {
-                            let wire_dec = match decision.as_str() {
-                                "allow" | "allow_always" => "accept",
-                                _ => "decline",
-                            };
                             let resp = json!({
                                 "id": app.rpc_id,
-                                "result": { "decision": wire_dec }
+                                "result": app.kind.response_result(decision.as_str())
                             });
                             let require_ack = delivery_receipt.is_some();
                             if let Err(err) = crate::driver::write_permission_response_to_shim(
@@ -3761,7 +3819,7 @@ async fn cancel_pending_codex_approvals_and_questions(
     for (_, app) in pending_approvals.drain() {
         let resp = json!({
             "id": app.rpc_id,
-            "result": { "decision": "decline" }
+            "result": app.kind.response_result("deny")
         });
         let _ = shim.write_stdin_line(resp.to_string()).await;
     }
@@ -4282,6 +4340,9 @@ async fn handle_codex_server_request(
         method,
         "item/commandExecution/requestApproval"
             | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval"
+            | "execCommandApproval"
+            | "applyPatchApproval"
             | "item/plan/requestApproval"
             | "plan/requestApproval"
     ) && resolved_perms
@@ -4311,6 +4372,7 @@ async fn handle_codex_server_request(
                 PendingCodexApproval {
                     rpc_id,
                     source_shim_seq: frame_seq.unwrap_or(0),
+                    kind: PendingCodexApprovalKind::Standard,
                 },
             );
             if !pending_gate_order.contains(&req_id) {
@@ -4375,6 +4437,7 @@ async fn handle_codex_server_request(
                 PendingCodexApproval {
                     rpc_id,
                     source_shim_seq: frame_seq.unwrap_or(0),
+                    kind: PendingCodexApprovalKind::Standard,
                 },
             );
             if !pending_gate_order.contains(&req_id) {
@@ -4439,6 +4502,7 @@ async fn handle_codex_server_request(
                 PendingCodexApproval {
                     rpc_id,
                     source_shim_seq: frame_seq.unwrap_or(0),
+                    kind: PendingCodexApprovalKind::Standard,
                 },
             );
             if !pending_gate_order.contains(&req_id) {
@@ -4461,6 +4525,190 @@ async fn handle_codex_server_request(
                     },
                     allowed_decisions: vec!["allow".into(), "deny".into()],
                     plan_approval: Some(payload),
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::StatusChanged(
+                    AgentStatus::AwaitingPermission {
+                        turn_id: client_turn_id.clone().unwrap_or_default(),
+                        request_id: req_id,
+                    },
+                ))
+                .await;
+        }
+        "item/permissions/requestApproval" => {
+            let requested_perms = params
+                .get("permissions")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if matches!(mode, SessionMode::FullAccess) {
+                let _ = shim
+                    .write_stdin_line(
+                        json!({
+                            "id": rpc_id,
+                            "result": {
+                                "permissions": requested_perms,
+                                "scope": "session"
+                            }
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                return;
+            }
+            let req_id = format!("cgrant_{rpc_id}");
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Grant additional sandbox permissions");
+            let routing_json = json!({
+                "kind": "permissions_grant",
+                "permissions": &requested_perms,
+            })
+            .to_string();
+            pending_approvals.insert(
+                req_id.clone(),
+                PendingCodexApproval {
+                    rpc_id,
+                    source_shim_seq: frame_seq.unwrap_or(0),
+                    kind: PendingCodexApprovalKind::PermissionsGrant {
+                        permissions: requested_perms.clone(),
+                    },
+                },
+            );
+            if !pending_gate_order.contains(&req_id) {
+                pending_gate_order.push_back(req_id.clone());
+            }
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRouteRegistered {
+                    request_id: req_id.clone(),
+                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_routing_json: routing_json,
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRequest {
+                    request_id: req_id.clone(),
+                    title: reason.to_string(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "RequestPermissions".into(),
+                        arguments_json: requested_perms.to_string(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "allow_always".into(), "deny".into()],
+                    plan_approval: None,
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::StatusChanged(
+                    AgentStatus::AwaitingPermission {
+                        turn_id: client_turn_id.clone().unwrap_or_default(),
+                        request_id: req_id,
+                    },
+                ))
+                .await;
+        }
+        "execCommandApproval" => {
+            if matches!(mode, SessionMode::FullAccess) {
+                let _ = shim
+                    .write_stdin_line(
+                        json!({ "id": rpc_id, "result": { "decision": "approved" } }).to_string(),
+                    )
+                    .await;
+                return;
+            }
+            let req_id = format!("cexec_{rpc_id}");
+            let cmd = format_codex_cmd(&params["command"]);
+            let cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            pending_approvals.insert(
+                req_id.clone(),
+                PendingCodexApproval {
+                    rpc_id,
+                    source_shim_seq: frame_seq.unwrap_or(0),
+                    kind: PendingCodexApprovalKind::LegacyReview,
+                },
+            );
+            if !pending_gate_order.contains(&req_id) {
+                pending_gate_order.push_back(req_id.clone());
+            }
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRouteRegistered {
+                    request_id: req_id.clone(),
+                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_routing_json: json!({ "kind": "legacy_review" }).to_string(),
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRequest {
+                    request_id: req_id.clone(),
+                    title: format!("Run command: {cmd}"),
+                    detail: ToolCallDetail::Shell {
+                        command: cmd,
+                        cwd,
+                        exit_code: None,
+                        output_preview: None,
+                    },
+                    allowed_decisions: vec!["allow".into(), "allow_always".into(), "deny".into()],
+                    plan_approval: None,
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::StatusChanged(
+                    AgentStatus::AwaitingPermission {
+                        turn_id: client_turn_id.clone().unwrap_or_default(),
+                        request_id: req_id,
+                    },
+                ))
+                .await;
+        }
+        "applyPatchApproval" => {
+            if matches!(mode, SessionMode::FullAccess | SessionMode::AcceptEdits) {
+                let _ = shim
+                    .write_stdin_line(
+                        json!({ "id": rpc_id, "result": { "decision": "approved" } }).to_string(),
+                    )
+                    .await;
+                return;
+            }
+            let req_id = format!("cpatch_{rpc_id}");
+            let path = params
+                .get("fileChanges")
+                .and_then(Value::as_object)
+                .and_then(|m| m.keys().next())
+                .cloned()
+                .unwrap_or_else(|| "workspace files".into());
+            pending_approvals.insert(
+                req_id.clone(),
+                PendingCodexApproval {
+                    rpc_id,
+                    source_shim_seq: frame_seq.unwrap_or(0),
+                    kind: PendingCodexApprovalKind::LegacyReview,
+                },
+            );
+            if !pending_gate_order.contains(&req_id) {
+                pending_gate_order.push_back(req_id.clone());
+            }
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRouteRegistered {
+                    request_id: req_id.clone(),
+                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_routing_json: json!({ "kind": "legacy_review" }).to_string(),
+                })
+                .await;
+            let _ = evt_tx
+                .send(DriverEvent::PermissionRequest {
+                    request_id: req_id.clone(),
+                    title: "Approve file modifications".into(),
+                    detail: ToolCallDetail::FileEdit {
+                        path,
+                        unified_diff: None,
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    plan_approval: None,
                 })
                 .await;
             let _ = evt_tx
@@ -5548,10 +5796,23 @@ mod tests {
 
     #[test]
     fn launch_args_and_rpc_params_respect_fast_mode() {
-        assert_eq!(build_codex_launch_args(false), vec!["app-server"]);
         assert_eq!(
-            build_codex_launch_args(true),
+            build_codex_launch_args(false, &SessionMode::AcceptEdits),
+            vec!["app-server"]
+        );
+        assert_eq!(
+            build_codex_launch_args(true, &SessionMode::AcceptEdits),
             vec!["app-server", "-c", "service_tier=\"fast\""]
+        );
+        assert_eq!(
+            build_codex_launch_args(false, &SessionMode::FullAccess),
+            vec![
+                "app-server",
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "sandbox_mode=\"danger-full-access\"",
+            ]
         );
 
         let empty_cfg = serde_json::Map::new();
@@ -5573,13 +5834,30 @@ mod tests {
         assert_eq!(on_thread["serviceTier"], json!("fast"));
         assert!(on_thread.get("service_tier").is_none());
 
-        let resume_off = build_codex_thread_resume_params("thr_old", None, false, &empty_cfg);
+        let resume_off = build_codex_thread_resume_params(
+            "thr_old",
+            None,
+            false,
+            "on-request",
+            "workspace-write",
+            &empty_cfg,
+        );
         assert!(resume_off.get("model").is_none());
         assert!(resume_off.get("serviceTier").is_none());
-        let resume_on =
-            build_codex_thread_resume_params("thr_old", Some("gpt-6.1-terra"), true, &empty_cfg);
+        assert_eq!(resume_off["approvalPolicy"], json!("on-request"));
+        assert_eq!(resume_off["sandbox"], json!("workspace-write"));
+        let resume_on = build_codex_thread_resume_params(
+            "thr_old",
+            Some("gpt-6.1-terra"),
+            true,
+            "never",
+            "danger-full-access",
+            &empty_cfg,
+        );
         assert_eq!(resume_on["model"], json!("gpt-6.1-terra"));
         assert_eq!(resume_on["serviceTier"], json!("fast"));
+        assert_eq!(resume_on["approvalPolicy"], json!("never"));
+        assert_eq!(resume_on["sandbox"], json!("danger-full-access"));
 
         let cfg = sample_cfg(false);
         let turn_uncontrolled_off = build_codex_turn_start_params(
@@ -8278,5 +8556,267 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn codex_pending_approval_kind_serializes_exact_wire_responses() {
+        let requested = json!({ "network": { "enabled": true } });
+        let grant = PendingCodexApprovalKind::PermissionsGrant {
+            permissions: requested.clone(),
+        };
+        assert_eq!(
+            grant.response_result("allow"),
+            json!({ "permissions": requested, "scope": "turn" })
+        );
+        assert_eq!(
+            grant.response_result("allow_always"),
+            json!({ "permissions": requested, "scope": "session" })
+        );
+        assert_eq!(
+            grant.response_result("deny"),
+            json!({ "permissions": {}, "scope": "turn" })
+        );
+
+        let routing = json!({
+            "rpc_id": 77,
+            "kind": "permissions_grant",
+            "permissions": requested,
+        });
+        let hydrated = PendingCodexApprovalKind::from_routing(&routing);
+        assert_eq!(
+            hydrated.response_result("allow"),
+            grant.response_result("allow")
+        );
+
+        let legacy = PendingCodexApprovalKind::LegacyReview;
+        assert_eq!(
+            legacy.response_result("allow"),
+            json!({ "decision": "approved" })
+        );
+        assert_eq!(
+            legacy.response_result("allow_always"),
+            json!({ "decision": "approved_for_session" })
+        );
+        assert_eq!(
+            legacy.response_result("deny"),
+            json!({ "decision": "abort" })
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_full_access_auto_approves_permissions_grant_and_legacy_review_requests() {
+        use orbit_shim::{ShimListener, ShimWriteHalf};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "orbit_test_codex_full_access_req_{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path)
+            .await
+            .expect("bind mock shim");
+        let approval_replies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let replies_bg = Arc::clone(&approval_replies);
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+
+            async fn send_stdout(wh: &mut ShimWriteHalf, seq: &mut u64, v: Value) {
+                let frame = ShimFrame::StdoutLine {
+                    seq: Some(*seq),
+                    line: v.to_string(),
+                };
+                *seq += 1;
+                let mut enc = serde_json::to_string(&frame).expect("enc");
+                enc.push('\n');
+                let _ = wh.write_all(enc.as_bytes()).await;
+                let _ = wh.flush().await;
+            }
+
+            let mut ack = serde_json::to_string(&ShimFrame::AttachAck {
+                latest_seq: 0,
+                earliest_buffered_seq: 0,
+                dispatched_prompts: Vec::new(),
+                prompt_tracking: false,
+                tracking_truncated: false,
+                evicted_through_seq: None,
+                write_stdin_ack_supported: false,
+                write_idempotency_supported: false,
+                shim_instance_id: None,
+                exit_ledger_path: None,
+                dispatched_control_ids: Vec::new(),
+                control_tracking: false,
+            })
+            .expect("ack");
+            ack.push('\n');
+            let _ = wh.write_all(ack.as_bytes()).await;
+            let _ = wh.flush().await;
+
+            let mut seen_replies = 0usize;
+            while let Ok(Some(raw)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin { line, .. }) =
+                    serde_json::from_str::<ShimFrame>(&raw)
+                else {
+                    continue;
+                };
+                let Ok(rpc) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if rpc.get("method").is_none() && rpc.get("result").is_some() {
+                    replies_bg.lock().await.push(rpc.clone());
+                    seen_replies += 1;
+                    if seen_replies >= 3 {
+                        send_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "nat_fa_1", "status": "completed" } }
+                            }),
+                        )
+                        .await;
+                        break;
+                    }
+                    continue;
+                }
+                let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+                let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "thread/start" => {
+                        send_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": id,
+                                "result": { "thread": { "id": "thr_fa_1" }, "model": "gpt-5.4" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "turn/start" => {
+                        send_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({ "id": id, "result": { "turn": { "id": "nat_fa_1" } } }),
+                        )
+                        .await;
+                        send_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": 901,
+                                "method": "item/permissions/requestApproval",
+                                "params": {
+                                    "itemId": "perm_grant_1",
+                                    "reason": "Need network access",
+                                    "permissions": { "network": { "enabled": true } }
+                                }
+                            }),
+                        )
+                        .await;
+                        send_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": 902,
+                                "method": "execCommandApproval",
+                                "params": {
+                                    "callId": "legacy_exec_1",
+                                    "command": ["cargo", "test"],
+                                    "cwd": "/repo"
+                                }
+                            }),
+                        )
+                        .await;
+                        send_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": 903,
+                                "method": "applyPatchApproval",
+                                "params": {
+                                    "callId": "legacy_patch_1",
+                                    "fileChanges": { "src/lib.rs": { "type": "update" } }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect mock");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut cfg = sample_cfg(false);
+        cfg.shim_socket = sock_path.clone();
+        cfg.mode = SessionMode::FullAccess;
+
+        let actor = tokio::spawn(run_codex_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot timeout")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fa".into(),
+                prompt: "run all".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send prompt");
+
+        let mut saw_permission_prompt = false;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("turn timeout")
+                .expect("ev");
+            match ev {
+                DriverEvent::PermissionRequest { .. } => saw_permission_prompt = true,
+                DriverEvent::StatusChanged(AgentStatus::Idle) => break,
+                _ => {}
+            }
+        }
+
+        assert!(
+            !saw_permission_prompt,
+            "Codex FullAccess must auto-approve permissions/requestApproval, execCommandApproval, and applyPatchApproval without prompting"
+        );
+        let replies = approval_replies.lock().await;
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["id"], json!(901));
+        assert_eq!(
+            replies[0]["result"],
+            json!({ "permissions": { "network": { "enabled": true } }, "scope": "session" })
+        );
+        assert_eq!(replies[1]["id"], json!(902));
+        assert_eq!(replies[1]["result"], json!({ "decision": "approved" }));
+        assert_eq!(replies[2]["id"], json!(903));
+        assert_eq!(replies[2]["result"], json!({ "decision": "approved" }));
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

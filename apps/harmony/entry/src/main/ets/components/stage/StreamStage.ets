@@ -1275,8 +1275,12 @@ export struct StreamStage {
             })
               .attributeModifier(orbitMenuCustomItem(false))
               .onClick(() => {
-                this.store.selectHost(host.host_id);
-                this.store.triggerHapticPreset('selection');
+                if (this.isDraftSession()) {
+                  this.store.startNewSessionDraft(undefined, host.host_id);
+                } else {
+                  this.store.selectHost(host.host_id);
+                  this.store.triggerHapticPreset('selection');
+                }
               })
           },
           (host: HostCardDto) => `stage_host_${host.host_id}`

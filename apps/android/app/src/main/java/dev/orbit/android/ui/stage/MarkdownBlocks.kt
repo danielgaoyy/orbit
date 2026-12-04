@@ -203,8 +203,12 @@ private fun blockHasInteractiveSpans(block: FfiRichBlock): Boolean = when (block
 @Composable
 private fun rememberEffectiveLinkOpener(): (String) -> Unit {
     val stageHandler = LocalStageLinkHandler.current
+    val externalOpener = LocalExternalLinkOpener.current
     val uriHandler = LocalUriHandler.current
-    return remember(stageHandler, uriHandler) {
+    val context = LocalContext.current
+    val colors = OrbitTheme.colors
+    val toolbarArgb = colors.canvas.toArgb()
+    return remember(stageHandler, externalOpener, uriHandler, context, colors.isDark, toolbarArgb) {
         stageHandler ?: { rawHref ->
             openStageLink(
                 rawHref = rawHref,
@@ -212,6 +216,16 @@ private fun rememberEffectiveLinkOpener(): (String) -> Unit {
                 workspaceFiles = emptyList(),
                 uriHandler = uriHandler,
                 onOpenWorkspaceFile = null,
+                onOpenExternalUrl = { url ->
+                    externalOpener?.invoke(url, OrbitExternalLinkMode.SMART)
+                        ?: openExternalLink(
+                            context = context,
+                            rawUrl = url,
+                            isDark = colors.isDark,
+                            toolbarColorArgb = toolbarArgb,
+                            mode = OrbitExternalLinkMode.SMART,
+                        )
+                },
             )
         }
     }

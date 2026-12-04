@@ -589,6 +589,11 @@ pub struct HostInfo {
     /// Older daemons omit this field, which deserializes as `false`.
     #[serde(default, skip_serializing_if = "wire_is_false")]
     pub supports_rich_side_sessions: bool,
+    /// True when the daemon honors `orbit.mode_exact = "1"` on `WireMessage::CreateAgent` so an
+    /// explicit `SessionMode::Default` ("Ask") override is never widened to a profile's broader
+    /// default mode. Older daemons omit this field (decoding as `false`).
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_exact_create_mode: bool,
 }
 
 /// Hard UTF-8 byte cap for a single live-synced composer draft (64 KiB) to bound RAM and relay traffic.

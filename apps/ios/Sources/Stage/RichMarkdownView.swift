@@ -188,7 +188,11 @@ enum OrbitStageLinkLogic {
         "data:",
         "vbscript:",
         "blob:",
-        "about:"
+        "about:",
+        "intent:",
+        "content:",
+        "android.resource:",
+        "android-app:"
     ]
 
     private static let editorFilePrefixes: [String] = [
@@ -216,7 +220,8 @@ enum OrbitStageLinkLogic {
         }
         if let direct = URL(string: trimmed),
            let scheme = direct.scheme?.lowercased(),
-           ["http", "https", "mailto", "file", "vscode", "vscode-insiders", "cursor", "zed"].contains(scheme) {
+           (["http", "https", "mailto", "file", "vscode", "vscode-insiders", "cursor", "zed"].contains(scheme)
+               || OrbitExternalLinkLogic.isSafeNonWebSchemeLink(trimmed)) {
             return direct
         }
         // Wrap arbitrary relative/local paths or unescaped editor URLs so neither
@@ -342,8 +347,14 @@ enum OrbitStageLinkLogic {
             }
         }
 
-        // 6. Reject any other unknown URI schemes (e.g. `tel:`, `sms:`, `custom://`),
-        // while keeping Windows drive letters (`C:\...`) and `path:12` colon suffixes.
+        // 6. Safe non-web URI schemes (`tel:`, `sms:`, custom `app://...`) route to the OS,
+        // while keeping Windows drive letters (`C:\...`) and `path:12` colon suffixes as file links.
+        if OrbitExternalLinkLogic.isSafeNonWebSchemeLink(trimmed) {
+            if let url = URL(string: trimmed) {
+                return .openExternalWeb(url)
+            }
+            return .ignored
+        }
         if hasUnrecognizedScheme(trimmed) {
             return .ignored
         }
@@ -772,10 +783,10 @@ struct OrbitSelectableTextView: UIViewRepresentable {
                 parent.onOpenFileLink?(target)
                 return false
             case let .openExternalWeb(externalUrl):
-                UIApplication.shared.open(externalUrl)
+                OrbitExternalLinkRouter.open(externalUrl)
                 return false
             case let .openMailto(mailtoUrl):
-                UIApplication.shared.open(mailtoUrl)
+                OrbitExternalLinkRouter.open(mailtoUrl)
                 return false
             case let .openMathLightbox(title, tex, mathMl):
                 parent.onOpenMathLightbox?(.math(title: title, tex: tex, mathMl: mathMl))
@@ -1752,10 +1763,10 @@ struct MarkdownTableView: View {
                         onOpenFileLink?(target)
                         return .handled
                     case let .openExternalWeb(externalUrl):
-                        UIApplication.shared.open(externalUrl)
+                        OrbitExternalLinkRouter.open(externalUrl)
                         return .handled
                     case let .openMailto(mailtoUrl):
-                        UIApplication.shared.open(mailtoUrl)
+                        OrbitExternalLinkRouter.open(mailtoUrl)
                         return .handled
                     case let .openMathLightbox(title, tex, mathMl):
                         onOpenMathLightbox?(.math(title: title, tex: tex, mathMl: mathMl))

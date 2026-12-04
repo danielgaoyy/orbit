@@ -1872,6 +1872,13 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let env_caller = std::env::var("ORBIT_AGENT_ID")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
+            if let Some(ref cid) = env_caller
+                && auto_approve
+            {
+                anyhow::bail!(
+                    "auto_approve_forbidden: agent-originated `orbit run` (`$ORBIT_AGENT_ID={cid}`) cannot use `--auto-approve`; use Orbit MCP `orbit_control(action=\"respond_permission\")` so daemon ownership, ceiling, and human-only policies are enforced"
+                );
+            }
             let env_host = std::env::var("ORBIT_HOST_ID")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
@@ -1885,106 +1892,141 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let client = connect_cli_server(&home_dir, &server, via_relay).await?;
             let mut sub_rx = client.subscribe();
 
-            let effective_mode = match mode {
-                Some(explicit) => SessionMode::from(explicit),
-                None => {
-                    let caller_agent = if let Some(ref caller_id) = env_caller {
-                        let lookup_req_id = Uuid::new_v4();
-                        match client
-                            .request(
-                                WireMessage::ListAgents {
-                                    request_id: lookup_req_id,
-                                    workspace_id: None,
-                                    include_archived: true,
-                                    include_background: true,
-                                    parent_agent_id: None,
-                                },
-                                Duration::from_secs(5),
-                                |w| {
-                                    matches!(
-                                        w,
-                                        WireMessage::AgentsSnapshot { request_id: r, .. }
-                                            | WireMessage::RpcError { request_id: Some(r), .. }
-                                            if *r == lookup_req_id
-                                    )
-                                },
+            let caller_agent = if let Some(ref caller_id) = env_caller {
+                let lookup_req_id = Uuid::new_v4();
+                let resp = client
+                    .request(
+                        WireMessage::ListAgents {
+                            request_id: lookup_req_id,
+                            workspace_id: None,
+                            include_archived: true,
+                            include_background: true,
+                            parent_agent_id: None,
+                        },
+                        Duration::from_secs(5),
+                        |w| {
+                            matches!(
+                                w,
+                                WireMessage::AgentsSnapshot { request_id: r, .. }
+                                    | WireMessage::RpcError { request_id: Some(r), .. }
+                                    if *r == lookup_req_id
                             )
-                            .await
-                        {
-                            Ok(WireMessage::AgentsSnapshot { agents, .. }) => {
-                                agents.into_iter().find(|a| a.agent_id == *caller_id)
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let account_default = {
-                        let cfg_req_id = Uuid::new_v4();
-                        match client
-                            .request(
-                                WireMessage::GetOrchestrationConfig {
-                                    request_id: cfg_req_id,
-                                },
-                                Duration::from_secs(5),
-                                |w| {
-                                    matches!(
-                                        w,
-                                        WireMessage::OrchestrationConfigSnapshot {
-                                            request_id: r,
-                                            ..
-                                        } | WireMessage::RpcError {
-                                            request_id: Some(r),
-                                            ..
-                                        } if *r == cfg_req_id
-                                    )
-                                },
-                            )
-                            .await
-                        {
-                            Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) => {
-                                config.default_session_mode
-                            }
-                            _ => None,
-                        }
-                    };
-                    let profile_mode = if let Some(ref pid) = profile {
-                        let prof_req_id = Uuid::new_v4();
-                        match client
-                            .request(
-                                WireMessage::ListProfiles {
-                                    request_id: prof_req_id,
-                                },
-                                Duration::from_secs(5),
-                                |w| {
-                                    matches!(
-                                        w,
-                                        WireMessage::ProfilesSnapshot { request_id: r, .. }
-                                            | WireMessage::RpcError { request_id: Some(r), .. }
-                                            if *r == prof_req_id
-                                    )
-                                },
-                            )
-                            .await
-                        {
-                            Ok(WireMessage::ProfilesSnapshot { profiles, .. }) => profiles
-                                .into_iter()
-                                .find(|p| p.profile_id == *pid || p.name == *pid)
-                                .map(|p| p.mode),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    resolve_cli_run_mode(
-                        None,
-                        profile_mode,
-                        profile.is_some(),
-                        caller_agent.as_ref(),
-                        account_default,
+                        },
                     )
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to verify caller agent `{caller_id}` authority before `orbit run`: {e}"
+                        )
+                    })?;
+                match resp {
+                    WireMessage::AgentsSnapshot { agents, .. } => {
+                        let found = agents
+                            .into_iter()
+                            .find(|a| a.agent_id == *caller_id)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown_caller_agent: caller `{caller_id}` not found; refusing `orbit run`"
+                                )
+                            })?;
+                        Some(found)
+                    }
+                    WireMessage::RpcError { message, .. } => {
+                        anyhow::bail!(
+                            "failed to verify caller agent `{caller_id}` authority: {message}"
+                        );
+                    }
+                    other => anyhow::bail!(
+                        "unexpected reply while verifying caller agent `{caller_id}` authority: {other:?}"
+                    ),
+                }
+            } else {
+                None
+            };
+            let account_default = {
+                let cfg_req_id = Uuid::new_v4();
+                match client
+                    .request(
+                        WireMessage::GetOrchestrationConfig {
+                            request_id: cfg_req_id,
+                        },
+                        Duration::from_secs(5),
+                        |w| {
+                            matches!(
+                                w,
+                                WireMessage::OrchestrationConfigSnapshot {
+                                    request_id: r,
+                                    ..
+                                } | WireMessage::RpcError {
+                                    request_id: Some(r),
+                                    ..
+                                } if *r == cfg_req_id
+                            )
+                        },
+                    )
+                    .await
+                {
+                    Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) => {
+                        config.default_session_mode
+                    }
+                    _ => None,
                 }
             };
+            let profile_mode = if let Some(ref pid) = profile {
+                let prof_req_id = Uuid::new_v4();
+                let resp = client
+                    .request(
+                        WireMessage::ListProfiles {
+                            request_id: prof_req_id,
+                        },
+                        Duration::from_secs(5),
+                        |w| {
+                            matches!(
+                                w,
+                                WireMessage::ProfilesSnapshot { request_id: r, .. }
+                                    | WireMessage::RpcError { request_id: Some(r), .. }
+                                    if *r == prof_req_id
+                            )
+                        },
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to resolve profile `{pid}`: {e}"))?;
+                match resp {
+                    WireMessage::ProfilesSnapshot { profiles, .. } => {
+                        let found = profiles
+                            .into_iter()
+                            .find(|p| p.profile_id == *pid || p.name == *pid)
+                            .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
+                        Some(found.mode)
+                    }
+                    WireMessage::RpcError { message, .. } => {
+                        anyhow::bail!("failed to resolve profile `{pid}`: {message}");
+                    }
+                    other => {
+                        anyhow::bail!("unexpected reply while resolving profile `{pid}`: {other:?}")
+                    }
+                }
+            } else {
+                None
+            };
+            let effective_mode = resolve_cli_run_mode(
+                mode,
+                profile_mode,
+                env_caller.as_deref(),
+                caller_agent.as_ref(),
+                account_default,
+            )?;
+            if matches!(effective_mode, SessionMode::Default)
+                && profile.is_some()
+                && !client
+                    .welcome_host
+                    .as_ref()
+                    .is_some_and(|h| h.supports_exact_create_mode)
+            {
+                anyhow::bail!(
+                    "connected daemon does not support exact `default` (Ask) mode overrides with `--profile`; upgrade the daemon or omit `--profile`"
+                );
+            }
 
             let req_id = Uuid::new_v4();
             let resp = client
@@ -2024,7 +2066,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         handle: None,
                         auto_cluster: None,
                         acp_agent_id: acp_agent,
-                        labels: std::collections::HashMap::new(),
+                        labels: std::collections::HashMap::from([(
+                            orbit_daemon::manager::LABEL_MODE_EXACT.to_string(),
+                            "1".to_string(),
+                        )]),
                         mesh_scope: mesh_id.and_then(|mid| {
                             orbit_protocol::MeshScope::new(mid, Vec::<String>::new())
                         }),
@@ -2087,6 +2132,13 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let env_caller = std::env::var("ORBIT_AGENT_ID")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
+            if let Some(ref cid) = env_caller
+                && auto_approve
+            {
+                anyhow::bail!(
+                    "auto_approve_forbidden: agent-originated `orbit send` (`$ORBIT_AGENT_ID={cid}`) cannot use `--auto-approve`; use Orbit MCP `orbit_control(action=\"respond_permission\")` so daemon ownership, ceiling, and human-only policies are enforced"
+                );
+            }
             let resolved_behavior = resolve_cli_send_behavior(behavior, env_caller.is_some());
             let client = connect_cli_server(&home_dir, &server, via_relay).await?;
             let mut sub_rx = client.subscribe();
@@ -3318,11 +3370,15 @@ where
                                 detail,
                                 allowed_decisions,
                                 guardian_assessment,
-                                ..
+                                plan_approval,
                             } => {
                                 let summary = format_permission_summary(&title, &detail);
                                 let choices = AllowedPermissionChoices::from_wire(&allowed_decisions);
-                                if auto_approve {
+                                let requires_human = plan_approval.is_some()
+                                    || guardian_assessment.as_ref().is_some_and(
+                                        orbit_daemon::guardian::assessment_requires_human_only,
+                                    );
+                                if auto_approve && !requires_human {
                                     let decision = if choices.allow {
                                         let _ = writeln!(
                                             err_writer,
@@ -3675,36 +3731,26 @@ fn resolve_cli_send_behavior(
 fn resolve_cli_run_mode(
     explicit_mode: Option<CliMode>,
     profile_mode: Option<SessionMode>,
-    has_profile: bool,
+    caller_agent_id: Option<&str>,
     caller: Option<&orbit_protocol::AgentSummary>,
     account_default_mode: Option<SessionMode>,
-) -> SessionMode {
-    if let Some(m) = explicit_mode {
-        return SessionMode::from(m);
-    }
-    let clean_account_default = account_default_mode.filter(|m| !matches!(m, SessionMode::Plan));
-    let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
-    let baseline = if let Some(c) = caller {
-        if !caller_is_router {
-            c.mode.clone()
-        } else {
-            clean_account_default
-                .or_else(|| (!matches!(c.mode, SessionMode::Plan)).then(|| c.mode.clone()))
-                .unwrap_or(SessionMode::AcceptEdits)
-        }
-    } else {
-        clean_account_default.unwrap_or(SessionMode::AcceptEdits)
+) -> anyhow::Result<SessionMode> {
+    let explicit_req = match explicit_mode {
+        Some(m) => orbit_daemon::tools::SpawnModeRequest::Explicit(SessionMode::from(m)),
+        None => orbit_daemon::tools::SpawnModeRequest::Inherit,
     };
-    if has_profile {
-        if matches!(profile_mode, Some(SessionMode::Plan)) {
-            return SessionMode::Plan;
-        }
-        if matches!(baseline, SessionMode::FullAccess) {
-            return SessionMode::FullAccess;
-        }
-        return profile_mode.unwrap_or(SessionMode::Default);
-    }
-    baseline
+    let ceiling = orbit_daemon::tools::resolve_caller_authority_ceiling(
+        caller_agent_id,
+        caller,
+        account_default_mode.clone(),
+    )?;
+    let resolved = orbit_daemon::tools::resolve_spawned_session_mode(
+        explicit_req.clone(),
+        profile_mode,
+        caller,
+        account_default_mode,
+    );
+    orbit_daemon::tools::enforce_spawn_mode_authority(&explicit_req, resolved, ceiling.as_ref())
 }
 
 #[cfg(test)]
@@ -3796,11 +3842,19 @@ mod tests {
             has_pending_async_work: false,
         };
         assert_eq!(
-            resolve_cli_run_mode(None, None, false, Some(&parent_full), None),
+            resolve_cli_run_mode(None, None, Some("ag_parent_full"), Some(&parent_full), None)
+                .expect("inherit full"),
             SessionMode::FullAccess
         );
         assert_eq!(
-            resolve_cli_run_mode(Some(CliMode::Plan), None, false, Some(&parent_full), None),
+            resolve_cli_run_mode(
+                Some(CliMode::Plan),
+                None,
+                Some("ag_parent_full"),
+                Some(&parent_full),
+                None
+            )
+            .expect("explicit plan"),
             SessionMode::Plan
         );
         // Non-Plan profile under FullAccess parent does NOT downgrade FullAccess.
@@ -3808,10 +3862,11 @@ mod tests {
             resolve_cli_run_mode(
                 None,
                 Some(SessionMode::AcceptEdits),
-                true,
+                Some("ag_parent_full"),
                 Some(&parent_full),
                 None
-            ),
+            )
+            .expect("profile non-downgrade"),
             SessionMode::FullAccess
         );
         // Plan profile still stays read-only even under FullAccess parent.
@@ -3819,23 +3874,64 @@ mod tests {
             resolve_cli_run_mode(
                 None,
                 Some(SessionMode::Plan),
-                true,
+                Some("ag_parent_full"),
                 Some(&parent_full),
                 None
-            ),
+            )
+            .expect("plan profile"),
             SessionMode::Plan
+        );
+        // Restricted Ask caller cannot be widened by a FullAccess profile (clamped to Ask)
+        // and explicit escalation to FullAccess is rejected.
+        let mut parent_ask = parent_full.clone();
+        parent_ask.agent_id = "ag_parent_ask".into();
+        parent_ask.mode = SessionMode::Default;
+        assert_eq!(
+            resolve_cli_run_mode(
+                None,
+                Some(SessionMode::FullAccess),
+                Some("ag_parent_ask"),
+                Some(&parent_ask),
+                None
+            )
+            .expect("clamped ask"),
+            SessionMode::Default
+        );
+        assert!(
+            resolve_cli_run_mode(
+                Some(CliMode::FullAccess),
+                None,
+                Some("ag_parent_ask"),
+                Some(&parent_ask),
+                None
+            )
+            .is_err(),
+            "restricted Ask caller must not escalate explicitly to FullAccess"
+        );
+        // Missing caller record fails closed when caller_agent_id is present.
+        assert!(
+            resolve_cli_run_mode(
+                None,
+                None,
+                Some("ag_ghost"),
+                None,
+                Some(SessionMode::FullAccess)
+            )
+            .is_err()
         );
         // External caller without parent inherits account default FullAccess.
         assert_eq!(
-            resolve_cli_run_mode(None, None, false, None, Some(SessionMode::FullAccess)),
+            resolve_cli_run_mode(None, None, None, None, Some(SessionMode::FullAccess))
+                .expect("account default full"),
             SessionMode::FullAccess
         );
         assert_eq!(
-            resolve_cli_run_mode(None, None, true, None, None),
+            resolve_cli_run_mode(None, Some(SessionMode::Default), None, None, None)
+                .expect("profile ask"),
             SessionMode::Default
         );
         assert_eq!(
-            resolve_cli_run_mode(None, None, false, None, None),
+            resolve_cli_run_mode(None, None, None, None, None).expect("fallback accept_edits"),
             SessionMode::AcceptEdits
         );
 

@@ -266,6 +266,23 @@ struct DeliveredPermissionRecord {
     state: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DeliveredPlanApprovalRecord {
+    agent_id: String,
+    request_id: String,
+    provider: ProviderKind,
+    pending: PendingPermissionSummary,
+    action: orbit_protocol::PlanApprovalAction,
+    effective_target_mode: SessionMode,
+    effective_edited: Option<String>,
+    feedback: Option<String>,
+    driver_is_live: bool,
+    /// Durable lifecycle state: `"pending_delivery"` | `"delivered"` | `"sqlite_committed"`.
+    state: String,
+    /// Deterministic idempotency message ID for any required post-approval follow-up prompt.
+    followup_message_id: String,
+}
+
 impl DeliveredPermissionRecord {
     fn is_delivered(&self) -> bool {
         self.state != "pending_delivery"
@@ -343,6 +360,46 @@ pub struct CreateWorkspaceSpec {
     pub is_curated: bool,
 }
 
+/// Internal label marker set on remote `WireMessage::CreateAgent` payloads when the caller
+/// has already resolved `spec.mode` against any selected profile (preventing the destination
+/// daemon from overwriting explicit `Ask` / `SessionMode::Default` with `profile.mode`).
+pub const LABEL_MODE_EXACT: &str = "orbit.mode_exact";
+
+/// Server-owned agent labels that define security isolation, router identity, ownership/routing
+/// lineage, MCP tool pack capabilities, or internal create-time semantics.
+/// These labels are strictly immutable via `update_agent` and MCP tool label updates.
+pub(crate) const SERVER_OWNED_AGENT_LABELS: &[&str] = &[
+    orbit_protocol::LABEL_MESH_ID,
+    orbit_protocol::LABEL_MESH_HOSTS,
+    orbit_protocol::LABEL_AGENT_ROLE,
+    orbit_protocol::LABEL_SESSION_TIER,
+    orbit_protocol::LABEL_ROUTED_BY_AGENT,
+    orbit_protocol::LABEL_ROUTED_BY_HOST,
+    crate::tools::LABEL_MCP_PACKS,
+    LABEL_MODE_EXACT,
+];
+
+/// Strip all server-owned authorization, routing, mesh, and capability labels from a mutable
+/// label patch so neither local nor remote callers can forge or erase server-owned metadata.
+pub(crate) fn strip_server_owned_agent_labels(map: &mut HashMap<String, String>) {
+    for key in SERVER_OWNED_AGENT_LABELS {
+        map.remove(*key);
+    }
+}
+
+/// Controls whether `create_and_start_agent_with_labels` should treat `SessionMode::Default`
+/// as a legacy sentinel that falls back to `profile.mode` when `profile_id` is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfileModeResolution {
+    /// Legacy compatibility mode for external `WireMessage::CreateAgent` callers that send
+    /// `SessionMode::Default` when they want the profile's default mode applied.
+    #[default]
+    FallbackIfDefault,
+    /// Caller already resolved `spec.mode` against any selected profile; preserve `spec.mode`
+    /// verbatim (including explicit `Ask` / `SessionMode::Default`).
+    Exact,
+}
+
 pub struct CreateAgentSpec {
     pub cwd: String,
     pub extra_dirs: Vec<String>,
@@ -352,6 +409,7 @@ pub struct CreateAgentSpec {
     pub effort: Option<ReasoningEffort>,
     pub fast_mode: Option<bool>,
     pub mode: SessionMode,
+    pub profile_mode_resolution: ProfileModeResolution,
     pub initial_prompt: String,
     pub initial_display_prompt: Option<String>,
     pub initial_badges: Vec<PromptBadge>,
@@ -2597,6 +2655,8 @@ pub struct AgentOrchestrator {
     control_ack_timeout: RwLock<Option<std::time::Duration>>,
     #[cfg(test)]
     prompt_delivery_receipt_timeout: RwLock<Option<std::time::Duration>>,
+    #[cfg(test)]
+    fail_pre_sweep_plan_flush_once: std::sync::atomic::AtomicBool,
     /// Cross-driver-generation tracker of unfinalized Phase B `'sent'` prompts and buffered
     /// turn events awaiting Phase C SQLite `COMMIT` (R6-01 / R6-02 / Nit).
     unfinalized_prompts: Arc<RwLock<UnfinalizedPromptTracker>>,
@@ -2605,6 +2665,12 @@ pub struct AgentOrchestrator {
     live_terminals: RwLock<HashMap<String, Arc<LiveTerminal>>>,
     /// Pending permissions keyed by `(agent_id, request_id)`
     pending_permissions: RwLock<HashMap<(String, String), PendingPermissionSummary>>,
+    /// Plan approvals currently awaiting an in-flight provider acknowledgement (never reopened
+    /// as retryable while delivery outcome is indeterminate).
+    in_flight_plan_approvals: RwLock<HashMap<(String, String), ()>>,
+    /// Plan approvals whose provider delivery succeeded but whose local SQLite commit has not
+    /// yet completed (replayed locally on retry without ever re-dispatching to the provider).
+    delivered_plan_approvals: RwLock<HashMap<(String, String), DeliveredPlanApprovalRecord>>,
     /// Provider wire RPC routing `(provider_rpc_id_json, provider_routing_json)` keyed by
     /// `(agent_id, request_id)` captured from `DriverEvent::PermissionRouteRegistered` for SQLite
     /// persistence and deterministic cold-reattach delivery (R20-03).
@@ -2812,11 +2878,15 @@ impl AgentOrchestrator {
             control_ack_timeout: RwLock::new(None),
             #[cfg(test)]
             prompt_delivery_receipt_timeout: RwLock::new(None),
+            #[cfg(test)]
+            fail_pre_sweep_plan_flush_once: std::sync::atomic::AtomicBool::new(false),
             unfinalized_prompts: Arc::new(RwLock::new(UnfinalizedPromptTracker::default())),
             agent_generations: Arc::new(RwLock::new(HashMap::new())),
             pending_questions: RwLock::new(HashMap::new()),
             live_terminals: RwLock::new(HashMap::new()),
             pending_permissions: RwLock::new(HashMap::new()),
+            in_flight_plan_approvals: RwLock::new(HashMap::new()),
+            delivered_plan_approvals: RwLock::new(HashMap::new()),
             pending_permission_routes: RwLock::new(HashMap::new()),
             delivered_permission_decisions: RwLock::new(HashMap::new()),
             failed_persist_turns: std::sync::Mutex::new(HashMap::new()),
@@ -4124,6 +4194,112 @@ impl AgentOrchestrator {
         self.home_dir.join("permission-delivery-journal")
     }
 
+    fn plan_approval_journal_dir(&self) -> PathBuf {
+        self.home_dir.join("plan-approval-journal")
+    }
+
+    fn plan_approval_journal_path(&self, agent_id: &str, request_id: &str) -> PathBuf {
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        self.plan_approval_journal_dir().join(format!(
+            "{}__{}.json",
+            sanitize(agent_id),
+            sanitize(request_id)
+        ))
+    }
+
+    fn write_plan_approval_journal(&self, rec: &DeliveredPlanApprovalRecord) -> anyhow::Result<()> {
+        use std::io::Write;
+        let dir = self.plan_approval_journal_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to create plan approval journal dir `{}`: {e}",
+                dir.display()
+            )
+        })?;
+        let path = self.plan_approval_journal_path(&rec.agent_id, &rec.request_id);
+        let tmp = path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bytes = serde_json::to_vec(rec)
+            .map_err(|e| anyhow::anyhow!("failed to serialize plan approval journal: {e}"))?;
+        {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to create temp plan approval journal `{}`: {e}",
+                    tmp.display()
+                )
+            })?;
+            if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(anyhow::anyhow!(
+                    "failed to write/sync temp plan approval journal `{}`: {e}",
+                    tmp.display()
+                ));
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::anyhow!(
+                "failed to atomically rename plan approval journal `{}` -> `{}`: {e}",
+                tmp.display(),
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_plan_approval_journal_entry(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+    ) -> Option<DeliveredPlanApprovalRecord> {
+        let path = self.plan_approval_journal_path(agent_id, request_id);
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice::<DeliveredPlanApprovalRecord>(&bytes).ok()
+    }
+
+    fn remove_plan_approval_journal(&self, agent_id: &str, request_id: &str) {
+        let _ = std::fs::remove_file(self.plan_approval_journal_path(agent_id, request_id));
+    }
+
+    fn list_disk_plan_approval_journal(
+        &self,
+        agent_id: Option<&str>,
+    ) -> Vec<DeliveredPlanApprovalRecord> {
+        let Ok(entries) = std::fs::read_dir(self.plan_approval_journal_dir()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_slice::<DeliveredPlanApprovalRecord>(&bytes) else {
+                continue;
+            };
+            if agent_id.is_none_or(|aid| rec.agent_id == aid) {
+                out.push(rec);
+            }
+        }
+        out
+    }
+
     fn permission_delivery_journal_path(&self, agent_id: &str, request_id: &str) -> PathBuf {
         let sanitize = |s: &str| -> String {
             s.chars()
@@ -5033,6 +5209,18 @@ impl AgentOrchestrator {
     /// so already-delivered decisions NEVER resurrect on startup.
     async fn hydrate_pending_permissions_from_store(&self, agent_id: Option<&str>) {
         self.flush_permission_delivery_journal(agent_id).await;
+        let disk_plan_entries = self.list_disk_plan_approval_journal(agent_id);
+        let mut suppressed_plan_keys = std::collections::HashSet::new();
+        if !disk_plan_entries.is_empty() {
+            let mut delivered_plans = self.delivered_plan_approvals.write().await;
+            for rec in disk_plan_entries {
+                let key = (rec.agent_id.clone(), rec.request_id.clone());
+                suppressed_plan_keys.insert(key.clone());
+                if rec.state == "delivered" || rec.state == "sqlite_committed" {
+                    delivered_plans.entry(key).or_insert(rec);
+                }
+            }
+        }
         let aid_opt = agent_id.map(ToOwned::to_owned);
         let Ok(rows) = self
             .try_store(move |s| s.list_pending_permission_requests(aid_opt.as_deref()))
@@ -5051,6 +5239,7 @@ impl AgentOrchestrator {
             if delivered
                 .get(&key)
                 .is_some_and(DeliveredPermissionRecord::is_delivered)
+                || suppressed_plan_keys.contains(&key)
             {
                 continue;
             }
@@ -5442,6 +5631,9 @@ impl AgentOrchestrator {
         self: &Arc<Self>,
     ) -> Option<std::collections::HashSet<String>> {
         self.flush_permission_delivery_journal(None).await;
+        let protected_delivered_plan_requests = self
+            .flush_delivered_plan_approval_sqlite_before_sweep()
+            .await;
         self.flush_control_settlement_handoff(None).await;
         let mut protected_agents = std::collections::HashSet::new();
         let Ok(agents) = self
@@ -5735,6 +5927,12 @@ impl AgentOrchestrator {
                 };
             let aid_cleanup = ag.agent_id.clone();
             let epoch_cleanup = u32::try_from(ag.timeline_epoch.max(1)).unwrap_or(u32::MAX);
+            let protected_plan_ids_for_agent: std::collections::HashSet<String> =
+                protected_delivered_plan_requests
+                    .iter()
+                    .filter(|(aid, _)| aid == &ag.agent_id)
+                    .map(|(_, rid)| rid.clone())
+                    .collect();
             let settled_subs_res = self
                 .with_store(move |s| {
                     if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_cleanup)
@@ -5752,6 +5950,7 @@ impl AgentOrchestrator {
                             subagent_terminal,
                         )
                         .unwrap_or_default();
+                    let mut cancelled_any_perm = false;
                     if let Ok((mut open_perms, open_questions)) =
                         s.list_unresolved_timeline_gates(&aid_cleanup)
                     {
@@ -5762,6 +5961,10 @@ impl AgentOrchestrator {
                             open_perms.push(persisted_req_id.clone());
                         }
                         for request_id in open_perms {
+                            if protected_plan_ids_for_agent.contains(&request_id) {
+                                continue;
+                            }
+                            cancelled_any_perm = true;
                             let _ = s.append_timeline_event(
                                 &aid_cleanup,
                                 epoch_cleanup,
@@ -5784,7 +5987,7 @@ impl AgentOrchestrator {
                             );
                         }
                     }
-                    if was_awaiting_permission {
+                    if was_awaiting_permission && cancelled_any_perm {
                         let _ = s.append_timeline_event_deduped(
                             &aid_cleanup,
                             epoch_cleanup,
@@ -5798,10 +6001,23 @@ impl AgentOrchestrator {
                     if should_close_status {
                         let _ = s.update_agent_status(&aid_cleanup, &AgentStatus::Closed);
                     }
-                    if clear_stale_permission {
+                    if clear_stale_permission && protected_plan_ids_for_agent.is_empty() {
                         let _ = s.set_agent_attention(&aid_cleanup, AttentionState::None);
                     }
-                    let _ = s.clear_pending_permission_requests_for_agent(&aid_cleanup);
+                    if protected_plan_ids_for_agent.is_empty() {
+                        let _ = s.clear_pending_permission_requests_for_agent(&aid_cleanup);
+                    } else if let Ok(rows) =
+                        s.list_pending_permission_requests(Some(&aid_cleanup))
+                    {
+                        for row in rows {
+                            if !protected_plan_ids_for_agent.contains(&row.request_id) {
+                                let _ = s.delete_pending_permission_request(
+                                    &aid_cleanup,
+                                    &row.request_id,
+                                );
+                            }
+                        }
+                    }
                     settled_subs
                 })
                 .await;
@@ -5843,6 +6059,10 @@ impl AgentOrchestrator {
             protected_agents.insert(live_id.clone());
         }
         self.recover_deferred_settlement_state().await;
+        let orch_plan = Arc::clone(self);
+        tokio::spawn(async move {
+            orch_plan.replay_plan_approval_journals(None).await;
+        });
         Some(protected_agents)
     }
 
@@ -6847,7 +7067,17 @@ impl AgentOrchestrator {
             Some(false) => false,
             None => profile.as_ref().is_some_and(|p| p.fast_mode) && supports_fast,
         };
-        let mode = if profile.is_some() && matches!(spec.mode, SessionMode::Default) {
+        let exact_from_label = initial_labels
+            .get(LABEL_MODE_EXACT)
+            .is_some_and(|v| v == "1");
+        let mode = if !exact_from_label
+            && matches!(
+                spec.profile_mode_resolution,
+                ProfileModeResolution::FallbackIfDefault
+            )
+            && profile.is_some()
+            && matches!(spec.mode, SessionMode::Default)
+        {
             profile
                 .as_ref()
                 .map(|p| p.mode.clone())
@@ -7158,6 +7388,7 @@ impl AgentOrchestrator {
             .try_store(move |s| s.list_agents_filtered(Some(&ws_id_peers), false, false, None))
             .await
             .unwrap_or_default();
+        agent_labels.remove(LABEL_MODE_EXACT);
         if spec.handle.as_deref().is_some_and(|h| !h.trim().is_empty()) {
             agent_labels.insert("orbit.handle_locked".into(), "1".into());
         }
@@ -11620,9 +11851,14 @@ impl AgentOrchestrator {
             }
         }
         if let Some(ref new_mode) = batch.session_mode {
-            let _ = self
-                .set_session_mode(&batch.recipient_id, new_mode.clone())
-                .await;
+            Box::pin(self.set_session_mode(&batch.recipient_id, new_mode.clone()))
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "failed to switch recipient `{}` to mode `{new_mode:?}` before prompt delivery: {err}",
+                        batch.recipient_id
+                    )
+                })?;
         }
         if batch.active_turn_behavior == ActiveTurnBehavior::Interrupt {
             self.cancel_pending_permissions_and_questions(&batch.recipient_id)
@@ -13022,7 +13258,11 @@ impl AgentOrchestrator {
         }
     }
 
-    pub async fn set_session_mode(&self, agent_id: &str, mode: SessionMode) -> anyhow::Result<()> {
+    pub async fn set_session_mode(
+        self: &Arc<Self>,
+        agent_id: &str,
+        mode: SessionMode,
+    ) -> anyhow::Result<()> {
         let aid_prev = agent_id.to_string();
         let existing_mode = self
             .try_store(move |s| s.get_agent(&aid_prev))
@@ -13079,12 +13319,216 @@ impl AgentOrchestrator {
         } else {
             self.pre_plan_modes.write().await.remove(agent_id);
         }
+        let entered_full_access = matches!(effective_mode, SessionMode::FullAccess);
         if let Some(updated) = updated_opt {
             let _ = self
                 .broadcast_tx
                 .send(DaemonBroadcast::AgentUpdated(updated));
         }
+        if entered_full_access {
+            Box::pin(self.reconcile_pending_permissions_on_full_access(agent_id)).await;
+        }
         Ok(())
+    }
+
+    /// Reconcile eligible ordinary pending permission requests after an acknowledged transition
+    /// into `SessionMode::FullAccess`.
+    ///
+    /// Security invariants:
+    /// - Strictly preserves plan approval gates, `human_only` / fail-closed / High-Critical
+    ///   Guardian assessments, questions (separate queue), PreToolUse hook blocks, and active
+    ///   explicit `Deny` permission rules (fail-closed if the rules store is unreadable).
+    /// - Re-verifies generation, live `FullAccess` mode, and pending presence before resolving.
+    /// - Never mints persistent `allow_always` grants (uses audited single-shot `allow` only).
+    async fn reconcile_pending_permissions_on_full_access(self: &Arc<Self>, agent_id: &str) {
+        let expected_gen = self.current_generation(agent_id).await;
+        let pending = self.list_pending_permissions(Some(agent_id)).await;
+        if pending.is_empty() {
+            return;
+        }
+        let aid_init = agent_id.to_string();
+        let Ok(Some(ag_init)) = self.try_store(move |s| s.get_agent(&aid_init)).await else {
+            return;
+        };
+        if !matches!(ag_init.mode, SessionMode::FullAccess) {
+            return;
+        }
+        let cwd_rules = ag_init.cwd.clone();
+        let rules = match self
+            .try_store(move |s| s.list_permission_rules(Some(&cwd_rules)))
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %err,
+                    "Permission rules store unavailable during FullAccess transition reconciliation; failing closed"
+                );
+                return;
+            }
+        };
+
+        for perm in pending {
+            if perm.plan_approval.is_some()
+                || perm.human_only
+                || perm
+                    .guardian_assessment
+                    .as_ref()
+                    .is_some_and(crate::guardian::assessment_requires_human_only)
+            {
+                continue;
+            }
+            if !perm.allowed_decisions.is_empty()
+                && !crate::permission_rules::permits_allow_decision(&perm.allowed_decisions)
+            {
+                continue;
+            }
+            if let Some(matched) = crate::permission_rules::evaluate_permission_rules(
+                &rules,
+                &crate::permission_rules::PermissionRuleEvalContext {
+                    project_cwd: &ag_init.cwd,
+                    provider: ag_init.provider,
+                    title: &perm.title,
+                    detail: &perm.detail,
+                    has_plan_approval: false,
+                },
+            ) && matches!(
+                matched.rule.decision,
+                orbit_protocol::PermissionRuleDecision::Deny
+            ) {
+                continue;
+            }
+
+            let (primary_tool, hook_targets) =
+                crate::hooks::tool_detail_hook_targets(&perm.detail, &perm.title);
+            let (_, target_summary) =
+                crate::guardian::summarize_tool_request(&perm.detail, &perm.title);
+            let hook_cwd = PathBuf::from(&ag_init.cwd);
+            let pre_payload = serde_json::json!({
+                "event": "pre_tool_use",
+                "agent_id": agent_id,
+                "workspace_id": &ag_init.workspace_id,
+                "cwd": &ag_init.cwd,
+                "provider": ag_init.provider.slug(),
+                "request_id": &perm.request_id,
+                "title": &perm.title,
+                "tool_name": &primary_tool,
+                "tool_detail": &perm.detail,
+                "tool_input": crate::hooks::tool_detail_input_value(&perm.detail),
+                "target_summary": &target_summary,
+                "is_plan_approval": false,
+            });
+            let pre_outcome = self
+                .hooks
+                .dispatch_event_with_targets(
+                    orbit_protocol::HookEventKind::PreToolUse,
+                    Some(hook_cwd.as_path()),
+                    &hook_targets,
+                    pre_payload,
+                )
+                .await;
+            if pre_outcome.decision == orbit_protocol::HookDecision::Block
+                || pre_outcome.updated_input.is_some()
+            {
+                continue;
+            }
+
+            // Re-check generation, authoritative mode, fresh Deny rules, and live pending presence
+            // after awaiting PreToolUse hooks (so a Deny rule added concurrently always wins).
+            if self.current_generation(agent_id).await != expected_gen {
+                return;
+            }
+            let aid_fresh = agent_id.to_string();
+            let still_full = self
+                .try_store(move |s| s.get_agent(&aid_fresh))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|fresh| matches!(fresh.mode, SessionMode::FullAccess));
+            if !still_full {
+                return;
+            }
+            let cwd_rules_fresh = ag_init.cwd.clone();
+            let fresh_rules = match self
+                .try_store(move |s| s.list_permission_rules(Some(&cwd_rules_fresh)))
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        request_id = %perm.request_id,
+                        error = %err,
+                        "Permission rules store unavailable on post-hook FullAccess re-check; failing closed"
+                    );
+                    return;
+                }
+            };
+            if let Some(matched) = crate::permission_rules::evaluate_permission_rules(
+                &fresh_rules,
+                &crate::permission_rules::PermissionRuleEvalContext {
+                    project_cwd: &ag_init.cwd,
+                    provider: ag_init.provider,
+                    title: &perm.title,
+                    detail: &perm.detail,
+                    has_plan_approval: false,
+                },
+            ) && matches!(
+                matched.rule.decision,
+                orbit_protocol::PermissionRuleDecision::Deny
+            ) {
+                continue;
+            }
+            if self
+                .get_pending_permission(agent_id, &perm.request_id)
+                .await
+                .is_none()
+            {
+                continue;
+            }
+
+            let allow_decision = if perm.allowed_decisions.is_empty() {
+                "allow".to_string()
+            } else {
+                crate::guardian::pick_auto_allow_decision(&perm.allowed_decisions)
+            };
+            // Final generation, live `FullAccess` mode, and fresh `Deny` rule checks are
+            // validated atomically under `permission_policy_lock` when claiming and dispatching
+            // the request inside `resolve_permission_for_full_access_reconcile`.
+            if Box::pin(self.resolve_permission_for_full_access_reconcile(
+                agent_id,
+                perm.request_id.clone(),
+                allow_decision,
+                expected_gen,
+            ))
+            .await
+            .is_ok()
+            {
+                let aid_audit = agent_id.to_string();
+                let host_id_audit = self.host_id.clone();
+                let audit_details = serde_json::json!({
+                    "request_id": perm.request_id,
+                    "agent_title": ag_init.title,
+                    "summary": target_summary,
+                    "mode": "full_access",
+                    "reason": "FullAccess transition reconciled eligible ordinary pending permission",
+                });
+                let _ = self
+                    .with_store(move |s| {
+                        let _ = s.append_audit_event_with_host(
+                            orbit_protocol::AUDIT_CATEGORY_PERSONAL_AGENT_DECISION,
+                            "allow",
+                            "full_access_transition",
+                            Some(host_id_audit.as_str()),
+                            Some(aid_audit.as_str()),
+                            "applied",
+                            &audit_details,
+                        );
+                    })
+                    .await;
+            }
+        }
     }
 
     async fn model_supports_fast_mode(&self, provider: ProviderKind, model: Option<&str>) -> bool {
@@ -13299,7 +13743,7 @@ impl AgentOrchestrator {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn update_agent(
-        &self,
+        self: &Arc<Self>,
         agent_id: &str,
         title: Option<String>,
         model: Option<String>,
@@ -13354,10 +13798,9 @@ impl AgentOrchestrator {
         let clean_handle = handle.map(|h| sanitize_handle(&h));
         let mut effective_labels = labels;
         if let Some(ref mut map) = effective_labels {
-            // `orbit.mesh_id` and `orbit.mesh_hosts` define security isolation and are immutable
-            // after agent creation.
-            map.remove(orbit_protocol::LABEL_MESH_ID);
-            map.remove(orbit_protocol::LABEL_MESH_HOSTS);
+            // Mesh, role/router identity, routing ownership, MCP capability pack, and internal
+            // create-time mode labels are strictly server-owned and immutable after creation.
+            strip_server_owned_agent_labels(map);
         }
         // Explicit user/API title edits automatically lock the title against future AI auto-naming
         // unless the caller explicitly sets `orbit.title_locked` (e.g. `""` to unlock).
@@ -13493,9 +13936,13 @@ impl AgentOrchestrator {
                 self.pre_plan_modes.write().await.remove(agent_id);
             }
         }
+        let entered_full_access = mode.is_some() && matches!(updated.mode, SessionMode::FullAccess);
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(updated.clone()));
+        if entered_full_access {
+            Box::pin(self.reconcile_pending_permissions_on_full_access(agent_id)).await;
+        }
         Ok(updated)
     }
 
@@ -13635,7 +14082,7 @@ impl AgentOrchestrator {
         request_id: String,
         decision: String,
     ) -> anyhow::Result<()> {
-        self.resolve_permission_inner(agent_id, request_id, decision, true)
+        self.resolve_permission_inner(agent_id, request_id, decision, true, None)
             .await
     }
 
@@ -13648,8 +14095,28 @@ impl AgentOrchestrator {
         request_id: String,
         decision: String,
     ) -> anyhow::Result<()> {
-        self.resolve_permission_inner(agent_id, request_id, decision, false)
+        self.resolve_permission_inner(agent_id, request_id, decision, false, None)
             .await
+    }
+
+    /// FullAccess transition reconciliation path: validates `expected_generation`, live
+    /// `SessionMode::FullAccess`, and fresh `Deny` permission rules atomically while claiming the
+    /// pending permission and dispatching to the driver under `permission_policy_lock`.
+    async fn resolve_permission_for_full_access_reconcile(
+        self: &Arc<Self>,
+        agent_id: &str,
+        request_id: String,
+        decision: String,
+        expected_generation: u64,
+    ) -> anyhow::Result<()> {
+        self.resolve_permission_inner(
+            agent_id,
+            request_id,
+            decision,
+            false,
+            Some(expected_generation),
+        )
+        .await
     }
 
     async fn resolve_permission_inner(
@@ -13658,6 +14125,7 @@ impl AgentOrchestrator {
         request_id: String,
         decision: String,
         allow_human_only_resolution: bool,
+        reconcile_expected_gen: Option<u64>,
     ) -> anyhow::Result<()> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum CanonicalDecision {
@@ -13887,9 +14355,15 @@ impl AgentOrchestrator {
                 CanonicalDecision::Deny => (orbit_protocol::PlanApprovalAction::Dismiss, None),
                 CanonicalDecision::AllowAlways => unreachable!(),
             };
-            return self
-                .resolve_plan_approval(agent_id, request_id, action, None, None, target_mode)
-                .await;
+            return Box::pin(self.resolve_plan_approval(
+                agent_id,
+                request_id,
+                action,
+                None,
+                None,
+                target_mode,
+            ))
+            .await;
         }
 
         // Handle `allow_always` with Orbit SQLite as the single authoritative persistence layer:
@@ -14103,8 +14577,17 @@ impl AgentOrchestrator {
                 .reserve()
                 .await
                 .map_err(|_| anyhow::anyhow!("agent session not active"))?;
-            let claimed_pending = {
+            let (claimed_pending, shim_gen, rpc_id_json, receipt_rx) = {
+                // Lock order strictly matches driver shutdown (`live_agents` -> `agent_generations`
+                // -> `pending_permissions` -> `pending_permission_routes` -> `store.conn`).
+                let live_guard = self.live_agents.read().await;
+                let gen_guard = if reconcile_expected_gen.is_some() {
+                    Some(self.agent_generations.read().await)
+                } else {
+                    None
+                };
                 let mut guard = self.pending_permissions.write().await;
+                let routes_guard = self.pending_permission_routes.read().await;
                 {
                     let eval_guard = self
                         .evaluating_permissions
@@ -14116,104 +14599,190 @@ impl AgentOrchestrator {
                         );
                     }
                 }
-                if let Some(ref expected) = peeked {
-                    match guard.get(&key) {
-                        Some(existing) if existing.plan_approval.is_some() => {
-                            anyhow::bail!(
-                                "plan approval gate `{request_id}` requires explicit human review"
-                            );
+                type PermissionReceiptRx = tokio::sync::oneshot::Receiver<Result<(), String>>;
+                type PermissionClaimOutcome = (
+                    Option<PendingPermissionSummary>,
+                    String,
+                    String,
+                    Option<PermissionReceiptRx>,
+                );
+                let claim_and_dispatch = |guard: &mut HashMap<
+                    (String, String),
+                    PendingPermissionSummary,
+                >|
+                 -> anyhow::Result<PermissionClaimOutcome> {
+                    let claimed = if let Some(ref expected) = peeked {
+                        match guard.get(&key) {
+                            Some(existing) if existing.plan_approval.is_some() => {
+                                anyhow::bail!(
+                                    "plan approval gate `{request_id}` requires explicit human review"
+                                );
+                            }
+                            Some(existing)
+                                if !allow_human_only_resolution
+                                    && (existing.human_only
+                                        || existing.guardian_assessment.as_ref().is_some_and(
+                                            crate::guardian::assessment_requires_human_only,
+                                        )) =>
+                            {
+                                anyhow::bail!(
+                                    "permission `{request_id}` is marked human-only and cannot be resolved by an agent"
+                                );
+                            }
+                            Some(existing) if existing.created_at == expected.created_at => {
+                                guard.remove(&key)
+                            }
+                            _ => {
+                                anyhow::bail!(
+                                    "permission request `{request_id}` was already resolved"
+                                );
+                            }
                         }
-                        Some(existing)
+                    } else {
+                        if let Some(existing) = guard.get(&key) {
+                            if existing.plan_approval.is_some() {
+                                anyhow::bail!(
+                                    "plan approval gate `{request_id}` requires explicit human review"
+                                );
+                            }
                             if !allow_human_only_resolution
                                 && (existing.human_only
                                     || existing.guardian_assessment.as_ref().is_some_and(
                                         crate::guardian::assessment_requires_human_only,
-                                    )) =>
-                        {
-                            anyhow::bail!(
-                                "permission `{request_id}` is marked human-only and cannot be resolved by an agent"
-                            );
+                                    ))
+                            {
+                                anyhow::bail!(
+                                    "permission `{request_id}` is marked human-only and cannot be resolved by an agent"
+                                );
+                            }
                         }
-                        Some(existing) if existing.created_at == expected.created_at => {
-                            guard.remove(&key)
+                        guard.remove(&key)
+                    };
+                    let sgen = live_guard
+                        .get(agent_id)
+                        .map(|e| e.shim_generation_id.clone())
+                        .unwrap_or_default();
+                    let rpc = routes_guard
+                        .get(&key)
+                        .map(|(r, _)| r.clone())
+                        .unwrap_or_else(|| "null".to_string());
+                    let intent_rec = DeliveredPermissionRecord {
+                        agent_id: agent_id.to_string(),
+                        request_id: request_id.clone(),
+                        decision: timeline_decision.clone(),
+                        shim_generation_id: sgen.clone(),
+                        source_shim_seq: 0,
+                        provider_rpc_id_json: rpc.clone(),
+                        state: "pending_delivery".to_string(),
+                    };
+                    if is_real_driver
+                        && let Err(j_err) = self.write_permission_delivery_journal(&intent_rec)
+                    {
+                        if let Some(restored) = claimed {
+                            guard.insert(key.clone(), restored);
                         }
-                        _ => {
-                            anyhow::bail!("permission request `{request_id}` was already resolved");
-                        }
+                        anyhow::bail!(
+                            "failed to persist pre-send permission delivery intent for `{request_id}` on agent `{agent_id}` before dispatching to peer: {j_err}"
+                        );
                     }
-                } else {
-                    if let Some(existing) = guard.get(&key) {
-                        if existing.plan_approval.is_some() {
-                            anyhow::bail!(
-                                "plan approval gate `{request_id}` requires explicit human review"
-                            );
-                        }
-                        if !allow_human_only_resolution
-                            && (existing.human_only
-                                || existing
-                                    .guardian_assessment
+                    let rx_opt = if is_real_driver {
+                        let (receipt, rx) =
+                            orbit_providers::driver::PermissionDeliveryReceipt::new();
+                        permit.send(DriverCommand::ResolvePermission {
+                            request_id: request_id.clone(),
+                            decision: wire_decision,
+                            delivery_receipt: Some(receipt),
+                        });
+                        Some(rx)
+                    } else {
+                        permit.send(DriverCommand::ResolvePermission {
+                            request_id: request_id.clone(),
+                            decision: wire_decision,
+                            delivery_receipt: None,
+                        });
+                        None
+                    };
+                    Ok((claimed, sgen, rpc, rx_opt))
+                };
+
+                if let Some(expected_gen) = reconcile_expected_gen {
+                    // Serialize reconciliation verification + claim + driver dispatch under the
+                    // store's SQLite connection lock — the exact boundary covering ALL mode
+                    // commits (including provider control settlement) and ALL permission rules.
+                    self.store
+                        .with_agent_and_permission_rules_locked(
+                            agent_id,
+                            |fresh_agent_opt, fresh_rules| -> anyhow::Result<_> {
+                                let current_gen = gen_guard
                                     .as_ref()
-                                    .is_some_and(crate::guardian::assessment_requires_human_only))
-                        {
-                            anyhow::bail!(
-                                "permission `{request_id}` is marked human-only and cannot be resolved by an agent"
-                            );
-                        }
-                    }
-                    guard.remove(&key)
+                                    .and_then(|g| g.get(agent_id).copied())
+                                    .unwrap_or(0);
+                                let live_gen =
+                                    live_guard.get(agent_id).map(|e| e.generation).unwrap_or(0);
+                                if current_gen != expected_gen || live_gen != expected_gen {
+                                    anyhow::bail!(
+                                        "agent `{agent_id}` generation changed before FullAccess reconciliation commit"
+                                    );
+                                }
+                                let Some(live_pending) = guard.get(&key) else {
+                                    anyhow::bail!(
+                                        "permission request `{request_id}` was already resolved"
+                                    );
+                                };
+                                if live_pending.plan_approval.is_some()
+                                    || live_pending.human_only
+                                    || live_pending
+                                        .guardian_assessment
+                                        .as_ref()
+                                        .is_some_and(
+                                            crate::guardian::assessment_requires_human_only,
+                                        )
+                                {
+                                    anyhow::bail!(
+                                        "permission `{request_id}` requires human approval and cannot be reconciled automatically"
+                                    );
+                                }
+                                let fresh_agent = fresh_agent_opt.ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "agent `{agent_id}` not found at reconciliation commit"
+                                    )
+                                })?;
+                                if !matches!(fresh_agent.mode, SessionMode::FullAccess) {
+                                    anyhow::bail!(
+                                        "agent `{agent_id}` exited FullAccess before reconciliation commit"
+                                    );
+                                }
+                                if let Some(matched) =
+                                    crate::permission_rules::evaluate_permission_rules(
+                                        &fresh_rules,
+                                        &crate::permission_rules::PermissionRuleEvalContext {
+                                            project_cwd: &fresh_agent.cwd,
+                                            provider: fresh_agent.provider,
+                                            title: &live_pending.title,
+                                            detail: &live_pending.detail,
+                                            has_plan_approval: false,
+                                        },
+                                    )
+                                    && matches!(
+                                        matched.rule.decision,
+                                        orbit_protocol::PermissionRuleDecision::Deny
+                                    )
+                                {
+                                    anyhow::bail!(
+                                        "permission `{request_id}` matches a Deny rule at reconciliation commit"
+                                    );
+                                }
+                                claim_and_dispatch(&mut guard)
+                            },
+                        )
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "permission store unavailable at reconciliation commit: {e}"
+                            )
+                        })??
+                } else {
+                    claim_and_dispatch(&mut guard)?
                 }
-            };
-            let (shim_gen, rpc_id_json) = {
-                let sgen = self
-                    .live_agents
-                    .read()
-                    .await
-                    .get(agent_id)
-                    .map(|e| e.shim_generation_id.clone())
-                    .unwrap_or_default();
-                let rpc = self
-                    .pending_permission_routes
-                    .read()
-                    .await
-                    .get(&key)
-                    .map(|(r, _)| r.clone())
-                    .unwrap_or_else(|| "null".to_string());
-                (sgen, rpc)
-            };
-            let intent_rec = DeliveredPermissionRecord {
-                agent_id: agent_id.to_string(),
-                request_id: request_id.clone(),
-                decision: timeline_decision.clone(),
-                shim_generation_id: shim_gen.clone(),
-                source_shim_seq: 0,
-                provider_rpc_id_json: rpc_id_json.clone(),
-                state: "pending_delivery".to_string(),
-            };
-            if is_real_driver
-                && let Err(j_err) = self.write_permission_delivery_journal(&intent_rec)
-            {
-                if let Some(restored) = claimed_pending {
-                    self.pending_permissions.write().await.insert(key, restored);
-                }
-                anyhow::bail!(
-                    "failed to persist pre-send permission delivery intent for `{request_id}` on agent `{agent_id}` before dispatching to peer: {j_err}"
-                );
-            }
-            let receipt_rx = if is_real_driver {
-                let (receipt, rx) = orbit_providers::driver::PermissionDeliveryReceipt::new();
-                permit.send(DriverCommand::ResolvePermission {
-                    request_id: request_id.clone(),
-                    decision: wire_decision,
-                    delivery_receipt: Some(receipt),
-                });
-                Some(rx)
-            } else {
-                permit.send(DriverCommand::ResolvePermission {
-                    request_id: request_id.clone(),
-                    decision: wire_decision,
-                    delivery_receipt: None,
-                });
-                None
             };
             if let Some(rx) = receipt_rx {
                 let delivered = tokio::time::timeout(Duration::from_secs(6), rx).await;
@@ -15011,6 +15580,284 @@ impl AgentOrchestrator {
         None
     }
 
+    /// Commits SQLite state for any confirmed `"delivered"` plan approval journals BEFORE the
+    /// startup orphan-permission sweep runs, and returns the set of `(agent_id, request_id)` pairs
+    /// backed by confirmed deliveries so orphan cleanup NEVER cancels a provider-confirmed
+    /// approval even if the pre-sweep SQLite commit suffers a transient failure.
+    async fn flush_delivered_plan_approval_sqlite_before_sweep(
+        &self,
+    ) -> std::collections::HashSet<(String, String)> {
+        let mut protected = std::collections::HashSet::new();
+        let entries = self.list_disk_plan_approval_journal(None);
+        for rec in entries {
+            if rec.state != "delivered" && rec.state != "sqlite_committed" {
+                continue;
+            }
+            let key = (rec.agent_id.clone(), rec.request_id.clone());
+            protected.insert(key.clone());
+            if rec.state != "delivered" {
+                self.delivered_plan_approvals
+                    .write()
+                    .await
+                    .entry(key)
+                    .or_insert(rec);
+                continue;
+            }
+            #[cfg(test)]
+            if self
+                .fail_pre_sweep_plan_flush_once
+                .swap(false, Ordering::AcqRel)
+            {
+                tracing::warn!(
+                    agent_id = %rec.agent_id,
+                    request_id = %rec.request_id,
+                    "Simulated transient pre-sweep SQLite flush failure; keeping approval protected from orphan cancellation"
+                );
+                self.delivered_plan_approvals.write().await.insert(key, rec);
+                continue;
+            }
+            let is_approve_build = matches!(
+                rec.action,
+                orbit_protocol::PlanApprovalAction::ApproveAndBuild
+            );
+            let aid = rec.agent_id.clone();
+            let rid = rec.request_id.clone();
+            let decision_str = rec.action.as_decision_str().to_string();
+            let target_mode_opt = is_approve_build.then(|| rec.effective_target_mode.clone());
+            match self
+                .try_store(move |s| {
+                    s.commit_plan_approval_atomic(
+                        &aid,
+                        &rid,
+                        &decision_str,
+                        target_mode_opt.as_ref(),
+                        false,
+                        false,
+                    )
+                })
+                .await
+            {
+                Ok(orbit_store::PlanApprovalCommitOutcome::Committed { .. })
+                | Ok(orbit_store::PlanApprovalCommitOutcome::AlreadyCommitted) => {
+                    let mut committed_rec = rec.clone();
+                    committed_rec.state = "sqlite_committed".to_string();
+                    if let Err(j_err) = self.write_plan_approval_journal(&committed_rec) {
+                        tracing::warn!(
+                            agent_id = %rec.agent_id,
+                            request_id = %rec.request_id,
+                            error = %j_err,
+                            "Failed to checkpoint sqlite_committed plan approval journal before startup sweep"
+                        );
+                    }
+                    self.delivered_plan_approvals
+                        .write()
+                        .await
+                        .insert(key, committed_rec);
+                }
+                Ok(orbit_store::PlanApprovalCommitOutcome::Conflict(stored)) => {
+                    tracing::warn!(
+                        agent_id = %rec.agent_id,
+                        request_id = %rec.request_id,
+                        stored_decision = %stored,
+                        "Plan approval journal conflicted with persisted resolution during startup flush; removing stale journal"
+                    );
+                    protected.remove(&key);
+                    self.delivered_plan_approvals.write().await.remove(&key);
+                    self.remove_plan_approval_journal(&rec.agent_id, &rec.request_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        agent_id = %rec.agent_id,
+                        request_id = %rec.request_id,
+                        error = %err,
+                        "Failed to flush delivered plan approval SQLite commit before startup sweep; protecting gate from orphan cancellation"
+                    );
+                    self.delivered_plan_approvals.write().await.insert(key, rec);
+                }
+            }
+        }
+        protected
+    }
+
+    /// Automatically claims and finalizes any durable `"delivered"`, `"sqlite_committed"`, or
+    /// SQLite-confirmed `"pending_delivery"` plan approval journals left behind by a restart or
+    /// transient follow-up/checkpoint failure so approved builds resume without manual resubmission.
+    async fn replay_plan_approval_journals(self: &Arc<Self>, agent_id: Option<&str>) {
+        let entries = self.list_disk_plan_approval_journal(agent_id);
+        for mut rec in entries {
+            let key = (rec.agent_id.clone(), rec.request_id.clone());
+            if rec.state == "pending_delivery" {
+                let aid_q = rec.agent_id.clone();
+                let rid_q = rec.request_id.clone();
+                let stored = self
+                    .try_store(move |s| s.get_resolved_permission_decision(&aid_q, &rid_q))
+                    .await
+                    .ok()
+                    .flatten();
+                match stored {
+                    Some(stored_dec)
+                        if stored_dec.eq_ignore_ascii_case(rec.action.as_decision_str()) =>
+                    {
+                        rec.state = "sqlite_committed".to_string();
+                        if let Err(j_err) = self.write_plan_approval_journal(&rec) {
+                            tracing::warn!(
+                                agent_id = %rec.agent_id,
+                                request_id = %rec.request_id,
+                                error = %j_err,
+                                "Failed to checkpoint reconciled pending_delivery plan approval journal"
+                            );
+                        }
+                    }
+                    Some(stored_dec) => {
+                        tracing::warn!(
+                            agent_id = %rec.agent_id,
+                            request_id = %rec.request_id,
+                            stored_decision = %stored_dec,
+                            "Removing stale pending_delivery plan approval journal superseded by conflicting resolution"
+                        );
+                        self.remove_plan_approval_journal(&rec.agent_id, &rec.request_id);
+                        continue;
+                    }
+                    None => continue,
+                }
+            } else if rec.state != "delivered" && rec.state != "sqlite_committed" {
+                continue;
+            }
+            {
+                let mut in_flight = self.in_flight_plan_approvals.write().await;
+                if in_flight.contains_key(&key) {
+                    continue;
+                }
+                in_flight.insert(key.clone(), ());
+            }
+            self.delivered_plan_approvals
+                .write()
+                .await
+                .entry(key.clone())
+                .or_insert_with(|| rec.clone());
+            if let Err(err) = self.commit_delivered_plan_approval(&rec).await {
+                tracing::warn!(
+                    agent_id = %rec.agent_id,
+                    request_id = %rec.request_id,
+                    error = %err,
+                    "Deferred plan-approval journal replay failed; durable record retained for retry"
+                );
+            }
+            self.in_flight_plan_approvals.write().await.remove(&key);
+        }
+    }
+
+    async fn commit_delivered_plan_approval(
+        self: &Arc<Self>,
+        rec: &DeliveredPlanApprovalRecord,
+    ) -> anyhow::Result<()> {
+        let key = (rec.agent_id.clone(), rec.request_id.clone());
+        let is_approve_build = matches!(
+            rec.action,
+            orbit_protocol::PlanApprovalAction::ApproveAndBuild
+        );
+
+        if rec.state != "sqlite_committed" {
+            let no_pending = !self.has_pending_human_gates(&rec.agent_id).await;
+            let aid_after = rec.agent_id.clone();
+            let rid_after = rec.request_id.clone();
+            let decision_str = rec.action.as_decision_str().to_string();
+            let target_mode_opt = is_approve_build.then(|| rec.effective_target_mode.clone());
+            let driver_is_live = rec.driver_is_live;
+
+            let outcome = self
+                .try_store(move |s| {
+                    s.commit_plan_approval_atomic(
+                        &aid_after,
+                        &rid_after,
+                        &decision_str,
+                        target_mode_opt.as_ref(),
+                        no_pending,
+                        !driver_is_live,
+                    )
+                })
+                .await?;
+
+            match outcome {
+                orbit_store::PlanApprovalCommitOutcome::Conflict(stored) => {
+                    self.delivered_plan_approvals.write().await.remove(&key);
+                    self.remove_plan_approval_journal(&rec.agent_id, &rec.request_id);
+                    anyhow::bail!(
+                        "plan approval `{}` was already resolved as `{stored}` (cannot apply `{}`)",
+                        rec.request_id,
+                        rec.action.as_decision_str()
+                    );
+                }
+                orbit_store::PlanApprovalCommitOutcome::Committed {
+                    pre_updated,
+                    resolved_event,
+                    post_updated,
+                } => {
+                    // Advance durable state to `sqlite_committed` BEFORE sending any follow-up
+                    // prompt; propagate checkpoint errors so callers never observe silent drift.
+                    let mut committed_rec = rec.clone();
+                    committed_rec.state = "sqlite_committed".to_string();
+                    self.write_plan_approval_journal(&committed_rec)?;
+                    self.delivered_plan_approvals
+                        .write()
+                        .await
+                        .insert(key.clone(), committed_rec);
+
+                    if let Some(updated) = pre_updated {
+                        let _ = self
+                            .broadcast_tx
+                            .send(DaemonBroadcast::AgentUpdated(updated));
+                    }
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::TimelineLive(resolved_event));
+                    if let Some(updated) = post_updated {
+                        let _ = self
+                            .broadcast_tx
+                            .send(DaemonBroadcast::AgentUpdated(updated));
+                    }
+                }
+                orbit_store::PlanApprovalCommitOutcome::AlreadyCommitted => {
+                    // Prior commit with the same decision already persisted; preserve any later
+                    // mode downgrade and advance checkpoint to resume only the idempotent follow-up.
+                    let mut committed_rec = rec.clone();
+                    committed_rec.state = "sqlite_committed".to_string();
+                    self.write_plan_approval_journal(&committed_rec)?;
+                    self.delivered_plan_approvals
+                        .write()
+                        .await
+                        .insert(key.clone(), committed_rec);
+                }
+            }
+        }
+
+        if let Some(followup) = crate::plan_approval::decide_plan_followup(
+            rec.provider,
+            Some(&rec.pending),
+            &rec.request_id,
+            rec.action,
+            rec.effective_edited.as_deref(),
+            rec.feedback.as_deref(),
+            rec.driver_is_live,
+        ) {
+            self.send_prompt_with_options_with_human_flag(
+                &rec.agent_id,
+                followup.wire_prompt,
+                Some(followup.display_prompt),
+                Vec::new(),
+                followup.behavior,
+                Some(rec.followup_message_id.clone()),
+                false,
+            )
+            .await?;
+        }
+
+        // Remove the durable record ONLY after both SQLite commit AND any required follow-up succeed.
+        self.delivered_plan_approvals.write().await.remove(&key);
+        self.remove_plan_approval_journal(&rec.agent_id, &rec.request_id);
+        Ok(())
+    }
+
     pub async fn resolve_plan_approval(
         self: &Arc<Self>,
         agent_id: &str,
@@ -15021,9 +15868,84 @@ impl AgentOrchestrator {
         target_mode: Option<SessionMode>,
     ) -> anyhow::Result<()> {
         let key = (agent_id.to_string(), request_id.clone());
+        // 1. Atomically acquire single-flight ownership of `key` BEFORE inspecting disk/memory
+        //    state or dispatching so concurrent retries never double-finalize or deadlock.
+        {
+            let mut in_flight = self.in_flight_plan_approvals.write().await;
+            if in_flight.contains_key(&key) {
+                anyhow::bail!(
+                    "plan approval `{request_id}` is already awaiting provider acknowledgement; wait for settlement before retrying"
+                );
+            }
+            in_flight.insert(key.clone(), ());
+        }
+        // 2. Check durable/in-memory delivery records in a separate scope (dropping read lock
+        //    strictly before awaiting `commit_delivered_plan_approval`).
+        let existing_record = {
+            let mem = self.delivered_plan_approvals.read().await;
+            mem.get(&key).cloned()
+        }
+        .or_else(|| self.load_plan_approval_journal_entry(agent_id, &request_id));
+        if let Some(mut existing) = existing_record {
+            if existing.state == "delivered" || existing.state == "sqlite_committed" {
+                if existing.action != action {
+                    self.in_flight_plan_approvals.write().await.remove(&key);
+                    anyhow::bail!(
+                        "plan approval `{request_id}` was already delivered to the provider with `{:?}`; cannot re-apply `{action:?}`",
+                        existing.action
+                    );
+                }
+                let res = Box::pin(self.commit_delivered_plan_approval(&existing)).await;
+                self.in_flight_plan_approvals.write().await.remove(&key);
+                return res;
+            }
+            // Pre-restart `"pending_delivery"` intent: compare SQLite against the journal FIRST
+            // so a conflicting caller action NEVER deletes a valid committed build follow-up.
+            let aid_q = agent_id.to_string();
+            let rid_q = request_id.clone();
+            let already_resolved = self
+                .try_store(move |s| s.get_resolved_permission_decision(&aid_q, &rid_q))
+                .await
+                .ok()
+                .flatten();
+            if let Some(stored_dec) = already_resolved {
+                if stored_dec.eq_ignore_ascii_case(existing.action.as_decision_str()) {
+                    // SQLite and journal agree: preserve the recorded approval/follow-up.
+                    if existing.action != action {
+                        self.in_flight_plan_approvals.write().await.remove(&key);
+                        anyhow::bail!(
+                            "plan approval `{request_id}` was already resolved as `{stored_dec}`; cannot apply `{}`",
+                            action.as_decision_str()
+                        );
+                    }
+                    existing.state = "sqlite_committed".to_string();
+                    if let Err(j_err) = self.write_plan_approval_journal(&existing) {
+                        self.in_flight_plan_approvals.write().await.remove(&key);
+                        return Err(j_err);
+                    }
+                    let res = Box::pin(self.commit_delivered_plan_approval(&existing)).await;
+                    self.in_flight_plan_approvals.write().await.remove(&key);
+                    return res;
+                }
+                // SQLite disagrees with journal (e.g., `"cancelled"` on restart vs `"approved"`):
+                // remove the stale journal without touching mode or sending a follow-up.
+                self.remove_plan_approval_journal(agent_id, &request_id);
+                self.delivered_plan_approvals.write().await.remove(&key);
+                self.in_flight_plan_approvals.write().await.remove(&key);
+                anyhow::bail!(
+                    "plan approval `{request_id}` was already resolved as `{stored_dec}` (cannot apply `{}`)",
+                    action.as_decision_str()
+                );
+            }
+            self.in_flight_plan_approvals.write().await.remove(&key);
+            anyhow::bail!(
+                "plan approval `{request_id}` has an unresolved pre-restart delivery intent; inspect agent status before retrying"
+            );
+        }
+
         // Atomically verify & single-claim the pending plan approval gate so concurrent or stale
         // calls cannot execute a build/mode transition twice and non-plan permissions are untouched.
-        let pending = {
+        let pending_res: anyhow::Result<PendingPermissionSummary> = async {
             let mut guard = self.pending_permissions.write().await;
             if self
                 .evaluating_permissions
@@ -15045,7 +15967,7 @@ impl AgentOrchestrator {
                     );
                 }
                 Some(_) => match guard.remove(&key) {
-                    Some(claimed) => claimed,
+                    Some(claimed) => Ok(claimed),
                     None => {
                         anyhow::bail!(
                             "no pending plan approval `{request_id}` for agent `{agent_id}`"
@@ -15053,10 +15975,22 @@ impl AgentOrchestrator {
                     }
                 },
             }
+        }
+        .await;
+        let pending = match pending_res {
+            Ok(p) => p,
+            Err(e) => {
+                self.in_flight_plan_approvals.write().await.remove(&key);
+                return Err(e);
+            }
         };
 
         let Some(plan) = pending.plan_approval.clone() else {
-            self.pending_permissions.write().await.insert(key, pending);
+            self.pending_permissions
+                .write()
+                .await
+                .insert(key.clone(), pending);
+            self.in_flight_plan_approvals.write().await.remove(&key);
             anyhow::bail!(
                 "pending permission `{request_id}` for agent `{agent_id}` is not a plan approval gate"
             );
@@ -15066,11 +16000,19 @@ impl AgentOrchestrator {
         let agent = match self.try_store(move |s| s.get_agent(&aid_plan)).await {
             Ok(Some(ag)) => ag,
             Ok(None) => {
-                self.pending_permissions.write().await.insert(key, pending);
+                self.pending_permissions
+                    .write()
+                    .await
+                    .insert(key.clone(), pending);
+                self.in_flight_plan_approvals.write().await.remove(&key);
                 anyhow::bail!("agent `{agent_id}` not found");
             }
             Err(e) => {
-                self.pending_permissions.write().await.insert(key, pending);
+                self.pending_permissions
+                    .write()
+                    .await
+                    .insert(key.clone(), pending);
+                self.in_flight_plan_approvals.write().await.remove(&key);
                 return Err(e);
             }
         };
@@ -15093,7 +16035,7 @@ impl AgentOrchestrator {
             .clone()
             .filter(|m| !matches!(m, SessionMode::Plan));
         let effective_target_mode = target_mode
-            .or(saved_pre_plan)
+            .or_else(|| saved_pre_plan.clone())
             .or(account_default_mode)
             .unwrap_or(SessionMode::Default);
         let effective_edited = edited_plan_markdown
@@ -15102,23 +16044,33 @@ impl AgentOrchestrator {
         // Reserve a delivery permit on the live driver channel BEFORE mutating disk or mode so
         // driver send failure (including a dying `live_agents` entry whose `cmd_tx` just closed)
         // never leaves mode mutated or silently consumes the pending gate.
-        let live_tx = self
+        let live_opt = self
             .live_agents
             .read()
             .await
             .get(agent_id)
-            .map(|e| e.cmd_tx.clone());
-        let driver_is_live = live_tx.is_some();
-        let driver_permit = if let Some(ref tx) = live_tx {
+            .map(|e| (e.cmd_tx.clone(), e.evt_tx.is_some()));
+        let driver_is_live = live_opt.is_some();
+        let (driver_permit, is_real_driver) = if let Some((ref tx, is_real)) = live_opt {
             match tx.reserve().await {
-                Ok(permit) => Some(permit),
+                Ok(permit) => (Some(permit), is_real),
                 Err(_) => {
-                    self.pending_permissions.write().await.insert(key, pending);
+                    if let Some(prev) = saved_pre_plan {
+                        self.pre_plan_modes
+                            .write()
+                            .await
+                            .insert(agent_id.to_string(), prev);
+                    }
+                    self.pending_permissions
+                        .write()
+                        .await
+                        .insert(key.clone(), pending);
+                    self.in_flight_plan_approvals.write().await.remove(&key);
                     anyhow::bail!("agent session not active");
                 }
             }
         } else {
-            None
+            (None, false)
         };
 
         if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
@@ -15137,116 +16089,247 @@ impl AgentOrchestrator {
                     Ok(true) => {}
                     Ok(false) => {
                         drop(driver_permit);
-                        self.pending_permissions.write().await.insert(key, pending);
+                        if let Some(prev) = saved_pre_plan {
+                            self.pre_plan_modes
+                                .write()
+                                .await
+                                .insert(agent_id.to_string(), prev);
+                        }
+                        self.pending_permissions
+                            .write()
+                            .await
+                            .insert(key.clone(), pending);
+                        self.in_flight_plan_approvals.write().await.remove(&key);
                         anyhow::bail!(
                             "cannot save edited plan: `{fp}` is outside verified plan roots"
                         );
                     }
                     Err(err_msg) => {
                         drop(driver_permit);
-                        self.pending_permissions.write().await.insert(key, pending);
+                        if let Some(prev) = saved_pre_plan {
+                            self.pre_plan_modes
+                                .write()
+                                .await
+                                .insert(agent_id.to_string(), prev);
+                        }
+                        self.pending_permissions
+                            .write()
+                            .await
+                            .insert(key.clone(), pending);
+                        self.in_flight_plan_approvals.write().await.remove(&key);
                         anyhow::bail!("{err_msg}");
                     }
                 }
             }
-
-            let aid_mode = agent_id.to_string();
-            let mode_to_set = effective_target_mode.clone();
-            if let Err(e) = self
-                .try_store(move |s| s.update_agent_mode(&aid_mode, &mode_to_set))
-                .await
-            {
-                drop(driver_permit);
-                self.pending_permissions.write().await.insert(key, pending);
-                return Err(e);
-            }
         }
 
-        // Infallible commit to live driver (permit already reserved).
-        if let Some(permit) = driver_permit {
-            permit.send(DriverCommand::ResolvePlanApproval {
-                request_id: request_id.clone(),
-                action,
-                edited_plan_markdown: effective_edited.clone(),
-                feedback: feedback.clone(),
-                target_mode: effective_target_mode.clone(),
-            });
-        }
-
-        let no_pending = !self.has_pending_human_gates(agent_id).await;
-        let is_approve_build =
-            matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild);
-        let aid_after = agent_id.to_string();
-        let rid_after = request_id.clone();
-        let decision_str = action.as_decision_str().to_string();
-        if let Ok((pre_updated, ev_opt, post_updated)) = self
-            .with_store(move |s| {
-                let pre_updated = if is_approve_build {
-                    s.get_agent(&aid_after).ok().flatten()
-                } else {
-                    None
-                };
-                let ev = s
-                    .append_timeline_event(
-                        &aid_after,
-                        1,
-                        None,
-                        TimelinePayload::PermissionResolved {
-                            request_id: rid_after,
-                            decision: decision_str,
-                        },
-                    )
-                    .ok();
-                let post_updated = if no_pending {
-                    let _ = s.set_agent_attention(&aid_after, AttentionState::None);
-                    if !driver_is_live {
-                        let _ = s.update_agent_status(&aid_after, &AgentStatus::Idle);
-                    }
-                    s.get_agent(&aid_after).ok().flatten()
-                } else {
-                    None
-                };
-                (pre_updated, ev, post_updated)
-            })
-            .await
-        {
-            if let Some(updated) = pre_updated {
-                let _ = self
-                    .broadcast_tx
-                    .send(DaemonBroadcast::AgentUpdated(updated));
-            }
-            if let Some(ev) = ev_opt {
-                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
-            }
-            if let Some(updated) = post_updated {
-                let _ = self
-                    .broadcast_tx
-                    .send(DaemonBroadcast::AgentUpdated(updated));
-            }
-        }
-
-        if let Some(followup) = crate::plan_approval::decide_plan_followup(
-            agent.provider,
-            Some(&pending),
-            &request_id,
+        let mut delivered_rec = DeliveredPlanApprovalRecord {
+            agent_id: agent_id.to_string(),
+            request_id: request_id.clone(),
+            provider: agent.provider,
+            pending: pending.clone(),
             action,
-            effective_edited.as_deref(),
-            feedback.as_deref(),
+            effective_target_mode: effective_target_mode.clone(),
+            effective_edited: effective_edited.clone(),
+            feedback: feedback.clone(),
             driver_is_live,
-        ) {
-            self.send_prompt_with_options_with_human_flag(
-                agent_id,
-                followup.wire_prompt,
-                Some(followup.display_prompt),
-                Vec::new(),
-                followup.behavior,
-                None,
-                false,
-            )
-            .await?;
+            state: "pending_delivery".to_string(),
+            followup_message_id: format!("plan_followup_{request_id}"),
+        };
+
+        // Persist durable `"pending_delivery"` intent BEFORE dispatching to a live real driver so
+        // a daemon crash/restart after provider acceptance never loses delivery state.
+        if driver_permit.is_some()
+            && is_real_driver
+            && let Err(j_err) = self.write_plan_approval_journal(&delivered_rec)
+        {
+            drop(driver_permit);
+            if let Some(prev) = saved_pre_plan {
+                self.pre_plan_modes
+                    .write()
+                    .await
+                    .insert(agent_id.to_string(), prev);
+            }
+            self.pending_permissions
+                .write()
+                .await
+                .insert(key.clone(), pending);
+            self.in_flight_plan_approvals.write().await.remove(&key);
+            anyhow::bail!(
+                "failed to persist pre-send plan approval delivery intent for `{request_id}`: {j_err}"
+            );
         }
 
-        Ok(())
+        // Dispatch to live driver and await driver acknowledgement BEFORE committing the new
+        // mode or `PermissionResolved` in SQLite so an unsupported/failed provider mode switch
+        // leaves both driver and daemon consistently in Plan with the gate still pending.
+        let plan_receipt_rx = if let Some(permit) = driver_permit {
+            if is_real_driver {
+                let (receipt, rx) = orbit_providers::driver::PermissionDeliveryReceipt::new();
+                permit.send(DriverCommand::ResolvePlanApproval {
+                    request_id: request_id.clone(),
+                    action,
+                    edited_plan_markdown: effective_edited.clone(),
+                    feedback: feedback.clone(),
+                    target_mode: effective_target_mode.clone(),
+                    delivery_receipt: Some(receipt),
+                });
+                Some(rx)
+            } else {
+                permit.send(DriverCommand::ResolvePlanApproval {
+                    request_id: request_id.clone(),
+                    action,
+                    edited_plan_markdown: effective_edited.clone(),
+                    feedback: feedback.clone(),
+                    target_mode: effective_target_mode.clone(),
+                    delivery_receipt: None,
+                });
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(mut rx) = plan_receipt_rx {
+            match tokio::time::timeout(Duration::from_secs(10), &mut rx).await {
+                Ok(Ok(Ok(()))) => {
+                    delivered_rec.state = "delivered".to_string();
+                    if let Err(j_err) = self.write_plan_approval_journal(&delivered_rec) {
+                        self.delivered_plan_approvals
+                            .write()
+                            .await
+                            .insert(key.clone(), delivered_rec);
+                        self.in_flight_plan_approvals.write().await.remove(&key);
+                        return Err(j_err);
+                    }
+                    self.delivered_plan_approvals
+                        .write()
+                        .await
+                        .insert(key.clone(), delivered_rec.clone());
+                }
+                Ok(Ok(Err(msg))) => {
+                    // Confirmed non-delivery: driver retained/re-inserted the pending gate and
+                    // did NOT change native mode or release the provider. Safe to restore state.
+                    self.remove_plan_approval_journal(agent_id, &request_id);
+                    if let Some(prev) = saved_pre_plan {
+                        self.pre_plan_modes
+                            .write()
+                            .await
+                            .insert(agent_id.to_string(), prev);
+                    }
+                    self.pending_permissions
+                        .write()
+                        .await
+                        .insert(key.clone(), pending);
+                    self.in_flight_plan_approvals.write().await.remove(&key);
+                    anyhow::bail!("{msg}");
+                }
+                Ok(Err(_)) => {
+                    // Driver dropped the receipt channel (exited/disconnected while in flight or
+                    // after native mode already switched): leave durable `pending_delivery` record
+                    // on disk and do NOT reopen the gate as retryable.
+                    self.in_flight_plan_approvals.write().await.remove(&key);
+                    anyhow::bail!(
+                        "plan approval `{request_id}` outcome is indeterminate (driver disconnected before acknowledging)"
+                    );
+                }
+                Err(_) => {
+                    // Timed out while the driver still owns the in-flight mode switch. Keep `key`
+                    // in `in_flight_plan_approvals` and keep the durable `"pending_delivery"`
+                    // journal on disk; reconcile asynchronously when the driver finally settles.
+                    let orch_bg = Arc::clone(self);
+                    let key_bg = key.clone();
+                    let aid_bg = agent_id.to_string();
+                    let rid_bg = request_id.clone();
+                    tokio::spawn(async move {
+                        match rx.await {
+                            Ok(Ok(())) => {
+                                delivered_rec.state = "delivered".to_string();
+                                if let Err(j_err) =
+                                    orch_bg.write_plan_approval_journal(&delivered_rec)
+                                {
+                                    tracing::warn!(
+                                        agent_id = %aid_bg,
+                                        request_id = %rid_bg,
+                                        error = %j_err,
+                                        "Failed to checkpoint late-delivered plan approval journal; retaining in memory for recovery"
+                                    );
+                                }
+                                orch_bg
+                                    .delivered_plan_approvals
+                                    .write()
+                                    .await
+                                    .insert(key_bg.clone(), delivered_rec.clone());
+                                if let Err(commit_err) =
+                                    orch_bg.commit_delivered_plan_approval(&delivered_rec).await
+                                {
+                                    tracing::warn!(
+                                        agent_id = %aid_bg,
+                                        request_id = %rid_bg,
+                                        error = %commit_err,
+                                        "Late plan-approval commit/follow-up failed; durable record retained for retry or startup reconciliation"
+                                    );
+                                }
+                                orch_bg
+                                    .in_flight_plan_approvals
+                                    .write()
+                                    .await
+                                    .remove(&key_bg);
+                            }
+                            Ok(Err(_)) => {
+                                orch_bg.remove_plan_approval_journal(&aid_bg, &rid_bg);
+                                if let Some(prev) = saved_pre_plan {
+                                    orch_bg.pre_plan_modes.write().await.insert(aid_bg, prev);
+                                }
+                                orch_bg
+                                    .pending_permissions
+                                    .write()
+                                    .await
+                                    .insert(key_bg.clone(), pending);
+                                orch_bg
+                                    .in_flight_plan_approvals
+                                    .write()
+                                    .await
+                                    .remove(&key_bg);
+                                let snapshot = orch_bg.list_pending_permissions(None).await;
+                                let _ = orch_bg
+                                    .broadcast_tx
+                                    .send(DaemonBroadcast::PendingPermissionsChanged(snapshot));
+                            }
+                            Err(_) => {
+                                // Leave durable `pending_delivery` journal on disk.
+                                orch_bg
+                                    .in_flight_plan_approvals
+                                    .write()
+                                    .await
+                                    .remove(&key_bg);
+                            }
+                        }
+                    });
+                    anyhow::bail!(
+                        "timed out awaiting plan approval driver acknowledgement; awaiting settlement before retry"
+                    );
+                }
+            }
+        } else {
+            delivered_rec.state = "delivered".to_string();
+            if let Err(j_err) = self.write_plan_approval_journal(&delivered_rec) {
+                self.delivered_plan_approvals
+                    .write()
+                    .await
+                    .insert(key.clone(), delivered_rec);
+                self.in_flight_plan_approvals.write().await.remove(&key);
+                return Err(j_err);
+            }
+            self.delivered_plan_approvals
+                .write()
+                .await
+                .insert(key.clone(), delivered_rec.clone());
+        }
+
+        let commit_res = Box::pin(self.commit_delivered_plan_approval(&delivered_rec)).await;
+        self.in_flight_plan_approvals.write().await.remove(&key);
+        commit_res
     }
 
     pub async fn answer_question(
@@ -17968,22 +19051,32 @@ impl AgentOrchestrator {
         reattach_existing_shim: bool,
         expected_gen: u64,
     ) -> anyhow::Result<mpsc::Sender<DriverCommand>> {
-        let start_lock = self.agent_start_lock(&summary.agent_id).await;
-        let _start_guard = start_lock.lock().await;
-        if self.current_generation(&summary.agent_id).await != expected_gen {
-            anyhow::bail!("agent session was reset before startup");
+        let res = {
+            let start_lock = self.agent_start_lock(&summary.agent_id).await;
+            let _start_guard = start_lock.lock().await;
+            if self.current_generation(&summary.agent_id).await != expected_gen {
+                anyhow::bail!("agent session was reset before startup");
+            }
+            Box::pin(self.spawn_and_wire_driver_locked(
+                summary,
+                executable,
+                resume_session_id,
+                fork_from_session_id,
+                native_fork_only,
+                explicit_handoff_context,
+                reattach_existing_shim,
+                expected_gen,
+            ))
+            .await
+        };
+        if res.is_ok() {
+            let orch = Arc::clone(self);
+            let aid = summary.agent_id.clone();
+            tokio::spawn(async move {
+                orch.replay_plan_approval_journals(Some(&aid)).await;
+            });
         }
-        Box::pin(self.spawn_and_wire_driver_locked(
-            summary,
-            executable,
-            resume_session_id,
-            fork_from_session_id,
-            native_fork_only,
-            explicit_handoff_context,
-            reattach_existing_shim,
-            expected_gen,
-        ))
-        .await
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -20327,7 +21420,7 @@ impl AgentOrchestrator {
                     "http://127.0.0.1:{daemon_port}/mcp/agents?caller_agent_id={}",
                     summary.agent_id
                 ),
-                bearer_token: self.mcp_token.clone(),
+                bearer_token: crate::mcp::issue_agent_mcp_token(&self.mcp_token, &summary.agent_id),
                 stdio_command: self.effective_orbit_exe(),
                 stdio_args: vec![
                     "--home".into(),
@@ -28297,6 +29390,7 @@ mod fast_mode_orchestrator_tests {
             effort: None,
             fast_mode,
             mode: SessionMode::AcceptEdits,
+            profile_mode_resolution: ProfileModeResolution::FallbackIfDefault,
             initial_prompt: String::new(),
             initial_display_prompt: None,
             initial_badges: Vec::new(),
@@ -47844,6 +48938,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             board_cas_supported: true,
             composer_draft_sync_supported: true,
             supports_rich_side_sessions: true,
+            supports_exact_create_mode: true,
         };
         let connected = crate::connected_hosts::ConnectedHostsManager::new(
             host_info.host_id.clone(),
@@ -50473,6 +51568,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             effort: None,
             fast_mode: None,
             mode: SessionMode::AcceptEdits,
+            profile_mode_resolution: ProfileModeResolution::Exact,
             initial_prompt: "Audit folding logic".into(),
             initial_display_prompt: None,
             initial_badges: Vec::new(),
@@ -85640,6 +86736,537 @@ while True:
         let ag_plan_after = store.get_agent("ag_plan").expect("get").expect("exists");
         assert_eq!(ag_plan_after.mode, SessionMode::FullAccess);
 
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn full_access_transition_reconciles_ordinary_pending_and_preserves_protected_gates() {
+        let home_dir = std::env::temp_dir().join(format!(
+            "orbit-fa-transition-reconcile-{}",
+            Uuid::new_v4().simple()
+        ));
+        let ws_dir = home_dir.join("repo");
+        std::fs::create_dir_all(&ws_dir).expect("create ws");
+        let store = Arc::new(OrbitStore::open_in_memory().expect("store"));
+        let orch = AgentOrchestrator::new(
+            home_dir.clone(),
+            "host_test".into(),
+            "tok".into(),
+            Arc::new(RwLock::new(0)),
+            Arc::new(RwLock::new(OrchestrationConfig::default())),
+            Arc::clone(&store),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            crate::hooks::HooksEngine::new(home_dir.clone()),
+        )
+        .await;
+
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_rec".into(),
+                title: "Repo".into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_rec".into(),
+                    workspace_id: "ws_rec".into(),
+                    cwd: ws_dir.to_string_lossy().to_string(),
+                    title: "ag_rec".into(),
+                    provider: ProviderKind::OpenCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::AwaitingPermission {
+                        turn_id: "t1".into(),
+                        request_id: "perm_ok".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::Permission,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                },
+                None,
+            )
+            .expect("upsert agent");
+
+        // Add an explicit Deny rule that MUST NOT be auto-approved during FullAccess transition.
+        orch.upsert_permission_rule(orbit_protocol::UpsertPermissionRuleInput {
+            id: None,
+            scope_kind: orbit_protocol::PermissionRuleScopeKind::Host,
+            project_cwd: None,
+            provider: None,
+            tool_kind: orbit_protocol::PermissionRuleToolKind::Shell,
+            pattern_kind: orbit_protocol::PermissionRulePatternKind::CommandPrefix,
+            pattern: "rm -rf".into(),
+            decision: orbit_protocol::PermissionRuleDecision::Deny,
+            source: orbit_protocol::PermissionRuleSource::Manual,
+            note: Some("Block rm -rf".into()),
+        })
+        .expect("upsert deny rule");
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let gen_rec = orch.bump_generation("ag_rec").await;
+        let dummy = tokio::spawn(async {});
+        orch.live_agents.write().await.insert(
+            "ag_rec".into(),
+            LiveAgentEntry {
+                generation: gen_rec,
+                cmd_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: dummy.abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+
+        // Background responder that confirms both SetMode and ResolvePermission receipts cleanly.
+        let resolved_cmds = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let resolved_cmds_bg = Arc::clone(&resolved_cmds);
+        let driver_task = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    DriverCommand::SetMode { ack: Some(tx), .. } => {
+                        tx.send(
+                            orbit_providers::driver::ControlCommandOutcome::applied_local_only(),
+                        );
+                    }
+                    DriverCommand::ResolvePermission {
+                        request_id,
+                        decision,
+                        delivery_receipt,
+                    } => {
+                        resolved_cmds_bg
+                            .lock()
+                            .expect("lock")
+                            .push((request_id, decision));
+                        if let Some(r) = delivery_receipt {
+                            r.confirm_ok();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut pending = orch.pending_permissions.write().await;
+        // 1. Ordinary pending permission -> MUST be auto-resolved once with "allow".
+        pending.insert(
+            ("ag_rec".into(), "perm_ok".into()),
+            orbit_protocol::PendingPermissionSummary {
+                agent_id: "ag_rec".into(),
+                agent_title: "ag_rec".into(),
+                workspace_id: "ws_rec".into(),
+                request_id: "perm_ok".into(),
+                title: "Run cargo test".into(),
+                detail: ToolCallDetail::Shell {
+                    command: "cargo test".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                allowed_decisions: vec!["allow".into(), "deny".into()],
+                guardian_assessment: None,
+                plan_approval: None,
+                human_only: false,
+                router_recommendation: None,
+                created_at: now,
+            },
+        );
+        // 2. Human-only pending permission -> MUST remain pending.
+        pending.insert(
+            ("ag_rec".into(), "perm_human".into()),
+            orbit_protocol::PendingPermissionSummary {
+                agent_id: "ag_rec".into(),
+                agent_title: "ag_rec".into(),
+                workspace_id: "ws_rec".into(),
+                request_id: "perm_human".into(),
+                title: "Chained shell".into(),
+                detail: ToolCallDetail::Shell {
+                    command: "git status && git diff".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                allowed_decisions: vec!["allow".into(), "deny".into()],
+                guardian_assessment: None,
+                plan_approval: None,
+                human_only: true,
+                router_recommendation: None,
+                created_at: now,
+            },
+        );
+        // 3. Plan approval gate -> MUST remain pending.
+        pending.insert(
+            ("ag_rec".into(), "perm_plan".into()),
+            orbit_protocol::PendingPermissionSummary {
+                agent_id: "ag_rec".into(),
+                agent_title: "ag_rec".into(),
+                workspace_id: "ws_rec".into(),
+                request_id: "perm_plan".into(),
+                title: "ExitPlanMode".into(),
+                detail: ToolCallDetail::Generic {
+                    tool_name: "ExitPlanMode".into(),
+                    arguments_json: "{}".into(),
+                },
+                allowed_decisions: vec!["approve_and_build".into(), "dismiss".into()],
+                guardian_assessment: None,
+                plan_approval: Some(orbit_protocol::PlanApprovalPayload {
+                    plan_markdown: "# Plan".into(),
+                    plan_title: Some("Plan".into()),
+                    plan_file_path: None,
+                    plan_file_backed: false,
+                    allowed_prompts: vec![],
+                    summary: None,
+                    source: None,
+                }),
+                human_only: true,
+                router_recommendation: None,
+                created_at: now,
+            },
+        );
+        // 4. Explicit Deny-rule matched command -> MUST remain pending (never auto-allowed).
+        pending.insert(
+            ("ag_rec".into(), "perm_deny_rule".into()),
+            orbit_protocol::PendingPermissionSummary {
+                agent_id: "ag_rec".into(),
+                agent_title: "ag_rec".into(),
+                workspace_id: "ws_rec".into(),
+                request_id: "perm_deny_rule".into(),
+                title: "Destructive".into(),
+                detail: ToolCallDetail::Shell {
+                    command: "rm -rf /tmp/foo".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                allowed_decisions: vec!["allow".into(), "deny".into()],
+                guardian_assessment: None,
+                plan_approval: None,
+                human_only: false,
+                router_recommendation: None,
+                created_at: now,
+            },
+        );
+        drop(pending);
+
+        orch.set_session_mode("ag_rec", SessionMode::FullAccess)
+            .await
+            .expect("set FullAccess");
+
+        let dispatched = resolved_cmds.lock().expect("lock").clone();
+        assert_eq!(
+            dispatched,
+            vec![("perm_ok".to_string(), "allow".to_string())]
+        );
+
+        let remaining_ids: Vec<String> = orch
+            .list_pending_permissions(Some("ag_rec"))
+            .await
+            .into_iter()
+            .map(|p| p.request_id)
+            .collect();
+        assert!(!remaining_ids.contains(&"perm_ok".to_string()));
+        assert!(remaining_ids.contains(&"perm_human".to_string()));
+        assert!(remaining_ids.contains(&"perm_plan".to_string()));
+        assert!(remaining_ids.contains(&"perm_deny_rule".to_string()));
+
+        driver_task.abort();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn delivered_plan_journal_survives_transient_pre_sweep_failure_and_replays_followup_once()
+    {
+        let home_dir = std::env::temp_dir().join(format!(
+            "orbit_plan_sweep_rec_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        let db_path = home_dir.join("orbit.db");
+        let store = Arc::new(orbit_store::OrbitStore::open(&db_path).expect("open store"));
+        let orch = AgentOrchestrator::new(
+            home_dir.clone(),
+            "host_test".into(),
+            "tok".into(),
+            Arc::new(RwLock::new(0)),
+            Arc::new(RwLock::new(OrchestrationConfig::default())),
+            Arc::clone(&store),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            crate::hooks::HooksEngine::new(home_dir.clone()),
+        )
+        .await;
+        let now = Utc::now();
+
+        store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_plan_rec".into(),
+                title: "Plan Rec".into(),
+                cwd: home_dir.to_string_lossy().to_string(),
+                source_cwd: None,
+                is_worktree: false,
+                git_branch: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+
+        let agent = orbit_protocol::AgentSummary {
+            agent_id: "ag_plan_rec".into(),
+            workspace_id: "ws_plan_rec".into(),
+            cwd: home_dir.to_string_lossy().to_string(),
+            title: "Codex Plan".into(),
+            provider: ProviderKind::Acp,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Plan,
+            status: AgentStatus::AwaitingPermission {
+                request_id: "cplan_sweep_1".into(),
+                turn_id: "t1".into(),
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::Permission,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: Some("nonexistent_test_acp_binary".into()),
+            has_pending_async_work: false,
+        };
+        store.upsert_agent(&agent, None).expect("upsert agent");
+
+        let plan_payload = orbit_protocol::PlanApprovalPayload {
+            plan_markdown: "# Plan\n1. Build feature".into(),
+            plan_title: Some("Plan".into()),
+            plan_file_path: None,
+            summary: None,
+            plan_file_backed: false,
+            allowed_prompts: Vec::new(),
+            source: Some("codex_plan".into()),
+        };
+        let pending_summary = orbit_protocol::PendingPermissionSummary {
+            agent_id: "ag_plan_rec".into(),
+            agent_title: "Codex Plan".into(),
+            workspace_id: "ws_plan_rec".into(),
+            request_id: "cplan_sweep_1".into(),
+            title: "Plan Approval".into(),
+            detail: ToolCallDetail::Generic {
+                tool_name: "ExitPlanMode".into(),
+                arguments_json: "{}".into(),
+            },
+            allowed_decisions: vec!["allow".into(), "deny".into()],
+            guardian_assessment: None,
+            plan_approval: Some(plan_payload.clone()),
+            human_only: true,
+            router_recommendation: None,
+            created_at: now,
+        };
+
+        store
+            .append_timeline_event(
+                "ag_plan_rec",
+                1,
+                Some("t1"),
+                TimelinePayload::PermissionRequest {
+                    request_id: "cplan_sweep_1".into(),
+                    title: "Plan Approval".into(),
+                    detail: pending_summary.detail.clone(),
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: Some(plan_payload),
+                },
+            )
+            .expect("append perm req");
+
+        let delivered_rec = DeliveredPlanApprovalRecord {
+            agent_id: "ag_plan_rec".into(),
+            request_id: "cplan_sweep_1".into(),
+            provider: ProviderKind::Acp,
+            pending: pending_summary,
+            action: orbit_protocol::PlanApprovalAction::ApproveAndBuild,
+            effective_target_mode: SessionMode::FullAccess,
+            effective_edited: None,
+            feedback: None,
+            driver_is_live: true,
+            state: "delivered".into(),
+            followup_message_id: "plan_followup_cplan_sweep_1".into(),
+        };
+        orch.write_plan_approval_journal(&delivered_rec)
+            .expect("write delivered plan journal");
+
+        // Fail ONLY the pre-sweep SQLite commit, simulating a transient DB error right before
+        // orphan cleanup runs on an agent whose shim has exited.
+        orch.fail_pre_sweep_plan_flush_once
+            .store(true, Ordering::Release);
+        let _ = orch.reattach_or_recover_agents().await;
+
+        // Wait briefly for the startup background replay task (which will commit SQLite to
+        // `approved` + `FullAccess`, then fail to spawn the nonexistent test binary so the
+        // journal remains durable as `sqlite_committed` for the follow-up).
+        for _ in 0..50 {
+            if store
+                .get_resolved_permission_decision("ag_plan_rec", "cplan_sweep_1")
+                .expect("query decision")
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            store
+                .get_resolved_permission_decision("ag_plan_rec", "cplan_sweep_1")
+                .expect("query decision")
+                .as_deref(),
+            Some(orbit_protocol::PlanApprovalAction::ApproveAndBuild.as_decision_str()),
+            "orphan cleanup must NEVER cancel a provider-confirmed plan approval"
+        );
+        assert_eq!(
+            store
+                .get_agent("ag_plan_rec")
+                .expect("get agent")
+                .expect("agent exists")
+                .mode,
+            SessionMode::FullAccess
+        );
+
+        // Attach a stub live driver that acknowledges `SendPrompt` receipts cleanly, then replay
+        // twice to confirm the follow-up is sent exactly once and the journal is cleaned up.
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<DriverCommand>(8);
+        let followups_rec = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let followups_bg = Arc::clone(&followups_rec);
+        let stub_driver = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let DriverCommand::SendPrompt { ref message_id, .. } = cmd {
+                    followups_bg.lock().expect("lock").push(message_id.clone());
+                    cmd.acknowledge_delivery();
+                }
+            }
+        });
+        let gen_live = orch.bump_generation("ag_plan_rec").await;
+        let dummy = tokio::spawn(async {});
+        orch.live_agents.write().await.insert(
+            "ag_plan_rec".into(),
+            LiveAgentEntry {
+                generation: gen_live,
+                cmd_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: dummy.abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        // Wait until any in-flight startup replay task settles, then invoke replay twice.
+        for _ in 0..50 {
+            if !orch
+                .in_flight_plan_approvals
+                .read()
+                .await
+                .contains_key(&("ag_plan_rec".into(), "cplan_sweep_1".into()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        orch.replay_plan_approval_journals(Some("ag_plan_rec"))
+            .await;
+        orch.replay_plan_approval_journals(Some("ag_plan_rec"))
+            .await;
+
+        let followups = followups_rec.lock().expect("lock").clone();
+        assert_eq!(
+            followups,
+            vec![Some("plan_followup_cplan_sweep_1".to_string())],
+            "approved build follow-up must be delivered exactly once"
+        );
+        assert!(
+            orch.load_plan_approval_journal_entry("ag_plan_rec", "cplan_sweep_1")
+                .is_none(),
+            "durable plan approval journal must be removed after both SQLite commit and follow-up succeed"
+        );
+
+        stub_driver.abort();
         let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

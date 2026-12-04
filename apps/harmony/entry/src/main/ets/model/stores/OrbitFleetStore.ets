@@ -6,7 +6,9 @@ import {
   HostCardDto,
   HostDetailDto,
   SidebarConversationDto,
-  SidebarProjectGroupDto
+  SidebarProjectGroupDto,
+  isHostConnectionConnecting,
+  isHostConnectionOnline
 } from '../OrbitTypes';
 import { OrbitFleetBridge } from '../OrbitCoreBridge';
 import { orbitLogWarn } from '../OrbitLogger';
@@ -36,14 +38,51 @@ export interface OrbitSidebarRow {
   readonly topGapVp?: number;
 }
 
+export interface OrbitFleetHealthSummary {
+  readonly totalCount: number;
+  readonly onlineCount: number;
+  readonly connectingCount: number;
+  readonly offlineCount: number;
+  readonly showPill: boolean;
+}
+
+/**
+ * Pure Desktop-parity fleet health pill summary for the mobile sidebar footer.
+ * Shows the pill whenever 2+ hosts are paired, OR a single paired host is offline/connecting.
+ */
+export function computeOrbitFleetHealth(hosts: HostCardDto[]): OrbitFleetHealthSummary {
+  let onlineCount = 0;
+  let connectingCount = 0;
+  let offlineCount = 0;
+  for (let i = 0; i < hosts.length; i += 1) {
+    const state = hosts[i].connection_state;
+    if (isHostConnectionOnline(state)) {
+      onlineCount += 1;
+    } else if (isHostConnectionConnecting(state)) {
+      connectingCount += 1;
+    } else {
+      offlineCount += 1;
+    }
+  }
+  const totalCount = hosts.length;
+  const showPill = totalCount > 1 || (totalCount === 1 && onlineCount === 0);
+  return {
+    totalCount,
+    onlineCount,
+    connectingCount,
+    offlineCount,
+    showPill
+  };
+}
+
 function conversationCompositeKey(hostId: string, agentId: string): string {
   return `${hostId}::${agentId}`;
 }
 
 function filterConversationsForSidebar(
   items: SidebarConversationDto[] | undefined,
-  selectedHostId: string,
-  excludedAgentKey: string
+  excludedAgentKey: string,
+  excludedCompositeKeys: ReadonlySet<string> | null = null
 ): SidebarConversationDto[] {
   if (items === undefined || items.length === 0) {
     return [];
@@ -51,13 +90,11 @@ function filterConversationsForSidebar(
   const out: SidebarConversationDto[] = [];
   for (let i = 0; i < items.length; i += 1) {
     const conv = items[i];
-    if (selectedHostId.length > 0 && conv.host_id !== selectedHostId) {
+    const key = conversationCompositeKey(conv.host_id, conv.agent.agent_id);
+    if (excludedAgentKey.length > 0 && key === excludedAgentKey) {
       continue;
     }
-    if (
-      excludedAgentKey.length > 0 &&
-      conversationCompositeKey(conv.host_id, conv.agent.agent_id) === excludedAgentKey
-    ) {
+    if (excludedCompositeKeys !== null && excludedCompositeKeys.has(key)) {
       continue;
     }
     out.push(conv);
@@ -76,16 +113,18 @@ export function projectHiddenScopeKey(hostId: string, cwd: string): string {
 
 /**
  * Pure deterministic builder flattening `FleetSidebarDto` into virtualized `OrbitSidebarRow[]`
- * with stable `hdr:` / `conv:` / `proj:` keys.
+ * with stable `hdr:` / `conv:` / `proj:` keys across ALL paired hosts (Desktop parity).
  *
  * Rules:
+ * - Preserves Core's exact cross-host ordering for Needs Attention, Pinned, and Projects.
+ * - Deduplicates Pinned conversations against Needs Attention by `(host_id, agent_id)`.
  * - Filters out `is_home_workspace === true` groups that have zero visible conversations.
  * - Excludes the Personal Agent conversation from Pinned and Projects (defense-in-depth alongside core).
  * - Excludes projects explicitly hidden via Delete Project (`hiddenProjectKeys`).
  */
 export function buildOrbitSidebarRows(
   sidebar: FleetSidebarDto | null,
-  selectedHostId: string,
+  _selectedHostId: string,
   searchQuery: string,
   collapsedProjectIds: ReadonlySet<string>,
   expandedMoreProjectIds: ReadonlySet<string>,
@@ -99,9 +138,9 @@ export function buildOrbitSidebarRows(
     // Needs Attention still surfaces a Personal Agent when it needs approval (matches core).
     const needsAttention = filterConversationsForSidebar(
       sidebar.needs_attention,
-      selectedHostId,
       ''
     );
+    const attentionKeys: Set<string> = new Set<string>();
     if (needsAttention.length > 0) {
       rows.push({
         key: 'hdr:attention',
@@ -117,6 +156,7 @@ export function buildOrbitSidebarRows(
       });
       for (let i = 0; i < needsAttention.length; i += 1) {
         const conv = needsAttention[i];
+        attentionKeys.add(conversationCompositeKey(conv.host_id, conv.agent.agent_id));
         rows.push({
           key: `conv:attn:${conv.host_id}:${conv.agent.agent_id}`,
           kind: 'conv',
@@ -134,8 +174,8 @@ export function buildOrbitSidebarRows(
 
     const pinned = filterConversationsForSidebar(
       sidebar.pinned_conversations,
-      selectedHostId,
-      personalAgentKey
+      personalAgentKey,
+      attentionKeys
     );
     if (pinned.length > 0) {
       rows.push({
@@ -189,12 +229,8 @@ export function buildOrbitSidebarRows(
     if (group.id.length === 0 || seenProjectIds.has(group.id)) {
       continue;
     }
-    if (selectedHostId.length > 0 && group.host_id !== selectedHostId) {
-      continue;
-    }
     const filteredConvs = filterConversationsForSidebar(
       group.conversations,
-      selectedHostId,
       personalAgentKey
     );
     const hasCuratedWorkspaces = group.workspaces !== undefined && group.workspaces.length > 0;
@@ -453,6 +489,15 @@ export class OrbitFleetStore {
     this.reloadHostAsync(clean).catch((err: Object) => {
       orbitLogWarn('OrbitFleetStore', 'ensureHostDetailAsync failed', err);
     });
+  }
+
+  public ensureAllHostsDetailsAsync(): void {
+    if (this.bridge === null) {
+      return;
+    }
+    for (let i = 0; i < this.hosts.length; i += 1) {
+      this.ensureHostDetailAsync(this.hosts[i].host_id);
+    }
   }
 
   /**

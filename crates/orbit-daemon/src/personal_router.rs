@@ -1890,6 +1890,7 @@ fn build_router_create_spec(
         effort: cfg.effort,
         fast_mode: None,
         mode,
+        profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
         initial_prompt: String::new(),
         initial_display_prompt: None,
         initial_badges: Vec::new(),
@@ -1998,6 +1999,7 @@ mod tests {
                 board_cas_supported: true,
                 composer_draft_sync_supported: true,
                 supports_rich_side_sessions: true,
+                supports_exact_create_mode: true,
             };
             let listen_port = Arc::new(RwLock::new(6868));
             let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));

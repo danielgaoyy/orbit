@@ -20,6 +20,7 @@ struct PlanReviewCardView: View {
     @State private var isFeedbackOpen: Bool = false
     @State private var feedbackText: String = ""
     @State private var targetMode: FfiSessionMode = .acceptEdits
+    @State private var didSelectTargetMode: Bool = false
     @State private var isExpanded: Bool = false
     @State private var parsedPreviewBlocks: [FfiRichBlock] = []
 
@@ -272,7 +273,7 @@ struct PlanReviewCardView: View {
                             .approveAndBuild,
                             isModified ? editedMarkdown : nil,
                             nil,
-                            targetMode
+                            didSelectTargetMode ? targetMode : nil
                         )
                     } label: {
                         Text(OrbitL10n.tr("Approve & Build"))
@@ -297,12 +298,14 @@ struct PlanReviewCardView: View {
         .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.08), radius: 8, y: 2)
         .onAppear {
             editedMarkdown = plan.planMarkdown
+            didSelectTargetMode = false
             targetMode = store.selectedMode == .plan
                 ? store.defaultPermissionMode
                 : OrbitFormatters.normalizePermissionMode(store.selectedMode)
         }
         .onChange(of: plan.requestId) { _ in
             editedMarkdown = plan.planMarkdown
+            didSelectTargetMode = false
             isEditMode = false
             isFeedbackOpen = false
             feedbackText = ""
@@ -322,10 +325,15 @@ struct PlanReviewCardView: View {
     }
 
     private func modePill(_ mode: FfiSessionMode, label: String) -> some View {
-        let selected = OrbitFormatters.normalizePermissionMode(targetMode) == mode
+        let selected = didSelectTargetMode && OrbitFormatters.normalizePermissionMode(targetMode) == mode
         return Button {
             store.hapticLight()
-            targetMode = mode
+            if selected {
+                didSelectTargetMode = false
+            } else {
+                targetMode = mode
+                didSelectTargetMode = true
+            }
         } label: {
             Text(label)
                 .font(.system(size: 11, weight: selected ? .semibold : .medium))

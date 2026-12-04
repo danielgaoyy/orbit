@@ -2,7 +2,9 @@
 //!
 //! Zero external MCP SDK runtime dependencies — runs directly inside `orbit-daemon`'s Axum server,
 //! authenticated with either:
-//! - `$ORBIT_HOME/mcp-token` (`0600`, full orchestration access for main sessions), or
+//! - a stateless HMAC-SHA256 per-agent MCP Bearer token (`orbit_ag_<agent_id>.<hex_mac>`) derived
+//!   from `$ORBIT_HOME/mcp-token` (pins `caller_agent_id` server-side across hot daemon restarts),
+//! - `$ORBIT_HOME/mcp-token` (`0600`, operator / `orbit mcp` CLI / pre-upgrade surviving shims), or
 //! - a per-worker ephemeral `/btw` read-only capability token registered in [`SideMcpTokenRegistry`]
 //!   (pinned to `caller_agent_id`, server-side restricted to strictly read-only Orbit MCP tools).
 
@@ -15,6 +17,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::DaemonRuntime;
@@ -25,6 +28,73 @@ use crate::tools::{
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const AGENT_MCP_TOKEN_PREFIX: &str = "orbit_ag_";
+const AGENT_MCP_TOKEN_DOMAIN: &[u8] = b"orbit-agent-mcp-token/v1:";
+
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut normalized_key = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        normalized_key[..32].copy_from_slice(&hashed);
+    } else {
+        normalized_key[..key.len()].copy_from_slice(key);
+    }
+    let mut o_key_pad = [0x5cu8; BLOCK_SIZE];
+    let mut i_key_pad = [0x36u8; BLOCK_SIZE];
+    for idx in 0..BLOCK_SIZE {
+        o_key_pad[idx] ^= normalized_key[idx];
+        i_key_pad[idx] ^= normalized_key[idx];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in outer_digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Derive a deterministic, hot-restart-safe per-agent MCP Bearer token bound to `agent_id`.
+///
+/// Format: `orbit_ag_<agent_id>.<64-char lowercase hex HMAC-SHA256>`.
+/// Because the MAC is derived from the persisted daemon `mcp_token`, surviving `orbit shim`
+/// processes remain authenticated seamlessly across `orbit daemon` restarts without allowing
+/// an agent to spoof `?caller_agent_id` or strip its caller identity.
+pub fn issue_agent_mcp_token(master_token: &str, agent_id: &str) -> String {
+    let clean_id = agent_id.trim();
+    let mut payload = Vec::with_capacity(AGENT_MCP_TOKEN_DOMAIN.len() + clean_id.len());
+    payload.extend_from_slice(AGENT_MCP_TOKEN_DOMAIN);
+    payload.extend_from_slice(clean_id.as_bytes());
+    let mac = hmac_sha256_hex(master_token.as_bytes(), &payload);
+    format!("{AGENT_MCP_TOKEN_PREFIX}{clean_id}.{mac}")
+}
+
+/// Verify a per-agent MCP Bearer token in constant time and return the cryptographically bound
+/// `agent_id` (ignoring any untrusted query parameters).
+pub fn verify_agent_mcp_token(headers: &HeaderMap, master_token: &str) -> Option<String> {
+    let provided = crate::extract_bearer_token(headers)?;
+    let rest = provided.strip_prefix(AGENT_MCP_TOKEN_PREFIX)?;
+    let (agent_id, provided_mac) = rest.rsplit_once('.')?;
+    let clean_id = agent_id.trim();
+    if clean_id.is_empty() || provided_mac.len() != 64 {
+        return None;
+    }
+    let expected = issue_agent_mcp_token(master_token, clean_id);
+    if orbit_crypto::constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        Some(clean_id.to_string())
+    } else {
+        None
+    }
+}
 
 /// Capability scope attached to a per-worker `/btw` read-only MCP Bearer token.
 #[derive(Debug, Clone)]
@@ -85,7 +155,11 @@ impl SideMcpTokenRegistry {
 /// Effective authentication scope for a `POST /mcp/agents` request.
 #[derive(Debug, Clone)]
 enum McpAuthScope {
+    /// Authenticated operator / `orbit mcp` CLI / legacy surviving shim holding master `mcp_token`.
     FullAccess { caller_agent_id: Option<String> },
+    /// Launched agent holding an HMAC-bound per-agent token; `caller_agent_id` is server-pinned.
+    BoundAgent { caller_agent_id: String },
+    /// Ephemeral `/btw` read-only side worker; `caller_agent_id` is server-pinned and mutating tools are blocked.
     SideReadOnly { caller_agent_id: Option<String> },
 }
 
@@ -95,6 +169,7 @@ impl McpAuthScope {
             Self::FullAccess { caller_agent_id } | Self::SideReadOnly { caller_agent_id } => {
                 caller_agent_id.as_deref()
             }
+            Self::BoundAgent { caller_agent_id } => Some(caller_agent_id.as_str()),
         }
     }
 
@@ -145,33 +220,39 @@ pub async fn mcp_agents_handler(
             .into_response();
     }
 
-    // 2. Validate Bearer token in constant time (either full daemon token or scoped /btw RO token)
-    let auth_scope = if crate::verify_bearer_token(&headers, &runtime.mcp_token) {
-        let caller = query
-            .get("caller_agent_id")
-            .or_else(|| query.get("callerAgentId"))
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned);
-        McpAuthScope::FullAccess {
-            caller_agent_id: caller,
-        }
-    } else if let Some(side_scope) = runtime.side_mcp_tokens.verify_bearer(&headers) {
-        // Side tokens pin `caller_agent_id` strictly to the token's registered scope (never query).
-        McpAuthScope::SideReadOnly {
-            caller_agent_id: side_scope.caller_agent_id,
-        }
-    } else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": body.get("id").cloned().unwrap_or(Value::Null),
-                "error": { "code": -32001, "message": "Unauthorized Orbit MCP token" }
-            })),
-        )
-            .into_response();
-    };
+    // 2. Validate Bearer token in constant time (per-agent HMAC token, master daemon token, or scoped /btw RO token)
+    let auth_scope =
+        if let Some(bound_agent_id) = verify_agent_mcp_token(&headers, &runtime.mcp_token) {
+            // Per-agent HMAC tokens pin `caller_agent_id` strictly server-side (never trust query params).
+            McpAuthScope::BoundAgent {
+                caller_agent_id: bound_agent_id,
+            }
+        } else if crate::verify_bearer_token(&headers, &runtime.mcp_token) {
+            let caller = query
+                .get("caller_agent_id")
+                .or_else(|| query.get("callerAgentId"))
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+            McpAuthScope::FullAccess {
+                caller_agent_id: caller,
+            }
+        } else if let Some(side_scope) = runtime.side_mcp_tokens.verify_bearer(&headers) {
+            // Side tokens pin `caller_agent_id` strictly to the token's registered scope (never query).
+            McpAuthScope::SideReadOnly {
+                caller_agent_id: side_scope.caller_agent_id,
+            }
+        } else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "error": { "code": -32001, "message": "Unauthorized Orbit MCP token" }
+                })),
+            )
+                .into_response();
+        };
 
     let hook_origin = if auth_scope.is_side_read_only() {
         HookOriginContext::default()
@@ -249,7 +330,7 @@ async fn handle_single_rpc(
                         "name": "orbit-orchestrator",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Orbit built-in multi-agent & Mission Workspace orchestration server. Inside a Mission Workspace, coordinate with sibling peers using `workspace_peers` (pass `handle` to peek context), `message_peer` (`@handle` or `all`), `workspace_board` (`read`/`update` with optional `expected_revision` CAS lock), `spawn_workspace_peer` (`worktree=true` for parallel edits), `orbit_agent(action=\"fork\", worktree=true, ...)` (isolates onto a git worktree while staying in the same Mission Workspace), `handoff_worktree` (pass `agent_id`/`@handle` to merge peer worktrees back cleanly), and `orbit_timer` (supports `all_peers` and `sender:<id|@handle>` barriers). Parallel-first: release order != hard block; unless strictly hard-blocked, self-isolate onto a git worktree via `orbit_agent(action=\"fork\", worktree=true, ...)` or `spawn_workspace_peer(worktree=true, ...)` and develop in parallel, then rebase/merge via `handoff_worktree`. Never go idle silently when waiting on a peer — arm `orbit_timer(condition=\"all_peers\"|\"sender:@handle\")` or `message_peer(notify_on_finish=true)`. Prefer reactive finish notifications over polling. For deferred capabilities (browser, schedules, workflows, goals/monitors, terminals, artifacts, LSP), call `orbit_tool_search(action=\"search\", query=...)` to inspect exact schemas on demand and `orbit_tool_search(action=\"call\", tool=..., arguments=...)` to invoke them (or run `orbit <subcommand>` via shell)."
+                    "instructions": "Orbit built-in multi-agent & Mission Workspace orchestration server. Inside a Mission Workspace, coordinate with sibling peers using `workspace_peers` (pass `handle` to peek context), `message_peer` (`@handle` or `all`), `workspace_board` (`read`/`update` with optional `expected_revision` CAS lock), `spawn_workspace_peer` (`worktree=true` for parallel edits), `orbit_agent(action=\"fork\", worktree=true, ...)` (isolates onto a git worktree while staying in the same Mission Workspace), `handoff_worktree` (pass `agent_id`/`@handle` to merge peer worktrees back cleanly), and `orbit_timer` (supports `all_peers` and `sender:<id|@handle>` barriers). Permission inheritance: omit `mode` (or pass `\"inherit\"`) on `create_agent`, `spawn_workspace_peer`, `orbit_schedule`, and `orbit_workflow` so child agents inherit your calling session's active permission mode (and never pass `mode: \"plan\"` for routine read-only reviews unless interactive Plan mode is explicitly desired; subagents cannot escalate above their parent's mode). Parallel-first: release order != hard block; unless strictly hard-blocked, self-isolate onto a git worktree via `orbit_agent(action=\"fork\", worktree=true, ...)` or `spawn_workspace_peer(worktree=true, ...)` and develop in parallel, then rebase/merge via `handoff_worktree`. Never go idle silently when waiting on a peer — arm `orbit_timer(condition=\"all_peers\"|\"sender:@handle\")` or `message_peer(notify_on_finish=true)`. Prefer reactive finish notifications over polling. For deferred capabilities (browser, schedules, workflows, goals/monitors, terminals, artifacts, LSP), call `orbit_tool_search(action=\"search\", query=...)` to inspect exact schemas on demand and `orbit_tool_search(action=\"call\", tool=..., arguments=...)` to invoke them (or run `orbit <subcommand>` via shell)."
                 }
             }))
         }
@@ -333,6 +414,44 @@ async fn handle_single_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_mcp_token_binds_principal_and_rejects_tampering() {
+        let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tok = issue_agent_mcp_token(master, "ag_child_1");
+        assert!(tok.starts_with("orbit_ag_ag_child_1."));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {tok}").parse().expect("valid header"),
+        );
+        assert_eq!(
+            verify_agent_mcp_token(&headers, master).as_deref(),
+            Some("ag_child_1")
+        );
+        // Wrong master key must fail closed.
+        assert!(verify_agent_mcp_token(&headers, "different_master_token_0000000000").is_none());
+
+        // Swapping agent_id while reusing MAC must fail closed.
+        let mac_part = tok.rsplit_once('.').expect("dot").1;
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer orbit_ag_ag_parent_0.{mac_part}")
+                .parse()
+                .expect("valid header"),
+        );
+        assert!(verify_agent_mcp_token(&spoofed, master).is_none());
+
+        // Master token itself is not accepted as a bound agent token.
+        let mut master_headers = HeaderMap::new();
+        master_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {master}").parse().expect("valid header"),
+        );
+        assert!(verify_agent_mcp_token(&master_headers, master).is_none());
+    }
 
     #[test]
     fn side_mcp_token_registry_issues_verifies_and_revokes() {

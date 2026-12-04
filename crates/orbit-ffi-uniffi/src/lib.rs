@@ -7959,6 +7959,7 @@ impl OrbitMobileCore {
             effort: req.effort.map(Into::into),
             fast_mode: req.fast_mode,
             mode: req.mode.into(),
+            mode_exact: true,
             profile_id: None,
             worktree: req.worktree,
             base_ref: None,

@@ -22,15 +22,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -54,6 +53,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +90,8 @@ import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import dev.orbit.android.ui.theme.rememberReducedMotionEnabled
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
+import uniffi.orbit_ffi_uniffi.FfiFleetSidebar
+import uniffi.orbit_ffi_uniffi.FfiHostCard
 import uniffi.orbit_ffi_uniffi.FfiHostDetail
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
 import uniffi.orbit_ffi_uniffi.FfiSidebarConversation
@@ -96,6 +99,94 @@ import uniffi.orbit_ffi_uniffi.FfiSidebarProjectGroup
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceSummary
 
 private const val MAX_VISIBLE_THREADS_PER_PROJECT = 5
+
+internal data class FleetHealthSummary(
+    val total: Int,
+    val online: Int,
+    val connecting: Int,
+    val offline: Int,
+    val shouldShowPill: Boolean,
+)
+
+internal fun computeFleetHealthSummary(hosts: List<FfiHostCard>): FleetHealthSummary {
+    var online = 0
+    var connecting = 0
+    var offline = 0
+    for (host in hosts) {
+        when (host.connectionState) {
+            FfiConnectionState.ONLINE_DIRECT, FfiConnectionState.ONLINE_RELAY -> online += 1
+            FfiConnectionState.CONNECTING_DIRECT, FfiConnectionState.CONNECTING_RELAY -> connecting += 1
+            FfiConnectionState.DISCONNECTED -> offline += 1
+        }
+    }
+    val total = hosts.size
+    return FleetHealthSummary(
+        total = total,
+        online = online,
+        connecting = connecting,
+        offline = offline,
+        shouldShowPill = total > 1 || offline > 0 || connecting > 0,
+    )
+}
+
+internal data class MultiHostSidebarProjection(
+    val projectGroups: List<FfiSidebarProjectGroup>,
+    val needsAttentionItems: List<FfiSidebarConversation>,
+    val pinnedItems: List<FfiSidebarConversation>,
+)
+
+internal fun projectMultiHostSidebar(
+    sidebarView: FfiFleetSidebar?,
+    normalizedQuery: String,
+): MultiHostSidebarProjection {
+    if (sidebarView == null) {
+        return MultiHostSidebarProjection(
+            projectGroups = emptyList(),
+            needsAttentionItems = emptyList(),
+            pinnedItems = emptyList(),
+        )
+    }
+    val projectGroups = sidebarView.projects.filter {
+        !(it.isHomeWorkspace && it.conversations.isEmpty())
+    }
+    if (normalizedQuery.isNotEmpty()) {
+        return MultiHostSidebarProjection(
+            projectGroups = projectGroups,
+            needsAttentionItems = emptyList(),
+            pinnedItems = emptyList(),
+        )
+    }
+    val needsAttention = sidebarView.needsAttention
+    val attentionKeys = needsAttention.mapTo(HashSet()) { "${it.hostId}::${it.agent.agentId}" }
+    val pinned = sidebarView.pinnedConversations.filter { conv ->
+        "${conv.hostId}::${conv.agent.agentId}" !in attentionKeys
+    }
+    return MultiHostSidebarProjection(
+        projectGroups = projectGroups,
+        needsAttentionItems = needsAttention,
+        pinnedItems = pinned,
+    )
+}
+
+internal fun isSidebarConversationSelected(
+    hostId: String,
+    agentId: String,
+    selectedHostId: String?,
+    selectedAgentId: String?,
+    isNewSessionMode: Boolean,
+    showGlobalOverview: Boolean,
+): Boolean = !isNewSessionMode &&
+    !showGlobalOverview &&
+    hostId == selectedHostId &&
+    agentId == selectedAgentId
+
+internal fun isSidebarProjectActive(
+    groupHostId: String,
+    groupPrimaryCwd: String,
+    selectedHostId: String?,
+    activeCwd: String,
+): Boolean = groupHostId == selectedHostId &&
+    OrbitFormatters.pathsEquivalent(groupPrimaryCwd, activeCwd)
 
 private fun hostStatusColor(
     state: FfiConnectionState,
@@ -171,21 +262,23 @@ fun FleetDrawerContent(
     onToggleProjectCollapsed: (String) -> Unit,
     onTogglePinThread: (String, String) -> Unit,
     onMarkAgentUnread: (String, String) -> Unit = { _, _ -> },
-    onSelectHost: (String) -> Unit,
     onConnectLocalDaemon: () -> Unit,
-    onSelectProjectDir: (String) -> Unit,
-    onPinProject: (String, String) -> Unit,
+    onSelectProjectDir: (hostId: String, dir: String) -> Unit,
+    onPinProject: (hostId: String, name: String, dir: String) -> Unit,
     onUnpinProject: (String) -> Unit,
-    onOpenDirectoryBrowser: () -> Unit,
-    onSelectAgent: (String) -> Unit,
-    onArchiveAgent: (String) -> Unit,
+    onOpenDirectoryBrowserForHost: (hostId: String) -> Unit,
+    onSelectAgent: (hostId: String, agentId: String) -> Unit,
+    onArchiveAgent: (hostId: String, agentId: String) -> Unit,
     onNewSession: () -> Unit,
-    onNewSessionInWorkspace: (String, FfiProviderKind?) -> Unit,
-    onInspectGitDiffAtCwd: (String) -> Unit,
-    onOpenTerminalAtCwd: (String) -> Unit,
+    onNewSessionInWorkspace: (hostId: String, cwd: String, provider: FfiProviderKind?) -> Unit,
+    onInspectGitDiffAtCwd: (hostId: String, cwd: String) -> Unit,
+    onOpenTerminalAtCwd: (hostId: String, cwd: String) -> Unit,
     onCopiedPath: () -> Unit,
     onOpenPairHost: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenHostsSettings: () -> Unit,
+    onReconnectHost: (hostId: String) -> Unit = {},
+    onEnsureHostDetail: (hostId: String) -> Unit = {},
     onOpenAutomations: () -> Unit = {},
     onOpenWorkspaceBoard: () -> Unit = {},
     onOpenArchived: () -> Unit = {},
@@ -209,51 +302,36 @@ fun FleetDrawerContent(
         onCopiedPath()
     }
 
-    val hostId = ui.selectedHostId
+    val isMultiHost = ui.hosts.size > 1
+    val hostsById = remember(ui.hosts) { ui.hosts.associateBy { it.hostId } }
+    val fleetHealth = remember(ui.hosts) { computeFleetHealthSummary(ui.hosts) }
     val searchQuery = ui.drawerSearchQuery
     val normalizedQuery = remember(searchQuery) { searchQuery.trim().lowercase() }
 
-    var expandedMoreProjectIds by remember(hostId) { mutableStateOf(emptySet<String>()) }
+    var expandedMoreProjectIds by remember { mutableStateOf(emptySet<String>()) }
     var filterMenuExpanded by remember { mutableStateOf(false) }
-    var hostMenuExpanded by remember { mutableStateOf(false) }
+    var addWorkspaceHostMenuExpanded by remember { mutableStateOf(false) }
     var renameProjectTarget by remember { mutableStateOf<FfiSidebarProjectGroup?>(null) }
     var removeProjectTarget by remember { mutableStateOf<FfiSidebarProjectGroup?>(null) }
 
-    val projectGroups = remember(ui.sidebarView, hostId) {
-        if (hostId == null) {
-            emptyList()
-        } else {
-            ui.sidebarView?.projects.orEmpty().filter {
-                it.hostId == hostId && !(it.isHomeWorkspace && it.conversations.isEmpty())
-            }
-        }
+    val sidebarProjection = remember(ui.sidebarView, normalizedQuery) {
+        projectMultiHostSidebar(ui.sidebarView, normalizedQuery)
     }
-
-    val needsAttentionItems = remember(ui.sidebarView, hostId, normalizedQuery) {
-        if (hostId == null || normalizedQuery.isNotEmpty()) {
-            emptyList()
-        } else {
-            ui.sidebarView?.needsAttention.orEmpty().filter { it.hostId == hostId }
-        }
-    }
-
-    val pinnedItems = remember(ui.sidebarView, hostId, normalizedQuery) {
-        if (hostId == null || normalizedQuery.isNotEmpty()) {
-            emptyList()
-        } else {
-            ui.sidebarView?.pinnedConversations.orEmpty().filter { it.hostId == hostId }
-        }
-    }
+    val projectGroups = sidebarProjection.projectGroups
+    val needsAttentionItems = sidebarProjection.needsAttentionItems
+    val pinnedItems = sidebarProjection.pinnedItems
 
     val hasActiveFilterOrCustomSort =
         ui.sidebarProjectSort != OrbitSidebarProjectSort.RECENT ||
             ui.sidebarThreadFilter != OrbitSidebarThreadFilter.ALL
 
-    val automationCount = remember(ui.hostDetail) {
-        val d = ui.hostDetail ?: return@remember 0
-        d.schedules.size + d.conditionalTimers.size + d.goalRuns.size + d.workflowRuns.size
+    val automationCount = remember(ui.hosts, ui.hostDetail, ui.hostDetailsByHostId) {
+        ui.hosts.sumOf { host ->
+            val d = ui.detailForHost(host.hostId) ?: return@sumOf 0
+            d.schedules.size + d.conditionalTimers.size + d.goalRuns.size + d.workflowRuns.size
+        }
     }
-    val archivedCount = ui.hostDetail?.archivedAgents?.size ?: 0
+    val archivedCount = ui.totalArchivedAgentsCount
 
     // Rename Project Dialog (`H-03`)
     renameProjectTarget?.let { group ->
@@ -400,7 +478,7 @@ fun FleetDrawerContent(
                     }
                 }
 
-                val canCompose = ui.selectedHostId != null
+                val canCompose = ui.hosts.isNotEmpty()
                 Box(
                     modifier = Modifier
                         .size(42.dp)
@@ -535,197 +613,7 @@ fun FleetDrawerContent(
                     )
                 }
 
-                // 2b. Optional bounded Needs Attention / Pinned section above the pinned Projects header
-                if ((needsAttentionItems.isNotEmpty() || pinnedItems.isNotEmpty()) && hostId != null) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 180.dp)
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        if (needsAttentionItems.isNotEmpty()) {
-                            DrawerSectionHeaderRow(
-                                title = stringResource(R.string.wave1_shell_sidebar_needs_attention),
-                                accent = colors.warning,
-                            )
-                            needsAttentionItems.forEach { conv ->
-                                val agent = conv.agent
-                                val isSelected = !ui.isNewSessionMode &&
-                                    !ui.showGlobalOverview &&
-                                    agent.agentId == ui.selectedAgentId
-                                val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
-                                ConversationTreeRow(
-                                    agent = agent,
-                                    hostDetail = ui.hostDetail,
-                                    selected = isSelected,
-                                    isUnread = rowUnread,
-                                    isPinned = conv.isPinned,
-                                    isWorktree = conv.isWorktree,
-                                    showWorkspaceHint = true,
-                                    indentStart = 12.dp,
-                                    onSelect = { onSelectAgent(agent.agentId) },
-                                    onTogglePin = { onTogglePinThread(hostId, agent.agentId) },
-                                    onMarkRead = if (rowUnread) {
-                                        { onMarkAgentRead(hostId, agent.agentId) }
-                                    } else {
-                                        null
-                                    },
-                                    onMarkUnread = if (!rowUnread && !isSelected) {
-                                        { onMarkAgentUnread(hostId, agent.agentId) }
-                                    } else {
-                                        null
-                                    },
-                                    onNewSessionInWorkspace = { onNewSessionInWorkspace(agent.cwd, agent.provider) },
-                                    onInspectGitDiff = { onInspectGitDiffAtCwd(agent.cwd) },
-                                    onOpenTerminalHere = { onOpenTerminalAtCwd(agent.cwd) },
-                                    onCopyWorkspacePath = { copyPathToClipboard(agent.cwd) },
-                                    onArchive = { onArchiveAgent(agent.agentId) },
-                                )
-                            }
-                        }
-                        if (pinnedItems.isNotEmpty()) {
-                            DrawerSectionHeaderRow(
-                                title = stringResource(R.string.wave1_shell_sidebar_pinned),
-                            )
-                            pinnedItems.forEach { conv ->
-                                val agent = conv.agent
-                                val isSelected = !ui.isNewSessionMode &&
-                                    !ui.showGlobalOverview &&
-                                    agent.agentId == ui.selectedAgentId
-                                val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
-                                ConversationTreeRow(
-                                    agent = agent,
-                                    hostDetail = ui.hostDetail,
-                                    selected = isSelected,
-                                    isUnread = rowUnread,
-                                    isPinned = true,
-                                    isWorktree = conv.isWorktree,
-                                    showWorkspaceHint = true,
-                                    indentStart = 12.dp,
-                                    onSelect = { onSelectAgent(agent.agentId) },
-                                    onTogglePin = { onTogglePinThread(hostId, agent.agentId) },
-                                    onMarkRead = if (rowUnread) {
-                                        { onMarkAgentRead(hostId, agent.agentId) }
-                                    } else {
-                                        null
-                                    },
-                                    onMarkUnread = if (!rowUnread && !isSelected) {
-                                        { onMarkAgentUnread(hostId, agent.agentId) }
-                                    } else {
-                                        null
-                                    },
-                                    onNewSessionInWorkspace = { onNewSessionInWorkspace(agent.cwd, agent.provider) },
-                                    onInspectGitDiff = { onInspectGitDiffAtCwd(agent.cwd) },
-                                    onOpenTerminalHere = { onOpenTerminalAtCwd(agent.cwd) },
-                                    onCopyWorkspacePath = { copyPathToClipboard(agent.cwd) },
-                                    onArchive = { onArchiveAgent(agent.agentId) },
-                                )
-                            }
-                        }
-                        HorizontalDivider(
-                            thickness = OrbitSpacing.hairline,
-                            color = colors.hairline,
-                            modifier = Modifier.padding(
-                                horizontal = OrbitSpacing.md,
-                                vertical = OrbitSpacing.xs,
-                            ),
-                        )
-                    }
-                }
-
-                // 2c. Pinned / Fixed Projects Header anchored above scrollable LazyColumn (`H-02`)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = OrbitSpacing.lg, end = OrbitSpacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.wave1_shell_sidebar_projects),
-                        style = typography.metaMedium,
-                        color = colors.fgMuted,
-                        modifier = Modifier.weight(1f),
-                    )
-
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                    filterMenuExpanded = true
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.ListFilter,
-                                contentDescription = stringResource(R.string.wave1_shell_sidebar_sort_filter_a11y),
-                                tint = if (hasActiveFilterOrCustomSort) colors.primary else colors.fgSecondary,
-                                size = 15.dp,
-                            )
-                        }
-                        OrbitCompactDropdownMenu(
-                            expanded = filterMenuExpanded,
-                            onDismissRequest = { filterMenuExpanded = false },
-                            width = 232.dp,
-                        ) {
-                            OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_sidebar_sort_by))
-                            OrbitSidebarProjectSort.entries.forEach { sort ->
-                                OrbitMenuOptionRow(
-                                    title = sort.label,
-                                    lucideIconRes = when (sort) {
-                                        OrbitSidebarProjectSort.RECENT -> OrbitLucideIcons.Clock
-                                        OrbitSidebarProjectSort.NAME -> OrbitLucideIcons.ArrowDownAZ
-                                        OrbitSidebarProjectSort.MANUAL -> OrbitLucideIcons.ArrowUpDown
-                                    },
-                                    selected = ui.sidebarProjectSort == sort,
-                                    onClick = {
-                                        filterMenuExpanded = false
-                                        onSetProjectSort(sort)
-                                    },
-                                )
-                            }
-                            OrbitMenuDivider()
-                            OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_sidebar_show))
-                            OrbitSidebarThreadFilter.entries.forEach { filter ->
-                                OrbitMenuOptionRow(
-                                    title = filter.label,
-                                    lucideIconRes = when (filter) {
-                                        OrbitSidebarThreadFilter.ALL -> OrbitLucideIcons.List
-                                        OrbitSidebarThreadFilter.ACTIVE_AND_UNREAD -> OrbitLucideIcons.CircleDot
-                                    },
-                                    selected = ui.sidebarThreadFilter == filter,
-                                    onClick = {
-                                        filterMenuExpanded = false
-                                        onSetThreadFilter(filter)
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .alpha(if (hostId != null) 1f else 0.4f)
-                            .clickable(enabled = hostId != null) {
-                                haptics.perform(OrbitHapticTier.SELECTION)
-                                onOpenDirectoryBrowser()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.FolderPlus,
-                            contentDescription = stringResource(R.string.wave1_shell_sidebar_add_workspace_a11y),
-                            tint = colors.fgSecondary,
-                            size = 15.dp,
-                        )
-                    }
-                }
-
-                // 2d. Scrollable Projects -> Conversations Tree
+                // 2b. Unified Scrollable Multi-Host Feed: Needs Attention -> Pinned -> Projects -> Conversations
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
@@ -735,6 +623,262 @@ fun FleetDrawerContent(
                         bottom = OrbitSpacing.md,
                     ),
                 ) {
+                    if (needsAttentionItems.isNotEmpty()) {
+                        item(key = "section_needs_attention") {
+                            DrawerSectionHeaderRow(
+                                title = stringResource(R.string.wave1_shell_sidebar_needs_attention),
+                                accent = colors.warning,
+                            )
+                        }
+                        items(
+                            items = needsAttentionItems,
+                            key = { conv -> "attn_${conv.hostId}_${conv.agent.agentId}" },
+                        ) { conv ->
+                            val agent = conv.agent
+                            val convHostId = conv.hostId
+                            val isSelected = isSidebarConversationSelected(
+                                hostId = convHostId,
+                                agentId = agent.agentId,
+                                selectedHostId = ui.selectedHostId,
+                                selectedAgentId = ui.selectedAgentId,
+                                isNewSessionMode = ui.isNewSessionMode,
+                                showGlobalOverview = ui.showGlobalOverview,
+                            )
+                            val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
+                            ConversationTreeRow(
+                                agent = agent,
+                                hostDetail = ui.detailForHost(convHostId),
+                                hostLabel = if (isMultiHost) hostsById[convHostId]?.displayName else null,
+                                selected = isSelected,
+                                isUnread = rowUnread,
+                                isPinned = conv.isPinned,
+                                isWorktree = conv.isWorktree,
+                                showWorkspaceHint = true,
+                                indentStart = 12.dp,
+                                onSelect = { onSelectAgent(convHostId, agent.agentId) },
+                                onTogglePin = { onTogglePinThread(convHostId, agent.agentId) },
+                                onMarkRead = if (rowUnread) {
+                                    { onMarkAgentRead(convHostId, agent.agentId) }
+                                } else {
+                                    null
+                                },
+                                onMarkUnread = if (!rowUnread && !isSelected) {
+                                    { onMarkAgentUnread(convHostId, agent.agentId) }
+                                } else {
+                                    null
+                                },
+                                onNewSessionInWorkspace = {
+                                    onNewSessionInWorkspace(convHostId, agent.cwd, agent.provider)
+                                },
+                                onInspectGitDiff = { onInspectGitDiffAtCwd(convHostId, agent.cwd) },
+                                onOpenTerminalHere = { onOpenTerminalAtCwd(convHostId, agent.cwd) },
+                                onCopyWorkspacePath = { copyPathToClipboard(agent.cwd) },
+                                onArchive = { onArchiveAgent(convHostId, agent.agentId) },
+                            )
+                        }
+                    }
+
+                    if (pinnedItems.isNotEmpty()) {
+                        item(key = "section_pinned") {
+                            DrawerSectionHeaderRow(
+                                title = stringResource(R.string.wave1_shell_sidebar_pinned),
+                            )
+                        }
+                        items(
+                            items = pinnedItems,
+                            key = { conv -> "pin_${conv.hostId}_${conv.agent.agentId}" },
+                        ) { conv ->
+                            val agent = conv.agent
+                            val convHostId = conv.hostId
+                            val isSelected = isSidebarConversationSelected(
+                                hostId = convHostId,
+                                agentId = agent.agentId,
+                                selectedHostId = ui.selectedHostId,
+                                selectedAgentId = ui.selectedAgentId,
+                                isNewSessionMode = ui.isNewSessionMode,
+                                showGlobalOverview = ui.showGlobalOverview,
+                            )
+                            val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
+                            ConversationTreeRow(
+                                agent = agent,
+                                hostDetail = ui.detailForHost(convHostId),
+                                hostLabel = if (isMultiHost) hostsById[convHostId]?.displayName else null,
+                                selected = isSelected,
+                                isUnread = rowUnread,
+                                isPinned = true,
+                                isWorktree = conv.isWorktree,
+                                showWorkspaceHint = true,
+                                indentStart = 12.dp,
+                                onSelect = { onSelectAgent(convHostId, agent.agentId) },
+                                onTogglePin = { onTogglePinThread(convHostId, agent.agentId) },
+                                onMarkRead = if (rowUnread) {
+                                    { onMarkAgentRead(convHostId, agent.agentId) }
+                                } else {
+                                    null
+                                },
+                                onMarkUnread = if (!rowUnread && !isSelected) {
+                                    { onMarkAgentUnread(convHostId, agent.agentId) }
+                                } else {
+                                    null
+                                },
+                                onNewSessionInWorkspace = {
+                                    onNewSessionInWorkspace(convHostId, agent.cwd, agent.provider)
+                                },
+                                onInspectGitDiff = { onInspectGitDiffAtCwd(convHostId, agent.cwd) },
+                                onOpenTerminalHere = { onOpenTerminalAtCwd(convHostId, agent.cwd) },
+                                onCopyWorkspacePath = { copyPathToClipboard(agent.cwd) },
+                                onArchive = { onArchiveAgent(convHostId, agent.agentId) },
+                            )
+                        }
+                    }
+
+                    if (needsAttentionItems.isNotEmpty() || pinnedItems.isNotEmpty()) {
+                        item(key = "divider_before_projects") {
+                            HorizontalDivider(
+                                thickness = OrbitSpacing.hairline,
+                                color = colors.hairline,
+                                modifier = Modifier.padding(
+                                    horizontal = OrbitSpacing.md,
+                                    vertical = OrbitSpacing.xs,
+                                ),
+                            )
+                        }
+                    }
+
+                    // Projects Section Header with Sort/Filter + Multi-Host Add Workspace Picker
+                    item(key = "section_projects_header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = OrbitSpacing.lg, end = OrbitSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.wave1_shell_sidebar_projects),
+                                style = typography.metaMedium,
+                                color = colors.fgMuted,
+                                modifier = Modifier.weight(1f),
+                            )
+
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            filterMenuExpanded = true
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.ListFilter,
+                                        contentDescription = stringResource(R.string.wave1_shell_sidebar_sort_filter_a11y),
+                                        tint = if (hasActiveFilterOrCustomSort) colors.primary else colors.fgSecondary,
+                                        size = 15.dp,
+                                    )
+                                }
+                                OrbitCompactDropdownMenu(
+                                    expanded = filterMenuExpanded,
+                                    onDismissRequest = { filterMenuExpanded = false },
+                                    width = 232.dp,
+                                ) {
+                                    OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_sidebar_sort_by))
+                                    OrbitSidebarProjectSort.entries.forEach { sort ->
+                                        OrbitMenuOptionRow(
+                                            title = sort.label,
+                                            lucideIconRes = when (sort) {
+                                                OrbitSidebarProjectSort.RECENT -> OrbitLucideIcons.Clock
+                                                OrbitSidebarProjectSort.NAME -> OrbitLucideIcons.ArrowDownAZ
+                                                OrbitSidebarProjectSort.MANUAL -> OrbitLucideIcons.ArrowUpDown
+                                            },
+                                            selected = ui.sidebarProjectSort == sort,
+                                            onClick = {
+                                                filterMenuExpanded = false
+                                                onSetProjectSort(sort)
+                                            },
+                                        )
+                                    }
+                                    OrbitMenuDivider()
+                                    OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_sidebar_show))
+                                    OrbitSidebarThreadFilter.entries.forEach { filter ->
+                                        OrbitMenuOptionRow(
+                                            title = filter.label,
+                                            lucideIconRes = when (filter) {
+                                                OrbitSidebarThreadFilter.ALL -> OrbitLucideIcons.List
+                                                OrbitSidebarThreadFilter.ACTIVE_AND_UNREAD -> OrbitLucideIcons.CircleDot
+                                            },
+                                            selected = ui.sidebarThreadFilter == filter,
+                                            onClick = {
+                                                filterMenuExpanded = false
+                                                onSetThreadFilter(filter)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            when (ui.hosts.size) {
+                                                0 -> onOpenPairHost()
+                                                1 -> onOpenDirectoryBrowserForHost(ui.hosts.first().hostId)
+                                                else -> addWorkspaceHostMenuExpanded = true
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.FolderPlus,
+                                        contentDescription = stringResource(R.string.wave1_shell_sidebar_add_workspace_a11y),
+                                        tint = colors.fgSecondary,
+                                        size = 15.dp,
+                                    )
+                                }
+                                OrbitCompactDropdownMenu(
+                                    expanded = addWorkspaceHostMenuExpanded,
+                                    onDismissRequest = { addWorkspaceHostMenuExpanded = false },
+                                    width = 248.dp,
+                                ) {
+                                    OrbitMenuSectionHeader(
+                                        title = stringResource(R.string.wave1_shell_sidebar_add_project_from),
+                                    )
+                                    OrbitMenuScrollContainer(maxHeight = 220.dp) {
+                                        ui.hosts.forEach { host ->
+                                            val hostDot = hostStatusColor(host.connectionState, colors)
+                                            val hostSub = OrbitFormatters.topBarConnectionLabel(
+                                                host.connectionState,
+                                                host.viaSshTunnel,
+                                            )
+                                            OrbitMenuOptionRow(
+                                                title = host.displayName,
+                                                subtitle = hostSub,
+                                                selected = false,
+                                                leading = {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .clip(CircleShape)
+                                                            .background(hostDot),
+                                                    )
+                                                },
+                                                onClick = {
+                                                    addWorkspaceHostMenuExpanded = false
+                                                    onOpenDirectoryBrowserForHost(host.hostId)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (projectGroups.isEmpty()) {
                         item(key = "empty_projects") {
                             Column(
@@ -779,41 +923,68 @@ fun FleetDrawerContent(
                                 }
                             }
                         }
-                    } else if (hostId != null) {
-                        val allActiveWorkspaces = ui.hostDetail?.workspaces.orEmpty()
-                        val allArchivedWorkspaces = ui.hostDetail?.archivedWorkspaces.orEmpty()
-
-                        projectGroups.forEachIndexed { groupIdx, group ->
+                    } else {
+                        projectGroups.forEach { group ->
+                            val groupHostId = group.hostId
+                            val groupHost = hostsById[groupHostId]
+                            val groupDetail = ui.detailForHost(groupHostId)
                             val isCollapsed = normalizedQuery.isEmpty() &&
                                 ui.collapsedProjectIds.contains(group.id)
-                            val isActiveProject = OrbitFormatters.pathsEquivalent(group.primaryCwd, ui.activeCwd)
-                            val groupActiveWs = projectWorkspacesForGroup(group, allActiveWorkspaces)
-                            val groupArchivedWs = projectWorkspacesForGroup(group, allArchivedWorkspaces)
+                            val isActiveProject = isSidebarProjectActive(
+                                groupHostId = groupHostId,
+                                groupPrimaryCwd = group.primaryCwd,
+                                selectedHostId = ui.selectedHostId,
+                                activeCwd = ui.activeCwd,
+                            )
+                            val groupActiveWs = projectWorkspacesForGroup(
+                                group,
+                                groupDetail?.workspaces.orEmpty(),
+                            )
+                            val groupArchivedWs = projectWorkspacesForGroup(
+                                group,
+                                groupDetail?.archivedWorkspaces.orEmpty(),
+                            )
 
-                            item(key = "proj_${group.id}_$groupIdx") {
+                            item(key = "proj_${group.id}") {
                                 ProjectTreeHeaderRow(
                                     group = group,
+                                    hostName = if (isMultiHost) groupHost?.displayName else null,
+                                    hostState = groupHost?.connectionState,
                                     activeWorkspaces = groupActiveWs,
                                     archivedWorkspaces = groupArchivedWs,
                                     isCollapsed = isCollapsed,
                                     isActiveWorkspace = isActiveProject && ui.isNewSessionMode,
                                     onToggleCollapse = { onToggleProjectCollapsed(group.id) },
-                                    onNewSessionHere = { onNewSessionInWorkspace(group.primaryCwd, null) },
-                                    onSelectWorkspace = { onSelectProjectDir(group.primaryCwd) },
+                                    onOpenMenu = { onEnsureHostDetail(groupHostId) },
+                                    onReconnectHost = if (groupHost?.connectionState == FfiConnectionState.DISCONNECTED) {
+                                        { onReconnectHost(groupHostId) }
+                                    } else {
+                                        null
+                                    },
+                                    onNewSessionHere = {
+                                        onNewSessionInWorkspace(groupHostId, group.primaryCwd, null)
+                                    },
+                                    onSelectWorkspace = {
+                                        onSelectProjectDir(groupHostId, group.primaryCwd)
+                                    },
                                     onRequestCreateWorkspace = { onRequestCreateWorkspace(group) },
                                     onRequestRenameProject = { renameProjectTarget = group },
-                                    onArchiveWorkspace = { wsId -> onArchiveWorkspace(group.hostId, wsId) },
-                                    onUnarchiveWorkspace = { wsId -> onUnarchiveWorkspace(group.hostId, wsId) },
+                                    onArchiveWorkspace = { wsId -> onArchiveWorkspace(groupHostId, wsId) },
+                                    onUnarchiveWorkspace = { wsId -> onUnarchiveWorkspace(groupHostId, wsId) },
                                     onTogglePin = {
                                         val pinnedId = group.pinnedProjectId
                                         if (pinnedId != null) {
                                             onUnpinProject(pinnedId)
                                         } else {
-                                            onPinProject(group.name, group.primaryCwd)
+                                            onPinProject(groupHostId, group.name, group.primaryCwd)
                                         }
                                     },
-                                    onInspectGitDiff = { onInspectGitDiffAtCwd(group.primaryCwd) },
-                                    onOpenTerminalHere = { onOpenTerminalAtCwd(group.primaryCwd) },
+                                    onInspectGitDiff = {
+                                        onInspectGitDiffAtCwd(groupHostId, group.primaryCwd)
+                                    },
+                                    onOpenTerminalHere = {
+                                        onOpenTerminalAtCwd(groupHostId, group.primaryCwd)
+                                    },
                                     onCopyPath = { copyPathToClipboard(group.primaryCwd) },
                                     onRequestRemoveProject = { removeProjectTarget = group },
                                 )
@@ -830,48 +1001,55 @@ fun FleetDrawerContent(
                                 val hiddenCount = (group.conversations.size - MAX_VISIBLE_THREADS_PER_PROJECT)
                                     .coerceAtLeast(0)
 
-                                itemsIndexed(
+                                items(
                                     items = visibleThreads,
-                                    key = { idx, conv -> "thread_${group.id}_${groupIdx}_${conv.agent.agentId}_$idx" },
-                                ) { _, conv ->
+                                    key = { conv -> "thread_${group.id}_${conv.hostId}_${conv.agent.agentId}" },
+                                ) { conv ->
                                     val agent = conv.agent
-                                    val isSelected = !ui.isNewSessionMode &&
-                                        !ui.showGlobalOverview &&
-                                        agent.agentId == ui.selectedAgentId
+                                    val convHostId = conv.hostId
+                                    val isSelected = isSidebarConversationSelected(
+                                        hostId = convHostId,
+                                        agentId = agent.agentId,
+                                        selectedHostId = ui.selectedHostId,
+                                        selectedAgentId = ui.selectedAgentId,
+                                        isNewSessionMode = ui.isNewSessionMode,
+                                        showGlobalOverview = ui.showGlobalOverview,
+                                    )
                                     val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
                                     ConversationTreeRow(
                                         agent = agent,
-                                        hostDetail = ui.hostDetail,
+                                        hostDetail = ui.detailForHost(convHostId),
+                                        hostLabel = null,
                                         selected = isSelected,
                                         isUnread = rowUnread,
                                         isPinned = conv.isPinned,
                                         isWorktree = conv.isWorktree,
                                         showWorkspaceHint = false,
                                         indentStart = 18.dp,
-                                        onSelect = { onSelectAgent(agent.agentId) },
-                                        onTogglePin = { onTogglePinThread(hostId, agent.agentId) },
+                                        onSelect = { onSelectAgent(convHostId, agent.agentId) },
+                                        onTogglePin = { onTogglePinThread(convHostId, agent.agentId) },
                                         onMarkRead = if (rowUnread) {
-                                            { onMarkAgentRead(hostId, agent.agentId) }
+                                            { onMarkAgentRead(convHostId, agent.agentId) }
                                         } else {
                                             null
                                         },
                                         onMarkUnread = if (!rowUnread && !isSelected) {
-                                            { onMarkAgentUnread(hostId, agent.agentId) }
+                                            { onMarkAgentUnread(convHostId, agent.agentId) }
                                         } else {
                                             null
                                         },
                                         onNewSessionInWorkspace = {
-                                            onNewSessionInWorkspace(agent.cwd, agent.provider)
+                                            onNewSessionInWorkspace(convHostId, agent.cwd, agent.provider)
                                         },
-                                        onInspectGitDiff = { onInspectGitDiffAtCwd(agent.cwd) },
-                                        onOpenTerminalHere = { onOpenTerminalAtCwd(agent.cwd) },
+                                        onInspectGitDiff = { onInspectGitDiffAtCwd(convHostId, agent.cwd) },
+                                        onOpenTerminalHere = { onOpenTerminalAtCwd(convHostId, agent.cwd) },
                                         onCopyWorkspacePath = { copyPathToClipboard(agent.cwd) },
-                                        onArchive = { onArchiveAgent(agent.agentId) },
+                                        onArchive = { onArchiveAgent(convHostId, agent.agentId) },
                                     )
                                 }
 
                                 if (hiddenCount > 0) {
-                                    item(key = "more_${group.id}_$groupIdx") {
+                                    item(key = "more_${group.id}") {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -910,8 +1088,9 @@ fun FleetDrawerContent(
                 }
             }
 
-            // 3. Unified Thumb-Zone Bottom Dock (`H-04`):
-            //    [ Host Switcher Capsule ] [ Archived ] [ Settings ]
+            // 3. Desktop-Parity Thumb-Zone Bottom Dock:
+            //    Paired:   [ Settings (weight 1f) ] [ Fleet Health Pill (conditional) ] [ Archived ]
+            //    Unpaired: [ Pair Host (weight 1f) ] [ Settings ]
             HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
             Row(
                 modifier = Modifier
@@ -920,170 +1099,126 @@ fun FleetDrawerContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
             ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    val activeHost = ui.selectedHost
-                    val dotColor = if (activeHost != null) {
-                        hostStatusColor(activeHost.connectionState, colors)
-                    } else {
-                        colors.fgMuted
-                    }
-                    val statusSummary = if (activeHost != null) {
-                        val connLabel = OrbitFormatters.topBarConnectionLabel(
-                            activeHost.connectionState,
-                            activeHost.viaSshTunnel,
-                        )
-                        val ping = activeHost.lastPingMs?.let { " · ${it}ms" }.orEmpty()
-                        "$connLabel$ping"
-                    } else {
-                        stringResource(R.string.wave1_shell_sidebar_tap_to_pair)
-                    }
-
+                if (ui.hosts.isEmpty()) {
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .weight(1f)
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(colors.subtleFill)
+                            .clickable {
+                                haptics.perform(OrbitHapticTier.ACTION)
+                                onOpenPairHost()
+                            }
+                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.QrCode,
+                            contentDescription = null,
+                            tint = colors.fgPrimary,
+                            size = 16.dp,
+                        )
+                        Text(
+                            text = stringResource(R.string.nav_pair_host),
+                            style = typography.subheadSemiBold,
+                            color = colors.fgPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(colors.subtleFill)
+                            .clickable {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                onOpenSettings()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Settings,
+                            contentDescription = stringResource(R.string.nav_settings),
+                            tint = colors.fgPrimary,
+                            size = 17.dp,
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
                             .heightIn(min = 44.dp)
                             .clip(RoundedCornerShape(22.dp))
                             .background(colors.subtleFill)
                             .clickable {
                                 haptics.perform(OrbitHapticTier.SELECTION)
-                                if (ui.hosts.isEmpty()) {
-                                    onOpenPairHost()
-                                } else {
-                                    hostMenuExpanded = true
-                                }
+                                onOpenSettings()
                             }
-                            .padding(horizontal = OrbitSpacing.md, vertical = 8.dp),
+                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(dotColor),
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Settings,
+                            contentDescription = null,
+                            tint = colors.fgPrimary,
+                            size = 16.dp,
                         )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(1.dp),
-                        ) {
-                            Text(
-                                text = activeHost?.displayName
-                                    ?: stringResource(R.string.wave1_shell_sidebar_no_host_short),
-                                style = typography.subheadSemiBold,
-                                color = colors.fgPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = statusSummary,
-                                style = typography.meta,
-                                color = colors.fgMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        Text(
+                            text = stringResource(R.string.nav_settings),
+                            style = typography.subheadMedium,
+                            color = colors.fgPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (fleetHealth.shouldShowPill) {
+                        val pillDotColor = when {
+                            fleetHealth.offline == fleetHealth.total -> colors.dangerRemoved
+                            fleetHealth.offline > 0 || fleetHealth.connecting > 0 -> colors.warning
+                            else -> colors.directAdded
                         }
-                        if (ui.otherHostsPendingApprovals > 0u) {
+                        val pillLabel = when {
+                            fleetHealth.total > 1 -> "${fleetHealth.online}/${fleetHealth.total}"
+                            fleetHealth.offline > 0 -> stringResource(R.string.wave1_shell_sidebar_fleet_offline)
+                            else -> stringResource(R.string.wave1_shell_sidebar_fleet_connecting)
+                        }
+                        val manageHostsA11y = stringResource(R.string.wave1_shell_sidebar_manage_hosts_a11y)
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 44.dp)
+                                .semantics { contentDescription = manageHostsA11y }
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(colors.subtleFill)
+                                .clickable {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    onOpenHostsSettings()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(colors.warning.copy(alpha = 0.18f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = ui.otherHostsPendingApprovals.toString(),
-                                    style = typography.metaSemiBold,
-                                    color = colors.warning,
-                                )
-                            }
-                        }
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.ChevronsUpDown,
-                            contentDescription = stringResource(R.string.wave1_shell_sidebar_switch_host_a11y),
-                            tint = colors.fgMuted,
-                            size = 14.dp,
-                        )
-                    }
-
-                    OrbitCompactDropdownMenu(
-                        expanded = hostMenuExpanded,
-                        onDismissRequest = { hostMenuExpanded = false },
-                        width = 264.dp,
-                    ) {
-                        OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_sidebar_hosts))
-                        OrbitMenuScrollContainer(maxHeight = 220.dp) {
-                            ui.hosts.forEach { host ->
-                                val isSelected = host.hostId == ui.selectedHostId
-                                val hostDot = hostStatusColor(host.connectionState, colors)
-                                val hostSub = buildString {
-                                    append(
-                                        OrbitFormatters.topBarConnectionLabel(
-                                            host.connectionState,
-                                            host.viaSshTunnel,
-                                        ),
-                                    )
-                                    host.lastPingMs?.let { append(" · ${it}ms") }
-                                }
-                                OrbitMenuOptionRow(
-                                    title = host.displayName,
-                                    subtitle = hostSub,
-                                    selected = isSelected,
-                                    leading = {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(hostDot),
-                                        )
-                                    },
-                                    trailingBadge = if (host.pendingApprovalCount > 0u) {
-                                        {
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(CircleShape)
-                                                    .background(colors.warning.copy(alpha = 0.16f))
-                                                    .padding(horizontal = 6.dp, vertical = 1.dp),
-                                            ) {
-                                                Text(
-                                                    text = host.pendingApprovalCount.toString(),
-                                                    style = typography.metaSemiBold,
-                                                    color = colors.warning,
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onClick = {
-                                        hostMenuExpanded = false
-                                        onSelectHost(host.hostId)
-                                    },
-                                )
-                            }
-                        }
-                        OrbitMenuDivider()
-                        OrbitMenuActionRow(
-                            title = stringResource(R.string.wave1_shell_sidebar_pair_new_host),
-                            lucideIconRes = OrbitLucideIcons.QrCode,
-                            onClick = {
-                                hostMenuExpanded = false
-                                onOpenPairHost()
-                            },
-                        )
-                        if (ui.localDaemonUri != null) {
-                            OrbitMenuActionRow(
-                                title = stringResource(R.string.wave1_shell_sidebar_connect_local_host),
-                                lucideIconRes = OrbitLucideIcons.Zap,
-                                onClick = {
-                                    hostMenuExpanded = false
-                                    onConnectLocalDaemon()
-                                },
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(pillDotColor),
+                            )
+                            Text(
+                                text = pillLabel,
+                                style = typography.metaSemiBold,
+                                color = colors.fgSecondary,
+                                maxLines = 1,
                             )
                         }
                     }
-                }
 
-                // Archived Threads Circle Button (`H-04`)
-                if (ui.hosts.isNotEmpty()) {
+                    // Archived Threads Circle Button (retained per UX contract, spanning all hosts)
                     Box(
                         modifier = Modifier
                             .size(44.dp)
@@ -1112,26 +1247,6 @@ fun FleetDrawerContent(
                             )
                         }
                     }
-                }
-
-                // Settings Circle Button (`H-04`)
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill)
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onOpenSettings()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.Settings,
-                        contentDescription = stringResource(R.string.nav_settings),
-                        tint = colors.fgPrimary,
-                        size = 17.dp,
-                    )
                 }
             }
         }
@@ -1316,11 +1431,15 @@ private fun RenameProjectDialog(
 @Composable
 private fun ProjectTreeHeaderRow(
     group: FfiSidebarProjectGroup,
+    hostName: String?,
+    hostState: FfiConnectionState?,
     activeWorkspaces: List<FfiWorkspaceSummary>,
     archivedWorkspaces: List<FfiWorkspaceSummary>,
     isCollapsed: Boolean,
     isActiveWorkspace: Boolean,
     onToggleCollapse: () -> Unit,
+    onOpenMenu: () -> Unit,
+    onReconnectHost: (() -> Unit)?,
     onNewSessionHere: () -> Unit,
     onSelectWorkspace: () -> Unit,
     onRequestCreateWorkspace: () -> Unit,
@@ -1359,6 +1478,7 @@ private fun ProjectTreeHeaderRow(
                     },
                     onLongClick = {
                         composeHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onOpenMenu()
                         menuExpanded = true
                     },
                 )
@@ -1380,6 +1500,29 @@ private fun ProjectTreeHeaderRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (!hostName.isNullOrBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.widthIn(max = 84.dp),
+                ) {
+                    if (hostState != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(hostStatusColor(hostState, colors)),
+                        )
+                    }
+                    Text(
+                        text = hostName,
+                        style = typography.meta.copy(fontSize = 11.sp, lineHeight = 14.sp),
+                        color = colors.fgMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             when {
                 collapsedHasApproval -> {
                     Box(
@@ -1448,6 +1591,17 @@ private fun ProjectTreeHeaderRow(
             width = 256.dp,
         ) {
             OrbitMenuScrollContainer(maxHeight = 360.dp) {
+                if (onReconnectHost != null && !hostName.isNullOrBlank()) {
+                    OrbitMenuActionRow(
+                        title = stringResource(R.string.wave1_shell_sidebar_reconnect_host, hostName),
+                        lucideIconRes = OrbitLucideIcons.RefreshCw,
+                        onClick = {
+                            menuExpanded = false
+                            onReconnectHost()
+                        },
+                    )
+                    OrbitMenuDivider()
+                }
                 OrbitMenuActionRow(
                     title = stringResource(R.string.wave1_shell_sidebar_new_session_here),
                     lucideIconRes = OrbitLucideIcons.Plus,
@@ -1598,6 +1752,7 @@ private fun effectiveDrawerConversationUnread(
 private fun ConversationTreeRow(
     agent: FfiAgentCard,
     hostDetail: FfiHostDetail?,
+    hostLabel: String?,
     selected: Boolean,
     isUnread: Boolean,
     isPinned: Boolean,
@@ -1860,7 +2015,11 @@ private fun ConversationTreeRow(
 
                     if (showWorkspaceHint) {
                         val shortCwd = OrbitFormatters.shortPath(agent.cwd)
-                        if (shortCwd.isNotEmpty() && shortCwd != "~") {
+                        val hintText = buildList {
+                            hostLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                            if (shortCwd.isNotEmpty() && shortCwd != "~") add(shortCwd)
+                        }.joinToString(" · ")
+                        if (hintText.isNotEmpty()) {
                             Text(
                                 text = "·",
                                 style = typography.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
@@ -1868,7 +2027,7 @@ private fun ConversationTreeRow(
                                 maxLines = 1,
                             )
                             Text(
-                                text = shortCwd,
+                                text = hintText,
                                 style = typography.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
                                 color = colors.fgMuted,
                                 maxLines = 1,

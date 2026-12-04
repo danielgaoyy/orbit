@@ -521,6 +521,11 @@ pub struct ScheduleNewAgentConfig {
     #[serde(default)]
     pub fast_mode: bool,
     pub mode: SessionMode,
+    /// When `true`, `mode` was already resolved against any selected `profile_id` at creation time
+    /// and must be preserved verbatim (including explicit `Ask` / `SessionMode::Default`).
+    /// Pre-upgrade persisted schedules default to `false` to preserve legacy profile fallback.
+    #[serde(default)]
+    pub mode_exact: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
     #[serde(default)]

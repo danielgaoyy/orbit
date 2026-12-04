@@ -2175,24 +2175,21 @@ async fn run_codex_actor_with_readiness(
                         action,
                         edited_plan_markdown,
                         target_mode,
+                        delivery_receipt,
                         ..
                     } => {
-                        let rpc_app = pending_approvals.remove(&request_id);
-                        let cleared_synthetic =
+                        let has_rpc_app = pending_approvals.contains_key(&request_id);
+                        let is_synthetic =
                             pending_synthetic_plan_gate.as_deref() == Some(request_id.as_str());
-                        if cleared_synthetic {
-                            pending_synthetic_plan_gate = None;
-                        }
-                        if rpc_app.is_none() && !cleared_synthetic {
+                        if !has_rpc_app && !is_synthetic {
+                            if let Some(r) = delivery_receipt {
+                                r.confirm_err(format!(
+                                    "plan approval `{request_id}` not found in attached Codex driver"
+                                ));
+                            }
                             continue;
                         }
-                        if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
-                            if matches!(mode, SessionMode::Plan) {
-                                had_plan_collaboration_mode = true;
-                            }
-                            mode = target_mode;
-                        }
-                        if let Some(app) = rpc_app {
+                        if let Some(app) = pending_approvals.get(&request_id) {
                             // Codex RPC plan approval (`accept`/`decline`) carries no inline edited
                             // plan field; when the user edited the plan, decline the stale gate so
                             // the daemon launches one clean build turn with the approved edits.
@@ -2211,7 +2208,27 @@ async fn run_codex_actor_with_readiness(
                                 "id": app.rpc_id,
                                 "result": { "decision": wire_dec }
                             });
-                            let _ = shim.write_stdin_line(resp.to_string()).await;
+                            if shim.write_stdin_line(resp.to_string()).await.is_err() {
+                                // Retain pending approval and previous mode on write failure so a
+                                // daemon retry finds the gate intact.
+                                if let Some(r) = delivery_receipt {
+                                    r.confirm_err(
+                                        "Codex shim stdin closed while sending plan approval",
+                                    );
+                                }
+                                continue;
+                            }
+                            pending_approvals.remove(&request_id);
+                            if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild)
+                            {
+                                if matches!(mode, SessionMode::Plan) {
+                                    had_plan_collaboration_mode = true;
+                                }
+                                mode = target_mode;
+                            }
+                            if let Some(r) = delivery_receipt {
+                                r.confirm_ok();
+                            }
                             emit_codex_post_gate_status(
                                 &pending_approvals,
                                 &pending_questions,
@@ -2221,8 +2238,20 @@ async fn run_codex_actor_with_readiness(
                                 &evt_tx,
                             )
                             .await;
-                        } else if matches!(action, orbit_protocol::PlanApprovalAction::Dismiss) {
-                            // Synthetic turn-end gate dismissed: resume any queued prompts held
+                        } else if is_synthetic {
+                            pending_synthetic_plan_gate = None;
+                            if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild)
+                            {
+                                if matches!(mode, SessionMode::Plan) {
+                                    had_plan_collaboration_mode = true;
+                                }
+                                mode = target_mode;
+                            }
+                            if let Some(r) = delivery_receipt {
+                                r.confirm_ok();
+                            }
+                            if matches!(action, orbit_protocol::PlanApprovalAction::Dismiss) {
+                                // Synthetic turn-end gate dismissed: resume any queued prompts held
                             // behind the gate when no other gates remain, or emit post-gate status.
                             if pending_approvals.is_empty()
                                 && pending_questions.is_empty()
@@ -2298,6 +2327,7 @@ async fn run_codex_actor_with_readiness(
                                     &evt_tx,
                                 )
                                 .await;
+                            }
                             }
                         }
                     }

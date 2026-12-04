@@ -11,14 +11,14 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
     case qrPair
     case directoryBrowser
     case settings
-    case workspaceBoard(workspaceId: String)
+    case workspaceBoard(workspaceId: String, hostId: String? = nil)
     case sessionOverview
     case sideQuestion
     case workspaceFiles(initialPath: String?)
     case automations
     case archivedThreads
-    case spawnPeer(workspaceId: String)
-    case createWorkspace(projectRoot: String, projectName: String, isGitRepo: Bool, moveAgentId: String?)
+    case spawnPeer(workspaceId: String, hostId: String? = nil)
+    case createWorkspace(hostId: String? = nil, projectRoot: String, projectName: String, isGitRepo: Bool, moveAgentId: String?)
     case worktreeHandoff(workspaceId: String)
     case globalSearch
     case personalRouter
@@ -31,14 +31,14 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
         case .qrPair: return "qrPair"
         case .directoryBrowser: return "directoryBrowser"
         case .settings: return "settings"
-        case let .workspaceBoard(wsId): return "workspaceBoard:\(wsId)"
+        case let .workspaceBoard(wsId, hid): return "workspaceBoard:\(hid ?? ""):\(wsId)"
         case .sessionOverview: return "sessionOverview"
         case .sideQuestion: return "sideQuestion"
         case let .workspaceFiles(path): return "workspaceFiles:\(path ?? "")"
         case .automations: return "automations"
         case .archivedThreads: return "archivedThreads"
-        case let .spawnPeer(wsId): return "spawnPeer:\(wsId)"
-        case let .createWorkspace(root, _, _, moveId): return "createWorkspace:\(root):\(moveId ?? "")"
+        case let .spawnPeer(wsId, hid): return "spawnPeer:\(hid ?? ""):\(wsId)"
+        case let .createWorkspace(hid, root, _, _, moveId): return "createWorkspace:\(hid ?? ""):\(root):\(moveId ?? "")"
         case let .worktreeHandoff(wsId): return "worktreeHandoff:\(wsId)"
         case .globalSearch: return "globalSearch"
         case .personalRouter: return "personalRouter"
@@ -843,6 +843,8 @@ public final class OrbitIosStore: ObservableObject {
     @Published public var diffFileFilterQuery: String = ""
     @Published public var isPadDiffInspectorVisible: Bool = false
     @Published public var activeSheet: OrbitSheetDestination?
+    @Published public var directoryBrowserHostId: String?
+    @Published public var pendingSettingsInitialSection: String?
     @Published public var isModelPickerPresented: Bool = false
     @Published public var isShellModalPresented: Bool = false
     @Published public var isComposerModalPresented: Bool = false
@@ -2248,7 +2250,7 @@ public final class OrbitIosStore: ObservableObject {
         case let .hostChanged(_, hostId):
             scheduleCoalescedFleetHostReload(
                 fleet: true,
-                hostId: hostId == selectedHostId ? hostId : nil,
+                hostId: hostId,
                 cloudSync: false
             )
             syncLiveActivityFromFleetState()
@@ -2832,11 +2834,19 @@ public final class OrbitIosStore: ObservableObject {
                     self.totalPendingApprovals = snap.totalPendingApprovals
                 }
 
+                let liveHostIds = Set(snap.hosts.map(\.hostId))
+                for cachedId in Array(self.hostDetailsByHostId.keys) where !liveHostIds.contains(cachedId) {
+                    self.hostDetailsByHostId.removeValue(forKey: cachedId)
+                }
+
+                var hydratedHostIds = Set<String>()
                 if self.selectedHostId == nil, let firstHost = snap.hosts.first {
                     self.selectHost(firstHost.hostId)
+                    hydratedHostIds.insert(firstHost.hostId)
                 } else if let hid = self.selectedHostId, !snap.hosts.contains(where: { $0.hostId == hid }) {
                     if let nextId = snap.hosts.first?.hostId {
                         self.selectHost(nextId)
+                        hydratedHostIds.insert(nextId)
                     } else {
                         self.selectedHostId = nil
                         self.currentHostDetail = nil
@@ -2851,6 +2861,10 @@ public final class OrbitIosStore: ObservableObject {
                 } else if !self.didConsumeInitialSelection, let hid = self.selectedHostId {
                     self.didConsumeInitialSelection = true
                     self.selectHost(hid)
+                    hydratedHostIds.insert(hid)
+                }
+                for host in snap.hosts where self.hostDetailsByHostId[host.hostId] == nil && !hydratedHostIds.contains(host.hostId) {
+                    self.reloadHostDetail(host.hostId)
                 }
                 self.refreshSidebar()
                 self.refreshGlobalPendingDecisions()
@@ -3721,16 +3735,94 @@ public final class OrbitIosStore: ObservableObject {
         self.refreshGlobalPendingDecisions()
     }
 
+    private func switchSelectedHostAtomicallyForNavigation(
+        _ hostId: String,
+        targetCwd: String? = nil,
+        restoreDraft: Bool = true
+    ) {
+        let clean = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != selectedHostId else { return }
+        didConsumeInitialSelection = true
+        saveCurrentComposerDraft()
+        flushPersistedComposerDraftsNow()
+        selectedAgentId = nil
+        pendingRestoreAgentId = nil
+        UserDefaults.standard.removeObject(forKey: Self.lastSelectedAgentIdDefaultsKey)
+        agentStage = nil
+        agentStageHostId = nil
+        agentStageScopeKey = nil
+        activeStageLoadError = nil
+        isStageHydrating = false
+        resetActiveSessionOccupancyState(clearInsights: true)
+        activeExtraDirs = []
+        draftUseWorktree = UserDefaults.standard.bool(forKey: Self.draftUseWorktreeDefaultsKey)
+        draftWorkspaceId = nil
+        draftWorktreeRepoPath = nil
+        activeComposerScopeKey = ""
+        selectedHostId = clean
+        UserDefaults.standard.set(clean, forKey: Self.lastSelectedHostIdDefaultsKey)
+        currentHostDetail = hostDetailsByHostId[clean]
+        workspaceFilesList = []
+        activeWorkspaceFilePath = nil
+        activeWorkspaceFileLine = nil
+        activeWorkspaceFileEndLine = nil
+        gitReview = nil
+        terminalScreen = nil
+        if !hasUserCustomizedDraftModel {
+            hasSyncedLiveCatalogDefault = false
+            selectedModel = nil
+            selectedEffort = nil
+        }
+        if let targetCwd, !targetCwd.isEmpty {
+            activeCwd = targetCwd
+        } else {
+            let fallbackCwd = defaultDraftCwd(forHostId: clean)
+            activeCwd = fallbackCwd.isEmpty ? "~" : fallbackCwd
+        }
+        if restoreDraft {
+            restoreComposerDraftForCurrentScope()
+            hydrateRemoteSyncedComposerDraft(hostId: clean, agentId: nil)
+        }
+        let shouldConnect = OrbitFormatters.shouldConnectHostOnRefresh(connectionState(forHostId: clean))
+        if let core {
+            coreWriteQueue.async {
+                if shouldConnect {
+                    core.connectHost(hostId: clean)
+                }
+                core.refreshHost(hostId: clean)
+                core.refreshProviderModels(hostId: clean, forceRefresh: false)
+                core.refreshQuotas(hostId: clean)
+            }
+        }
+        reloadHostDetail(clean)
+        refreshUsageInsights()
+        if restoreDraft {
+            refreshSidebar()
+            refreshGlobalPendingDecisions()
+        }
+        scheduleRefreshResolvedModelSelection()
+    }
+
+    public func openSettings(initialSection: String? = nil) {
+        pendingSettingsInitialSection = initialSection
+        presentSheetSafely(.settings)
+    }
+
     public func startNewSessionDraft(
         cwd: String? = nil,
         extraDirs: [String] = [],
         provider: FfiProviderKind? = nil,
-        workspaceId: String? = nil
+        workspaceId: String? = nil,
+        hostId: String? = nil
     ) {
         isShowingGlobalOverview = false
+        let wasViewingAgent = selectedAgentId != nil
         saveCurrentComposerDraft()
         flushPersistedComposerDraftsNow()
-        let wasViewingAgent = selectedAgentId != nil
+        let trimmedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let targetHost = trimmedHost, !targetHost.isEmpty, targetHost != selectedHostId {
+            switchSelectedHostAtomicallyForNavigation(targetHost, targetCwd: cwd, restoreDraft: false)
+        }
         selectedAgentId = nil
         pendingRestoreAgentId = nil
         UserDefaults.standard.removeObject(forKey: Self.lastSelectedAgentIdDefaultsKey)
@@ -3789,14 +3881,20 @@ public final class OrbitIosStore: ObservableObject {
         hapticLight()
     }
 
-    public func openTerminal(inCwd cwd: String? = nil) {
-        guard let hid = selectedHostId else {
+    public func openTerminal(inCwd cwd: String? = nil, hostId: String? = nil) {
+        let targetHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (targetHost?.isEmpty == false) ? targetHost : selectedHostId
+        guard let hid = resolvedHost else {
             presentSheetSafely(.qrPair)
             return
         }
+        let switchedHost = hid != selectedHostId
+        if switchedHost {
+            switchSelectedHostAtomicallyForNavigation(hid, targetCwd: cwd)
+        }
         isDrawerOpen = false
         if let cwd = cwd, !cwd.isEmpty {
-            let changedCwd = !OrbitFormatters.arePathsEquivalent(activeCwd, cwd)
+            let changedCwd = switchedHost || !OrbitFormatters.arePathsEquivalent(activeCwd, cwd)
             updateActiveWorkspaceCwd(cwd)
             if changedCwd {
                 let dims = lastTerminalDimensions
@@ -3809,7 +3907,11 @@ public final class OrbitIosStore: ObservableObject {
         presentSheetSafely(.pty)
     }
 
-    public func inspectGitDiff(inCwd cwd: String) {
+    public func inspectGitDiff(inCwd cwd: String, hostId: String? = nil) {
+        let targetHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hid = targetHost, !hid.isEmpty, hid != selectedHostId {
+            switchSelectedHostAtomicallyForNavigation(hid, targetCwd: cwd)
+        }
         isDrawerOpen = false
         if !cwd.isEmpty {
             updateActiveWorkspaceCwd(cwd)
@@ -3834,9 +3936,13 @@ public final class OrbitIosStore: ObservableObject {
         hapticLight()
     }
 
-    public func selectWorkspaceDirectory(_ cwd: String) {
+    public func selectWorkspaceDirectory(_ cwd: String, hostId: String? = nil) {
         let clean = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        let targetHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hid = targetHost, !hid.isEmpty, hid != selectedHostId {
+            switchSelectedHostAtomicallyForNavigation(hid, targetCwd: clean)
+        }
         if isDraftNewSession {
             saveCurrentComposerDraft()
             flushPersistedComposerDraftsNow()
@@ -4073,23 +4179,38 @@ public final class OrbitIosStore: ObservableObject {
 
     // MARK: - Projects & Remote Directory Browser
 
-    public func openDirectoryBrowser(initialPath: String? = nil) {
-        guard let hid = selectedHostId else {
-            activeSheet = .qrPair
+    public func openDirectoryBrowser(initialPath: String? = nil, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : (selectedHostId ?? hosts.first?.hostId)
+        guard let hid = resolvedHost else {
+            presentSheetSafely(.qrPair)
             return
         }
-        let target = initialPath ?? (activeCwd == "~" ? nil : activeCwd)
+        directoryBrowserHostId = hid
+        let target: String?
+        if let initialPath, !initialPath.isEmpty {
+            target = initialPath == "~" ? nil : initialPath
+        } else if hid == selectedHostId {
+            target = activeCwd == "~" ? nil : activeCwd
+        } else {
+            target = nil
+        }
         core?.listDirectory(hostId: hid, path: target)
-        activeSheet = .directoryBrowser
+        reloadHostDetail(hid)
+        presentSheetSafely(.directoryBrowser)
     }
 
-    public func listRemoteDirectory(_ path: String?) {
-        guard let hid = selectedHostId else { return }
+    public func listRemoteDirectory(_ path: String?, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : (directoryBrowserHostId ?? selectedHostId)
+        guard let hid = resolvedHost else { return }
         core?.listDirectory(hostId: hid, path: path)
     }
 
-    public func pinProject(name: String, directories: [String]) {
-        guard let hid = selectedHostId, !directories.isEmpty else { return }
+    public func pinProject(name: String, directories: [String], hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost, !directories.isEmpty else { return }
         do {
             _ = try core?.upsertProject(
                 projectId: nil,
@@ -6527,19 +6648,23 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
-    public func workspaceBoard(for workspaceId: String) -> FfiWorkspaceBoardSnapshot? {
-        if let snap = currentHostDetail?.workspaceBoards[workspaceId] {
+    public func workspaceBoard(for workspaceId: String, hostId: String? = nil) -> FfiWorkspaceBoardSnapshot? {
+        let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hid = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
+        if let hid, let snap = detail(forHostId: hid)?.workspaceBoards[workspaceId] {
             return snap
         }
-        guard let hid = selectedHostId else { return nil }
+        guard let hid else { return nil }
         return core?.workspaceBoard(hostId: hid, workspaceId: workspaceId)
     }
 
-    public func workspaceEvents(for workspaceId: String) -> [FfiWorkspaceEvent] {
-        if let cached = currentHostDetail?.workspaceEvents[workspaceId], !cached.isEmpty {
+    public func workspaceEvents(for workspaceId: String, hostId: String? = nil) -> [FfiWorkspaceEvent] {
+        let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hid = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
+        if let hid, let cached = detail(forHostId: hid)?.workspaceEvents[workspaceId], !cached.isEmpty {
             return cached
         }
-        guard let hid = selectedHostId else { return [] }
+        guard let hid else { return [] }
         return core?.workspaceEvents(hostId: hid, workspaceId: workspaceId) ?? []
     }
 
@@ -6548,8 +6673,10 @@ public final class OrbitIosStore: ObservableObject {
         return workspaceEvents(for: ws.workspaceId).filter { $0.kind == .conflictWarning }
     }
 
-    public func organizeStatus(forProjectRoot root: String) -> FfiWorkspaceOrganizeStatus? {
-        guard let map = currentHostDetail?.workspaceOrganizeStatus else { return nil }
+    public func organizeStatus(forProjectRoot root: String, hostId: String? = nil) -> FfiWorkspaceOrganizeStatus? {
+        let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hid = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
+        guard let hid, let map = detail(forHostId: hid)?.workspaceOrganizeStatus else { return nil }
         if let direct = map[root] { return direct }
         return map.first(where: { OrbitFormatters.arePathsEquivalent($0.key, root) })?.value
     }
@@ -6589,7 +6716,7 @@ public final class OrbitIosStore: ObservableObject {
         }
         // Auto-expand if there are no curated workspaces or active agent is inside inbox
         let hasActiveInInbox = project.unclassifiedConversations.contains {
-            !isDraftNewSession && $0.agent.agentId == selectedAgentId
+            !isDraftNewSession && $0.hostId == selectedHostId && $0.agent.agentId == selectedAgentId
         }
         if hasActiveInInbox || project.workspaces.isEmpty {
             return false
@@ -6597,8 +6724,10 @@ public final class OrbitIosStore: ObservableObject {
         return true
     }
 
-    public func fetchWorkspaceBoardAndEvents(_ workspaceId: String) {
-        guard let core, let hid = selectedHostId else { return }
+    public func fetchWorkspaceBoardAndEvents(_ workspaceId: String, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let core, let hid = resolvedHost else { return }
         coreWriteQueue.async {
             core.fetchWorkspaceBoard(hostId: hid, workspaceId: workspaceId)
             core.fetchWorkspaceEvents(hostId: hid, workspaceId: workspaceId, limit: 60)
@@ -6608,9 +6737,12 @@ public final class OrbitIosStore: ObservableObject {
     public func updateWorkspaceBoard(
         workspaceId: String,
         content: String,
-        section: String? = nil
+        section: String? = nil,
+        hostId: String? = nil
     ) {
-        guard let hid = selectedHostId else { return }
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost else { return }
         core?.updateWorkspaceBoard(
             hostId: hid,
             workspaceId: workspaceId,
@@ -6627,15 +6759,18 @@ public final class OrbitIosStore: ObservableObject {
         title: String,
         missionGoal: String?,
         useWorktree: Bool,
-        moveAgentId: String? = nil
+        moveAgentId: String? = nil,
+        hostId: String? = nil
     ) {
-        guard let hid = selectedHostId else { return }
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost else { return }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
         let cleanGoal = missionGoal?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedGoal = (cleanGoal?.isEmpty == false) ? cleanGoal : nil
         if let moveId = moveAgentId {
-            let previousWorkspaceId = currentHostDetail?.agents.first(where: { $0.agentId == moveId })?.workspaceId
+            let previousWorkspaceId = detail(forHostId: hid)?.agents.first(where: { $0.agentId == moveId })?.workspaceId
             core?.moveAgentToWorkspaceV2(
                 hostId: hid,
                 agentId: moveId,
@@ -6648,9 +6783,10 @@ public final class OrbitIosStore: ObservableObject {
                     guard let self else { return }
                     for attempt in 0..<4 {
                         self.reloadHostDetail(hid)
-                        if let createdWsId = self.currentHostDetail?.agents.first(where: {
+                        let targetDetail = self.detail(forHostId: hid)
+                        if let createdWsId = targetDetail?.agents.first(where: {
                             $0.agentId == moveId && $0.workspaceId != previousWorkspaceId
-                        })?.workspaceId ?? self.currentHostDetail?.workspaces.first(where: {
+                        })?.workspaceId ?? targetDetail?.workspaces.first(where: {
                             $0.title == cleanTitle
                         })?.workspaceId {
                             self.core?.updateWorkspaceGoal(hostId: hid, workspaceId: createdWsId, goal: goalToApply)
@@ -6688,8 +6824,10 @@ public final class OrbitIosStore: ObservableObject {
         showToast("Renamed workspace")
     }
 
-    public func updateWorkspaceGoal(workspaceId: String, goal: String) {
-        guard let hid = selectedHostId else { return }
+    public func updateWorkspaceGoal(workspaceId: String, goal: String, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost else { return }
         core?.updateWorkspaceGoal(
             hostId: hid,
             workspaceId: workspaceId,
@@ -6723,8 +6861,14 @@ public final class OrbitIosStore: ObservableObject {
         showToast(keepAgentsUnclassified ? "Dissolved workspace" : "Archived workspace")
     }
 
-    public func mergeWorkspaces(sourceWorkspaceId: String, targetWorkspaceId: String) {
-        guard let hid = selectedHostId, sourceWorkspaceId != targetWorkspaceId else { return }
+    public func mergeWorkspaces(
+        sourceWorkspaceId: String,
+        targetWorkspaceId: String,
+        hostId: String? = nil
+    ) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost, sourceWorkspaceId != targetWorkspaceId else { return }
         core?.mergeWorkspaces(
             hostId: hid,
             sourceWorkspaceId: sourceWorkspaceId,
@@ -6738,9 +6882,12 @@ public final class OrbitIosStore: ObservableObject {
         agentId: String,
         targetWorkspaceId: String?,
         newWorkspaceTitle: String? = nil,
-        makeUnclassified: Bool = false
+        makeUnclassified: Bool = false,
+        hostId: String? = nil
     ) {
-        guard let hid = selectedHostId else { return }
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost else { return }
         core?.moveAgentToWorkspaceV2(
             hostId: hid,
             agentId: agentId,
@@ -6761,9 +6908,12 @@ public final class OrbitIosStore: ObservableObject {
     public func organizeProjectWorkspaces(
         projectRoot: String,
         agentIds: [String] = [],
-        autoApply: Bool = true
+        autoApply: Bool = true,
+        hostId: String? = nil
     ) {
-        guard let hid = selectedHostId else { return }
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost else { return }
         core?.organizeProjectWorkspaces(
             hostId: hid,
             projectRoot: projectRoot,
@@ -6774,8 +6924,10 @@ public final class OrbitIosStore: ObservableObject {
         showToast(agentIds.count == 1 ? "AI classifying conversation…" : "AI organizing workspaces…")
     }
 
-    public func summarizeAgent(_ agentId: String) {
-        guard let core, let hid = selectedHostId else { return }
+    public func summarizeAgent(_ agentId: String, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let core, let hid = resolvedHost else { return }
         coreWriteQueue.async {
             core.summarizeAgent(hostId: hid, agentId: agentId)
         }
@@ -6821,17 +6973,20 @@ public final class OrbitIosStore: ObservableObject {
         mode: FfiSessionMode,
         handle: String?,
         initialPrompt: String,
-        useWorktree: Bool
+        useWorktree: Bool,
+        hostId: String? = nil
     ) {
-        guard let hid = selectedHostId else { return }
-        let ws = currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
-        let cwd = ws?.cwd ?? activeCwd
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let hid = resolvedHost else { return }
+        let ws = detail(forHostId: hid)?.workspaces.first(where: { $0.workspaceId == workspaceId })
+        let cwd = ws?.cwd ?? (hid == selectedHostId ? activeCwd : "~")
         let cleanHandle = handle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let req = FfiSpawnWorkspacePeerRequest(
             hostId: hid,
             workspaceId: workspaceId,
             cwd: cwd,
-            extraDirs: activeExtraDirs,
+            extraDirs: hid == selectedHostId ? activeExtraDirs : [],
             provider: provider,
             acpAgentId: nil,
             model: model,
@@ -6845,10 +7000,14 @@ public final class OrbitIosStore: ObservableObject {
         )
         let newId = core?.spawnWorkspacePeer(req: req) ?? ""
         if !newId.isEmpty {
-            selectedAgentId = newId
-            core?.openAgentTimeline(hostId: hid, agentId: newId)
-            reloadHostDetail(hid)
-            reloadAgentStage(hostId: hid, agentId: newId)
+            if hid != selectedHostId {
+                selectAgent(hostId: hid, agentId: newId)
+            } else {
+                selectedAgentId = newId
+                core?.openAgentTimeline(hostId: hid, agentId: newId)
+                reloadHostDetail(hid)
+                reloadAgentStage(hostId: hid, agentId: newId)
+            }
         }
         hapticSuccess()
         showToast("Spawned workspace peer")
@@ -7060,16 +7219,18 @@ public final class OrbitIosStore: ObservableObject {
 
     // MARK: - Inspector & Sheet Openers (iPad 3rd Column + iPhone Sheets)
 
-    public func openWorkspaceBoard(workspaceId: String) {
-        fetchWorkspaceBoardAndEvents(workspaceId)
+    public func openWorkspaceBoard(workspaceId: String, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        fetchWorkspaceBoardAndEvents(workspaceId, hostId: resolvedHost)
         hapticLight()
-        if canShowInlineDiffInspector && activeWorkspace?.workspaceId == workspaceId {
+        if canShowInlineDiffInspector && resolvedHost == selectedHostId && activeWorkspace?.workspaceId == workspaceId {
             padInspectorTab = .board
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 isPadDiffInspectorVisible = true
             }
         } else {
-            presentSheetSafely(.workspaceBoard(workspaceId: workspaceId))
+            presentSheetSafely(.workspaceBoard(workspaceId: workspaceId, hostId: resolvedHost))
         }
     }
 
@@ -7093,14 +7254,28 @@ public final class OrbitIosStore: ObservableObject {
     public func openWorkspaceFiles(
         initialPath: String? = nil,
         line: Int? = nil,
-        endLine: Int? = nil
+        endLine: Int? = nil,
+        hostId: String? = nil,
+        rootCwd: String? = nil
     ) {
+        let trimmedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRoot = rootCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let targetHost = trimmedHost, !targetHost.isEmpty, targetHost != selectedHostId {
+            switchSelectedHostAtomicallyForNavigation(
+                targetHost,
+                targetCwd: (trimmedRoot?.isEmpty == false) ? trimmedRoot : nil
+            )
+        }
+        if let root = trimmedRoot, !root.isEmpty {
+            updateActiveWorkspaceCwd(root)
+        }
         refreshWorkspaceFiles()
         activeWorkspaceFileLine = line
         activeWorkspaceFileEndLine = endLine ?? line
         workspaceFileOpenNonce &+= 1
         if let p = initialPath, !p.isEmpty {
-            let resolved = OrbitPathLogic.resolveWorkspaceFilePath(p, rootCwd: activeCwd)
+            let effectiveRoot = (trimmedRoot?.isEmpty == false) ? trimmedRoot! : activeCwd
+            let resolved = OrbitPathLogic.resolveWorkspaceFilePath(p, rootCwd: effectiveRoot)
             activeWorkspaceFilePath = resolved
             loadWorkspaceFile(path: resolved, forceRefresh: true)
         }

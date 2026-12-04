@@ -928,6 +928,7 @@ impl DaemonRuntime {
             board_cas_supported: true,
             composer_draft_sync_supported: true,
             supports_rich_side_sessions: true,
+            supports_exact_create_mode: true,
         };
 
         let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
@@ -6749,42 +6750,46 @@ async fn handle_wire_rpc(
                         permission_context: None,
                     }
                 });
-                let reply = match rt
-                    .orchestrator
-                    .create_and_start_agent_with_labels(
-                        CreateAgentSpec {
-                            cwd,
-                            extra_dirs,
-                            title,
-                            provider,
-                            model,
-                            effort,
-                            fast_mode,
-                            mode,
-                            initial_prompt,
-                            initial_display_prompt,
-                            initial_badges,
-                            worktree,
-                            workspace_id,
-                            parent_agent_id,
-                            parent_host_id,
-                            initial_prompt_source,
-                            initial_prompt_from_human: is_human_create,
-                            profile_id,
-                            background,
-                            auto_archive,
-                            base_ref,
-                            worktree_mode,
-                            branch,
-                            pr_number: None,
-                            handle,
-                            auto_cluster,
-                            acp_agent_id,
-                            mesh_scope: effective_mesh_scope,
-                        },
-                        labels,
-                    )
-                    .await
+                // SECURITY: `orbit.role` (e.g. `personal_router`) is strictly server-owned and
+                // may only be assigned locally by `PersonalRouterManager`, never via wire RPC.
+                let mut labels = labels;
+                labels.remove(orbit_protocol::LABEL_AGENT_ROLE);
+                let reply = match Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
+                    CreateAgentSpec {
+                        cwd,
+                        extra_dirs,
+                        title,
+                        provider,
+                        model,
+                        effort,
+                        fast_mode,
+                        mode,
+                        profile_mode_resolution:
+                            crate::manager::ProfileModeResolution::FallbackIfDefault,
+                        initial_prompt,
+                        initial_display_prompt,
+                        initial_badges,
+                        worktree,
+                        workspace_id,
+                        parent_agent_id,
+                        parent_host_id,
+                        initial_prompt_source,
+                        initial_prompt_from_human: is_human_create,
+                        profile_id,
+                        background,
+                        auto_archive,
+                        base_ref,
+                        worktree_mode,
+                        branch,
+                        pr_number: None,
+                        handle,
+                        auto_cluster,
+                        acp_agent_id,
+                        mesh_scope: effective_mesh_scope,
+                    },
+                    labels,
+                ))
+                .await
                 {
                     Ok(agent) => {
                         if let Some(goal_obj) = initial_goal_objective {
@@ -7174,7 +7179,7 @@ async fn handle_wire_rpc(
             request_id,
             agent_id,
             mode,
-        } => match runtime.orchestrator.set_session_mode(&agent_id, mode).await {
+        } => match Box::pin(runtime.orchestrator.set_session_mode(&agent_id, mode)).await {
             Ok(()) => Some(WireMessage::Ack { request_id }),
             Err(e) => Some(rpc_err(request_id, "set_mode_failed", e)),
         },
@@ -7306,20 +7311,18 @@ async fn handle_wire_rpc(
             labels,
             handle,
             task_summary,
-        } => match runtime
-            .orchestrator
-            .update_agent(
-                &agent_id,
-                title,
-                model,
-                effort,
-                fast_mode,
-                mode,
-                labels,
-                handle,
-                task_summary,
-            )
-            .await
+        } => match Box::pin(runtime.orchestrator.update_agent(
+            &agent_id,
+            title,
+            model,
+            effort,
+            fast_mode,
+            mode,
+            labels,
+            handle,
+            task_summary,
+        ))
+        .await
         {
             Ok(_) => Some(WireMessage::Ack { request_id }),
             Err(e) => Some(rpc_err(request_id, "update_agent_failed", e)),
@@ -7651,15 +7654,19 @@ async fn handle_wire_rpc(
             agent_originated,
         } => {
             let res = if agent_originated {
-                runtime
-                    .orchestrator
-                    .resolve_permission_by_agent(&agent_id, permission_request_id, decision)
-                    .await
+                Box::pin(runtime.orchestrator.resolve_permission_by_agent(
+                    &agent_id,
+                    permission_request_id,
+                    decision,
+                ))
+                .await
             } else {
-                runtime
-                    .orchestrator
-                    .resolve_permission(&agent_id, permission_request_id, decision)
-                    .await
+                Box::pin(runtime.orchestrator.resolve_permission(
+                    &agent_id,
+                    permission_request_id,
+                    decision,
+                ))
+                .await
             };
             match res {
                 Ok(()) => Some(WireMessage::Ack { request_id }),
@@ -7720,17 +7727,15 @@ async fn handle_wire_rpc(
             edited_plan_markdown,
             feedback,
             target_mode,
-        } => match runtime
-            .orchestrator
-            .resolve_plan_approval(
-                &agent_id,
-                permission_request_id,
-                action,
-                edited_plan_markdown,
-                feedback,
-                target_mode,
-            )
-            .await
+        } => match Box::pin(runtime.orchestrator.resolve_plan_approval(
+            &agent_id,
+            permission_request_id,
+            action,
+            edited_plan_markdown,
+            feedback,
+            target_mode,
+        ))
+        .await
         {
             Ok(()) => Some(WireMessage::Ack { request_id }),
             Err(e) => Some(rpc_err(request_id, "resolve_plan_approval_failed", e)),

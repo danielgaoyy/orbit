@@ -1573,6 +1573,34 @@
       "value": "不在の間：%d 件の判断を自動処理"
     },
     {
+      "name": "browser_back_a11y",
+      "value": "戻る"
+    },
+    {
+      "name": "browser_copy_link",
+      "value": "リンクをコピー"
+    },
+    {
+      "name": "browser_forward_a11y",
+      "value": "進む"
+    },
+    {
+      "name": "browser_loading_label",
+      "value": "読み込み中…"
+    },
+    {
+      "name": "browser_more_a11y",
+      "value": "その他のオプション"
+    },
+    {
+      "name": "browser_open_in_system",
+      "value": "ブラウザで開く"
+    },
+    {
+      "name": "browser_reload_a11y",
+      "value": "再読み込み"
+    },
+    {
       "name": "code_block_line_count",
       "value": "%d 行"
     },
@@ -4143,6 +4171,10 @@
     {
       "name": "sidebar_addProject",
       "value": "プロジェクトを追加"
+    },
+    {
+      "name": "sidebar_add_project_from",
+      "value": "ホストからプロジェクトを追加"
     },
     {
       "name": "sidebar_archiveConversation",

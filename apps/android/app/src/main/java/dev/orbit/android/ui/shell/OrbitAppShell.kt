@@ -70,10 +70,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,6 +94,7 @@ import dev.orbit.android.store.runScopedCoreRpc
 import dev.orbit.android.store.unarchiveWorkspace
 import dev.orbit.android.ui.composer.ContextMentionSheet
 import dev.orbit.android.ui.composer.ModelSelectorSheet
+import dev.orbit.android.ui.sheets.ArchivedSessionEntry
 import dev.orbit.android.ui.sheets.ArchivedSessionsSheet
 import dev.orbit.android.ui.sheets.AutomationsSheet
 import dev.orbit.android.ui.sheets.CloudSyncSheet
@@ -107,6 +110,7 @@ import dev.orbit.android.ui.sheets.GlobalSearchSheet
 import dev.orbit.android.ui.sheets.PairQrSheet
 import dev.orbit.android.ui.sheets.PtyTerminalSheet
 import dev.orbit.android.ui.sheets.RouterSheet
+import dev.orbit.android.ui.sheets.SettingsDestination
 import dev.orbit.android.ui.sheets.SettingsSheet
 import dev.orbit.android.ui.sheets.SideQuestionSheet
 import dev.orbit.android.ui.sheets.WorkspaceBoardSheet
@@ -114,7 +118,13 @@ import dev.orbit.android.ui.sheets.WorkspaceFileSheet
 import dev.orbit.android.ui.sheets.WorkspaceScriptsSheet
 import dev.orbit.android.ui.sheets.WorktreeHandoffSheet
 import dev.orbit.android.ui.stage.LocalDiagramRenderer
+import dev.orbit.android.ui.stage.LocalExternalLinkOpener
+import dev.orbit.android.ui.stage.LocalStageLinkHandler
+import dev.orbit.android.ui.stage.OrbitExternalLinkMode
+import dev.orbit.android.ui.stage.OrbitExternalLinkOpener
 import dev.orbit.android.ui.stage.StreamStageScreen
+import dev.orbit.android.ui.stage.openExternalLink
+import dev.orbit.android.ui.stage.openStageLink
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -202,10 +212,15 @@ fun OrbitAppShell(
     var createWorkspaceHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var createWorkspaceSourceCwd by rememberSaveable { mutableStateOf("") }
     var createWorkspaceProjectTitle by rememberSaveable { mutableStateOf("") }
+    var directoryBrowserHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var settingsInitialDestination by remember { mutableStateOf<SettingsDestination?>(null) }
 
     fun presentModal(target: ActiveModalSheet) {
         if (activeSheet == ActiveModalSheet.FULL_DIFF && target != ActiveModalSheet.FULL_DIFF) {
             store.closeDiffInspector()
+        }
+        if (target != ActiveModalSheet.SETTINGS) {
+            settingsInitialDestination = null
         }
         if (target == ActiveModalSheet.NONE) {
             pendingSheet = null
@@ -228,6 +243,9 @@ fun OrbitAppShell(
         if (presentationId == activePresentationId) {
             if (activeSheet == ActiveModalSheet.FULL_DIFF) {
                 store.closeDiffInspector()
+            }
+            if (activeSheet == ActiveModalSheet.SETTINGS) {
+                settingsInitialDestination = null
             }
             activeSheet = ActiveModalSheet.NONE
         }
@@ -272,7 +290,10 @@ fun OrbitAppShell(
             "btw" -> presentModal(ActiveModalSheet.SIDE_QUESTION)
             "automations" -> presentModal(ActiveModalSheet.AUTOMATIONS)
             "board" -> presentModal(ActiveModalSheet.WORKSPACE_BOARD)
-            "archived" -> presentModal(ActiveModalSheet.ARCHIVED_SESSIONS)
+            "archived" -> {
+                store.refreshAllHostsCachedDetails()
+                presentModal(ActiveModalSheet.ARCHIVED_SESSIONS)
+            }
             "cloud_sync" -> presentModal(ActiveModalSheet.CLOUD_SYNC)
             else -> return@LaunchedEffect
         }
@@ -280,6 +301,55 @@ fun OrbitAppShell(
     }
 
     val diagramRenderer = remember(store) { store::renderDiagram }
+    val uriHandler = LocalUriHandler.current
+    val toolbarColorArgb = colors.canvas.toArgb()
+    val copiedLinkToast = stringResource(R.string.wave1_shell_link_copied_toast)
+
+    val externalLinkOpener: OrbitExternalLinkOpener = remember(context, colors.isDark, toolbarColorArgb) {
+        { url, mode ->
+            openExternalLink(
+                context = context,
+                rawUrl = url,
+                isDark = colors.isDark,
+                toolbarColorArgb = toolbarColorArgb,
+                mode = mode,
+            )
+        }
+    }
+
+    val rootStageLinkHandler: (String) -> Unit = remember(
+        ui.activeCwd,
+        ui.workspaceFiles,
+        uriHandler,
+        externalLinkOpener,
+        context,
+        store,
+        copiedLinkToast,
+    ) {
+        { rawHref ->
+            openStageLink(
+                rawHref = rawHref,
+                activeCwd = ui.activeCwd,
+                workspaceFiles = ui.workspaceFiles,
+                uriHandler = uriHandler,
+                onOpenWorkspaceFile = { path, startLine, endLine ->
+                    pendingFileLinkPath = path
+                    pendingFileLinkStartLine = startLine
+                    pendingFileLinkEndLine = endLine
+                    fileLinkOpenNonce += 1
+                    presentModal(ActiveModalSheet.FILES)
+                },
+                onCopyFallback = { fallback ->
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("orbit_link", fallback))
+                    store.showToast(copiedLinkToast)
+                },
+                onOpenExternalUrl = { url ->
+                    externalLinkOpener(url, OrbitExternalLinkMode.SMART)
+                },
+            )
+        }
+    }
 
     val copiedPathToast = stringResource(R.string.wave1_shell_toast_copied_path)
     val copiedTerminalToast = stringResource(R.string.wave1_shell_toast_copied_terminal)
@@ -293,6 +363,8 @@ fun OrbitAppShell(
     ProvideOrbitLongPressConfiguration(OrbitMotion.LONG_PRESS_DURATION_MS) {
         CompositionLocalProvider(
             LocalDiagramRenderer provides diagramRenderer,
+            LocalExternalLinkOpener provides externalLinkOpener,
+            LocalStageLinkHandler provides rootStageLinkHandler,
         ) {
             BoxWithConstraints(
                 modifier = modifier
@@ -405,6 +477,7 @@ fun OrbitAppShell(
                     "settings", "quotas" -> {
                         store.closeDiffInspector()
                         if (!hasPermanentDrawer && drawerState.isOpen) drawerState.close()
+                        settingsInitialDestination = null
                         presentModal(ActiveModalSheet.SETTINGS)
                     }
                     "automations", "schedules" -> {
@@ -424,6 +497,7 @@ fun OrbitAppShell(
                     }
                     "archived" -> {
                         store.closeDiffInspector()
+                        store.refreshAllHostsCachedDetails()
                         if (!hasPermanentDrawer && drawerState.isOpen) drawerState.close()
                         presentModal(ActiveModalSheet.ARCHIVED_SESSIONS)
                     }
@@ -501,42 +575,48 @@ fun OrbitAppShell(
                     onToggleProjectCollapsed = { store.toggleProjectCollapsed(it) },
                     onTogglePinThread = { hId, aId -> store.togglePinThread(hId, aId) },
                     onMarkAgentUnread = { hId, aId -> store.markAgentUnread(hId, aId) },
-                    onSelectHost = { hostId ->
-                        store.selectHost(hostId)
-                        if (!hasPermanentDrawer) scope.launch { drawerState.close() }
-                    },
                     onConnectLocalDaemon = { store.discoverLocalDaemon() },
-                    onSelectProjectDir = { dir ->
-                        store.selectWorkspaceCwd(dir)
+                    onSelectProjectDir = { targetHostId, dir ->
+                        store.selectWorkspaceCwd(dir, hostId = targetHostId)
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
                     },
-                    onPinProject = { name, dir -> store.pinProject(name, dir) },
+                    onPinProject = { targetHostId, name, dir ->
+                        store.pinProject(name, dir, hostId = targetHostId)
+                    },
                     onUnpinProject = { projId -> store.removeProject(projId) },
-                    onOpenDirectoryBrowser = {
+                    onOpenDirectoryBrowserForHost = { targetHostId ->
+                        directoryBrowserHostId = targetHostId
+                        store.ensureHostDetailCached(targetHostId)
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
                         presentModal(ActiveModalSheet.DIRECTORY_BROWSER)
                     },
-                    onSelectAgent = { agentId ->
-                        ui.selectedHostId?.let { hid -> store.markAgentReadOnCore(hid, agentId) }
-                        store.selectAgent(agentId)
+                    onSelectAgent = { targetHostId, agentId ->
+                        store.markAgentReadOnCore(targetHostId, agentId)
+                        store.selectHostAndAgent(targetHostId, agentId)
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
                     },
-                    onArchiveAgent = { agentId -> store.archiveAgent(agentId) },
+                    onArchiveAgent = { targetHostId, agentId ->
+                        store.archiveAgent(agentId, hostId = targetHostId)
+                    },
                     onNewSession = {
                         store.startNewSession()
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
                     },
-                    onNewSessionInWorkspace = { cwd, provider ->
-                        store.startNewSessionInWorkspace(cwd = cwd, provider = provider)
+                    onNewSessionInWorkspace = { targetHostId, cwd, provider ->
+                        store.startNewSessionInWorkspace(
+                            cwd = cwd,
+                            provider = provider,
+                            hostId = targetHostId,
+                        )
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
                     },
-                    onInspectGitDiffAtCwd = { cwd ->
+                    onInspectGitDiffAtCwd = { targetHostId, cwd ->
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
-                        store.inspectGitDiffAtCwd(cwd)
+                        store.inspectGitDiffAtCwd(cwd, hostId = targetHostId)
                     },
-                    onOpenTerminalAtCwd = { cwd ->
+                    onOpenTerminalAtCwd = { targetHostId, cwd ->
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
-                        store.openTerminalAtCwd(cwd)
+                        store.openTerminalAtCwd(cwd, hostId = targetHostId)
                         presentModal(ActiveModalSheet.TERMINAL)
                     },
                     onCopiedPath = {
@@ -547,8 +627,20 @@ fun OrbitAppShell(
                         presentModal(ActiveModalSheet.PAIR_QR)
                     },
                     onOpenSettings = {
+                        settingsInitialDestination = null
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
                         presentModal(ActiveModalSheet.SETTINGS)
+                    },
+                    onOpenHostsSettings = {
+                        settingsInitialDestination = SettingsDestination.HOSTS
+                        if (!hasPermanentDrawer) scope.launch { drawerState.close() }
+                        presentModal(ActiveModalSheet.SETTINGS)
+                    },
+                    onReconnectHost = { targetHostId ->
+                        store.reconnectHost(targetHostId)
+                    },
+                    onEnsureHostDetail = { targetHostId ->
+                        store.ensureHostDetailCached(targetHostId)
                     },
                     onOpenAutomations = {
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
@@ -559,13 +651,15 @@ fun OrbitAppShell(
                         presentModal(ActiveModalSheet.WORKSPACE_BOARD)
                     },
                     onOpenArchived = {
+                        store.refreshAllHostsCachedDetails()
                         if (!hasPermanentDrawer) scope.launch { drawerState.close() }
                         presentModal(ActiveModalSheet.ARCHIVED_SESSIONS)
                     },
                     onOpenPersonalAgent = openPersonalAgentHandler,
                     onMarkAgentRead = { hid, aid ->
                         store.markAgentReadOnCore(hid, aid)
-                        store.refreshSelectedHost()
+                        store.ensureHostDetailCached(hid, forceRefresh = true)
+                        store.reloadFleet()
                     },
                     onRenameProject = { group, newName ->
                         scope.launch {
@@ -582,7 +676,7 @@ fun OrbitAppShell(
                                 )
                             }
                             val matchedWsId = group.workspaceIds.firstOrNull()
-                                ?: ui.hostDetail?.workspaces?.firstOrNull {
+                                ?: ui.detailForHost(group.hostId)?.workspaces?.firstOrNull {
                                     OrbitFormatters.pathsEquivalent(it.cwd, group.primaryCwd)
                                 }?.workspaceId
                             if (matchedWsId != null && group.workspaceIds.size == 1) {
@@ -594,6 +688,7 @@ fun OrbitAppShell(
                             }
                             when (outcome) {
                                 is OrbitScopedOutcome.Success -> {
+                                    store.ensureHostDetailCached(group.hostId, forceRefresh = true)
                                     store.reloadFleet()
                                     store.showToast(
                                         context.getString(R.string.wave1_shell_sidebar_renamed_toast, newName),
@@ -620,7 +715,8 @@ fun OrbitAppShell(
                             )
                             when (outcome) {
                                 is OrbitScopedOutcome.Success -> {
-                                    store.refreshSelectedHost()
+                                    store.ensureHostDetailCached(targetHostId, forceRefresh = true)
+                                    store.reloadFleet()
                                     store.showToast(wsArchivedToast)
                                 }
                                 is OrbitScopedOutcome.Failure -> store.showToast(outcome.message)
@@ -636,7 +732,8 @@ fun OrbitAppShell(
                             )
                             when (outcome) {
                                 is OrbitScopedOutcome.Success -> {
-                                    store.refreshSelectedHost()
+                                    store.ensureHostDetailCached(targetHostId, forceRefresh = true)
+                                    store.reloadFleet()
                                     store.showToast(wsRestoredToast)
                                 }
                                 is OrbitScopedOutcome.Failure -> store.showToast(outcome.message)
@@ -649,8 +746,7 @@ fun OrbitAppShell(
                         // so removing a pinned project never leaves its workspaces orphaned.
                         val matchingWorkspaceIds = buildList {
                             addAll(group.workspaceIds)
-                            ui.hostDetail
-                                ?.takeIf { it.host.hostId == group.hostId }
+                            ui.detailForHost(group.hostId)
                                 ?.workspaces
                                 ?.filter { ws ->
                                     ws.archivedAtRfc3339.isNullOrBlank() &&
@@ -670,8 +766,8 @@ fun OrbitAppShell(
                                     archivedAny = true
                                 }
                             }
+                            store.ensureHostDetailCached(group.hostId, forceRefresh = true)
                             store.reloadFleet()
-                            store.refreshSelectedHost()
                             if (archivedAny) {
                                 store.showToast(wsArchivedToast)
                             }
@@ -691,7 +787,10 @@ fun OrbitAppShell(
                             else scope.launch { drawerState.open() }
                         },
                         onSearch = { presentModal(ActiveModalSheet.SEARCH) },
-                        onSettings = { presentModal(ActiveModalSheet.SETTINGS) },
+                        onSettings = {
+                            settingsInitialDestination = null
+                            presentModal(ActiveModalSheet.SETTINGS)
+                        },
                         onPair = { presentModal(ActiveModalSheet.PAIR_QR) },
                     )
                 }
@@ -732,7 +831,11 @@ fun OrbitAppShell(
                                 if (book != null) store.openGlobalOverview()
                                 else store.togglePermanentDrawerCollapsed()
                             },
-                            onOpenDirectoryBrowser = { presentModal(ActiveModalSheet.DIRECTORY_BROWSER) },
+                            onOpenDirectoryBrowser = {
+                                directoryBrowserHostId = ui.selectedHostId
+                                ui.selectedHostId?.let { store.ensureHostDetailCached(it) }
+                                presentModal(ActiveModalSheet.DIRECTORY_BROWSER)
+                            },
                             onCopyPath = { path ->
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText("workspace_path", path))
@@ -774,7 +877,10 @@ fun OrbitAppShell(
                             onExportTranscript = { presentModal(ActiveModalSheet.EXPORT) },
                             onNewSession = { store.startNewSession() },
                             onArchiveSession = { agentId -> store.archiveAgent(agentId) },
-                            onOpenSettings = { presentModal(ActiveModalSheet.SETTINGS) },
+                            onOpenSettings = {
+                                settingsInitialDestination = null
+                                presentModal(ActiveModalSheet.SETTINGS)
+                            },
                         )
                         val showTopBarDivider = ui.hosts.isEmpty() || (!ui.isNewSessionMode && ui.activeAgent != null)
                         if (showTopBarDivider) {
@@ -793,11 +899,17 @@ fun OrbitAppShell(
                                 onOpenDiffForFile = openDiffHandler,
                                 onOpenPairSheet = { presentModal(ActiveModalSheet.PAIR_QR) },
                                 onOpenTerminal = { presentModal(ActiveModalSheet.TERMINAL) },
-                                onOpenSettings = { presentModal(ActiveModalSheet.SETTINGS) },
+                                onOpenSettings = {
+                                    settingsInitialDestination = null
+                                    presentModal(ActiveModalSheet.SETTINGS)
+                                },
                                 onOpenSideQuestion = { presentModal(ActiveModalSheet.SIDE_QUESTION) },
                                 onOpenAutomations = { presentModal(ActiveModalSheet.AUTOMATIONS) },
                                 onOpenWorkspaceBoard = { presentModal(ActiveModalSheet.WORKSPACE_BOARD) },
-                                onOpenArchived = { presentModal(ActiveModalSheet.ARCHIVED_SESSIONS) },
+                                onOpenArchived = {
+                                    store.refreshAllHostsCachedDetails()
+                                    presentModal(ActiveModalSheet.ARCHIVED_SESSIONS)
+                                },
                                 onOpenForkDialog = { showForkDialog = true },
                                 onExportTranscript = { presentModal(ActiveModalSheet.EXPORT) },
                                 onOpenWorkspaceFile = { path, startLine, endLine ->
@@ -1120,22 +1232,36 @@ fun OrbitAppShell(
                     }
 
                     ActiveModalSheet.DIRECTORY_BROWSER -> {
-                        val hostPinned = remember(ui.projects, ui.selectedHostId) {
-                            ui.projects.filter { it.hostId == ui.selectedHostId }
+                        val targetHostId = directoryBrowserHostId ?: ui.selectedHostId
+                        val targetHost = ui.hosts.firstOrNull { it.hostId == targetHostId }
+                        val targetDetail = ui.detailForHost(targetHostId)
+                        val hostPinned = remember(ui.projects, targetHostId) {
+                            ui.projects.filter { it.hostId == targetHostId }
                         }
-                        DirectoryBrowserSheet(
-                            initialPath = ui.activeCwd,
-                            hostDisplayName = ui.selectedHost?.displayName,
-                            isMultiHost = ui.hosts.size > 1,
-                            listing = ui.hostDetail?.directoryListing,
-                            pinnedProjects = hostPinned,
-                            discoveredProjects = ui.hostDetail?.discoveredProjects.orEmpty(),
-                            onBrowsePath = { store.browseDirectory(it) },
-                            onSelectDirectory = { store.selectWorkspaceCwd(it) },
-                            onPinProject = { name, dir -> store.pinProject(name, dir) },
-                            onUnpinProject = { projId -> store.removeProject(projId) },
-                            onDismiss = { dismissModal(currentPresentationId) },
-                        )
+                        val initialDirPath = remember(targetHostId) {
+                            if (targetHostId == ui.selectedHostId) {
+                                ui.activeCwd
+                            } else {
+                                targetDetail?.directoryListing?.currentPath
+                                    ?: hostPinned.firstOrNull()?.directories?.firstOrNull()
+                                    ?: "~"
+                            }
+                        }
+                        key(targetHostId) {
+                            DirectoryBrowserSheet(
+                                initialPath = initialDirPath,
+                                hostDisplayName = targetHost?.displayName,
+                                isMultiHost = ui.hosts.size > 1,
+                                listing = targetDetail?.directoryListing,
+                                pinnedProjects = hostPinned,
+                                discoveredProjects = targetDetail?.discoveredProjects.orEmpty(),
+                                onBrowsePath = { store.browseDirectory(it, hostId = targetHostId) },
+                                onSelectDirectory = { store.selectWorkspaceCwd(it, hostId = targetHostId) },
+                                onPinProject = { name, dir -> store.pinProject(name, dir, hostId = targetHostId) },
+                                onUnpinProject = { projId -> store.removeProject(projId) },
+                                onDismiss = { dismissModal(currentPresentationId) },
+                            )
+                        }
                     }
 
                     // Full-screen overlay host wrapper ready for Wave 2 full-screen Settings promotion
@@ -1171,6 +1297,7 @@ fun OrbitAppShell(
                                 onRefreshQuotas = { store.refreshQuotasAndModels(forceModels = false) },
                                 onShowToast = { store.showToast(it) },
                                 onDismiss = { dismissModal(currentPresentationId) },
+                                initialDestination = settingsInitialDestination,
                             )
                         }
                     }
@@ -1181,28 +1308,53 @@ fun OrbitAppShell(
                             AutomationsSheet(
                                 ui = ui,
                                 store = store,
-                                schedules = ui.hostDetail?.schedules.orEmpty(),
                                 scheduleRunsById = ui.scheduleRunsById,
-                                conditionalTimers = ui.hostDetail?.conditionalTimers.orEmpty(),
-                                goalRuns = ui.hostDetail?.goalRuns.orEmpty(),
-                                monitorWatches = ui.hostDetail?.monitorWatches.orEmpty(),
-                                workflowRuns = ui.hostDetail?.workflowRuns.orEmpty(),
                                 activeCwd = ui.activeCwd,
                                 defaultProvider = ui.composer.provider,
-                                onRefreshAll = { store.refreshAutomations() },
-                                onCreateSchedule = { name, cron, prompt, cwd, prov, mode, worktree, archive ->
-                                    store.createSchedule(name, cron, prompt, cwd, prov, mode, worktree, archive)
+                                onRefreshAll = { targetHostId -> store.refreshAutomations(targetHostId) },
+                                onCreateSchedule = { targetHostId, name, cron, prompt, cwd, prov, mode, worktree, archive ->
+                                    store.createSchedule(
+                                        name = name,
+                                        cronExpr = cron,
+                                        prompt = prompt,
+                                        cwd = cwd,
+                                        provider = prov,
+                                        mode = mode,
+                                        worktree = worktree,
+                                        archiveOnFinish = archive,
+                                        hostId = targetHostId,
+                                    )
                                 },
-                                onPauseSchedule = { store.pauseSchedule(it) },
-                                onResumeSchedule = { store.resumeSchedule(it) },
-                                onRunScheduleOnce = { store.runScheduleOnce(it) },
-                                onDeleteSchedule = { store.deleteSchedule(it) },
-                                onFetchScheduleRuns = { store.fetchScheduleRuns(it) },
-                                onCancelTimer = { store.cancelConditionalTimer(it) },
-                                onFireTimerNow = { store.fireConditionalTimerNow(it) },
-                                onControlGoal = { goalId, action -> store.controlGoalRun(goalId, action) },
-                                onStopMonitor = { store.stopMonitorWatch(it) },
-                                onCancelWorkflow = { store.cancelWorkflowRun(it) },
+                                onPauseSchedule = { targetHostId, schedId ->
+                                    store.pauseSchedule(schedId, hostId = targetHostId)
+                                },
+                                onResumeSchedule = { targetHostId, schedId ->
+                                    store.resumeSchedule(schedId, hostId = targetHostId)
+                                },
+                                onRunScheduleOnce = { targetHostId, schedId ->
+                                    store.runScheduleOnce(schedId, hostId = targetHostId)
+                                },
+                                onDeleteSchedule = { targetHostId, schedId ->
+                                    store.deleteSchedule(schedId, hostId = targetHostId)
+                                },
+                                onFetchScheduleRuns = { targetHostId, schedId ->
+                                    store.fetchScheduleRuns(schedId, hostId = targetHostId)
+                                },
+                                onCancelTimer = { targetHostId, timerId ->
+                                    store.cancelConditionalTimer(timerId, hostId = targetHostId)
+                                },
+                                onFireTimerNow = { targetHostId, timerId ->
+                                    store.fireConditionalTimerNow(timerId, hostId = targetHostId)
+                                },
+                                onControlGoal = { targetHostId, goalId, action ->
+                                    store.controlGoalRun(goalId, action, hostId = targetHostId)
+                                },
+                                onStopMonitor = { targetHostId, monitorId ->
+                                    store.stopMonitorWatch(monitorId, hostId = targetHostId)
+                                },
+                                onCancelWorkflow = { targetHostId, runId ->
+                                    store.cancelWorkflowRun(runId, hostId = targetHostId)
+                                },
                                 onDismiss = { dismissModal(currentPresentationId) },
                             )
                         }
@@ -1244,10 +1396,25 @@ fun OrbitAppShell(
                     }
 
                     ActiveModalSheet.ARCHIVED_SESSIONS -> {
+                        val hostsById = remember(ui.hosts) { ui.hosts.associateBy { it.hostId } }
+                        val archivedEntries = remember(ui.hosts, ui.hostDetail, ui.hostDetailsByHostId) {
+                            ui.allArchivedAgents.map { (targetHostId, agent) ->
+                                ArchivedSessionEntry(
+                                    hostId = targetHostId,
+                                    hostName = hostsById[targetHostId]?.displayName ?: targetHostId,
+                                    agent = agent,
+                                )
+                            }
+                        }
                         ArchivedSessionsSheet(
-                            archivedAgents = ui.hostDetail?.archivedAgents.orEmpty(),
-                            onUnarchive = { store.unarchiveAgent(it) },
-                            onDeletePermanently = { store.deleteAgentPermanently(it) },
+                            archivedEntries = archivedEntries,
+                            showHostBadge = ui.hosts.size > 1,
+                            onUnarchive = { targetHostId, agentId ->
+                                store.unarchiveAgent(agentId, hostId = targetHostId)
+                            },
+                            onDeletePermanently = { targetHostId, agentId ->
+                                store.deleteAgentPermanently(agentId, hostId = targetHostId)
+                            },
                             onDismiss = { dismissModal(currentPresentationId) },
                         )
                     }

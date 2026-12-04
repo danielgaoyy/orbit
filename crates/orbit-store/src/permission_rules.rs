@@ -296,6 +296,60 @@ fn decode_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Permissio
     }))
 }
 
+pub(crate) fn list_permission_rules_on_conn(
+    conn: &rusqlite::Connection,
+    project_cwd: Option<&str>,
+) -> Result<Vec<PermissionRuleRecord>, StoreError> {
+    let filter_cwd = project_cwd
+        .map(canonicalize_project_cwd)
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    if let Some(canon_cwd) = filter_cwd {
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+                id, scope_kind, project_cwd, provider_json, tool_kind, pattern_kind,
+                pattern, decision, source, note, created_at, last_matched_at, match_count
+            FROM permission_rules
+            WHERE scope_kind = 'host' OR (scope_kind = 'project' AND project_cwd = ?1)
+            ORDER BY
+                CASE decision WHEN 'deny' THEN 0 ELSE 1 END ASC,
+                CASE scope_kind WHEN 'project' THEN 0 ELSE 1 END ASC,
+                created_at DESC,
+                id ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![canon_cwd], decode_rule_row)?;
+        for row in rows {
+            if let Some(rec) = row? {
+                out.push(rec);
+            }
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+                id, scope_kind, project_cwd, provider_json, tool_kind, pattern_kind,
+                pattern, decision, source, note, created_at, last_matched_at, match_count
+            FROM permission_rules
+            ORDER BY
+                CASE decision WHEN 'deny' THEN 0 ELSE 1 END ASC,
+                CASE scope_kind WHEN 'project' THEN 0 ELSE 1 END ASC,
+                created_at DESC,
+                id ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], decode_rule_row)?;
+        for row in rows {
+            if let Some(rec) = row? {
+                out.push(rec);
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl OrbitStore {
     /// List persisted permission rules.
     ///
@@ -306,54 +360,7 @@ impl OrbitStore {
         project_cwd: Option<&str>,
     ) -> Result<Vec<PermissionRuleRecord>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let filter_cwd = project_cwd
-            .map(canonicalize_project_cwd)
-            .filter(|s| !s.is_empty());
-
-        let mut out = Vec::new();
-        if let Some(canon_cwd) = filter_cwd {
-            let mut stmt = conn.prepare(
-                "
-                SELECT
-                    id, scope_kind, project_cwd, provider_json, tool_kind, pattern_kind,
-                    pattern, decision, source, note, created_at, last_matched_at, match_count
-                FROM permission_rules
-                WHERE scope_kind = 'host' OR (scope_kind = 'project' AND project_cwd = ?1)
-                ORDER BY
-                    CASE decision WHEN 'deny' THEN 0 ELSE 1 END ASC,
-                    CASE scope_kind WHEN 'project' THEN 0 ELSE 1 END ASC,
-                    created_at DESC,
-                    id ASC
-                ",
-            )?;
-            let rows = stmt.query_map(params![canon_cwd], decode_rule_row)?;
-            for row in rows {
-                if let Some(rec) = row? {
-                    out.push(rec);
-                }
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "
-                SELECT
-                    id, scope_kind, project_cwd, provider_json, tool_kind, pattern_kind,
-                    pattern, decision, source, note, created_at, last_matched_at, match_count
-                FROM permission_rules
-                ORDER BY
-                    CASE decision WHEN 'deny' THEN 0 ELSE 1 END ASC,
-                    CASE scope_kind WHEN 'project' THEN 0 ELSE 1 END ASC,
-                    created_at DESC,
-                    id ASC
-                ",
-            )?;
-            let rows = stmt.query_map([], decode_rule_row)?;
-            for row in rows {
-                if let Some(rec) = row? {
-                    out.push(rec);
-                }
-            }
-        }
-        Ok(out)
+        list_permission_rules_on_conn(&conn, project_cwd)
     }
 
     /// Fetch a single permission rule by its `id`.

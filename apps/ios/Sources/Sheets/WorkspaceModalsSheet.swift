@@ -5,6 +5,7 @@ import SwiftUI
 struct SpawnPeerSheet: View {
     @ObservedObject var store: OrbitIosStore
     let workspaceId: String
+    var hostId: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
@@ -15,22 +16,36 @@ struct SpawnPeerSheet: View {
     @State private var useWorktree: Bool = false
     @State private var prompt: String = ""
 
+    private var effectiveHostId: String? {
+        let trimmed = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : store.selectedHostId
+    }
+
+    private var targetHostDetail: FfiHostDetail? {
+        guard let hid = effectiveHostId else { return nil }
+        return store.detail(forHostId: hid)
+    }
+
     private var availableProviders: [FfiProviderKind] {
-        let live = store.activeHost?.availableProviders ?? []
+        let live = store.hosts.first(where: { $0.hostId == effectiveHostId })?.availableProviders ?? []
         return live.isEmpty ? [.claudeCode, .codex, .antigravity] : live
     }
 
     private var workspaceTitle: String {
-        store.currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })?.title
+        targetHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })?.title
             ?? OrbitL10n.tr("Mission Workspace")
     }
 
     private var workspaceCwd: String? {
-        store.currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })?.cwd
+        targetHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })?.cwd
     }
 
     private var isWorkspaceGitRepo: Bool {
-        store.isActiveFolderGitRepo(hostId: store.selectedHostId, cwd: workspaceCwd ?? store.activeCwd)
+        let fallbackCwd = effectiveHostId == store.selectedHostId ? store.activeCwd : nil
+        guard let targetCwd = workspaceCwd ?? fallbackCwd, !targetCwd.isEmpty else {
+            return false
+        }
+        return store.isActiveFolderGitRepo(hostId: effectiveHostId, cwd: targetCwd)
     }
 
     private var inheritedPeerMode: FfiSessionMode {
@@ -197,7 +212,8 @@ struct SpawnPeerSheet: View {
                             mode: mode,
                             handle: handle,
                             initialPrompt: cleanPrompt,
-                            useWorktree: allowWorktree
+                            useWorktree: allowWorktree,
+                            hostId: effectiveHostId
                         )
                         dismiss()
                     } label: {
@@ -292,10 +308,16 @@ struct SpawnPeerSheet: View {
 
 struct CreateWorkspaceSheet: View {
     @ObservedObject var store: OrbitIosStore
+    var hostId: String? = nil
     let projectRoot: String
     let projectName: String
     let isGitRepo: Bool
     let moveAgentId: String?
+
+    private var effectiveHostId: String? {
+        let trimmed = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : store.selectedHostId
+    }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
@@ -528,13 +550,14 @@ struct CreateWorkspaceSheet: View {
                 title: cleanTitle,
                 missionGoal: missionGoal,
                 useWorktree: false,
-                moveAgentId: moveId
+                moveAgentId: moveId,
+                hostId: effectiveHostId
             )
             dismiss()
             return
         }
 
-        guard let scope = store.captureHostScope() else {
+        guard let scope = store.captureHostScope(hostId: effectiveHostId) else {
             errorMessage = OrbitL10n.tr("No host connected")
             return
         }

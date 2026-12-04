@@ -638,6 +638,11 @@ impl ScheduleEngine {
                     effort: cfg.effort,
                     fast_mode: if cfg.fast_mode { Some(true) } else { None },
                     mode: cfg.mode.clone(),
+                    profile_mode_resolution: if cfg.mode_exact {
+                        crate::manager::ProfileModeResolution::Exact
+                    } else {
+                        crate::manager::ProfileModeResolution::FallbackIfDefault
+                    },
                     initial_prompt: sched.prompt.clone(),
                     initial_display_prompt: None,
                     initial_badges: Vec::new(),
@@ -802,6 +807,7 @@ mod tests {
             effort: None,
             fast_mode: false,
             mode: SessionMode::AcceptEdits,
+            mode_exact: true,
             profile_id: None,
             worktree: false,
             base_ref: None,

@@ -9,9 +9,9 @@ Spawn a fresh, unbiased reviewer agent to critique a design, migration plan, or 
 
 ## Steps
 
-1. Call `list_profiles` to look for a Review / Planning / Advisor profile (prefer a different provider family from your own when available). If none exist, pick another available provider via `list_providers` + `list_models`.
-2. Call `create_agent` in the current workspace with `mode: "plan"` and a focused review prompt instructing the advisor:
-   - **Do not edit any files.**
-   - Inspect the exact diff, design, or question.
+1. Call `orbit_control(action="list_profiles")` (or `list_providers` + `list_models`) to choose a reviewer configuration (prefer a different provider family from your own when available). Note: if you select a `Plan`-mode profile, that profile will intentionally restrict the reviewer to read-only Plan mode; disclose that to the user if chosen.
+2. Call `create_agent` in the current workspace while **omitting `mode`** so the reviewer inherits your session's active permission mode (e.g., `FullAccess` runs autonomously without stalling on shell permission prompts; only pass `mode: "plan"` when the user explicitly requests interactive Plan mode). Give a focused review prompt instructing the advisor:
+   - **Do not edit, create, or delete any files.**
+   - Inspect the exact diff, design, or question (prefer individual read-only inspection commands over `&&`-chained shell commands when running under non-`FullAccess` modes).
    - Report concrete correctness bugs, concurrency/security edge cases, missing tests, and unnecessary complexity, with exact file paths and line numbers.
 3. Wait for Orbit's automatic finish notification, critically evaluate the advisor's findings, fix valid issues, and present a concise summary to the user.

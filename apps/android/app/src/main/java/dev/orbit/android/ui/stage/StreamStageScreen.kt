@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -213,6 +214,7 @@ fun StreamStageScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val uriHandler = LocalUriHandler.current
+    val externalLinkOpener = LocalExternalLinkOpener.current
     val scope = rememberCoroutineScope()
     val pullRefreshState = rememberPullToRefreshState()
     val focusManager = LocalFocusManager.current
@@ -370,12 +372,16 @@ fun StreamStageScreen(
         }
     }
 
+    val toolbarArgb = colors.canvas.toArgb()
     val stageLinkHandler: (String) -> Unit = remember(
         ui.activeCwd,
         ui.workspaceFiles,
         uriHandler,
+        externalLinkOpener,
         openWorkspaceFileEffective,
         context,
+        colors.isDark,
+        toolbarArgb,
         store,
     ) {
         { rawHref ->
@@ -389,6 +395,16 @@ fun StreamStageScreen(
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("orbit_link", fallback))
                     store.showToast(context.getString(R.string.stage_w1_copied_link))
+                },
+                onOpenExternalUrl = { url ->
+                    externalLinkOpener?.invoke(url, OrbitExternalLinkMode.SMART)
+                        ?: openExternalLink(
+                            context = context,
+                            rawUrl = url,
+                            isDark = colors.isDark,
+                            toolbarColorArgb = toolbarArgb,
+                            mode = OrbitExternalLinkMode.SMART,
+                        )
                 },
             )
         }

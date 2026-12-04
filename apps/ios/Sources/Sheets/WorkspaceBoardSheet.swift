@@ -50,22 +50,38 @@ private final class OrbitBoardDraftStore {
 struct WorkspaceBoardSheet: View {
     @ObservedObject var store: OrbitIosStore
     let workspaceId: String
+    var hostId: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
+
+    private var resolvedHostId: String? {
+        let trimmed = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : store.selectedHostId
+    }
 
     var body: some View {
         NavigationStack {
             WorkspaceBoardPanel(
                 store: store,
                 workspaceId: workspaceId,
+                hostId: resolvedHostId,
                 onSelectPeer: { agentId in
                     dismiss()
-                    store.selectAgent(agentId)
+                    if let hid = resolvedHostId {
+                        store.selectAgent(hostId: hid, agentId: agentId)
+                    } else {
+                        store.selectAgent(agentId)
+                    }
                 },
                 onOpenFile: { path in
+                    guard let hid = resolvedHostId,
+                          let wsCwd = store.detail(forHostId: hid)?.workspaces.first(where: { $0.workspaceId == workspaceId })?.cwd,
+                          !wsCwd.isEmpty else {
+                        return
+                    }
                     dismiss()
-                    store.openWorkspaceFiles(initialPath: path)
+                    store.openWorkspaceFiles(initialPath: path, hostId: hid, rootCwd: wsCwd)
                 }
             )
             .navigationTitle(OrbitL10n.tr("Mission Overview"))
@@ -84,6 +100,7 @@ struct WorkspaceBoardSheet: View {
 struct WorkspaceBoardPanel: View {
     @ObservedObject var store: OrbitIosStore
     let workspaceId: String
+    var hostId: String? = nil
     var onSelectPeer: ((String) -> Void)? = nil
     var onOpenFile: ((String) -> Void)? = nil
 
@@ -114,19 +131,28 @@ struct WorkspaceBoardPanel: View {
     @State private var isTimelineExpanded = false
 
     private var currentHostId: String {
-        store.selectedHostId ?? ""
+        let trimmed = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            return trimmed
+        }
+        return store.selectedHostId ?? ""
+    }
+
+    private var targetHostDetail: FfiHostDetail? {
+        guard !currentHostId.isEmpty else { return nil }
+        return store.detail(forHostId: currentHostId)
     }
 
     private var boardCasSupported: Bool {
-        store.activeHost?.boardCasSupported == true
+        store.hosts.first(where: { $0.hostId == currentHostId })?.boardCasSupported == true
     }
 
     private var workspace: FfiWorkspaceSummary? {
-        store.currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
+        targetHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
     }
 
     private var peers: [FfiAgentCard] {
-        (store.currentHostDetail?.agents ?? []).filter { ag in
+        (targetHostDetail?.agents ?? []).filter { ag in
             ag.workspaceId == workspaceId
                 && ag.archivedAtRfc3339 == nil
                 && !(ag.parentAgentId != nil && ag.parentHostId == nil)
@@ -134,7 +160,7 @@ struct WorkspaceBoardPanel: View {
     }
 
     private var board: FfiWorkspaceBoardSnapshot? {
-        store.workspaceBoard(for: workspaceId)
+        store.workspaceBoard(for: workspaceId, hostId: currentHostId)
     }
 
     private var hasSavedUnsavedDraft: Bool {
@@ -142,7 +168,7 @@ struct WorkspaceBoardPanel: View {
     }
 
     private var events: [FfiWorkspaceEvent] {
-        store.workspaceEvents(for: workspaceId)
+        store.workspaceEvents(for: workspaceId, hostId: currentHostId)
     }
 
     private var conflictEvents: [FfiWorkspaceEvent] {
@@ -246,12 +272,12 @@ struct WorkspaceBoardPanel: View {
         }
         .refreshable {
             OrbitHaptics.trigger(.selection)
-            store.fetchWorkspaceBoardAndEvents(workspaceId)
+            store.fetchWorkspaceBoardAndEvents(workspaceId, hostId: currentHostId)
             try? await Task.sleep(nanoseconds: 180_000_000)
         }
         .background(palette.groupedCanvas.ignoresSafeArea())
         .onAppear {
-            store.fetchWorkspaceBoardAndEvents(workspaceId)
+            store.fetchWorkspaceBoardAndEvents(workspaceId, hostId: currentHostId)
             goalDraft = workspace?.missionGoal ?? ""
             restorePersistedDraftIfNeeded()
         }
@@ -260,6 +286,7 @@ struct WorkspaceBoardPanel: View {
             saveGeneration &+= 1
         }
         .onChange(of: store.hostSelectionEpoch) { _ in
+            guard hostId == nil else { return }
             // Persist unfinished draft under origin host before resetting state on host switch (H-47)
             persistCurrentDraftIfEditing()
             saveGeneration &+= 1
@@ -269,7 +296,7 @@ struct WorkspaceBoardPanel: View {
             showCasConflictBanner = false
             showRemoteComparison = false
             saveErrorMessage = nil
-            store.fetchWorkspaceBoardAndEvents(workspaceId)
+            store.fetchWorkspaceBoardAndEvents(workspaceId, hostId: currentHostId)
             restorePersistedDraftIfNeeded()
         }
         .onChange(of: board?.revision) { _ in
@@ -353,10 +380,10 @@ struct WorkspaceBoardPanel: View {
 
                 Spacer(minLength: 4)
 
-                if let ws = workspace, let hid = store.selectedHostId {
+                if let ws = workspace, !currentHostId.isEmpty {
                     Button {
                         OrbitHaptics.trigger(.selection)
-                        renameWorkspaceHostId = hid
+                        renameWorkspaceHostId = currentHostId
                         renameWorkspaceId = ws.workspaceId
                         renameWorkspaceDraft = ws.title
                         isRenameWorkspacePresented = true
@@ -411,7 +438,7 @@ struct WorkspaceBoardPanel: View {
                 Button(isEditingGoal ? OrbitL10n.tr("Save") : OrbitL10n.tr("Edit")) {
                     OrbitHaptics.trigger(.selection)
                     if isEditingGoal {
-                        store.updateWorkspaceGoal(workspaceId: workspaceId, goal: goalDraft)
+                        store.updateWorkspaceGoal(workspaceId: workspaceId, goal: goalDraft, hostId: currentHostId)
                         isEditingGoal = false
                     } else {
                         goalDraft = workspace?.missionGoal ?? ""
@@ -494,7 +521,7 @@ struct WorkspaceBoardPanel: View {
                 Spacer()
                 Button {
                     OrbitHaptics.trigger(.selection)
-                    store.presentSheetSafely(.spawnPeer(workspaceId: workspaceId))
+                    store.presentSheetSafely(.spawnPeer(workspaceId: workspaceId, hostId: currentHostId))
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "plus")
@@ -518,7 +545,7 @@ struct WorkspaceBoardPanel: View {
                         if idx > 0 {
                             OrbitHairline().padding(.leading, 44)
                         }
-                        let isSelected = store.selectedAgentId == peer.agentId && !store.isDraftNewSession
+                        let isSelected = store.selectedHostId == currentHostId && store.selectedAgentId == peer.agentId && !store.isDraftNewSession
                         let peerDotColor: Color? = {
                             if peer.isAwaitingPermission { return palette.warning }
                             if peer.isForegroundRunning { return palette.direct }
@@ -528,6 +555,8 @@ struct WorkspaceBoardPanel: View {
                             OrbitHaptics.trigger(.selection)
                             if let onSelectPeer {
                                 onSelectPeer(peer.agentId)
+                            } else if !currentHostId.isEmpty {
+                                store.selectAgent(hostId: currentHostId, agentId: peer.agentId)
                             } else {
                                 store.selectAgent(peer.agentId)
                             }
@@ -880,7 +909,16 @@ struct WorkspaceBoardPanel: View {
     // MARK: - 6. Deduplicated Touched Files
 
     private var touchedFilesCard: some View {
-        let rootCwd = workspace?.cwd ?? store.activeCwd
+        let resolvedRootCwd: String? = {
+            if let cwd = workspace?.cwd, !cwd.isEmpty {
+                return cwd
+            }
+            if !currentHostId.isEmpty && currentHostId == store.selectedHostId, !store.activeCwd.isEmpty {
+                return store.activeCwd
+            }
+            return nil
+        }()
+        let displayRootCwd = resolvedRootCwd ?? ""
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             Text(OrbitL10n.fmt("Touched Files (%d)", touchedFiles.count))
                 .font(OrbitTypography.meta(.semibold))
@@ -891,14 +929,21 @@ struct WorkspaceBoardPanel: View {
                     if idx > 0 {
                         OrbitHairline().padding(.leading, 28)
                     }
-                    let rel = OrbitFormatters.shortFileLabel(path, rootCwd: rootCwd)
-                    let resolvedPath = OrbitPathLogic.resolveWorkspaceFilePath(path, rootCwd: rootCwd)
+                    let rel = displayRootCwd.isEmpty
+                        ? path
+                        : OrbitFormatters.shortFileLabel(path, rootCwd: displayRootCwd)
                     Button {
+                        guard let rootCwd = resolvedRootCwd else { return }
+                        let resolvedPath = OrbitPathLogic.resolveWorkspaceFilePath(path, rootCwd: rootCwd)
                         OrbitHaptics.trigger(.selection)
                         if let onOpenFile {
                             onOpenFile(resolvedPath)
                         } else {
-                            store.openWorkspaceFiles(initialPath: resolvedPath)
+                            store.openWorkspaceFiles(
+                                initialPath: resolvedPath,
+                                hostId: currentHostId.isEmpty ? nil : currentHostId,
+                                rootCwd: rootCwd
+                            )
                         }
                     } label: {
                         HStack(spacing: 8) {
@@ -921,8 +966,10 @@ struct WorkspaceBoardPanel: View {
                         }
                         .padding(.vertical, 8)
                         .contentShape(Rectangle())
+                        .opacity(resolvedRootCwd == nil ? 0.5 : 1.0)
                     }
                     .buttonStyle(.plain)
+                    .disabled(resolvedRootCwd == nil)
                 }
             }
         }
@@ -1088,7 +1135,7 @@ struct WorkspaceBoardPanel: View {
     }
 
     private func submitBoardSave(forceOverwrite: Bool) async {
-        guard isEditingRawBoard, !isSavingBoard, let scope = store.captureHostScope() else {
+        guard isEditingRawBoard, !isSavingBoard, let scope = store.captureHostScope(hostId: currentHostId) else {
             return
         }
         if !forceOverwrite && !boardCasSupported {
@@ -1148,7 +1195,7 @@ struct WorkspaceBoardPanel: View {
                 saveErrorMessage = nil
                 OrbitHaptics.trigger(.success)
                 store.showToast(OrbitL10n.fmt("Board saved (v%llu)", res.board.revision))
-                store.fetchWorkspaceBoardAndEvents(workspaceId)
+                store.fetchWorkspaceBoardAndEvents(workspaceId, hostId: targetHost)
             } else {
                 saveErrorMessage = OrbitL10n.tr("Could not save BOARD.md. Please try again.")
                 OrbitHaptics.trigger(.warning)

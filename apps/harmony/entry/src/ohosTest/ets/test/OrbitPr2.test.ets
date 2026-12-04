@@ -70,8 +70,15 @@ import {
   ORBIT_MAX_VISIBLE_THREADS_PER_PROJECT,
   OrbitFleetStore,
   OrbitSidebarRow,
-  buildOrbitSidebarRows
+  buildOrbitSidebarRows,
+  computeOrbitFleetHealth
 } from '../../../main/ets/model/stores/OrbitFleetStore';
+import {
+  classifyExternalLink,
+  extractDisplayHost,
+  resolveExternalLinkLaunchOrder
+} from '../../../main/ets/components/stage/OrbitExternalLinkLogic';
+import { parseStageLinkTarget } from '../../../main/ets/components/stage/StageLinkLogic';
 import {
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
@@ -3081,6 +3088,171 @@ export default function orbitPr2Test(): void {
       panelStore.switchScopeByKey(scopeKey);
       expect(panelStore.activeSnapshot.tabs.length).assertEqual(1);
       expect(panelStore.activeSnapshot.tabs[0].kind).assertEqual('review');
+    });
+
+    it('projects all hosts in sidebar, deduplicates pinned vs attention, and gates fleet health pill', 0, () => {
+      const store = new OrbitFleetStore();
+      store.setSelectedHostId('host-1');
+      const attnConvH1 = makeSidebarConv('host-1', 'ag-attn', 'Needs Approval', '/work/alpha');
+      const attnConvH2 = makeSidebarConv('host-2', 'ag-h2', 'Remote Running', '/srv/beta');
+      const pinDup = makeSidebarConv('host-1', 'ag-attn', 'Needs Approval', '/work/alpha');
+      const pinUniqueH2 = makeSidebarConv('host-2', 'ag-pin', 'Pinned Remote', '/srv/beta');
+      const projH1 = makeProjectGroup('proj-h1', 'host-1', 'Alpha', '/work/alpha', false, [attnConvH1]);
+      const projH2 = makeProjectGroup('proj-h2', 'host-2', 'Beta', '/srv/beta', false, [attnConvH2]);
+
+      store.applySidebarView({
+        revision: 10,
+        needs_attention: [attnConvH1, attnConvH2],
+        pinned_conversations: [pinDup, pinUniqueH2],
+        projects: [projH1, projH2],
+        launchpad_projects: []
+      });
+
+      const keys = store.sidebarRows.map((r: OrbitSidebarRow): string => r.key);
+      expect(keys.indexOf('conv:attn:host-1:ag-attn') >= 0).assertTrue();
+      expect(keys.indexOf('conv:attn:host-2:ag-h2') >= 0).assertTrue();
+      // Duplicate of Needs Attention must NOT appear again in Pinned.
+      expect(keys.indexOf('conv:pin:host-1:ag-attn')).assertEqual(-1);
+      expect(keys.indexOf('conv:pin:host-2:ag-pin') >= 0).assertTrue();
+      // Projects from BOTH hosts must appear in Core's order regardless of selectedHostId.
+      expect(keys.indexOf('proj:proj-h1') >= 0).assertTrue();
+      expect(keys.indexOf('proj:proj-h2') >= 0).assertTrue();
+      expect(keys.indexOf('proj:proj-h1') < keys.indexOf('proj:proj-h2')).assertTrue();
+
+      const makeHost = (id: string, state: string): HostCardDto => ({
+        host_id: id,
+        display_name: id,
+        hostname: id,
+        custom_name: null,
+        ssh_alias: null,
+        route_mode: 'auto',
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: null,
+        via_ssh_tunnel: false,
+        last_ping_ms: null,
+        daemon_version: '0.1.0',
+        os_arch: 'linux',
+        daemon_pubkey_b64: '',
+        direct_endpoints: [],
+        relay_url: null,
+        connection_state: state,
+        last_error: null,
+        available_providers: [],
+        workspace_count: 0,
+        agent_count: 0,
+        pending_approval_count: 0,
+        is_local: false
+      });
+
+      expect(computeOrbitFleetHealth([]).showPill).assertFalse();
+      expect(computeOrbitFleetHealth([makeHost('h1', 'online_direct')]).showPill).assertFalse();
+      const singleOffline = computeOrbitFleetHealth([makeHost('h1', 'disconnected')]);
+      expect(singleOffline.showPill).assertTrue();
+      expect(singleOffline.offlineCount).assertEqual(1);
+      const singleConnectingDirect = computeOrbitFleetHealth([makeHost('h1', 'connecting_direct')]);
+      expect(singleConnectingDirect.showPill).assertTrue();
+      expect(singleConnectingDirect.connectingCount).assertEqual(1);
+      expect(singleConnectingDirect.offlineCount).assertEqual(0);
+      const singleConnectingRelay = computeOrbitFleetHealth([makeHost('h1', 'connecting_relay')]);
+      expect(singleConnectingRelay.showPill).assertTrue();
+      expect(singleConnectingRelay.connectingCount).assertEqual(1);
+      expect(singleConnectingRelay.offlineCount).assertEqual(0);
+      const multiMixed = computeOrbitFleetHealth([
+        makeHost('h1', 'online_direct'),
+        makeHost('h2', 'disconnected')
+      ]);
+      expect(multiMixed.showPill).assertTrue();
+      expect(multiMixed.onlineCount).assertEqual(1);
+      expect(multiMixed.totalCount).assertEqual(2);
+    });
+
+    it('classifies external links vendor-agnostically and opens external browser without closing active sheet', 0, () => {
+      // Public enterprise & standard web URLs try native App Linking first, then in-app browser
+      expect(classifyExternalLink('https://corp.feishu.cn/docx/abc123')).assertEqual('public_web');
+      expect(classifyExternalLink('https://alidocs.dingtalk.com/i/nodes/xyz')).assertEqual('public_web');
+      expect(resolveExternalLinkLaunchOrder('public_web', 'smart').join(',')).assertEqual(
+        'native_app_only,in_app_browser,system_browser'
+      );
+      expect(resolveExternalLinkLaunchOrder('public_web', 'system_browser').join(',')).assertEqual(
+        'system_browser'
+      );
+      expect(extractDisplayHost('https://corp.feishu.cn:443/docx/abc123')).assertEqual('corp.feishu.cn');
+
+      // Local / private / Tailscale URLs go straight to in-app persistent browser
+      expect(classifyExternalLink('http://127.0.0.1:3000/dashboard')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://localhost:8080')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://192.168.1.42:5173')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://100.88.12.5:8000')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://[::1]:3000')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://gitlab/org/repo')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('https://devbox.example.ts.net')).assertEqual('local_or_private_web');
+      expect(resolveExternalLinkLaunchOrder('local_or_private_web', 'smart').join(',')).assertEqual(
+        'in_app_browser,system_browser'
+      );
+
+      // Safe non-web schemes route directly to OS through BOTH Markdown parser and classifier
+      expect(classifyExternalLink('mailto:team@example.com')).assertEqual('non_web_scheme');
+      expect(classifyExternalLink('tel:+15551234567')).assertEqual('non_web_scheme');
+      expect(classifyExternalLink('tel:10086')).assertEqual('non_web_scheme');
+      expect(classifyExternalLink('sms:10086')).assertEqual('non_web_scheme');
+      expect(classifyExternalLink('slack://open?team=T1')).assertEqual('non_web_scheme');
+      expect(parseStageLinkTarget('tel:+15551234567')?.kind).assertEqual('external');
+      expect(parseStageLinkTarget('tel:10086')?.kind).assertEqual('external');
+      expect(parseStageLinkTarget('README:12')?.kind).assertEqual('file');
+      expect(resolveExternalLinkLaunchOrder('non_web_scheme', 'smart').join(',')).assertEqual('system_browser');
+
+      // Dangerous and editor/invalid schemes are blocked
+      expect(classifyExternalLink('javascript:alert(1)')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('data:text/html,hi')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('file:///etc/passwd')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('intent://scan/#Intent;end')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('content://com.example.provider/1')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('android.resource://dev.orbit/raw/1')).assertEqual('blocked_or_invalid');
+      expect(parseStageLinkTarget('content://com.example.provider/1')).assertNull();
+      expect(parseStageLinkTarget('android.resource://dev.orbit/raw/1')).assertNull();
+      expect(classifyExternalLink('vscode://file/tmp/a.ets')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('README:12')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('tel:')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('')).assertEqual('blocked_or_invalid');
+      expect(resolveExternalLinkLaunchOrder('blocked_or_invalid', 'smart').length).assertEqual(0);
+
+      // Opening external browser on OrbitShellStore MUST NOT dismiss an open standard modal sheet
+      const shell = new OrbitShellStore();
+      const sheetId = shell.openModal({ kind: 'workspace_scripts', hostId: 'h1', workspaceId: 'ws-1' });
+      expect(sheetId > 0).assertTrue();
+      expect(shell.isStandardSheetPresented).assertTrue();
+      expect(shell.isModalKindOpen('workspace_scripts')).assertTrue();
+
+      const browserIdA = shell.openExternalBrowser('https://corp.example.com/doc/1');
+      expect(browserIdA > 0).assertTrue();
+      expect(shell.isExternalBrowserPresented).assertTrue();
+      expect(shell.externalBrowserUrl).assertEqual('https://corp.example.com/doc/1');
+      // Underlying sheet stays open & untouched!
+      expect(shell.isStandardSheetPresented).assertTrue();
+      expect(shell.isModalKindOpen('workspace_scripts')).assertTrue();
+
+      // Close A -> Open B -> Deliver late disappearance from A: B MUST stay open with its back handler intact!
+      expect(shell.closeExternalBrowserById(browserIdA)).assertTrue();
+      const browserIdB = shell.openExternalBrowser('https://corp.example.com/doc/2');
+      expect(browserIdB > browserIdA).assertTrue();
+      let backHitsB = 0;
+      const backHandlerB = (): boolean => {
+        backHitsB += 1;
+        return true;
+      };
+      shell.setExternalBrowserBackHandler(browserIdB, backHandlerB);
+
+      // Stale teardown from A is ignored
+      expect(shell.onExternalBrowserDisappeared(browserIdA)).assertFalse();
+      expect(shell.isExternalBrowserPresented).assertTrue();
+      expect(shell.externalBrowserUrl).assertEqual('https://corp.example.com/doc/2');
+      expect(shell.tryConsumeExternalBrowserBack()).assertTrue();
+      expect(backHitsB).assertEqual(1);
+
+      expect(shell.closeExternalBrowserById(browserIdB)).assertTrue();
+      expect(shell.isExternalBrowserPresented).assertFalse();
+      expect(shell.isStandardSheetPresented).assertTrue();
+      expect(shell.isModalKindOpen('workspace_scripts')).assertTrue();
     });
   });
 }

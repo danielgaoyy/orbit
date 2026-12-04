@@ -1231,6 +1231,45 @@ pub(crate) fn resolve_acp_wire_mode_id(
     candidates.first().map(|s| (*s).to_string())
 }
 
+/// Resolve an ACP wire `modeId` when transitioning from `current_mode` to `target_mode`.
+///
+/// First tries an exact match via [`resolve_acp_wire_mode_id`]. If the peer advertises no native
+/// wire ID matching `target_mode` while leaving [`SessionMode::Plan`]:
+/// - For [`SessionMode::FullAccess`], falls back to any advertised non-Plan execution mode
+///   (`AcceptEdits`, `Default`, or another non-Plan mode) since Orbit intends to auto-approve.
+/// - For [`SessionMode::AcceptEdits`], only falls back to a stricter [`SessionMode::Default`]
+///   wire mode (never a wider/unknown mode).
+/// - For [`SessionMode::Default`] / [`SessionMode::Auto`], NEVER falls back to `AcceptEdits` or an
+///   unrecognized mode that might bypass Orbit approval prompts.
+pub(crate) fn resolve_acp_transition_wire_mode_id(
+    current_mode: &SessionMode,
+    target_mode: &SessionMode,
+    available_modes: &[String],
+) -> Option<String> {
+    if let Some(direct) = resolve_acp_wire_mode_id(target_mode, available_modes) {
+        return Some(direct);
+    }
+    if matches!(current_mode, SessionMode::Plan) {
+        match target_mode {
+            SessionMode::FullAccess => {
+                return resolve_acp_wire_mode_id(&SessionMode::AcceptEdits, available_modes)
+                    .or_else(|| resolve_acp_wire_mode_id(&SessionMode::Default, available_modes))
+                    .or_else(|| {
+                        available_modes
+                            .iter()
+                            .find(|m| !matches!(parse_acp_wire_mode_id(m), SessionMode::Plan))
+                            .cloned()
+                    });
+            }
+            SessionMode::AcceptEdits => {
+                return resolve_acp_wire_mode_id(&SessionMode::Default, available_modes);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Shared canonical parser for ACP `current_mode_update` mode IDs across first-class and generic
 /// ACP drivers.
 pub(crate) fn parse_acp_wire_mode_id(mode_id: &str) -> SessionMode {
@@ -2153,6 +2192,47 @@ mod capability_tests {
         assert_eq!(
             parse_acp_wire_mode_id("bypassPermissions"),
             SessionMode::FullAccess
+        );
+
+        // Plan -> FullAccess on a peer that advertises only `plan` + `build` must still send a
+        // non-plan execution wire mode (`build`) so the peer exits native Plan mode.
+        let modes_plan_build = vec!["plan".to_string(), "build".to_string()];
+        assert_eq!(
+            resolve_acp_transition_wire_mode_id(
+                &SessionMode::Plan,
+                &SessionMode::FullAccess,
+                &modes_plan_build,
+            )
+            .as_deref(),
+            Some("build")
+        );
+        // Plan -> Default/Auto MUST NOT fall back to `accept-edits` or unknown `build` modes
+        // that might edit without sending Orbit an approval request!
+        let modes_plan_accept = vec!["plan".to_string(), "accept-edits".to_string()];
+        assert_eq!(
+            resolve_acp_transition_wire_mode_id(
+                &SessionMode::Plan,
+                &SessionMode::Default,
+                &modes_plan_accept,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_acp_transition_wire_mode_id(
+                &SessionMode::Plan,
+                &SessionMode::Auto,
+                &modes_plan_build,
+            ),
+            None
+        );
+        // Outside Plan, unsupported FullAccess still stays local-only (None).
+        assert_eq!(
+            resolve_acp_transition_wire_mode_id(
+                &SessionMode::Default,
+                &SessionMode::FullAccess,
+                &modes_plan_build,
+            ),
+            None
         );
 
         // Both Auto (Guardian) and FullAccess MUST resist unsolicited current_mode_update echoes.

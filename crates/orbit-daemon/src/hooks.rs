@@ -3653,6 +3653,7 @@ mod tests {
                 effort: None,
                 fast_mode: None,
                 mode: SessionMode::Default,
+                profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
                 initial_prompt: "deploy to prod immediately".into(),
                 initial_display_prompt: None,
                 initial_badges: Vec::new(),

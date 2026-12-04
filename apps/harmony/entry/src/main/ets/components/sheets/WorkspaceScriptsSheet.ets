@@ -2,6 +2,10 @@ import {
   WorkspaceScriptInfoDto,
   formatWorkspaceScriptStatusSummary
 } from '../../model/OrbitTypes';
+import {
+  openExternalLinkSmart,
+  openExternalWebUrl
+} from '../../model/OrbitDeviceBridge';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
@@ -9,6 +13,8 @@ import {
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
+  orbitCompactMenu,
+  orbitMenuCustomItem,
   orbitTextBody,
   orbitTextMeta,
   orbitTextMono,
@@ -16,7 +22,11 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  OrbitIcon,
+  OrbitMenuActionParams,
+  OrbitMenuActionRow
+} from '../common/OrbitCommonControls';
 
 /**
  * Scoped Workspace Dev Scripts Panel Sheet (PR-5).
@@ -92,6 +102,65 @@ export struct WorkspaceScriptsSheet {
       return $r('app.string.scripts_status_failed');
     }
     return $r('app.string.scripts_status_stopped');
+  }
+
+  private openScriptProxyUrl(rawUrl: string): void {
+    const clean = rawUrl.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    openExternalLinkSmart(
+      this.getUIContext().getHostContext(),
+      clean,
+      (url: string): void => {
+        this.store.openExternalBrowserUrl(url);
+      }
+    );
+  }
+
+  @Builder
+  private renderMenuAction(params: OrbitMenuActionParams): void {
+    OrbitMenuActionRow({
+      icon: params.icon,
+      iconColor: params.iconColor,
+      label: params.label,
+      labelColor: params.labelColor,
+      labelInfo: params.labelInfo,
+      selected: params.selected ?? false,
+      iconSize: params.iconSize ?? OrbitTokens.MENU_ICON_SIZE
+    })
+  }
+
+  @Builder
+  private renderProxyLinkMenu(proxyUrl: string) {
+    Menu() {
+      MenuItemGroup() {
+        MenuItem(() => {
+          this.renderMenuAction({
+            icon: $r('app.media.ic_lucide_arrow_up_right'),
+            iconColor: this.store.palette.iconPrimary,
+            label: $r('app.string.browser_open_in_system')
+          });
+        })
+          .attributeModifier(orbitMenuCustomItem())
+          .onClick(() => {
+            openExternalWebUrl(this.getUIContext().getHostContext(), proxyUrl);
+          })
+
+        MenuItem(() => {
+          this.renderMenuAction({
+            icon: $r('app.media.ic_lucide_copy'),
+            iconColor: this.store.palette.iconPrimary,
+            label: $r('app.string.browser_copy_link')
+          });
+        })
+          .attributeModifier(orbitMenuCustomItem())
+          .onClick(() => {
+            this.store.copyToClipboard(proxyUrl, $r('app.string.stage_copied_link'));
+          })
+      }
+    }
+    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_COMPACT))
   }
 
   build() {
@@ -202,6 +271,48 @@ export struct WorkspaceScriptsSheet {
                       .maxLines(2)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .width('100%')
+
+                    if ((script.proxy_url ?? '').trim().length > 0) {
+                      Row({ space: OrbitTokens.SPACE_XS }) {
+                        Button({ type: ButtonType.Normal, stateEffect: true }) {
+                          Row({ space: 4 }) {
+                            OrbitIcon({
+                              icon: $r('app.media.ic_lucide_arrow_up_right'),
+                              iconSize: 12,
+                              iconColor: this.store.palette.accentPrimary
+                            })
+                            Text((script.proxy_url ?? '').trim())
+                              .attributeModifier(orbitTextMono(this.store.palette.accentPrimary, FontWeight.Medium))
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .flexShrink(1)
+                          }
+                          .alignItems(VerticalAlign.Center)
+                        }
+                        .padding({ left: 0, right: 4, top: 2, bottom: 2 })
+                        .backgroundColor(Color.Transparent)
+                        .flexShrink(1)
+                        .onClick(() => {
+                          this.openScriptProxyUrl(script.proxy_url ?? '');
+                        })
+
+                        Button({ type: ButtonType.Circle, stateEffect: true }) {
+                          OrbitIcon({
+                            icon: $r('app.media.ic_lucide_ellipsis'),
+                            iconSize: 13,
+                            iconColor: this.store.palette.iconSecondary
+                          })
+                        }
+                        .width(24)
+                        .height(24)
+                        .padding(0)
+                        .backgroundColor(Color.Transparent)
+                        .accessibilityText($r('app.string.browser_more_a11y'))
+                        .bindMenu(this.renderProxyLinkMenu((script.proxy_url ?? '').trim()))
+                      }
+                      .width('100%')
+                      .alignItems(VerticalAlign.Center)
+                    }
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)

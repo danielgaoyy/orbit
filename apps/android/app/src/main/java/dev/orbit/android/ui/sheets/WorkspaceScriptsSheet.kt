@@ -4,8 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.SystemClock
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,7 +45,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,10 +61,15 @@ import dev.orbit.android.store.requestWorkspaceScripts
 import dev.orbit.android.store.startWorkspaceScript
 import dev.orbit.android.store.stopWorkspaceScript
 import dev.orbit.android.store.workspaceScripts
+import dev.orbit.android.ui.stage.LocalExternalLinkOpener
+import dev.orbit.android.ui.stage.OrbitExternalLinkMode
+import dev.orbit.android.ui.stage.openExternalLink
+import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMenuActionRow
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
@@ -87,7 +97,7 @@ private fun formatWorkspaceScriptSummary(script: FfiWorkspaceScriptInfo): String
  * kind, port/proxy endpoint, errors, Start/Stop controls, and bounded PullToRefreshBox backed
  * by `OrbitHostRequestScope`.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun WorkspaceScriptsSheet(
     hostId: String?,
@@ -401,32 +411,82 @@ fun WorkspaceScriptsSheet(
                                         )
 
                                         if (proxyUrl != null) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .clickable {
-                                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                        cm?.setPrimaryClip(ClipData.newPlainText("script_proxy_url", proxyUrl))
-                                                        haptics.perform(OrbitHapticTier.SELECTION)
-                                                        store.showToast(proxyCopiedToast)
-                                                    }
-                                                    .padding(vertical = 2.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            ) {
-                                                OrbitLucideIcon(
-                                                    iconRes = OrbitLucideIcons.Globe,
-                                                    contentDescription = null,
-                                                    tint = colors.info,
-                                                    size = 12.dp,
-                                                )
-                                                Text(
-                                                    text = proxyUrl,
-                                                    style = typography.metaMedium,
-                                                    color = colors.info,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                            val externalOpener = LocalExternalLinkOpener.current
+                                            val composeHaptics = LocalHapticFeedback.current
+                                            val toolbarArgb = colors.canvas.toArgb()
+                                            var proxyMenuExpanded by remember(proxyUrl) { mutableStateOf(false) }
+
+                                            fun copyProxyUrl() {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                cm?.setPrimaryClip(ClipData.newPlainText("script_proxy_url", proxyUrl))
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                store.showToast(proxyCopiedToast)
+                                            }
+
+                                            fun openProxyUrl(mode: OrbitExternalLinkMode) {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                val opened = externalOpener?.invoke(proxyUrl, mode)
+                                                    ?: openExternalLink(
+                                                        context = context,
+                                                        rawUrl = proxyUrl,
+                                                        isDark = colors.isDark,
+                                                        toolbarColorArgb = toolbarArgb,
+                                                        mode = mode,
+                                                    )
+                                                if (!opened) copyProxyUrl()
+                                            }
+
+                                            Box {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .combinedClickable(
+                                                            onClick = { openProxyUrl(OrbitExternalLinkMode.SMART) },
+                                                            onLongClick = {
+                                                                composeHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                proxyMenuExpanded = true
+                                                            },
+                                                        )
+                                                        .padding(vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    OrbitLucideIcon(
+                                                        iconRes = OrbitLucideIcons.Globe,
+                                                        contentDescription = null,
+                                                        tint = colors.info,
+                                                        size = 12.dp,
+                                                    )
+                                                    Text(
+                                                        text = proxyUrl,
+                                                        style = typography.metaMedium,
+                                                        color = colors.info,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                OrbitCompactDropdownMenu(
+                                                    expanded = proxyMenuExpanded,
+                                                    onDismissRequest = { proxyMenuExpanded = false },
+                                                    width = 212.dp,
+                                                ) {
+                                                    OrbitMenuActionRow(
+                                                        title = stringResource(R.string.wave1_shell_link_open_in_browser),
+                                                        lucideIconRes = OrbitLucideIcons.Globe,
+                                                        onClick = {
+                                                            proxyMenuExpanded = false
+                                                            openProxyUrl(OrbitExternalLinkMode.EXTERNAL_BROWSER)
+                                                        },
+                                                    )
+                                                    OrbitMenuActionRow(
+                                                        title = stringResource(R.string.wave1_shell_link_copy),
+                                                        lucideIconRes = OrbitLucideIcons.Copy,
+                                                        onClick = {
+                                                            proxyMenuExpanded = false
+                                                            copyProxyUrl()
+                                                        },
+                                                    )
+                                                }
                                             }
                                         }
                                     }

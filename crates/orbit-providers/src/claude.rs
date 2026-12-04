@@ -713,6 +713,14 @@ struct PendingClaudePerm {
     source_shim_seq: u64,
 }
 
+struct PendingClaudePlanModeSwitch {
+    request_id: String,
+    target_mode: SessionMode,
+    previous_mode: SessionMode,
+    deferred_perm: Option<(PendingClaudePerm, Value)>,
+    delivery_receipt: Option<crate::driver::PermissionDeliveryReceipt>,
+}
+
 /// Preserves an actively running foreground turn while cold-reattach replays unconfirmed frames
 /// from an earlier settled historical turn (R20-04).
 struct SuspendedClaudeLiveTurn {
@@ -1114,6 +1122,8 @@ async fn run_claude_actor(
         String,
         crate::driver::PendingControlBatch<ClaudeSettingEffect>,
     > = HashMap::new();
+    let mut pending_plan_mode_switches: HashMap<String, PendingClaudePlanModeSwitch> =
+        HashMap::new();
     let mut failed_control_settlements: Vec<crate::driver::FailedControlSettlement> = Vec::new();
     let is_offline_replay = cfg.persisted_reattach_state.offline_replay_shim.is_some();
     let mut reattach_control_reconcile =
@@ -2574,55 +2584,9 @@ async fn run_claude_actor(
                         edited_plan_markdown,
                         feedback,
                         target_mode,
+                        delivery_receipt,
                     } => {
                         if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
-                            current_mode = target_mode.clone();
-                        }
-                        if let Some(p) = pending_perms.remove(&request_id) {
-                            if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild)
-                            {
-                                let cid = rpc_registry
-                                    .reserve_rpc_id(&mut next_ctrl_id)
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        let id = next_ctrl_id;
-                                        next_ctrl_id = next_ctrl_id.saturating_add(1);
-                                        id
-                                    });
-                                let mode_rid = format!("ctrl_{cid}");
-                                let mode_req = json!({
-                                    "request_id": mode_rid,
-                                    "type": "control_request",
-                                    "request": {
-                                        "subtype": "set_permission_mode",
-                                        "mode": claude_mode_flag(&target_mode)
-                                    }
-                                });
-                                let _ = shim.write_stdin_line(mode_req.to_string()).await;
-                            }
-                            let resp = crate::plan_approval::build_claude_plan_control_response(
-                                &p.control_request_id,
-                                &p.tool_use_id,
-                                &p.original_input,
-                                &p.original_plan_markdown,
-                                claude_mode_flag(&target_mode),
-                                action,
-                                edited_plan_markdown.as_deref(),
-                                feedback.as_deref(),
-                            );
-                            let _ = shim.write_stdin_line(resp.to_string()).await;
-                            emit_claude_post_perm_status(
-                                &pending_perms,
-                                &mut pending_perm_order,
-                                &active_turn_id,
-                                &autonomous_wakeup_turn_id,
-                                &evt_tx,
-                            )
-                            .await;
-                        } else if matches!(
-                            action,
-                            orbit_protocol::PlanApprovalAction::ApproveAndBuild
-                        ) {
                             let cid = rpc_registry
                                 .reserve_rpc_id(&mut next_ctrl_id)
                                 .await
@@ -2640,7 +2604,79 @@ async fn run_claude_actor(
                                     "mode": claude_mode_flag(&target_mode)
                                 }
                             });
-                            let _ = shim.write_stdin_line(mode_req.to_string()).await;
+                            if shim.write_stdin_line(mode_req.to_string()).await.is_err() {
+                                if let Some(r) = delivery_receipt {
+                                    r.confirm_err(
+                                        "Claude shim stdin closed while sending plan-approval set_permission_mode",
+                                    );
+                                }
+                                continue;
+                            }
+                            // Wait for Claude's native `control_response` acknowledging
+                            // `set_permission_mode` before releasing the ExitPlanMode gate or
+                            // committing `current_mode`.
+                            let deferred_perm = pending_perms.remove(&request_id).map(|p| {
+                                pending_perm_order.retain(|id| id != &request_id);
+                                let resp =
+                                    crate::plan_approval::build_claude_plan_control_response(
+                                        &p.control_request_id,
+                                        &p.tool_use_id,
+                                        &p.original_input,
+                                        &p.original_plan_markdown,
+                                        claude_mode_flag(&target_mode),
+                                        action,
+                                        edited_plan_markdown.as_deref(),
+                                        feedback.as_deref(),
+                                    );
+                                (p, resp)
+                            });
+                            pending_plan_mode_switches.insert(
+                                mode_rid,
+                                PendingClaudePlanModeSwitch {
+                                    request_id,
+                                    target_mode,
+                                    previous_mode: current_mode.clone(),
+                                    deferred_perm,
+                                    delivery_receipt,
+                                },
+                            );
+                            continue;
+                        }
+
+                        if let Some(p) = pending_perms.get(&request_id) {
+                            let resp = crate::plan_approval::build_claude_plan_control_response(
+                                &p.control_request_id,
+                                &p.tool_use_id,
+                                &p.original_input,
+                                &p.original_plan_markdown,
+                                claude_mode_flag(&target_mode),
+                                action,
+                                edited_plan_markdown.as_deref(),
+                                feedback.as_deref(),
+                            );
+                            if shim.write_stdin_line(resp.to_string()).await.is_err() {
+                                if let Some(r) = delivery_receipt {
+                                    r.confirm_err(
+                                        "Claude shim stdin closed while sending plan approval",
+                                    );
+                                }
+                                continue;
+                            }
+                            pending_perms.remove(&request_id);
+                            pending_perm_order.retain(|id| id != &request_id);
+                            if let Some(r) = delivery_receipt {
+                                r.confirm_ok();
+                            }
+                            emit_claude_post_perm_status(
+                                &pending_perms,
+                                &mut pending_perm_order,
+                                &active_turn_id,
+                                &autonomous_wakeup_turn_id,
+                                &evt_tx,
+                            )
+                            .await;
+                        } else if let Some(r) = delivery_receipt {
+                            r.confirm_ok();
                         }
                     }
                     DriverCommand::AnswerQuestion { request_id, answers } => {
@@ -4016,7 +4052,78 @@ async fn run_claude_actor(
                                         .pointer("/response/subtype")
                                         .and_then(|v| v.as_str())
                                         != Some("success");
-                                    if let Some(batch) = pending_control_batches.remove(resp_rid) {
+                                    if let Some(pending_switch) =
+                                        pending_plan_mode_switches.remove(resp_rid)
+                                    {
+                                        if was_err {
+                                            let raw_err = extract_claude_control_error(&val)
+                                                .unwrap_or_else(|| {
+                                                    "Claude set_permission_mode rejected"
+                                                        .to_string()
+                                                });
+                                            current_mode = pending_switch.previous_mode;
+                                            if let Some((p, _)) = pending_switch.deferred_perm {
+                                                pending_perms
+                                                    .insert(pending_switch.request_id.clone(), p);
+                                                pending_perm_order
+                                                    .push_back(pending_switch.request_id);
+                                            }
+                                            let full_err = format!(
+                                                "Failed to switch Claude session mode before approving plan: {raw_err}"
+                                            );
+                                            let _ = evt_tx
+                                                .send(DriverEvent::Notice {
+                                                    level: "error".into(),
+                                                    message: full_err.clone(),
+                                                })
+                                                .await;
+                                            if let Some(r) = pending_switch.delivery_receipt {
+                                                r.confirm_err(full_err);
+                                            }
+                                        } else {
+                                            current_mode = pending_switch.target_mode;
+                                            if let Some((_p, resp)) = pending_switch.deferred_perm {
+                                                if shim
+                                                    .write_stdin_line(resp.to_string())
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    // Native mode ALREADY changed on Claude. Drop
+                                                    // `delivery_receipt` (indeterminate/disconnected)
+                                                    // instead of calling `confirm_err` so the daemon
+                                                    // NEVER rolls back to Plan or reopens the gate.
+                                                    drop(pending_switch.delivery_receipt);
+                                                    let _ = evt_tx
+                                                        .send(DriverEvent::Notice {
+                                                            level: "error".into(),
+                                                            message: "Claude applied the target permission mode, but shim stdin closed before ExitPlanMode response could be written".into(),
+                                                        })
+                                                        .await;
+                                                    break;
+                                                } else {
+                                                    if let Some(r) =
+                                                        pending_switch.delivery_receipt
+                                                    {
+                                                        r.confirm_ok();
+                                                    }
+                                                    emit_claude_post_perm_status(
+                                                        &pending_perms,
+                                                        &mut pending_perm_order,
+                                                        &active_turn_id,
+                                                        &autonomous_wakeup_turn_id,
+                                                        &evt_tx,
+                                                    )
+                                                    .await;
+                                                }
+                                            } else if let Some(r) =
+                                                pending_switch.delivery_receipt
+                                            {
+                                                r.confirm_ok();
+                                            }
+                                        }
+                                    } else if let Some(batch) =
+                                        pending_control_batches.remove(resp_rid)
+                                    {
                                         let mut emit_rejection_notice = true;
                                         let response_error = if was_err {
                                             let raw_err = extract_claude_control_error(&val)

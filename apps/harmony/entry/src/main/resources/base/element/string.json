@@ -1573,6 +1573,34 @@
       "value": "While you were away: %d decisions handled"
     },
     {
+      "name": "browser_back_a11y",
+      "value": "Back"
+    },
+    {
+      "name": "browser_copy_link",
+      "value": "Copy Link"
+    },
+    {
+      "name": "browser_forward_a11y",
+      "value": "Forward"
+    },
+    {
+      "name": "browser_loading_label",
+      "value": "Loading…"
+    },
+    {
+      "name": "browser_more_a11y",
+      "value": "More options"
+    },
+    {
+      "name": "browser_open_in_system",
+      "value": "Open in Browser"
+    },
+    {
+      "name": "browser_reload_a11y",
+      "value": "Reload"
+    },
+    {
       "name": "code_block_line_count",
       "value": "%d lines"
     },
@@ -4143,6 +4171,10 @@
     {
       "name": "sidebar_addProject",
       "value": "Add project"
+    },
+    {
+      "name": "sidebar_add_project_from",
+      "value": "Add project from"
     },
     {
       "name": "sidebar_archiveConversation",

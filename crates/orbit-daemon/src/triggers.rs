@@ -790,6 +790,7 @@ impl TriggerDispatcher for OrchestratorTriggerDispatcher {
                         effort: None,
                         fast_mode: None,
                         mode,
+                        profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
                         initial_prompt: rendered_prompt,
                         initial_display_prompt: None,
                         initial_badges: Vec::new(),

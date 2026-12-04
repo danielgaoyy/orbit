@@ -3,9 +3,11 @@ package dev.orbit.android.ui.sheets
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,7 +49,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,11 +65,16 @@ import dev.orbit.android.store.fetchGitReviewForMode
 import dev.orbit.android.store.gitDiscardFiles
 import dev.orbit.android.store.gitPush
 import dev.orbit.android.store.runScopedCoreRpc
+import dev.orbit.android.ui.stage.LocalExternalLinkOpener
+import dev.orbit.android.ui.stage.OrbitExternalLinkMode
+import dev.orbit.android.ui.stage.openExternalLink
+import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitGroupedSectionHeader
 import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMenuActionRow
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
@@ -1175,16 +1185,74 @@ internal fun GitWriteSheet(
                                                 color = colors.fgMuted,
                                             )
                                             pr.url?.takeIf { it.isNotBlank() }?.let { url ->
-                                                GitPillButton(
-                                                    label = stringResource(R.string.nav_copy),
-                                                    iconRes = OrbitLucideIcons.Copy,
-                                                    onClick = {
-                                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                        cm?.setPrimaryClip(ClipData.newPlainText("pr_url", url))
-                                                        haptics.perform(OrbitHapticTier.SELECTION)
-                                                        store.showToast(copiedPrToast)
-                                                    },
-                                                )
+                                                val externalOpener = LocalExternalLinkOpener.current
+                                                val composeHaptics = LocalHapticFeedback.current
+                                                val toolbarArgb = colors.canvas.toArgb()
+                                                var prLinkMenuExpanded by remember(url) { mutableStateOf(false) }
+
+                                                fun copyPrUrl() {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("pr_url", url))
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    store.showToast(copiedPrToast)
+                                                }
+
+                                                fun openPrUrl(mode: OrbitExternalLinkMode) {
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    val opened = externalOpener?.invoke(url, mode)
+                                                        ?: openExternalLink(
+                                                            context = context,
+                                                            rawUrl = url,
+                                                            isDark = colors.isDark,
+                                                            toolbarColorArgb = toolbarArgb,
+                                                            mode = mode,
+                                                        )
+                                                    if (!opened) copyPrUrl()
+                                                }
+
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                                ) {
+                                                    Box {
+                                                        GitPillButton(
+                                                            label = stringResource(R.string.wave1_shell_link_open),
+                                                            iconRes = OrbitLucideIcons.Globe,
+                                                            onClick = { openPrUrl(OrbitExternalLinkMode.SMART) },
+                                                            onLongClick = {
+                                                                composeHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                prLinkMenuExpanded = true
+                                                            },
+                                                        )
+                                                        OrbitCompactDropdownMenu(
+                                                            expanded = prLinkMenuExpanded,
+                                                            onDismissRequest = { prLinkMenuExpanded = false },
+                                                            width = 212.dp,
+                                                        ) {
+                                                            OrbitMenuActionRow(
+                                                                title = stringResource(R.string.wave1_shell_link_open_in_browser),
+                                                                lucideIconRes = OrbitLucideIcons.Globe,
+                                                                onClick = {
+                                                                    prLinkMenuExpanded = false
+                                                                    openPrUrl(OrbitExternalLinkMode.EXTERNAL_BROWSER)
+                                                                },
+                                                            )
+                                                            OrbitMenuActionRow(
+                                                                title = stringResource(R.string.wave1_shell_link_copy),
+                                                                lucideIconRes = OrbitLucideIcons.Copy,
+                                                                onClick = {
+                                                                    prLinkMenuExpanded = false
+                                                                    copyPrUrl()
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                    GitPillButton(
+                                                        label = stringResource(R.string.nav_copy),
+                                                        iconRes = OrbitLucideIcons.Copy,
+                                                        onClick = { copyPrUrl() },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1288,6 +1356,7 @@ private fun GitTextInputBox(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun GitPillButton(
     label: String,
@@ -1297,6 +1366,7 @@ internal fun GitPillButton(
     primary: Boolean = false,
     destructive: Boolean = false,
     iconRes: Int? = null,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -1321,7 +1391,17 @@ internal fun GitPillButton(
                 if (!primary && !destructive) Modifier.border(OrbitSpacing.hairline, colors.hairline, CircleShape)
                 else Modifier,
             )
-            .clickable(enabled = enabled, onClick = onClick)
+            .then(
+                if (onLongClick != null) {
+                    Modifier.combinedClickable(
+                        enabled = enabled,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    )
+                } else {
+                    Modifier.clickable(enabled = enabled, onClick = onClick)
+                },
+            )
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),

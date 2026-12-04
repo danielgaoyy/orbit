@@ -144,7 +144,7 @@ pub(crate) fn workflow_step_branch_name(run_id: &str, step_id: &str, attempt: u3
 
 // ==================== MCP OWNERSHIP & PRIVILEGE CLAMPING ====================
 
-fn session_mode_privilege_rank(mode: &SessionMode) -> u8 {
+pub(crate) fn session_mode_privilege_rank(mode: &SessionMode) -> u8 {
     match mode {
         SessionMode::Plan => 0,
         SessionMode::Default | SessionMode::Custom(_) => 1,
@@ -154,12 +154,24 @@ fn session_mode_privilege_rank(mode: &SessionMode) -> u8 {
     }
 }
 
+/// Returns `true` when `requested` is within `ceiling`'s permission authority.
+///
+/// Unknown provider-defined `SessionMode::Custom(_)` values are only permitted when the caller
+/// already holds `FullAccess` or matches the exact same custom mode, preventing unknown custom
+/// strings from bypassing restricted modes (`Plan`, `Default`, `Auto`, `AcceptEdits`).
+pub(crate) fn session_mode_ceiling_allows(ceiling: &SessionMode, requested: &SessionMode) -> bool {
+    if matches!(requested, SessionMode::Custom(_)) {
+        return matches!(ceiling, SessionMode::FullAccess) || ceiling == requested;
+    }
+    session_mode_privilege_rank(requested) <= session_mode_privilege_rank(ceiling)
+}
+
 /// Clamp an MCP-requested worker `SessionMode` so it can NEVER exceed the calling agent's mode.
 pub fn clamp_workflow_session_mode(
     caller_mode: &SessionMode,
     requested: SessionMode,
 ) -> SessionMode {
-    if session_mode_privilege_rank(&requested) > session_mode_privilege_rank(caller_mode) {
+    if !session_mode_ceiling_allows(caller_mode, &requested) {
         caller_mode.clone()
     } else {
         requested
@@ -794,6 +806,7 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                 effort: req.effort,
                 fast_mode: None,
                 mode: req.mode.clone(),
+                profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
                 initial_prompt: req.prompt.clone(),
                 initial_display_prompt: None,
                 initial_badges: Vec::new(),

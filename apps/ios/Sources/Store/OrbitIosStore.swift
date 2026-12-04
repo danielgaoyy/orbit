@@ -6980,11 +6980,12 @@ public final class OrbitIosStore: ObservableObject {
 
     public func archiveFinishedSubagents() {
         var count = 0
-        for child in activeManagedSubagents where !child.isForegroundRunning && !child.isAwaitingPermission {
+        let parentInFlight = isActiveAgentTurnBusy || activeAgent?.isSessionInFlight == true
+        for child in activeManagedSubagents where !child.isSessionInFlight && !child.isAwaitingPermission {
             archiveManagedSubagent(child.agentId)
             count += 1
         }
-        for native in activeProviderSubagents where !(isActiveAgentTurnBusy && native.status == .running) {
+        for native in activeProviderSubagents where !(parentInFlight && native.status == .running) {
             let key = subagentArchiveKey(kind: "native", id: native.subagentId)
             if !archivedSubagentKeys.contains(key) {
                 archivedSubagentKeys.insert(key)
@@ -7627,7 +7628,7 @@ public final class OrbitIosStore: ObservableObject {
     // MARK: - Fleet Daemon Version & One-Click Over-the-Wire Update
 
     public var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.25"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.26"
     }
 
     public func isHostProtocolBehind(_ host: FfiHostCard) -> Bool {

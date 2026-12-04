@@ -164,7 +164,12 @@ export function resolveEffectiveBriefingWorkerStatus(
     return "canceled";
   }
 
-  if (liveAgent.has_background_tasks || liveAgent.has_armed_timers || isWakeupWaiting) {
+  if (
+    liveAgent.has_background_tasks ||
+    liveAgent.has_armed_timers ||
+    isWakeupWaiting ||
+    (liveAgent.has_pending_async_work && !liveAgent.has_running_subagents)
+  ) {
     return "idle";
   }
 

@@ -1330,6 +1330,233 @@ while True:
                 continue
         emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         continue
+    open_rpc_bg_still_running_file = kv.get("OPEN_RPC_BG_STILL_RUNNING_FILE")
+    if open_rpc_bg_still_running_file:
+        open_rpc_bg_finish_file = kv.get("OPEN_RPC_BG_FINISH_FILE")
+        s0, s1, s2 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2
+        STEP_SEQ += 3
+        bg_tid = f"{SESSION_ID}/task-{s1}"
+        bg_call_id = f"call_bg_cmd_{s0}"
+        bg_log_path = f"/tmp/{SESSION_ID}-task-{s1}.log"
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": bg_call_id,
+                    "kind": "execute",
+                    "status": "completed",
+                    "rawInput": {
+                        "CommandLine": "./bench.py",
+                        "NotificationTimeoutSeconds": 180,
+                        "WaitMsBeforeAsync": 5000,
+                    },
+                    "rawOutput": (
+                        f"Tool is running as a background task with task id: {bg_tid}\n"
+                        f"Task Description: ./bench.py\n"
+                        f"Task logs are available at: file://{bg_log_path}\n"
+                    ),
+                },
+            },
+        })
+        append_transcript(SESSION_ID, [
+            {
+                "step_index": s0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "",
+                "tool_calls": [{
+                    "id": f"tp_cmd_{s0}",
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "./bench.py",
+                        "NotificationTimeoutSeconds": 180,
+                        "WaitMsBeforeAsync": 5000,
+                    },
+                }],
+            },
+            {
+                "step_index": s1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    f"Tool is running as a background task with task id: {bg_tid}\n"
+                    f"Task Description: ./bench.py\n"
+                    f"Task logs are available at: file://{bg_log_path}\n"
+                ),
+            },
+        ])
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "BG_CMD_STARTED"},
+                },
+            },
+        })
+        append_transcript(SESSION_ID, [
+            {
+                "step_index": s2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "BG_CMD_STARTED",
+            },
+        ])
+        while not os.path.exists(open_rpc_bg_still_running_file):
+            nxt = read_line(0.025)
+            if nxt == "":
+                sys.exit(0)
+            if nxt is None:
+                continue
+            try:
+                nmsg = json.loads(nxt)
+            except Exception:
+                continue
+            nmethod = nmsg.get("method")
+            nrid = nmsg.get("id")
+            if nmethod == "session/cancel":
+                log_trace({"method": "session/cancel"})
+                if nrid is not None:
+                    emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                cancelled = True
+                break
+            elif nrid is not None and nmethod is not None:
+                emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
+        if cancelled:
+            continue
+        s3, s4, s5, s6 = STEP_SEQ, STEP_SEQ + 1, STEP_SEQ + 2, STEP_SEQ + 3
+        STEP_SEQ += 4
+        append_transcript(SESSION_ID, [
+            {
+                "step_index": s3,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    f"<SYSTEM_MESSAGE>\n"
+                    f"[Message] timestamp=2026-12-03T14:00:00Z sender={bg_tid} "
+                    f"priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 180s: ./bench.py\n"
+                    f"</SYSTEM_MESSAGE>"
+                ),
+            },
+        ])
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"call_mt_{s4}",
+                    "title": "Run manage_task",
+                    "status": "completed",
+                    "rawInput": {"Action": "status", "TaskId": bg_tid},
+                    "rawOutput": f"Task: {bg_tid}\nStatus: RUNNING\n",
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "STILL_RUNNING_CHECKED"},
+                },
+            },
+        })
+        append_transcript(SESSION_ID, [
+            {
+                "step_index": s4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "",
+                "tool_calls": [{
+                    "id": f"tp_mt_{s4}",
+                    "name": "manage_task",
+                    "args": {"Action": "status", "TaskId": bg_tid},
+                }],
+            },
+            {
+                "step_index": s5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": f"Task: {bg_tid}\nStatus: RUNNING\n",
+            },
+            {
+                "step_index": s6,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "STILL_RUNNING_CHECKED",
+            },
+        ])
+        if open_rpc_bg_finish_file:
+            while not os.path.exists(open_rpc_bg_finish_file):
+                nxt = read_line(0.025)
+                if nxt == "":
+                    sys.exit(0)
+                if nxt is None:
+                    continue
+                try:
+                    nmsg = json.loads(nxt)
+                except Exception:
+                    continue
+                nmethod = nmsg.get("method")
+                nrid = nmsg.get("id")
+                if nmethod == "session/cancel":
+                    log_trace({"method": "session/cancel"})
+                    if nrid is not None:
+                        emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
+                    emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                    cancelled = True
+                    break
+                elif nrid is not None and nmethod is not None:
+                    emit({"jsonrpc": "2.0", "id": nrid, "result": {}})
+            if cancelled:
+                continue
+        s7, s8 = STEP_SEQ, STEP_SEQ + 1
+        STEP_SEQ += 2
+        append_transcript(SESSION_ID, [
+            {
+                "step_index": s7,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    f"<SYSTEM_MESSAGE>\n"
+                    f"[Message] timestamp=2026-12-03T14:05:00Z sender={bg_tid} "
+                    f"priority=MESSAGE_PRIORITY_HIGH content=Task id \"{bg_tid}\" finished with result:\n"
+                    f"Command exited with code 0.\n"
+                    f"</SYSTEM_MESSAGE>"
+                ),
+            },
+        ])
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "BG_CMD_FINISHED"},
+                },
+            },
+        })
+        append_transcript(SESSION_ID, [
+            {
+                "step_index": s8,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "BG_CMD_FINISHED",
+            },
+        ])
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        continue
     if wait_file:
         next_think_at = time.monotonic() + 0.15
         think_step = 0
@@ -6089,4 +6316,246 @@ async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
     );
 
     drop((sess_a, master_a, master_b));
+}
+
+// ============================================================================
+// PITFALL 18: Antigravity Background Command `NotificationTimeoutSeconds`
+//             ("still running") Must Preserve Background Wait & Settle Prose
+// ============================================================================
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pitfall_18_antigravity_bg_still_running_notification_preserves_bg_wait() {
+    install_mock_script(
+        &MOCK_ANTIGRAVITY_PATH,
+        ProviderKind::Antigravity,
+        "mock_agy_reg.py",
+        MOCK_ANTIGRAVITY_SCRIPT,
+    );
+    let agy_data_dir = base_tmp_dir()
+        .join(format!("orb_reg_mocks_{}", std::process::id()))
+        .join("agy_data");
+    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
+    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir));
+
+    let home = new_temp_dir("p18_h");
+    let work = new_temp_dir("p18_w");
+    let still_running_file = work.join("p18_still_running.flag");
+    let finish_file = work.join("p18_finish.flag");
+
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+    let uri = rt
+        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+        .expect("offer")
+        .to_qr_uri()
+        .expect("uri");
+    let (core, host_id) = open_and_connect_core(home.join("c18.db"), uri).await;
+
+    core.create_agent(
+        &host_id,
+        &work.to_string_lossy(),
+        ProviderKind::Antigravity,
+        SessionMode::FullAccess,
+        &format!(
+            "OPEN_RPC_BG_STILL_RUNNING_FILE={} OPEN_RPC_BG_FINISH_FILE={}",
+            still_running_file.display(),
+            finish_file.display()
+        ),
+        None,
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            async move {
+                c.host_detail(&hid).is_some_and(|d| {
+                    d.agents.iter().any(|a| {
+                        !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity
+                    })
+                })
+            }
+        })
+        .await,
+        "Antigravity agent must be created"
+    );
+    let agent_id = core
+        .host_detail(&host_id)
+        .expect("host detail")
+        .agents
+        .into_iter()
+        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::Antigravity)
+        .expect("agent card")
+        .agent_id;
+    core.open_agent_timeline(&host_id, &agent_id);
+
+    // Phase 1: Background command launched; session settles reply and enters `Waiting for 1 background task`.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let aid = agent_id.clone();
+            async move {
+                let card_waiting = c
+                    .host_detail(&hid)
+                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
+                    .is_some_and(|a| {
+                        !a.is_running
+                            && a.has_background_tasks
+                            && !a.has_armed_timers
+                            && a.is_background_waiting
+                            && a.has_pending_async_work
+                            && !a.is_unread
+                            && a.status_label == "Waiting for 1 background task"
+                    });
+                let st = c.agent_stage(&hid, &aid);
+                let items = collect_stage_items(&st);
+                let bg_running = items.iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItemView::ToolCall {
+                            call_id,
+                            status: ToolCallStatus::Running,
+                            background_task: Some(_),
+                            ..
+                        } if call_id.starts_with("call_bg_cmd_")
+                    )
+                });
+                let reply_settled = stage_settled_with_text(&c, &hid, &aid, "BG_CMD_STARTED");
+                card_waiting && bg_running && reply_settled
+            }
+        })
+        .await,
+        "Phase 1: background shell command must settle reply and enter Waiting for 1 background task"
+    );
+
+    // Phase 2: Trigger `NotificationTimeoutSeconds` ("Background command is still running...").
+    // Orbit must wake, keep the background shell tool Running, finalize `STILL_RUNNING_CHECKED`
+    // (`streaming: false`), and re-enter `Waiting for 1 background task` (NOT get stuck Working...).
+    std::fs::write(&still_running_file, "still_running\n").expect("write still_running flag");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let aid = agent_id.clone();
+            async move {
+                let card_waiting = c
+                    .host_detail(&hid)
+                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
+                    .is_some_and(|a| {
+                        !a.is_running
+                            && a.has_background_tasks
+                            && !a.has_armed_timers
+                            && a.is_background_waiting
+                            && a.has_pending_async_work
+                            && !a.is_unread
+                            && a.status_label == "Waiting for 1 background task"
+                    });
+                let st = c.agent_stage(&hid, &aid);
+                let items = collect_stage_items(&st);
+                let bg_still_running = items.iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItemView::ToolCall {
+                            call_id,
+                            status: ToolCallStatus::Running,
+                            background_task: Some(_),
+                            ..
+                        } if call_id.starts_with("call_bg_cmd_")
+                    )
+                });
+                let checked_settled =
+                    stage_settled_with_text(&c, &hid, &aid, "STILL_RUNNING_CHECKED");
+                card_waiting && bg_still_running && checked_settled
+            }
+        })
+        .await,
+        "Phase 2: after NotificationTimeoutSeconds alert, background shell tool must remain Running, STILL_RUNNING_CHECKED must finalize, and session must re-enter Waiting for 1 background task"
+    );
+
+    // Phase 3: Genuine completion arrives -> background shell tool completes and session settles Idle.
+    std::fs::write(&finish_file, "finish\n").expect("write finish flag");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let aid = agent_id.clone();
+            async move {
+                let idle_clean = c
+                    .host_detail(&hid)
+                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
+                    .is_some_and(|a| {
+                        !a.is_running
+                            && !a.has_background_tasks
+                            && !a.has_armed_timers
+                            && !a.is_background_waiting
+                            && !a.has_pending_async_work
+                            && a.status_label == "Idle"
+                    });
+                let st = c.agent_stage(&hid, &aid);
+                let items = collect_stage_items(&st);
+                let bg_completed = items.iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItemView::ToolCall {
+                            call_id,
+                            status: ToolCallStatus::Completed,
+                            background_task: Some(_),
+                            ..
+                        } if call_id.starts_with("call_bg_cmd_")
+                    )
+                });
+                idle_clean
+                    && bg_completed
+                    && stage_settled_with_text(&c, &hid, &aid, "BG_CMD_FINISHED")
+            }
+        })
+        .await,
+        "Phase 3: genuine finish must complete background shell tool and settle cleanly to Idle"
+    );
+
+    let st_final = core.agent_stage(&host_id, &agent_id);
+    let reply_ids: Vec<(String, String)> = st_final
+        .turns
+        .iter()
+        .flat_map(|t| t.live_segments.iter())
+        .filter_map(|seg| match seg {
+            TurnLiveSegmentView::AssistantMessage {
+                item:
+                    TimelineItemView::AssistantMessage {
+                        item_id,
+                        text,
+                        streaming,
+                        ..
+                    },
+                ..
+            } => {
+                assert!(
+                    !*streaming,
+                    "all finalized segments must have streaming: false"
+                );
+                Some((item_id.clone(), text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let started_entry = reply_ids
+        .iter()
+        .find(|(_, txt)| txt.contains("BG_CMD_STARTED"))
+        .expect("BG_CMD_STARTED present");
+    let checked_entry = reply_ids
+        .iter()
+        .find(|(_, txt)| txt.contains("STILL_RUNNING_CHECKED"))
+        .expect("STILL_RUNNING_CHECKED present");
+    let finished_entry = reply_ids
+        .iter()
+        .find(|(_, txt)| txt.contains("BG_CMD_FINISHED"))
+        .expect("BG_CMD_FINISHED present");
+    assert_ne!(started_entry.0, checked_entry.0);
+    assert_ne!(checked_entry.0, finished_entry.0);
+    assert_ne!(started_entry.0, finished_entry.0);
+
+    drop_core(core).await;
+    drop(rt);
 }

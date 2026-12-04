@@ -34709,12 +34709,31 @@ fn parent_allows_running_provider_subagents(
     })
 }
 
+fn managed_subagent_is_in_flight(
+    ag: &AgentSummary,
+    armed_timers: &HashSet<String>,
+    active_goals: &HashSet<String>,
+) -> bool {
+    if ag.archived_at.is_some()
+        || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+    {
+        return false;
+    }
+    agent_status_is_active_for_subagent(&ag.status)
+        || ag.status.is_background_waiting()
+        || ag.has_pending_async_work
+        || armed_timers.contains(&ag.agent_id)
+        || active_goals.contains(&ag.agent_id)
+}
+
 fn collect_parents_with_running_subagents(
     hosts: &HashMap<String, HostMemoryState>,
 ) -> HashSet<(String, String)> {
     let mut active_parents: HashSet<(String, String)> = HashSet::new();
     let mut parent_by_agent: HashMap<(String, String), (String, String)> = HashMap::new();
     for (child_host_id, host_state) in hosts {
+        let armed_timers = collect_agents_with_armed_timers(host_state);
+        let active_goals = collect_agents_with_active_goals(host_state);
         for ag in host_state.agents.values() {
             if ag.archived_at.is_some() {
                 continue;
@@ -34735,7 +34754,7 @@ fn collect_parents_with_running_subagents(
                     (child_host_id.clone(), ag.agent_id.clone()),
                     (target_host.to_string(), parent_id.to_string()),
                 );
-                if agent_status_is_active_for_subagent(&ag.status) {
+                if managed_subagent_is_in_flight(ag, &armed_timers, &active_goals) {
                     active_parents.insert((target_host.to_string(), parent_id.to_string()));
                 }
             }
@@ -34779,6 +34798,8 @@ fn host_agent_has_running_subagents(state: &HostMemoryState, parent_agent_id: &s
         return false;
     }
     let host_id = &state.profile.host_id;
+    let armed_timers = collect_agents_with_armed_timers(state);
+    let active_goals = collect_agents_with_active_goals(state);
     let mut active_parents: HashSet<(String, String)> = HashSet::new();
     let mut parent_by_agent: HashMap<(String, String), (String, String)> = HashMap::new();
     for ag in state.agents.values() {
@@ -34801,7 +34822,7 @@ fn host_agent_has_running_subagents(state: &HostMemoryState, parent_agent_id: &s
                 (host_id.clone(), ag.agent_id.clone()),
                 (target_host.to_string(), pid.to_string()),
             );
-            if agent_status_is_active_for_subagent(&ag.status) {
+            if managed_subagent_is_in_flight(ag, &armed_timers, &active_goals) {
                 active_parents.insert((target_host.to_string(), pid.to_string()));
             }
         }

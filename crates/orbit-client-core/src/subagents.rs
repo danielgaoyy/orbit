@@ -242,7 +242,7 @@ pub fn collect_descendant_subagents(
             let rank = |ag: &AgentCardView| -> u8 {
                 if ag.is_awaiting_permission {
                     0
-                } else if ag.is_foreground_running || ag.has_running_subagents {
+                } else if ag.is_session_in_flight() {
                     1
                 } else {
                     2

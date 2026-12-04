@@ -285,12 +285,17 @@ describe("managed child lifecycle", () => {
     ]) assert.equal(resolve("states", [card(state)])[0].status, expected, state);
     for (const [overrides, expected] of [
       [{ is_running: true, is_awaiting_permission: true }, "awaiting_permission"],
-      [{ is_running: true, has_background_tasks: true }, "completed"],
-      [{ has_background_tasks: true }, "completed"],
+      [{ is_running: true, has_background_tasks: true }, "running"],
+      [{ has_background_tasks: true }, "running"],
+      [{ has_running_subagents: true }, "running"],
+      [{ has_armed_timers: true }, "running"],
+      [{ has_pending_async_work: true }, "running"],
       [{ is_running: true }, "running"],
       [{ status_label: "Closed" }, "canceled"], [{ status_label: "Stopped" }, "canceled"],
       [{ status_label: "Interrupted" }, "canceled"], [{ status_label: "Canceled" }, "canceled"],
       [{ status_label: "Launch failed" }, "failed"], [{ status_label: "Error" }, "failed"],
+      [{ status_label: "Error", has_armed_timers: true }, "failed"],
+      [{ status_label: "Stopped", has_armed_timers: true }, "canceled"],
     ] as const) assert.equal(resolve("legacy", [card("", overrides)])[0].status, expected);
     assert.equal(resolve("states", [card("running", { archived_at_rfc3339: new Date(created).toISOString() })]).length, 0);
     assert.equal(
@@ -300,20 +305,44 @@ describe("managed child lifecycle", () => {
           attention: "permission",
           is_running: false,
           is_awaiting_permission: false,
+          has_armed_timers: true,
         }),
       ),
       "canceled",
     );
     assert.equal(
       mapManagedStatus(
-        card("autonomous_wakeup", {
-          status_label: "Waiting for 1 background task",
+        card("error", {
+          status_label: "Error",
+          is_running: false,
+          has_armed_timers: true,
+          has_pending_async_work: true,
+        }),
+      ),
+      "failed",
+    );
+    assert.equal(
+      mapManagedStatus({
+        ...card("autonomous_wakeup", {
+          status_label: "Waiting (cargo test fail_fast)",
           is_running: false,
           has_background_tasks: true,
         }),
-      ),
-      "completed",
+        status: { state: "autonomous_wakeup", source: "waiting:cargo test fail_fast" },
+      }),
+      "running",
     );
+    for (const asyncPatch of [
+      { has_running_subagents: true },
+      { has_armed_timers: true },
+      { has_pending_async_work: true },
+      { has_background_tasks: true },
+    ] as const) {
+      assert.equal(
+        mapManagedStatus(card("idle", { is_running: false, ...asyncPatch })),
+        "running",
+      );
+    }
   });
 
   it("resets each observed restart once and preserves the clock across tokens, permission waits and snapshot replays", (t) => {

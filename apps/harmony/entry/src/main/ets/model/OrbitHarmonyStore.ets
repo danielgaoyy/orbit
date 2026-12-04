@@ -16639,12 +16639,19 @@ export class OrbitHarmonyStore {
   }
 
   private deriveManagedSubagentLiveStatus(card: AgentCardDto, subStatus: string = ''): string {
+    const lowerSub = subStatus.trim().toLowerCase();
+    if (lowerSub === 'denied') {
+      return 'denied';
+    }
     const cardState = (card.status?.state ?? '').trim().toLowerCase();
     if (card.is_awaiting_permission || cardState === 'awaiting_permission') {
       return 'awaiting_permission';
     }
     if (cardState === 'error' || cardState === 'crashed' || cardState === 'failed') {
       return 'failed';
+    }
+    if (cardState === 'closed') {
+      return 'canceled';
     }
     const wakeupWaiting =
       cardState === 'autonomous_wakeup' &&
@@ -16656,23 +16663,34 @@ export class OrbitHarmonyStore {
         ? card.is_foreground_running
         : isAgentForegroundRunning(card.is_running, card.has_background_tasks, card.status_label) ||
           cardState === 'initializing');
-    if (fgRunning) {
-      return 'running';
-    }
-    const timerOrBgWaiting =
+    const inFlightAsync =
       wakeupWaiting ||
       card.is_background_waiting === true ||
+      card.has_running_subagents === true ||
       card.has_armed_timers === true ||
+      card.has_pending_async_work === true ||
       isAgentBackgroundWaiting(card.has_background_tasks, card.status_label);
-    if (timerOrBgWaiting) {
-      return 'idle';
+    if (fgRunning || inFlightAsync) {
+      return 'running';
     }
-    const lowerSub = subStatus.trim().toLowerCase();
-    if (lowerSub === 'failed' || lowerSub === 'error') {
+    const lowerLabel = (card.status_label ?? '').trim().toLowerCase();
+    if (
+      lowerSub === 'failed' ||
+      lowerSub === 'error' ||
+      lowerLabel.includes('error') ||
+      lowerLabel.includes('fail')
+    ) {
       return 'failed';
     }
-    if (lowerSub === 'canceled' || lowerSub === 'cancelled' || lowerSub === 'denied') {
-      return lowerSub;
+    if (
+      lowerSub === 'canceled' ||
+      lowerSub === 'cancelled' ||
+      lowerLabel.includes('cancel') ||
+      lowerLabel.includes('interrupt') ||
+      lowerLabel.includes('stopped') ||
+      lowerLabel.includes('closed')
+    ) {
+      return 'canceled';
     }
     if (
       card.latest_seq > 0 ||
@@ -16729,6 +16747,11 @@ export class OrbitHarmonyStore {
         (rootCard.is_awaiting_permission ||
           rootCard.status.state === 'awaiting_permission' ||
           rootCard.status.state === 'initializing' ||
+          rootCard.is_background_waiting === true ||
+          rootCard.has_running_subagents === true ||
+          rootCard.has_armed_timers === true ||
+          rootCard.has_pending_async_work === true ||
+          isAgentBackgroundWaiting(rootCard.has_background_tasks, rootCard.status_label) ||
           (!rootWakeupWaiting &&
             (typeof rootCard.is_foreground_running === 'boolean'
               ? rootCard.is_foreground_running

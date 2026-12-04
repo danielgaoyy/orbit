@@ -9858,12 +9858,21 @@ fn extract_send_message_recipient_from_detail(detail: &ToolCallDetail) -> Option
     )
 }
 
+struct SubagentBgTaskEntry {
+    call_id: String,
+    detail: ToolCallDetail,
+    background_task: Option<BackgroundTaskInfo>,
+    expires_at: Option<DateTime<Utc>>,
+    tracked_in_monitor: bool,
+}
+
 struct AgySubagentMonitorEntry {
     desc: ProviderSubagentDescriptor,
     monitor: AgyTranscriptMonitor,
-    bg_tasks: HashMap<String, (String, ToolCallDetail, Option<BackgroundTaskInfo>)>,
+    bg_tasks: HashMap<String, SubagentBgTaskEntry>,
     open_tools: HashMap<String, (ToolCallDetail, Option<BackgroundTaskInfo>)>,
     last_running_tool: Option<(String, ToolCallDetail)>,
+    settle_deferred: bool,
 }
 
 impl AgySubagentMonitorEntry {
@@ -9874,7 +9883,99 @@ impl AgySubagentMonitorEntry {
             bg_tasks: HashMap::new(),
             open_tools: HashMap::new(),
             last_running_tool: None,
+            settle_deferred: false,
         }
+    }
+
+    fn prune_and_reconcile_bg_tasks(&mut self, now: DateTime<Utc>) -> Vec<TimelinePayload> {
+        let stale_ids: Vec<String> = self
+            .bg_tasks
+            .iter()
+            .filter_map(|(tid, task)| {
+                let expired = task.expires_at.is_some_and(|deadline| deadline <= now);
+                let silently_drained =
+                    task.tracked_in_monitor && !self.monitor.active_bg_tasks.contains_key(tid);
+                (expired || silently_drained).then(|| tid.clone())
+            })
+            .collect();
+        let mut out = Vec::new();
+        for tid in stale_ids {
+            self.monitor.active_bg_tasks.remove(&tid);
+            if let Some(task) = self.bg_tasks.remove(&tid) {
+                self.open_tools.remove(&task.call_id);
+                if self
+                    .last_running_tool
+                    .as_ref()
+                    .is_some_and(|(lc, _)| lc == &task.call_id)
+                {
+                    self.last_running_tool = None;
+                }
+                out.push(TimelinePayload::ToolCall {
+                    call_id: task.call_id,
+                    status: ToolCallStatus::Completed,
+                    detail: task.detail,
+                    background_task: task.background_task,
+                });
+            }
+        }
+        out
+    }
+
+    fn reconcile_bg_tasks_and_deferred_settlement(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> (Vec<TimelinePayload>, Option<ProviderSubagentStatus>) {
+        let mut payloads = self.prune_and_reconcile_bg_tasks(now);
+        if self.settle_deferred
+            && self.desc.status == ProviderSubagentStatus::Running
+            && self.bg_tasks.is_empty()
+            && self.monitor.active_bg_tasks.is_empty()
+        {
+            self.settle_deferred = false;
+            payloads.extend(self.drain_open_tool_timelines(ToolCallStatus::Completed));
+            self.desc.status = ProviderSubagentStatus::Completed;
+            self.desc.updated_at = now;
+            return (payloads, Some(ProviderSubagentStatus::Completed));
+        }
+        (payloads, None)
+    }
+
+    fn drain_non_background_open_tool_timelines(
+        &mut self,
+        final_status: ToolCallStatus,
+    ) -> Vec<TimelinePayload> {
+        let active_bg_calls: HashSet<String> = self
+            .bg_tasks
+            .values()
+            .map(|task| task.call_id.clone())
+            .collect();
+        let non_bg_ids: Vec<String> = self
+            .open_tools
+            .keys()
+            .filter(|cid| !active_bg_calls.contains(*cid))
+            .cloned()
+            .collect();
+        let mut sorted_ids = non_bg_ids;
+        sorted_ids.sort();
+        let mut out = Vec::with_capacity(sorted_ids.len());
+        for cid in sorted_ids {
+            if let Some((detail, background_task)) = self.open_tools.remove(&cid) {
+                out.push(TimelinePayload::ToolCall {
+                    call_id: cid,
+                    status: final_status,
+                    detail,
+                    background_task,
+                });
+            }
+        }
+        if self
+            .last_running_tool
+            .as_ref()
+            .is_some_and(|(lc, _)| !active_bg_calls.contains(lc))
+        {
+            self.last_running_tool = None;
+        }
+        out
     }
 
     fn drain_open_tool_timelines(&mut self, final_status: ToolCallStatus) -> Vec<TimelinePayload> {
@@ -9892,14 +9993,14 @@ impl AgySubagentMonitorEntry {
             });
         }
         let mut bg: Vec<_> = self.bg_tasks.drain().collect();
-        bg.sort_by(|a, b| a.1.0.cmp(&b.1.0));
-        for (_, (call_id, detail, background_task)) in bg {
-            if seen_call_ids.insert(call_id.clone()) {
+        bg.sort_by(|a, b| a.1.call_id.cmp(&b.1.call_id));
+        for (_, task) in bg {
+            if seen_call_ids.insert(task.call_id.clone()) {
                 out.push(TimelinePayload::ToolCall {
-                    call_id,
+                    call_id: task.call_id,
                     status: final_status,
-                    detail,
-                    background_task,
+                    detail: task.detail,
+                    background_task: task.background_task,
                 });
             }
         }
@@ -9936,6 +10037,8 @@ async fn cancel_agy_subagent_monitors(
         }
         entry.desc.status = ProviderSubagentStatus::Canceled;
         entry.desc.updated_at = now;
+        entry.settle_deferred = false;
+        entry.monitor.active_bg_tasks.clear();
         entry.monitor.in_wakeup = false;
         if let Some(sub_usage) = entry.monitor.take_subagent_usage(sub_id) {
             let _ = evt_tx.send(sub_usage).await;
@@ -9972,6 +10075,8 @@ async fn fail_agy_subagent_monitor(
     }
     entry.desc.status = ProviderSubagentStatus::Failed;
     entry.desc.updated_at = Utc::now();
+    entry.settle_deferred = false;
+    entry.monitor.active_bg_tasks.clear();
     entry.monitor.in_wakeup = false;
     if let Some(sub_usage) = entry.monitor.take_subagent_usage(clean_id) {
         let _ = evt_tx.send(sub_usage).await;
@@ -9993,6 +10098,7 @@ async fn resume_agy_subagent_monitor(
     let Some(entry) = subagent_monitors.get_mut(clean_id) else {
         return;
     };
+    entry.settle_deferred = false;
     entry.monitor.in_wakeup = true;
     if entry.desc.status != ProviderSubagentStatus::Running {
         entry.desc.status = ProviderSubagentStatus::Running;
@@ -10016,6 +10122,7 @@ fn apply_subagent_wakeup_steps(
     for wake_ev in steps {
         match wake_ev {
             WakeupStep::Started { .. } => {
+                entry.settle_deferred = false;
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
                     entry.desc.status = ProviderSubagentStatus::Running;
                     entry.desc.updated_at = Utc::now();
@@ -10023,6 +10130,7 @@ fn apply_subagent_wakeup_steps(
                 }
             }
             WakeupStep::UserMessage { id, text } => {
+                entry.settle_deferred = false;
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
                     entry.desc.status = ProviderSubagentStatus::Running;
                     entry.desc.updated_at = Utc::now();
@@ -10038,6 +10146,7 @@ fn apply_subagent_wakeup_steps(
                 ));
             }
             WakeupStep::Thinking { id, text } => {
+                entry.settle_deferred = false;
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
                     entry.desc.status = ProviderSubagentStatus::Running;
                     entry.desc.updated_at = Utc::now();
@@ -10049,6 +10158,7 @@ fn apply_subagent_wakeup_steps(
                 ));
             }
             WakeupStep::Message { id, text } => {
+                entry.settle_deferred = false;
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
                     entry.desc.status = ProviderSubagentStatus::Running;
                     entry.desc.updated_at = Utc::now();
@@ -10068,6 +10178,9 @@ fn apply_subagent_wakeup_steps(
                 status,
                 detail,
             } => {
+                if status == ToolCallStatus::Running {
+                    entry.settle_deferred = false;
+                }
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
                     entry.desc.status = ProviderSubagentStatus::Running;
                     entry.desc.updated_at = Utc::now();
@@ -10084,7 +10197,13 @@ fn apply_subagent_wakeup_steps(
                     entry.last_running_tool = Some((call_id.clone(), detail.clone()));
                 } else {
                     entry.open_tools.remove(&call_id);
-                    entry.bg_tasks.retain(|_, (cid, _, _)| cid != &call_id);
+                    entry.bg_tasks.retain(|tid, task| {
+                        let keep = task.call_id != call_id;
+                        if !keep {
+                            entry.monitor.active_bg_tasks.remove(tid);
+                        }
+                        keep
+                    });
                     if entry
                         .last_running_tool
                         .as_ref()
@@ -10109,6 +10228,7 @@ fn apply_subagent_wakeup_steps(
                 description,
                 log_path,
                 command,
+                expires_at,
                 ..
             } => {
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
@@ -10159,12 +10279,21 @@ fn apply_subagent_wakeup_steps(
                     label: description,
                     log_path,
                 };
+                let tracked_in_monitor = entry.monitor.active_bg_tasks.contains_key(&task_id);
+                entry.settle_deferred = false;
                 entry
                     .open_tools
                     .insert(cid.clone(), (det.clone(), Some(bg_info.clone())));
-                entry
-                    .bg_tasks
-                    .insert(task_id, (cid.clone(), det.clone(), Some(bg_info.clone())));
+                entry.bg_tasks.insert(
+                    task_id,
+                    SubagentBgTaskEntry {
+                        call_id: cid.clone(),
+                        detail: det.clone(),
+                        background_task: Some(bg_info.clone()),
+                        expires_at,
+                        tracked_in_monitor,
+                    },
+                );
                 payloads.push((
                     TimelinePayload::ToolCall {
                         call_id: cid,
@@ -10176,25 +10305,26 @@ fn apply_subagent_wakeup_steps(
                 ));
             }
             WakeupStep::BackgroundTaskCompleted { task_id, canceled } => {
-                if let Some((cid, det, bg_info)) = entry.bg_tasks.remove(&task_id) {
-                    entry.open_tools.remove(&cid);
+                entry.monitor.active_bg_tasks.remove(&task_id);
+                if let Some(task) = entry.bg_tasks.remove(&task_id) {
+                    entry.open_tools.remove(&task.call_id);
                     if entry
                         .last_running_tool
                         .as_ref()
-                        .is_some_and(|(lc, _)| lc == &cid)
+                        .is_some_and(|(lc, _)| lc == &task.call_id)
                     {
                         entry.last_running_tool = None;
                     }
                     payloads.push((
                         TimelinePayload::ToolCall {
-                            call_id: cid,
+                            call_id: task.call_id,
                             status: if canceled {
                                 ToolCallStatus::Failed
                             } else {
                                 ToolCallStatus::Completed
                             },
-                            detail: det,
-                            background_task: bg_info,
+                            detail: task.detail,
+                            background_task: task.background_task,
                         },
                         None,
                     ));
@@ -10203,15 +10333,34 @@ fn apply_subagent_wakeup_steps(
             WakeupStep::Settled => {
                 payloads.extend(
                     entry
-                        .drain_open_tool_timelines(ToolCallStatus::Completed)
+                        .prune_and_reconcile_bg_tasks(Utc::now())
                         .into_iter()
                         .map(|p| (p, None)),
                 );
-                entry.desc.status = ProviderSubagentStatus::Completed;
-                entry.desc.updated_at = Utc::now();
-                status_transition = Some(ProviderSubagentStatus::Completed);
+                if entry.bg_tasks.is_empty() && entry.monitor.active_bg_tasks.is_empty() {
+                    entry.settle_deferred = false;
+                    payloads.extend(
+                        entry
+                            .drain_open_tool_timelines(ToolCallStatus::Completed)
+                            .into_iter()
+                            .map(|p| (p, None)),
+                    );
+                    entry.desc.status = ProviderSubagentStatus::Completed;
+                    entry.desc.updated_at = Utc::now();
+                    status_transition = Some(ProviderSubagentStatus::Completed);
+                } else {
+                    entry.settle_deferred = true;
+                    payloads.extend(
+                        entry
+                            .drain_non_background_open_tool_timelines(ToolCallStatus::Completed)
+                            .into_iter()
+                            .map(|p| (p, None)),
+                    );
+                }
             }
             WakeupStep::Failed { message } => {
+                entry.settle_deferred = false;
+                entry.monitor.active_bg_tasks.clear();
                 payloads.extend(
                     entry
                         .drain_open_tool_timelines(ToolCallStatus::Failed)
@@ -10270,7 +10419,17 @@ fn apply_subagent_wakeup_steps(
             | WakeupStep::SubagentsCanceled { .. } => {}
         }
     }
+    if !force_terminal_cancel && (entry.settle_deferred || !entry.bg_tasks.is_empty()) {
+        let (reconciled_payloads, deferred_transition) =
+            entry.reconcile_bg_tasks_and_deferred_settlement(Utc::now());
+        payloads.extend(reconciled_payloads.into_iter().map(|p| (p, None)));
+        if let Some(transition) = deferred_transition {
+            status_transition = Some(transition);
+        }
+    }
     if force_terminal_cancel && entry.desc.status == ProviderSubagentStatus::Running {
+        entry.settle_deferred = false;
+        entry.monitor.active_bg_tasks.clear();
         payloads.extend(
             entry
                 .drain_open_tool_timelines(ToolCallStatus::Failed)
@@ -10291,12 +10450,24 @@ async fn poll_agy_subagent_monitor(
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) {
     let steps = entry.monitor.poll_post_turn_wakeup();
-    if steps.is_empty() {
-        return;
-    }
     let prev_status = entry.desc.status;
     let prev_model = entry.desc.model.clone();
-    let (payloads, status_transition) = apply_subagent_wakeup_steps(entry, steps, false);
+    let (payloads, status_transition) = if steps.is_empty() {
+        if !entry.settle_deferred && entry.bg_tasks.is_empty() {
+            return;
+        }
+        let (reconciled_payloads, deferred_transition) =
+            entry.reconcile_bg_tasks_and_deferred_settlement(Utc::now());
+        if reconciled_payloads.is_empty() && deferred_transition.is_none() {
+            return;
+        }
+        (
+            reconciled_payloads.into_iter().map(|p| (p, None)).collect(),
+            deferred_transition,
+        )
+    } else {
+        apply_subagent_wakeup_steps(entry, steps, false)
+    };
     if let Some(ref observed) = entry.monitor.observed_model
         && entry.desc.model.as_deref() != Some(observed.as_str())
     {
@@ -13163,9 +13334,15 @@ fn parse_bg_task_completed_or_canceled(text: &str) -> Vec<(String, bool, Option<
     out
 }
 
-/// Extracts `sender=<id>` tokens from Antigravity `[Message]` system lines, e.g.:
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SystemMessageEntry {
+    sender: String,
+    first_line_content: String,
+}
+
+/// Extracts `sender=<id>` and its first-line `content=` payload from Antigravity `[Message]` lines, e.g.:
 /// `[Message] timestamp=2026-11-20T10:18:46Z sender=e17d47cc-.../task-46 priority=MESSAGE_PRIORITY_HIGH content=...`
-fn parse_system_message_senders(text: &str) -> Vec<String> {
+fn parse_system_message_entries(text: &str) -> Vec<SystemMessageEntry> {
     let mut out = Vec::new();
     for raw_line in text.lines() {
         let line = raw_line.trim_start();
@@ -13184,11 +13361,28 @@ fn parse_system_message_senders(text: &str) -> Vec<String> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':' | '.'))
             {
-                out.push(token.to_string());
+                let first_line_content = line
+                    .find("content=")
+                    .map(|cidx| line[cidx + "content=".len()..].trim().to_string())
+                    .unwrap_or_default();
+                out.push(SystemMessageEntry {
+                    sender: token.to_string(),
+                    first_line_content,
+                });
             }
         }
     }
     out
+}
+
+/// Returns true for non-terminal progress alerts (such as `run_command` `NotificationTimeoutSeconds`
+/// wakeups) that reuse `sender=<session_id>/task-XX` while the background task is still running.
+fn is_non_terminal_bg_progress_message(first_line_content: &str) -> bool {
+    let lower = first_line_content.trim().to_ascii_lowercase();
+    lower.starts_with("background command is still running")
+        || lower.starts_with("command is still running")
+        || lower.starts_with("background task is still running")
+        || (lower.starts_with("task id \"") && lower.contains(" is still running"))
 }
 
 /// Distinguishes recurring `Cron:` schedules from one-shot `Timer:` schedules or background shells.
@@ -13840,9 +14034,16 @@ enum PendingTranscriptToolMeta {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptBgTaskKind {
+    OneShotTimer,
+    RecurringCron,
+    CommandOrOther,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveTranscriptBgTask {
-    is_recurring: bool,
+    kind: TranscriptBgTaskKind,
     timer_condition: Option<String>,
 }
 
@@ -14799,10 +15000,26 @@ impl AgyTranscriptMonitor {
                     );
                     started_bg_expires_at = expires_at;
                     started_shell_command = shell_command.clone();
+                    let is_shell_tool =
+                        matches!(pending_meta, PendingTranscriptToolMeta::Shell { .. });
+                    let is_schedule_tool =
+                        matches!(pending_meta, PendingTranscriptToolMeta::Schedule { .. });
+                    let task_kind = if is_recurring {
+                        TranscriptBgTaskKind::RecurringCron
+                    } else if is_shell_tool {
+                        TranscriptBgTaskKind::CommandOrOther
+                    } else if is_schedule_tool
+                        || is_schedule_bg_task_description(description.as_deref())
+                        || (log_path.is_none() && is_timer_bg_description(description.as_deref()))
+                    {
+                        TranscriptBgTaskKind::OneShotTimer
+                    } else {
+                        TranscriptBgTaskKind::CommandOrOther
+                    };
                     self.active_bg_tasks.insert(
                         task_id.clone(),
                         ActiveTranscriptBgTask {
-                            is_recurring,
+                            kind: task_kind,
                             timer_condition: if is_recurring { None } else { sched_condition },
                         },
                     );
@@ -14916,17 +15133,21 @@ impl AgyTranscriptMonitor {
                     }
                 }
                 let session_prefix = format!("{}/", self.session_id);
-                let senders = parse_system_message_senders(content);
-                for sender in &senders {
-                    if sender.starts_with(&session_prefix) && sender.len() > session_prefix.len() {
-                        let is_recurring = self
-                            .active_bg_tasks
-                            .get(sender)
-                            .map(|t| t.is_recurring)
-                            .unwrap_or(false);
-                        if !is_recurring && !completed_bg_tasks.iter().any(|(id, _)| id == sender) {
-                            self.active_bg_tasks.remove(sender);
-                            completed_bg_tasks.push((sender.clone(), false));
+                let entries = parse_system_message_entries(content);
+                for entry in &entries {
+                    if entry.sender.starts_with(&session_prefix)
+                        && entry.sender.len() > session_prefix.len()
+                        && !completed_bg_tasks.iter().any(|(id, _)| id == &entry.sender)
+                        && !is_non_terminal_bg_progress_message(&entry.first_line_content)
+                    {
+                        let allow_sender_completion = match self.active_bg_tasks.get(&entry.sender)
+                        {
+                            Some(meta) => meta.kind == TranscriptBgTaskKind::OneShotTimer,
+                            None => true,
+                        };
+                        if allow_sender_completion {
+                            self.active_bg_tasks.remove(&entry.sender);
+                            completed_bg_tasks.push((entry.sender.clone(), false));
                         }
                     }
                 }
@@ -14934,7 +15155,8 @@ impl AgyTranscriptMonitor {
                 // arrives, Antigravity silently cancels matching `TimerCondition: "any"` or
                 // `TimerCondition: "<sender>"` timers without emitting a separate cancel notice.
                 let mut cond_canceled: Vec<String> = Vec::new();
-                for sender in &senders {
+                for entry in &entries {
+                    let sender = &entry.sender;
                     if sender.eq_ignore_ascii_case("system") {
                         continue;
                     }
@@ -17654,6 +17876,230 @@ Task logs are available at: file:///tmp/task-1295.log\n";
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn bg_command_still_running_notification_preserves_active_task_and_cold_reattach() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_still_running_{}", uuid::Uuid::new_v4()));
+        let logs = dir.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("create logs dir");
+        let full_path = logs.join("transcript_full.jsonl");
+        let sess = "fea50006-1c88-49a3-a011-e891389be937";
+        let cmd_tid = format!("{sess}/task-275");
+        let timer_tid = format!("{sess}/task-46");
+        let sibling_cond_tid = format!("{sess}/task-500");
+
+        let append_lines = |items: &[Value]| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&full_path)
+                .expect("open transcript");
+            for it in items {
+                writeln!(f, "{it}").expect("write transcript line");
+            }
+        };
+
+        // 1. Start background shell command (even containing "timer" in args), a one-shot timer,
+        //    and a TimerCondition: "any" watchdog timer.
+        append_lines(&[
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "python3 timer_benchmark.py",
+                            "NotificationTimeoutSeconds": 180
+                        }
+                    },
+                    {
+                        "name": "schedule",
+                        "args": { "DurationSeconds": 600, "Prompt": "One-shot wake" }
+                    },
+                    {
+                        "name": "schedule",
+                        "args": {
+                            "DurationSeconds": 900,
+                            "Prompt": "Watchdog",
+                            "TimerCondition": "\"any\""
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-03T13:51:54Z",
+                "content": format!("Created At: 2026-12-03T13:51:54Z\nTool is running as a background task with task id: {cmd_tid}\nTask Description: python3 timer_benchmark.py\nTask logs are available at: file:///tmp/task-275.log\n")
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-03T13:51:55Z",
+                "content": format!("Created At: 2026-12-03T13:51:55Z\nTool is running as a background task with task id: {timer_tid}\nTask Description: Timer: 10m, Prompt: One-shot wake\n")
+            }),
+            json!({
+                "step_index": 4,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-03T13:51:56Z",
+                "content": format!("Created At: 2026-12-03T13:51:56Z\nTool is running as a background task with task id: {sibling_cond_tid}\nTask Description: Timer: 15m, Prompt: Watchdog\n")
+            }),
+        ]);
+
+        let mut live_mon = AgyTranscriptMonitor::from_brain_dir_with_session(dir.clone(), sess);
+        let init_deltas = live_mon.poll_foreground_bg_deltas();
+        assert_eq!(
+            init_deltas
+                .iter()
+                .filter(|d| matches!(d, BgTaskDelta::Started { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            live_mon.active_bg_tasks.get(&cmd_tid).map(|t| t.kind),
+            Some(TranscriptBgTaskKind::CommandOrOther)
+        );
+        assert_eq!(
+            live_mon.active_bg_tasks.get(&timer_tid).map(|t| t.kind),
+            Some(TranscriptBgTaskKind::OneShotTimer)
+        );
+
+        // 2. NotificationTimeoutSeconds triggers: "Background command is still running..."
+        //    AND in a batched SYSTEM_MESSAGE, the sibling one-shot timer `task-46` fires too.
+        //    - `task-275` MUST stay active (NO Completed delta)
+        //    - `task-46` MUST emit Completed
+        //    - `task-500` (`TimerCondition: "any"`) MUST still cancel early on the real message
+        append_lines(&[json!({
+            "step_index": 5,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!(
+                "<SYSTEM_MESSAGE>\n\
+                 [Message] timestamp=2026-12-03T13:57:04Z sender={cmd_tid} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: python3 timer_benchmark.py\n\
+                 [Message] timestamp=2026-12-03T13:57:05Z sender={timer_tid} priority=MESSAGE_PRIORITY_HIGH content=One-shot wake\n\
+                 </SYSTEM_MESSAGE>"
+            )
+        })]);
+
+        let mid_deltas = live_mon.poll_foreground_bg_deltas();
+        assert!(
+            mid_deltas
+                .iter()
+                .any(|d| matches!(d, BgTaskDelta::WakeupActivity)),
+            "progress alert must emit WakeupActivity"
+        );
+        assert!(
+            !mid_deltas.iter().any(
+                |d| matches!(d, BgTaskDelta::Completed { task_id, .. } if task_id == &cmd_tid)
+            ),
+            "still-running progress alert must NEVER complete running background command {cmd_tid}"
+        );
+        assert!(
+            mid_deltas.iter().any(|d| matches!(
+                d,
+                BgTaskDelta::Completed { task_id, canceled: false } if task_id == &timer_tid
+            )),
+            "batched one-shot timer {timer_tid} must still complete"
+        );
+        assert!(
+            mid_deltas.iter().any(|d| matches!(
+                d,
+                BgTaskDelta::Completed { task_id, canceled: false } if task_id == &sibling_cond_tid
+            )),
+            "sibling TimerCondition: any timer {sibling_cond_tid} must still cancel early on real message"
+        );
+        assert!(
+            live_mon.active_bg_tasks.contains_key(&cmd_tid),
+            "command {cmd_tid} must remain active in active_bg_tasks"
+        );
+
+        // 3. Cold reattach on the same transcript before task-275 finishes must ALSO keep it active.
+        let mut reattach_mon = AgyTranscriptMonitor::from_brain_dir_with_session(dir.clone(), sess);
+        let reattach_deltas = reattach_mon.sync_silent_with_bg_tasks();
+        assert!(
+            !reattach_deltas.iter().any(
+                |d| matches!(d, BgTaskDelta::Completed { task_id, .. } if task_id == &cmd_tid)
+            ),
+            "cold reattach must NOT infer completion from still-running alert"
+        );
+        assert!(reattach_mon.active_bg_tasks.contains_key(&cmd_tid));
+
+        // 4. Genuine completion notice finally completes task-275.
+        append_lines(&[json!({
+            "step_index": 6,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!(
+                "<SYSTEM_MESSAGE>\n\
+                 [Message] timestamp=2026-12-03T14:02:00Z sender={cmd_tid} priority=MESSAGE_PRIORITY_HIGH content=Task id \"{cmd_tid}\" finished with result:\nCommand exited with code 0.\n\
+                 </SYSTEM_MESSAGE>"
+            )
+        })]);
+
+        let fin_deltas = live_mon.poll_foreground_bg_deltas();
+        assert!(
+            fin_deltas.iter().any(|d| matches!(
+                d,
+                BgTaskDelta::Completed { task_id, canceled: false } if task_id == &cmd_tid
+            )),
+            "explicit finished message must complete {cmd_tid}"
+        );
+        assert!(!live_mon.active_bg_tasks.contains_key(&cmd_tid));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn still_running_notification_without_seen_start_does_not_emit_completed() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_still_running_nostart_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let logs = dir.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("create logs dir");
+        let full_path = logs.join("transcript_full.jsonl");
+        let sess = "sess_nostart";
+        let cmd_tid = format!("{sess}/task-91");
+
+        std::fs::write(
+            &full_path,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 50,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": format!(
+                        "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T14:00:00Z sender={cmd_tid} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 240s: cargo test\n</SYSTEM_MESSAGE>"
+                    )
+                })
+            ),
+        )
+        .expect("write");
+
+        let mut mon = AgyTranscriptMonitor::from_brain_dir_with_session(dir.clone(), sess);
+        let deltas = mon.sync_silent_with_bg_tasks();
+        assert!(
+            deltas
+                .iter()
+                .any(|d| matches!(d, BgTaskDelta::WakeupActivity))
+        );
+        assert!(
+            !deltas.iter().any(
+                |d| matches!(d, BgTaskDelta::Completed { task_id, .. } if task_id == &cmd_tid)
+            ),
+            "unknown-start non-terminal still-running message must NEVER emit Completed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn acp_schedule_dispatch_ack_and_run_prefix_reconcile_without_duplicates() {
         let mut wakeup_tools = WakeupToolRegistry::default();
@@ -19414,6 +19860,215 @@ Task logs are available at: file:///tmp/task-1295.log\n";
 
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn agy_subagent_with_running_background_task_stays_running_across_idle_settle() {
+        let now = Utc::now();
+        let sub_id = "sub_bg_hold_1";
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_agy_sub_bg_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tmp");
+        let desc = ProviderSubagentDescriptor {
+            subagent_id: sub_id.into(),
+            parent_agent_id: "ag_parent".into(),
+            parent_subagent_id: None,
+            title: "Build Runner".into(),
+            subtitle: None,
+            model: None,
+            status: ProviderSubagentStatus::Running,
+            created_at: now,
+            updated_at: now,
+        };
+        let sub_mon = AgyTranscriptMonitor::from_brain_dir_subagent(tmp.clone(), sub_id);
+        let mut entry = AgySubagentMonitorEntry::new(desc, sub_mon);
+
+        // Turn 1 starts a background task and hits WakeupStep::Settled while bg task is active:
+        // status MUST remain Running (not prematurely Completed) and bg tool must stay open!
+        let (payloads1, trans1) = apply_subagent_wakeup_steps(
+            &mut entry,
+            vec![
+                WakeupStep::Tool {
+                    call_id: "call_read".into(),
+                    status: ToolCallStatus::Running,
+                    detail: ToolCallDetail::FileRead {
+                        path: "/repo/Cargo.toml".into(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                },
+                WakeupStep::BackgroundTaskStarted {
+                    task_id: "sub_bg_hold_1/task-9".into(),
+                    call_id: Some("call_bg".into()),
+                    description: Some("cargo test".into()),
+                    log_path: None,
+                    command: Some("cargo test".into()),
+                    expires_at: None,
+                },
+                WakeupStep::Settled,
+            ],
+            false,
+        );
+        assert_eq!(entry.desc.status, ProviderSubagentStatus::Running);
+        assert!(trans1.is_none());
+        assert!(
+            entry.open_tools.contains_key("call_bg"),
+            "active background tool must remain open across intermediate idle settle"
+        );
+        assert!(
+            !entry.open_tools.contains_key("call_read"),
+            "non-background open tools must still settle cleanly"
+        );
+        assert!(payloads1.iter().any(|(p, _)| matches!(
+            p,
+            TimelinePayload::ToolCall {
+                call_id,
+                status: ToolCallStatus::Completed,
+                ..
+            } if call_id == "call_read"
+        )));
+
+        // Once the background task completes and the follow-up turn settles, status -> Completed!
+        let (_, trans2) = apply_subagent_wakeup_steps(
+            &mut entry,
+            vec![
+                WakeupStep::BackgroundTaskCompleted {
+                    task_id: "sub_bg_hold_1/task-9".into(),
+                    canceled: false,
+                },
+                WakeupStep::Message {
+                    id: "m_final".into(),
+                    text: "All tests passed.".into(),
+                },
+                WakeupStep::Settled,
+            ],
+            false,
+        );
+        assert_eq!(entry.desc.status, ProviderSubagentStatus::Completed);
+        assert_eq!(trans2, Some(ProviderSubagentStatus::Completed));
+        assert!(entry.bg_tasks.is_empty());
+        assert!(entry.open_tools.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn agy_subagent_held_bg_task_completes_without_followup_settle_and_reconciles_silent_drain() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_agy_subagent_deferred_bg_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let now = Utc::now();
+        let sub_id = "sub_bg_defer_1";
+        let desc = ProviderSubagentDescriptor {
+            subagent_id: sub_id.into(),
+            parent_agent_id: "ag_parent".into(),
+            parent_subagent_id: None,
+            title: "Subagent Worker".into(),
+            subtitle: None,
+            model: None,
+            status: ProviderSubagentStatus::Running,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // Case A: held settle completes when BackgroundTaskCompleted arrives with NO follow-up Settled.
+        let mut entry = AgySubagentMonitorEntry::new(
+            desc.clone(),
+            AgyTranscriptMonitor::from_brain_dir_subagent(tmp.clone(), sub_id),
+        );
+        let (_, trans1) = apply_subagent_wakeup_steps(
+            &mut entry,
+            vec![
+                WakeupStep::BackgroundTaskStarted {
+                    task_id: "sub_bg_defer_1/task-1".into(),
+                    call_id: Some("call_bg_1".into()),
+                    description: Some("sleep 5".into()),
+                    log_path: None,
+                    command: Some("sleep 5".into()),
+                    expires_at: None,
+                },
+                WakeupStep::Settled,
+            ],
+            false,
+        );
+        assert!(trans1.is_none());
+        assert!(entry.settle_deferred);
+        assert_eq!(entry.desc.status, ProviderSubagentStatus::Running);
+
+        let (payloads2, trans2) = apply_subagent_wakeup_steps(
+            &mut entry,
+            vec![WakeupStep::BackgroundTaskCompleted {
+                task_id: "sub_bg_defer_1/task-1".into(),
+                canceled: true,
+            }],
+            false,
+        );
+        assert_eq!(trans2, Some(ProviderSubagentStatus::Completed));
+        assert_eq!(entry.desc.status, ProviderSubagentStatus::Completed);
+        assert!(!entry.settle_deferred);
+        assert!(entry.bg_tasks.is_empty());
+        assert!(payloads2.iter().any(|(p, _)| matches!(
+            p,
+            TimelinePayload::ToolCall {
+                call_id,
+                status: ToolCallStatus::Failed,
+                ..
+            } if call_id == "call_bg_1"
+        )));
+
+        // Case B: monitor.active_bg_tasks drained silently while settle_deferred == true -> reconcile completes it.
+        let mut entry_b = AgySubagentMonitorEntry::new(
+            desc,
+            AgyTranscriptMonitor::from_brain_dir_subagent(tmp.clone(), sub_id),
+        );
+        entry_b.monitor.active_bg_tasks.insert(
+            "sub_bg_defer_1/task-2".into(),
+            ActiveTranscriptBgTask {
+                kind: TranscriptBgTaskKind::CommandOrOther,
+                timer_condition: None,
+            },
+        );
+        let (_, trans_b1) = apply_subagent_wakeup_steps(
+            &mut entry_b,
+            vec![
+                WakeupStep::BackgroundTaskStarted {
+                    task_id: "sub_bg_defer_1/task-2".into(),
+                    call_id: Some("call_bg_2".into()),
+                    description: Some("build".into()),
+                    log_path: None,
+                    command: Some("build".into()),
+                    expires_at: None,
+                },
+                WakeupStep::Settled,
+            ],
+            false,
+        );
+        assert!(trans_b1.is_none());
+        assert!(entry_b.settle_deferred);
+        assert_eq!(entry_b.desc.status, ProviderSubagentStatus::Running);
+
+        // Simulate silent drain in monitor.active_bg_tasks (no WakeupStep emitted on next poll).
+        entry_b.monitor.active_bg_tasks.clear();
+        let (reconciled_payloads, trans_b2) =
+            entry_b.reconcile_bg_tasks_and_deferred_settlement(Utc::now());
+        assert_eq!(trans_b2, Some(ProviderSubagentStatus::Completed));
+        assert_eq!(entry_b.desc.status, ProviderSubagentStatus::Completed);
+        assert!(!entry_b.settle_deferred);
+        assert!(entry_b.bg_tasks.is_empty());
+        assert!(reconciled_payloads.iter().any(|p| matches!(
+            p,
+            TimelinePayload::ToolCall {
+                call_id,
+                status: ToolCallStatus::Completed,
+                ..
+            } if call_id == "call_bg_2"
+        )));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

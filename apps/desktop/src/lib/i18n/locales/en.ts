@@ -2697,17 +2697,16 @@ export const en = {
   "board.resetConfirmAction": "Reset board",
   "board.resetSuccessToast": "Shared board reset (previous notes backed up to BOARD.history.md)",
 
-  // Side Question (/btw) warm read-only side sessions
+  // Side Question (/btw) warm isolated side sessions
   "sideQuestion.title": "Side Question",
   "sideQuestion.emptyDescription":
-    "Ask in full session context with read-only file & shell inspection — without interrupting or modifying the active thread.",
-  "sideQuestion.readOnlyBadge": "Read-only",
+    "Ask in full session context with isolated file and script inspection — without interrupting or modifying the active thread.",
   "sideQuestion.cachedShort": "Cached",
   "sideQuestion.newActivityBadge": "Sync",
   "sideQuestion.behindTooltip": "Main thread has new activity — click to refresh side snapshot",
   "sideQuestion.nativeForkTooltip": "Native upstream fork active · prompt cache preserved",
   "sideQuestion.warmSnapshotTooltip": "Warm side session active · full context synced",
-  "sideQuestion.readyTooltip": "Read-only side session ready · full context + inspection tools",
+  "sideQuestion.readyTooltip": "Side session ready · full context + isolated inspection tools",
   "sideQuestion.legacyTooltip": "Connected to legacy daemon · upgrade host for warm side sessions",
   "sideQuestion.promoteAction": "Promote",
   "sideQuestion.promoteOptionsAria": "Promote options",
@@ -2730,7 +2729,7 @@ export const en = {
   "sideQuestion.thinkingWith": "Thinking with {provider}…",
   "sideQuestion.stepCountOne": "Inspected {count} step",
   "sideQuestion.stepCountMany": "Inspected {count} steps",
-  "sideQuestion.writeBlockedTitle": "Read-only side session blocked a write action",
+  "sideQuestion.writeBlockedTitle": "Side session kept workspace untouched",
   "sideQuestion.stoppedLabel": "Stopped",
   "sideQuestion.placeholder": "Ask {provider} on the side…",
   "sideQuestion.attachMenuAria": "Attach file, image, or workspace context",

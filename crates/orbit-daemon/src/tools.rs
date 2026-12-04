@@ -510,6 +510,118 @@ fn resolve_composite_dispatch(name: &str, args: &Value) -> anyhow::Result<&'stat
     }
 }
 
+/// Single source of truth determining whether an Orbit MCP tool call is strictly read-only.
+///
+/// Enforced **both** server-side in `mcp.rs` (for per-worker `/btw` read-only capability tokens)
+/// and client-side in `guardian.rs`. Fail-closed: unknown tools, missing/invalid actions, and
+/// mutating arguments (such as `workspace_board` carrying `content` without `action`) return `false`.
+pub fn is_read_only_mcp_invocation(tool_name: &str, args: &Value) -> bool {
+    let trimmed = tool_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("mcp__orbit__")
+        .or_else(|| lower.strip_prefix("orbit/"))
+        .unwrap_or(lower.as_str());
+
+    if bare == "orbit_tool_search" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if action.eq_ignore_ascii_case("search") {
+            return true;
+        }
+        if action.eq_ignore_ascii_case("call") {
+            let Some(target_tool) = args
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            let target_lower = target_tool.to_ascii_lowercase();
+            let target_bare = target_lower
+                .strip_prefix("mcp__orbit__")
+                .or_else(|| target_lower.strip_prefix("orbit/"))
+                .unwrap_or(target_lower.as_str());
+            if target_bare == "orbit_tool_search" {
+                return false;
+            }
+            let target_args = match args.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(Value::String(raw)) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        json!({})
+                    } else {
+                        match serde_json::from_str::<Value>(t) {
+                            Ok(Value::Object(map)) => Value::Object(map),
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            };
+            return is_read_only_mcp_invocation_non_search(target_bare, &target_args);
+        }
+        return false;
+    }
+
+    is_read_only_mcp_invocation_non_search(bare, args)
+}
+
+fn is_read_only_mcp_invocation_non_search(bare: &str, args: &Value) -> bool {
+    if bare == "orbit_memory" {
+        return args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("recall"));
+    }
+    if bare == "orbit_plugin" {
+        return false;
+    }
+
+    let resolved = match resolve_composite_dispatch(bare, args) {
+        Ok("") => bare,
+        Ok(canonical) => canonical,
+        Err(_) => return false,
+    };
+
+    matches!(
+        resolved,
+        "workspace_peers"
+            | "read_peer_context"
+            | "workspace_board_read"
+            | "list_agents"
+            | "get_agent_status"
+            | "get_agent_activity"
+            | "list_workspaces"
+            | "list_workspace_scripts"
+            | "list_timers"
+            | "list_profiles"
+            | "list_providers"
+            | "list_models"
+            | "list_hosts"
+            | "list_pending_permissions"
+            | "list_projects"
+            | "inspect_project_context"
+            | "list_schedules"
+            | "inspect_schedule"
+            | "schedule_logs"
+            | "get_workflow_status"
+            | "get_goal"
+            | "list_terminals"
+            | "list_artifacts"
+            | "read_artifact"
+            | "lsp_diagnostics"
+            | "lsp_symbols"
+            | "lsp_goto_definition"
+    )
+}
+
 #[derive(Debug)]
 struct BoardCasConflictError {
     expected: u64,

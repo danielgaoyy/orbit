@@ -21,7 +21,7 @@ pub(crate) fn register(home: &Path, store: &Arc<OrbitStore>) {
 }
 
 #[derive(Default)]
-pub(crate) struct Boundary {
+pub struct Boundary {
     pub policy: Option<SandboxPolicy>,
     proxy: Option<egress_proxy::SessionProxy>,
     store: Option<Arc<OrbitStore>>,
@@ -36,6 +36,12 @@ impl Boundary {
     }
     pub async fn load(home: &Path, agent: Option<&str>) -> anyhow::Result<Self> {
         Self::snapshot(home, agent, true).await
+    }
+    /// Lightweight read-only check of the persisted host `SandboxPolicy` (spawns zero listeners).
+    pub async fn peek_policy(home: &Path) -> Option<SandboxPolicy> {
+        let file = tokio::fs::read(home.join("config.json")).await.ok()?;
+        let cfg: DaemonPersistedConfig = serde_json::from_slice(&file).ok()?;
+        cfg.sandbox_policy.filter(|p| p.mode != SandboxMode::Off)
     }
     pub async fn for_shim(
         home: &Path,

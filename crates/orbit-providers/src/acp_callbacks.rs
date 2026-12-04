@@ -195,6 +195,7 @@ impl ManagedAcpTerminal {
 pub struct AcpCallbackHost {
     pub(crate) policy: Option<orbit_protocol::SandboxPolicy>,
     pub(crate) proxy: Option<String>,
+    pub(crate) side_sandbox: Option<orbit_shim::sandbox::SideSandboxSpec>,
     workspace_root: PathBuf,
     terminals: HashMap<String, Arc<ManagedAcpTerminal>>,
     reply_tx: mpsc::Sender<String>,
@@ -217,12 +218,20 @@ impl AcpCallbackHost {
             Self {
                 policy: None,
                 proxy: None,
+                side_sandbox: None,
                 workspace_root,
                 terminals: HashMap::new(),
                 reply_tx,
             },
             reply_rx,
         )
+    }
+
+    /// Configure a first-class `/btw` OS read-only / CoW sandbox for `terminal/create` callbacks
+    /// (distinct from host `SandboxPolicy` `StrictReadOnly` so `/tmp` scratch works and Windows
+    /// never creates `<cwd>/.orbit-scratch`).
+    pub fn set_side_sandbox(&mut self, spec: orbit_shim::sandbox::SideSandboxSpec) {
+        self.side_sandbox = Some(spec);
     }
 
     /// Number of currently tracked (unreleased) terminals in this session.
@@ -384,19 +393,39 @@ impl AcpCallbackHost {
         let user_env = parse_terminal_env(params.get("env"))?;
 
         let original = build_terminal_command(command, explicit_args.as_deref());
-        let plan = orbit_shim::sandbox::SandboxCommand::prepare(
-            original.as_std().get_program(),
-            original.as_std().get_args().map(Into::into).collect(),
-            &resolved_cwd,
-            self.policy.as_ref(),
-            self.proxy.as_deref(),
-        )
-        .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
-        let mut cmd = if self.policy.is_some() {
-            plan.command()
-        } else {
-            original
-        };
+        let (mut cmd, side_plan_for_env, std_plan_for_env) =
+            if let Some(ref base_side) = self.side_sandbox {
+                let mut term_spec = base_side.clone();
+                if resolved_cwd != self.workspace_root
+                    && !term_spec.extra_dirs.contains(&self.workspace_root)
+                {
+                    term_spec.extra_dirs.push(self.workspace_root.clone());
+                }
+                term_spec.cwd = resolved_cwd.clone();
+                let side_plan = orbit_shim::sandbox::SideSandboxCommand::prepare(
+                    original.as_std().get_program(),
+                    original.as_std().get_args().map(Into::into).collect(),
+                    &term_spec,
+                )
+                .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
+                let c = side_plan.command();
+                (c, Some(side_plan), None)
+            } else {
+                let plan = orbit_shim::sandbox::SandboxCommand::prepare(
+                    original.as_std().get_program(),
+                    original.as_std().get_args().map(Into::into).collect(),
+                    &resolved_cwd,
+                    self.policy.as_ref(),
+                    self.proxy.as_deref(),
+                )
+                .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
+                let c = if self.policy.is_some() {
+                    plan.command()
+                } else {
+                    original
+                };
+                (c, None, Some(plan))
+            };
         cmd.current_dir(&resolved_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -420,7 +449,15 @@ impl AcpCallbackHost {
             }
         }
 
-        plan.apply_env(&mut cmd);
+        let (sandbox_profile_bg, side_guard_bg) = if let Some(side_plan) = side_plan_for_env {
+            side_plan.apply_env(&mut cmd);
+            (None, Some(side_plan.into_guard()))
+        } else if let Some(plan) = std_plan_for_env {
+            plan.apply_env(&mut cmd);
+            (plan.profile, None)
+        } else {
+            (None, None)
+        };
         let mut child = cmd.spawn().map_err(|e| {
             (
                 JSONRPC_INTERNAL_ERROR,
@@ -440,9 +477,9 @@ impl AcpCallbackHost {
         let live_pgid_bg = Arc::clone(&live_pgid);
         let waiters_bg = Arc::clone(&waiters);
         let reply_tx_bg = self.reply_tx.clone();
-        let sandbox_profile_bg = plan.profile;
         let task = tokio::spawn(async move {
             let _sandbox_profile = sandbox_profile_bg;
+            let _side_sandbox_guard = side_guard_bg;
             let out_ring_1 = Arc::clone(&output_bg);
             let mut stdout_reader = tokio::spawn(async move {
                 if let Some(mut s) = stdout {

@@ -555,10 +555,6 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
           >
             {effectiveModelLabel}
           </span>
-          <span aria-hidden="true" className="text-ink-faint shrink-0">
-            ·
-          </span>
-          <span className="text-ink-tertiary shrink-0">{t("sideQuestion.readOnlyBadge")}</span>
 
           {behindEvents > 0 ? (
             <SimpleTooltip label={syncTooltip} side="bottom">

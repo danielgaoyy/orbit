@@ -2695,17 +2695,16 @@ export const ja: MessageDictionary = {
   "board.resetConfirmAction": "ボードをリセット",
   "board.resetSuccessToast": "共有ボードをリセットしました（旧内容は BOARD.history.md に保存済み）",
 
-  // サイド質問 (/btw) ウォーム読み取り専用サイドセッション
+  // サイド質問 (/btw) ウォーム隔離サイドセッション
   "sideQuestion.title": "サイド質問",
   "sideQuestion.emptyDescription":
-    "メイン会話の完全なコンテキストを共有し、読み取り専用でファイルやコマンドを確認できます。進行中の作業は中断しません。",
-  "sideQuestion.readOnlyBadge": "読み取り専用",
+    "メイン会話の完全なコンテキストを共有し、隔離環境でファイル確認やスクリプト実行ができます。進行中の作業は中断しません。",
   "sideQuestion.cachedShort": "キャッシュ済み",
   "sideQuestion.newActivityBadge": "更新あり",
   "sideQuestion.behindTooltip": "メイン会話に新しい進捗があります — クリックしてスナップショットを更新",
   "sideQuestion.nativeForkTooltip": "ネイティブフォーク有効 · Prompt Cache を維持",
   "sideQuestion.warmSnapshotTooltip": "ウォームサイドセッション稼働中 · コンテキスト同期済み",
-  "sideQuestion.readyTooltip": "読み取り専用サイドセッション準備完了 · 完全なコンテキストと調査ツール",
+  "sideQuestion.readyTooltip": "サイドセッション準備完了 · 完全なコンテキストと隔離調査ツール",
   "sideQuestion.legacyTooltip": "旧バージョンの Daemon に接続中 · 更新するとウォーム分岐が使えます",
   "sideQuestion.promoteAction": "セッション昇格",
   "sideQuestion.promoteOptionsAria": "昇格オプション",
@@ -2728,7 +2727,7 @@ export const ja: MessageDictionary = {
   "sideQuestion.thinkingWith": "{provider} で思考中…",
   "sideQuestion.stepCountOne": "{count} ステップを調査",
   "sideQuestion.stepCountMany": "{count} ステップを調査",
-  "sideQuestion.writeBlockedTitle": "読み取り専用サイドセッションが書き込み操作をブロックしました",
+  "sideQuestion.writeBlockedTitle": "サイドセッションがワークスペース変更を保護しました",
   "sideQuestion.stoppedLabel": "停止済み",
   "sideQuestion.placeholder": "{provider} に横から質問…",
   "sideQuestion.attachMenuAria": "ファイル・画像・ワークスペース参照を添付",

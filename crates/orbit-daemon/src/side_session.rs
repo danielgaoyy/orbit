@@ -36,8 +36,15 @@ const IDLE_PREWARMED_TTL: Duration = Duration::from_secs(120);
 const IDLE_ACTIVE_TTL: Duration = Duration::from_secs(600);
 const SIDE_TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Guardian-backed strict read-only policy injected into all daemon-spawned `/btw` workers.
-struct GuardianSideReadOnlyPolicy;
+/// Guardian-backed `/btw` policy injected into all daemon-spawned side workers.
+///
+/// Constructed with the worker's verified OS sandbox enforcement status and parent session mode
+/// so OS-sandboxed workers run arbitrary inspection scripts seamlessly while unsandboxed fallback
+/// hosts stay safely gated.
+struct GuardianSideReadOnlyPolicy {
+    os_sandbox_active: bool,
+    parent_mode: SessionMode,
+}
 
 impl SideReadOnlyPolicy for GuardianSideReadOnlyPolicy {
     fn check_tool(
@@ -46,7 +53,13 @@ impl SideReadOnlyPolicy for GuardianSideReadOnlyPolicy {
         input: &serde_json::Value,
         cwd: &Path,
     ) -> Result<(), String> {
-        crate::guardian::evaluate_side_read_only_tool(tool_name, input, &cwd.to_string_lossy())
+        crate::guardian::evaluate_side_tool(
+            tool_name,
+            input,
+            &cwd.to_string_lossy(),
+            self.os_sandbox_active,
+            &self.parent_mode,
+        )
     }
 }
 
@@ -58,6 +71,10 @@ struct WarmWorkerKey {
     effort: Option<ReasoningEffort>,
     fast_mode: bool,
     cwd: PathBuf,
+    sandbox_tier: orbit_shim::sandbox::SideSandboxTier,
+    /// Only included when `sandbox_tier == SideSandboxTier::None` so parent mode changes don't
+    /// unnecessarily churn warm OS-sandboxed workers.
+    fallback_parent_mode: Option<SessionMode>,
 }
 
 struct WarmPoolEntry {
@@ -115,7 +132,7 @@ pub struct SideSessionManager {
     store: Arc<OrbitStore>,
     orchestrator: Arc<AgentOrchestrator>,
     listen_port: Arc<RwLock<u16>>,
-    mcp_token: String,
+    side_mcp_tokens: crate::mcp::SideMcpTokenRegistry,
     orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
     sessions: AsyncMutex<HashMap<String, WarmPoolEntry>>,
     spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -129,15 +146,22 @@ impl SideSessionManager {
         store: Arc<OrbitStore>,
         orchestrator: Arc<AgentOrchestrator>,
         listen_port: Arc<RwLock<u16>>,
-        mcp_token: String,
+        side_mcp_tokens: crate::mcp::SideMcpTokenRegistry,
         orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
     ) -> Arc<Self> {
+        let prune_home = home_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            orbit_shim::sandbox::prune_stale_side_scratch_dirs(
+                &prune_home,
+                Duration::from_secs(3600),
+            );
+        });
         let mgr = Arc::new(Self {
             home_dir,
             store,
             orchestrator,
             listen_port,
-            mcp_token,
+            side_mcp_tokens,
             orch_config,
             sessions: AsyncMutex::new(HashMap::new()),
             spawn_locks: AsyncMutex::new(HashMap::new()),
@@ -350,7 +374,7 @@ impl SideSessionManager {
     async fn create_claude_side_mcp_config(
         &self,
         parent_agent_id: Option<&str>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, String)> {
         let orch_cfg = self.orch_config.read().await.clone();
         if !orch_cfg.mcp_inject_enabled {
             return None;
@@ -363,6 +387,11 @@ impl SideSessionManager {
         if orbit_shim::ensure_private_dir(&runtime_dir).is_err() {
             return None;
         }
+        // Issue an ephemeral per-worker read-only capability token pinned to `parent_agent_id`
+        // rather than exposing the daemon's global full-access `mcp_token`.
+        let scoped_token = self
+            .side_mcp_tokens
+            .issue(parent_agent_id.map(ToOwned::to_owned));
         let caller_qs = parent_agent_id
             .map(|aid| format!("?caller_agent_id={aid}"))
             .unwrap_or_default();
@@ -372,7 +401,7 @@ impl SideSessionManager {
                     "type": "http",
                     "url": format!("http://127.0.0.1:{daemon_port}/mcp/agents{caller_qs}"),
                     "headers": {
-                        "Authorization": format!("Bearer {}", self.mcp_token)
+                        "Authorization": format!("Bearer {scoped_token}")
                     }
                 }
             }
@@ -388,7 +417,10 @@ impl SideSessionManager {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&path).ok()?;
+        let Ok(mut file) = opts.open(&path) else {
+            self.side_mcp_tokens.revoke(&scoped_token);
+            return None;
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -398,15 +430,17 @@ impl SideSessionManager {
             {
                 drop(file);
                 let _ = std::fs::remove_file(&path);
+                self.side_mcp_tokens.revoke(&scoped_token);
                 return None;
             }
         }
         if file.write_all(mcp_json.as_bytes()).is_err() {
             drop(file);
             let _ = std::fs::remove_file(&path);
+            self.side_mcp_tokens.revoke(&scoped_token);
             return None;
         }
-        Some(path)
+        Some((path, scoped_token))
     }
 
     async fn scope_spawn_lock(&self, scope_key: &str) -> Arc<AsyncMutex<()>> {
@@ -431,6 +465,41 @@ impl SideSessionManager {
         ),
         String,
     > {
+        let parent_mode = target
+            .parent
+            .as_ref()
+            .map(|p| p.mode.clone())
+            .unwrap_or(SessionMode::Default);
+
+        // Lightweight read-only peek of host `SandboxPolicy` (zero proxy listener spawned on warm
+        // cache hit!) to determine effective sandbox tier and `WarmWorkerKey`.
+        let peeked_host_policy = crate::sandbox::Boundary::peek_policy(&self.home_dir).await;
+        let host_allow_network = peeked_host_policy.as_ref().is_none_or(|p| p.allow_network);
+        let needs_unshare_net = peeked_host_policy.as_ref().is_some();
+
+        // Codex enforces its own native kernel `readOnly` sandbox (never double-wrap in bwrap),
+        // verified against actual host kernel-sandbox capability (cooperative/None on Windows or
+        // restricted containers); all other providers probe Orbit's `SideSandboxSpec` tier once.
+        let sandbox_tier = if target.provider == ProviderKind::Codex {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                if orbit_shim::probe_sandbox_support().kernel_enforced {
+                    orbit_shim::sandbox::SideSandboxTier::KernelReadOnly
+                } else {
+                    orbit_shim::sandbox::SideSandboxTier::None
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                orbit_shim::sandbox::SideSandboxTier::None
+            }
+        } else {
+            let scratch_base = self.home_dir.join("btw-scratch");
+            orbit_shim::sandbox::probe_side_sandbox_support(needs_unshare_net, Some(&scratch_base))
+                .tier
+        };
+        let os_sandbox_active = sandbox_tier.is_kernel_enforced();
+
         let key = WarmWorkerKey {
             provider: target.provider,
             acp_agent_id: target.acp_agent_id.clone(),
@@ -438,6 +507,8 @@ impl SideSessionManager {
             effort: target.effort,
             fast_mode: target.fast_mode,
             cwd: target.cwd_path.clone(),
+            sandbox_tier,
+            fallback_parent_mode: (!os_sandbox_active).then_some(parent_mode.clone()),
         };
 
         // Serialize worker lookup + spawn per scope so concurrent warm/ask requests never
@@ -473,6 +544,28 @@ impl SideSessionManager {
             }
         }
 
+        // Only instantiate host egress proxy / Boundary on an actual spawn (pool miss).
+        let host_boundary = if peeked_host_policy.is_some() {
+            match crate::sandbox::Boundary::load(
+                &self.home_dir,
+                target.parent.as_ref().map(|p| p.agent_id.as_str()),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    debug!(error = %err, "host sandbox boundary unavailable for /btw; using default side policy");
+                    crate::sandbox::Boundary::default()
+                }
+            }
+        } else {
+            crate::sandbox::Boundary::default()
+        };
+        let host_extra_denied = host_boundary
+            .policy
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.denied_read_paths.clone());
+
         // Resolve provider executable & ACP spec cleanly via existing orchestrator helper.
         let (executable, acp_spec) = self
             .orchestrator
@@ -480,14 +573,20 @@ impl SideSessionManager {
             .await
             .map_err(|e| e.to_string())?;
 
-        // Mirror parent's Claude MCP config so Anthropic Prompt Cache tool prefix matches 100%.
-        let claude_mcp_path = if target.provider == ProviderKind::ClaudeCode
+        // Mirror parent's Claude MCP config with a per-worker scoped read-only capability token
+        // so Anthropic Prompt Cache tool prefix matches 100% while mutations are blocked server-side.
+        let (claude_mcp_path, issued_mcp_token) = if target.provider == ProviderKind::ClaudeCode
             && target.fork_from_session_id.is_some()
         {
-            self.create_claude_side_mcp_config(target.parent.as_ref().map(|p| p.agent_id.as_str()))
+            match self
+                .create_claude_side_mcp_config(target.parent.as_ref().map(|p| p.agent_id.as_str()))
                 .await
+            {
+                Some((p, tok)) => (Some(p), Some(tok)),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let cleanup_paths: Vec<PathBuf> = claude_mcp_path.iter().cloned().collect();
         let cleanup_on_err = cleanup_paths.clone();
@@ -502,12 +601,53 @@ impl SideSessionManager {
                     for p in &cleanup_on_err {
                         let _ = std::fs::remove_file(p);
                     }
+                    if let Some(ref tok) = issued_mcp_token {
+                        self.side_mcp_tokens.revoke(tok);
+                    }
                     return Err(err);
                 }
             }
         } else {
             None
         };
+
+        let side_sandbox = if target.provider == ProviderKind::Codex {
+            None
+        } else {
+            let mut ro_expose_files = Vec::new();
+            if let Some(ref mcp_path) = claude_mcp_path {
+                ro_expose_files
+                    .push((mcp_path.clone(), PathBuf::from("/tmp/.orbit-side-mcp.json")));
+            }
+            Some(orbit_shim::sandbox::SideSandboxSpec {
+                provider: target.provider,
+                cwd: target.cwd_path.clone(),
+                extra_dirs: target.extra_dirs.clone(),
+                orbit_home: self.home_dir.clone(),
+                ro_expose_files,
+                allow_network: host_allow_network,
+                extra_denied_read_paths: host_extra_denied,
+                proxy_url: host_boundary.url(),
+                bridge_socket: host_boundary.bridge_socket().map(Path::to_path_buf),
+                bridge_exe: host_boundary
+                    .url()
+                    .map(|_| crate::manager::resolve_orbit_exe()),
+            })
+        };
+
+        // Keep host egress proxy (if any) alive for the exact lifetime of the warm worker and
+        // revoke the ephemeral side MCP capability token immediately upon shutdown/drop.
+        let token_registry_for_cleanup = self.side_mcp_tokens.clone();
+        let token_for_cleanup = issued_mcp_token.clone();
+        let boundary_holder = Arc::new(std::sync::Mutex::new(Some(host_boundary)));
+        let on_cleanup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(ref tok) = token_for_cleanup {
+                token_registry_for_cleanup.revoke(tok);
+            }
+            if let Ok(mut guard) = boundary_holder.lock() {
+                let _ = guard.take();
+            }
+        });
 
         let parent_seq_at_fork = target.parent.as_ref().map(|p| p.latest_seq).unwrap_or(0);
         let launch_cfg = WarmSideLaunchConfig {
@@ -523,8 +663,14 @@ impl SideSessionManager {
             fork_from_session_id: target.fork_from_session_id.clone(),
             claude_mcp_config_path: claude_mcp_path,
             cleanup_paths,
+            side_sandbox,
+            side_sandbox_tier: sandbox_tier,
+            on_cleanup: Some(Arc::clone(&on_cleanup)),
             has_parent_agent: target.parent.is_some(),
-            read_only_policy: Arc::new(GuardianSideReadOnlyPolicy),
+            read_only_policy: Arc::new(GuardianSideReadOnlyPolicy {
+                os_sandbox_active,
+                parent_mode,
+            }),
         };
 
         let spawned = match spawn_warm_side_session(launch_cfg, codex_srv).await {
@@ -533,6 +679,7 @@ impl SideSessionManager {
                 for p in &cleanup_on_err {
                     let _ = std::fs::remove_file(p);
                 }
+                on_cleanup();
                 return Err(err);
             }
         };

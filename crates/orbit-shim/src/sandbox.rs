@@ -1,12 +1,14 @@
 //! Build the same filesystem and egress boundary for shim and daemon-owned children.
-use orbit_protocol::{SandboxMode, SandboxPolicy};
+use orbit_protocol::{ProviderKind, SandboxMode, SandboxPolicy};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     env,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
@@ -404,6 +406,1261 @@ pub fn sensitive_env(key: &str) -> bool {
     .any(|s| k.contains(s))
 }
 
+// ---------------------------------------------------------------------------
+// Default-on OS-Level Read-Only / Copy-on-Write Sandbox for `/btw` Side Sessions
+// ---------------------------------------------------------------------------
+
+/// Effective kernel isolation tier available for a `/btw` side worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideSandboxTier {
+    /// Linux `bwrap` (>= 0.8, kernel >= 5.11) copy-on-write overlay on `$HOME` & workspace:
+    /// scripts (`cargo test`, `pytest`, `npx`, atomic renames) run with zero EROFS while the host
+    /// filesystem stays byte-identical and host provider configs cannot be poisoned.
+    KernelOverlay,
+    /// Kernel-enforced read-only workspace sandbox (Linux `bwrap` without `--overlay` or macOS
+    /// deny-default `sandbox-exec` Seatbelt).
+    KernelReadOnly,
+    /// No kernel sandbox available (Windows or containers restricting user namespaces); caller
+    /// degrades gracefully to the software Smart Fallback Policy.
+    None,
+}
+
+impl SideSandboxTier {
+    pub fn is_kernel_enforced(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Probe result for `/btw` OS-level sandbox availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SideSandboxProbeStatus {
+    pub backend: &'static str,
+    pub tier: SideSandboxTier,
+    pub kernel_enforced: bool,
+}
+
+const SIDE_PROBE_TTL: Duration = Duration::from_secs(60);
+
+type SideProbeCacheKey = (bool, Option<PathBuf>);
+static SIDE_PROBE_CACHE: LazyLock<
+    Mutex<HashMap<SideProbeCacheKey, (Instant, SideSandboxProbeStatus)>>,
+> = LazyLock::new(Default::default);
+
+/// Probe `/btw` OS sandbox support using the exact launch flags (`--unshare-pid`, optional
+/// `--overlay`, optional `--unshare-net` on Linux; deny-default Seatbelt on macOS).
+///
+/// Results are cached for 60 seconds so warm pre-spawns pay 0 ms without permanently caching a
+/// transient container/permission failure.
+pub fn probe_side_sandbox_support(
+    needs_unshare_net: bool,
+    scratch_base: Option<&Path>,
+) -> SideSandboxProbeStatus {
+    let key = (needs_unshare_net, scratch_base.map(Path::to_path_buf));
+    if let Ok(guard) = SIDE_PROBE_CACHE.lock()
+        && let Some((ts, status)) = guard.get(&key)
+        && ts.elapsed() < SIDE_PROBE_TTL
+    {
+        return *status;
+    }
+
+    let status = probe_side_sandbox_support_uncached(needs_unshare_net, scratch_base);
+    if let Ok(mut guard) = SIDE_PROBE_CACHE.lock() {
+        guard.insert(key, (Instant::now(), status));
+    }
+    status
+}
+
+/// Uncached probe for `/btw` OS sandbox support (used by `orbit doctor` and TTL refresh).
+pub fn probe_side_sandbox_support_uncached(
+    needs_unshare_net: bool,
+    scratch_base: Option<&Path>,
+) -> SideSandboxProbeStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (needs_unshare_net, scratch_base);
+        let ok = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                "(version 1)(deny default)(allow process-exec process-fork file-read* sysctl-read)",
+                "--",
+                "/usr/bin/true",
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        SideSandboxProbeStatus {
+            backend: "sandbox-exec",
+            tier: if ok {
+                SideSandboxTier::KernelReadOnly
+            } else {
+                SideSandboxTier::None
+            },
+            kernel_enforced: ok,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let Some(bin) = bwrap() else {
+            return SideSandboxProbeStatus {
+                backend: "bubblewrap",
+                tier: SideSandboxTier::None,
+                kernel_enforced: false,
+            };
+        };
+
+        // 1. Probe CoW overlay capability (`bwrap >= 0.8`, kernel >= 5.11) with exact launch flags.
+        if let Ok(tmp) = create_side_scratch_dir(scratch_base) {
+            let src = tmp.path().join("src");
+            let up = tmp.path().join("up");
+            let wk = tmp.path().join("wk");
+            if fs::create_dir_all(&src).is_ok()
+                && fs::create_dir_all(&up).is_ok()
+                && fs::create_dir_all(&wk).is_ok()
+            {
+                let mut cmd = std::process::Command::new(&bin);
+                cmd.args([
+                    "--die-with-parent",
+                    "--unshare-pid",
+                    "--unshare-ipc",
+                    "--unshare-uts",
+                    "--cap-drop",
+                    "ALL",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--tmpfs",
+                    "/tmp",
+                ]);
+                if needs_unshare_net {
+                    cmd.arg("--unshare-net");
+                }
+                cmd.arg("--overlay-src")
+                    .arg(&src)
+                    .arg("--overlay")
+                    .arg(&up)
+                    .arg(&wk)
+                    .arg(&src)
+                    .args(["--", "/bin/true"]);
+                if cmd.output().is_ok_and(|o| o.status.success()) {
+                    return SideSandboxProbeStatus {
+                        backend: "bubblewrap-overlay",
+                        tier: SideSandboxTier::KernelOverlay,
+                        kernel_enforced: true,
+                    };
+                }
+            }
+        }
+
+        // 2. Fall back to probing read-only bwrap (`bwrap 0.6.x`) with exact launch flags.
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args([
+            "--die-with-parent",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]);
+        if needs_unshare_net {
+            cmd.arg("--unshare-net");
+        }
+        cmd.args(["--", "/bin/true"]);
+        if cmd.output().is_ok_and(|o| o.status.success()) {
+            return SideSandboxProbeStatus {
+                backend: "bubblewrap",
+                tier: SideSandboxTier::KernelReadOnly,
+                kernel_enforced: true,
+            };
+        }
+
+        SideSandboxProbeStatus {
+            backend: "bubblewrap",
+            tier: SideSandboxTier::None,
+            kernel_enforced: false,
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (needs_unshare_net, scratch_base);
+        SideSandboxProbeStatus {
+            backend: "cooperative",
+            tier: SideSandboxTier::None,
+            kernel_enforced: false,
+        }
+    }
+}
+
+/// Specification for wrapping a `/btw` side worker or ACP `terminal/create` child in Orbit's
+/// default-on OS-level workspace-read-only / copy-on-write sandbox.
+#[derive(Debug, Clone)]
+pub struct SideSandboxSpec {
+    pub provider: ProviderKind,
+    /// Exact literal workspace directory (never canonicalized for `--chdir` so Claude `--resume`
+    /// project path lookups and KV prompt cache remain intact).
+    pub cwd: PathBuf,
+    /// Additional readable directories (e.g. parent `extra_dirs`, `$ORBIT_HOME/attachments`).
+    pub extra_dirs: Vec<PathBuf>,
+    /// Orbit home directory (`~/.orbit` or `$ORBIT_HOME`), unconditionally hidden inside sandbox.
+    pub orbit_home: PathBuf,
+    /// Single host files exposed read-only as `(host_path, linux_guest_path)` (e.g. per-worker
+    /// scoped read-only MCP config mounted at `/tmp/.orbit-side-mcp.json` on Linux, or literal
+    /// read-allowed on macOS).
+    pub ro_expose_files: Vec<(PathBuf, PathBuf)>,
+    /// Whether outbound network is permitted (defaults to `true`; intersected with host
+    /// `SandboxPolicy.allow_network`).
+    pub allow_network: bool,
+    /// Additional host-configured denied read paths (merged on top of `/btw` credential hides).
+    pub extra_denied_read_paths: Vec<String>,
+    /// Optional authenticated egress proxy URL when the host admin configures domain policies.
+    pub proxy_url: Option<String>,
+    /// Optional Linux Unix socket for `sandbox-bridge` egress forwarding.
+    pub bridge_socket: Option<PathBuf>,
+    /// Optional `orbit` binary path for `sandbox-bridge` inside Linux bwrap.
+    pub bridge_exe: Option<PathBuf>,
+}
+
+impl SideSandboxSpec {
+    pub fn requires_unshare_net(&self) -> bool {
+        !self.allow_network || self.proxy_url.is_some()
+    }
+
+    /// Disk-backed scratch root under `$ORBIT_HOME/btw-scratch` for Linux CoW overlays.
+    pub fn scratch_base_dir(&self) -> PathBuf {
+        self.orbit_home.join("btw-scratch")
+    }
+}
+
+/// RAII lifetime guard holding temporary sandbox resources (macOS SBPL `.sb` profile and Linux
+/// CoW overlay upper/work scratch directory). Automatically cleans up on `Drop`.
+#[derive(Default)]
+pub struct SideSandboxGuard {
+    _profile: Option<tempfile::TempPath>,
+    _scratch_dir: Option<tempfile::TempDir>,
+}
+
+/// Prepared launch command wrapped (when supported) in the `/btw` OS sandbox.
+pub struct SideSandboxCommand {
+    pub tier: SideSandboxTier,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub env: Vec<(String, String)>,
+    pub remove: Vec<OsString>,
+    pub profile: Option<tempfile::TempPath>,
+    pub scratch_dir: Option<tempfile::TempDir>,
+}
+
+impl SideSandboxCommand {
+    /// Prepare a `/btw` command wrapped in the strongest available OS-level sandbox tier.
+    ///
+    /// Never fails when kernel sandboxing is unavailable (returns `tier: SideSandboxTier::None`
+    /// with the original program/args and sensitive env vars scrubbed so the caller cleanly
+    /// activates the Smart Fallback Policy). Never writes `<cwd>/.orbit-scratch` on Windows.
+    pub fn prepare(
+        program: &std::ffi::OsStr,
+        args: Vec<OsString>,
+        spec: &SideSandboxSpec,
+    ) -> io::Result<Self> {
+        let scratch_base = spec.scratch_base_dir();
+        let probe = probe_side_sandbox_support(spec.requires_unshare_net(), Some(&scratch_base));
+        Self::prepare_with_tier(program, args, spec, probe.tier)
+    }
+
+    /// Prepare a `/btw` command targeting an explicit [`SideSandboxTier`] (used internally and
+    /// by tests covering both `KernelOverlay` and `KernelReadOnly` fallback tiers).
+    pub fn prepare_with_tier(
+        program: &std::ffi::OsStr,
+        args: Vec<OsString>,
+        spec: &SideSandboxSpec,
+        requested_tier: SideSandboxTier,
+    ) -> io::Result<Self> {
+        let mut cmd = Self {
+            tier: SideSandboxTier::None,
+            program: program.into(),
+            args,
+            env: Vec::new(),
+            remove: Vec::new(),
+            profile: None,
+            scratch_dir: None,
+        };
+
+        // Always scrub IPC socket pointers, cloud/SCM tokens, and non-active provider API keys.
+        populate_side_env_scrubbing(spec.provider, requested_tier, &mut cmd);
+
+        // Configure proxy env if host policy disables network or routes through egress proxy.
+        let port = spec
+            .proxy_url
+            .as_deref()
+            .map(|url| {
+                url.rsplit_once("@127.0.0.1:")
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| invalid("invalid loopback proxy"))
+            })
+            .transpose()?;
+        let env_proxy = spec
+            .proxy_url
+            .as_deref()
+            .or_else(|| (!spec.allow_network).then_some("http://127.0.0.1:1"));
+        if let Some(url) = env_proxy {
+            for key in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+                let value = if key == "no_proxy" { "" } else { url };
+                for name in [key.into(), key.to_ascii_uppercase()] {
+                    cmd.env.push((name, value.into()));
+                }
+            }
+        }
+
+        if requested_tier == SideSandboxTier::None {
+            return Ok(cmd);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write;
+            let _ = requested_tier;
+            let profile_text = side_sbpl(spec, port)?;
+            let mut file = tempfile::Builder::new()
+                .prefix("orbit-side-sandbox-")
+                .tempfile()?;
+            file.write_all(profile_text.as_bytes())?;
+            let path = file.into_temp_path();
+            cmd.args.splice(
+                ..0,
+                [
+                    OsString::from("-f"),
+                    path.as_os_str().into(),
+                    "--".into(),
+                    cmd.program.clone(),
+                ],
+            );
+            cmd.program = "/usr/bin/sandbox-exec".into();
+            cmd.profile = Some(path);
+            cmd.tier = SideSandboxTier::KernelReadOnly;
+            Ok(cmd)
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let Some(bin) = bwrap() else {
+                return Ok(cmd);
+            };
+            let use_overlay = requested_tier == SideSandboxTier::KernelOverlay;
+            let scratch_dir = if use_overlay {
+                Some(create_side_scratch_dir(Some(&spec.scratch_base_dir()))?)
+            } else {
+                None
+            };
+            let mut prefix =
+                side_bubblewrap_args(spec, port, scratch_dir.as_ref().map(|d| d.path()))?;
+            prefix.push(cmd.program);
+            prefix.append(&mut cmd.args);
+            cmd.program = bin.into();
+            cmd.args = prefix;
+            cmd.scratch_dir = scratch_dir;
+            cmd.tier = if use_overlay {
+                SideSandboxTier::KernelOverlay
+            } else {
+                SideSandboxTier::KernelReadOnly
+            };
+            Ok(cmd)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = port;
+            Ok(cmd)
+        }
+    }
+
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        self.apply_env(&mut cmd);
+        cmd
+    }
+
+    /// Apply sandbox env removals and overrides. Must be called AFTER `apply_cached_shell_env`
+    /// so stripped secret/IPC keys cannot be re-injected from cached shell snapshots.
+    pub fn apply_env(&self, cmd: &mut Command) {
+        for k in &self.remove {
+            cmd.env_remove(k);
+        }
+        cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
+    }
+
+    /// Extract the RAII guard that owns temporary SBPL profile / CoW overlay scratch dirs.
+    pub fn into_guard(self) -> SideSandboxGuard {
+        SideSandboxGuard {
+            _profile: self.profile,
+            _scratch_dir: self.scratch_dir,
+        }
+    }
+}
+
+/// Remove stale `orbit-side-*` overlay scratch directories left behind by a previously crashed
+/// daemon (best-effort, non-fatal).
+pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) {
+    let base = orbit_home.join("btw-scratch");
+    let Ok(entries) = fs::read_dir(&base) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name_ok = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("orbit-side-"));
+        if !name_ok || !path.is_dir() {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > max_age);
+        if is_stale {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn create_side_scratch_dir(preferred_base: Option<&Path>) -> io::Result<tempfile::TempDir> {
+    if let Some(base) = preferred_base
+        && crate::ensure_private_dir(base).is_ok()
+        && let Ok(dir) = tempfile::Builder::new()
+            .prefix("orbit-side-")
+            .tempdir_in(base)
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+        }
+        return Ok(dir);
+    }
+    if Path::new("/var/tmp").is_dir()
+        && let Ok(dir) = tempfile::Builder::new()
+            .prefix("orbit-side-")
+            .tempdir_in("/var/tmp")
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+        }
+        return Ok(dir);
+    }
+    tempfile::Builder::new().prefix("orbit-side-").tempdir()
+}
+
+fn populate_side_env_scrubbing(
+    provider: ProviderKind,
+    tier: SideSandboxTier,
+    cmd: &mut SideSandboxCommand,
+) {
+    // Always remove Orbit secrets, IPC socket pointers, and third-party SCM/cloud/registry tokens.
+    let mut remove_keys: Vec<&'static str> = vec![
+        "ORBIT_MCP_TOKEN",
+        "ORBIT_PAIRING_SECRET",
+        "ORBIT_RELAY_TOKEN",
+        "ORBIT_FLEET_TOKEN",
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DOCKER_HOST",
+        "PODMAN_HOST",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "NPM_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "DOCKER_PASSWORD",
+        "PYPI_TOKEN",
+        "TWINE_PASSWORD",
+    ];
+    // Cross-provider API key isolation: keep only the active provider's own key.
+    if provider != ProviderKind::Codex {
+        remove_keys.extend(["OPENAI_API_KEY", "CODEX_API_KEY"]);
+    }
+    if provider != ProviderKind::ClaudeCode {
+        remove_keys.extend([
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ]);
+    }
+    if !matches!(
+        provider,
+        ProviderKind::Antigravity | ProviderKind::GeminiCli
+    ) {
+        remove_keys.extend(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+    }
+    for k in remove_keys {
+        cmd.remove.push(OsString::from(k));
+    }
+
+    // Ergonomic read-only env defaults + disable git interactive/keychain credential helpers
+    // (prevents macOS `git-credential-osxkeychain` from authenticating pushes inside the sandbox).
+    cmd.env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    cmd.env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    cmd.env.push((
+        "GIT_CONFIG_PARAMETERS".into(),
+        "'credential.helper='".into(),
+    ));
+    #[cfg(unix)]
+    cmd.env
+        .push(("GIT_ASKPASS".into(), "/usr/bin/false".into()));
+    cmd.env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+
+    #[cfg(target_os = "linux")]
+    if tier.is_kernel_enforced() {
+        cmd.env.push(("TMPDIR".into(), "/tmp".into()));
+    }
+    if tier == SideSandboxTier::KernelReadOnly {
+        cmd.env
+            .push(("PYTEST_ADDOPTS".into(), "-p no:cacheprovider".into()));
+        let npm_cache = if cfg!(target_os = "linux") {
+            "/tmp/orbit-btw-npm".to_string()
+        } else {
+            env::temp_dir()
+                .join("orbit-btw-npm")
+                .to_string_lossy()
+                .to_string()
+        };
+        cmd.env.push(("npm_config_cache".into(), npm_cache));
+    }
+}
+
+/// Orbit-home subdirectories/files that hold daemon state, sockets, or secrets and must NEVER be
+/// re-exposed into a `/btw` sandbox even if passed as `cwd` or `extra_dirs`.
+const ORBIT_HOME_SECRET_ENTRIES: &[&str] = &[
+    "pairing-secret",
+    "daemon.json",
+    "config.json",
+    "host-keypair.json",
+    "orbit.db",
+    "orbit.db-wal",
+    "orbit.db-shm",
+    "shims",
+    "relay.json",
+    "mcp-token",
+    "mcp-servers.json",
+    "guardian.json",
+    "hooks.json",
+    "trusted-project-hooks.json",
+    "browser-policy.json",
+    "browser-profiles",
+    "acp-agents.json",
+    "logs",
+    "runtime",
+    "btw-scratch",
+    "daemon.lock",
+    "daemon.pid",
+    "daemon.relay",
+    "cloudflared-tunnel.env",
+];
+
+/// Expanded `/btw` credential paths hidden in addition to `SANDBOX_CREDENTIAL_PATHS`.
+const SIDE_EXTRA_CREDENTIAL_PATHS: &[&str] = &[
+    "~/.config/gh",
+    "~/.git-credentials",
+    "~/.netrc",
+    "~/.docker/config.json",
+    "~/.npmrc",
+    "~/.cargo/credentials",
+    "~/.cargo/credentials.toml",
+    "~/.config/gcloud",
+    "~/.config/op",
+    "~/.pypirc",
+    "~/.azure",
+];
+
+/// Config/hook/instruction entries inside a provider runtime directory that must remain
+/// non-writable in non-overlay sandboxes so scripts cannot plant hooks for the main session.
+/// Includes nested Pi (`~/.pi/agent/...`) and Gemini config paths.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const PROVIDER_CONFIG_POISON_ENTRIES: &[&str] = &[
+    "settings.json",
+    "settings.local.json",
+    "hooks",
+    "plugins",
+    "commands",
+    "agents",
+    "skills",
+    "extensions",
+    "prompts",
+    "themes",
+    "keybindings.json",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "AGENTS.md",
+    "mcp.json",
+    ".mcp.json",
+    "agent/settings.json",
+    "agent/settings.local.json",
+    "agent/extensions",
+    "agent/prompts",
+    "agent/themes",
+    "agent/keybindings.json",
+    "agent/AGENTS.md",
+    "agent/mcp.json",
+];
+
+/// Safe runtime-data subdirectories inside an active provider directory that may be bound writable
+/// on Linux `KernelReadOnly` (non-overlay `bwrap 0.6.x`) without exposing the provider root dir
+/// (preventing creation of non-existent `settings.json`, `hooks/`, `plugins/`, or `CLAUDE.md`).
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn active_provider_ro_writable_subdirs(provider: ProviderKind) -> &'static [&'static str] {
+    match provider {
+        ProviderKind::ClaudeCode => &[
+            "projects",
+            "todos",
+            "statsig",
+            "shell-snapshots",
+            "session-env",
+            "debug",
+            "file-history",
+            "paste-cache",
+            "plans",
+        ],
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => {
+            &["tmp", "antigravity/brain", "antigravity/conversations"]
+        }
+        ProviderKind::Pi => &["agent/sessions"],
+        _ => &[],
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn is_safe_orbit_home_subpath(candidate: &Path, orbit_home: &Path) -> bool {
+    let cand_canon =
+        canonicalize_with_ancestor(candidate).unwrap_or_else(|| candidate.to_path_buf());
+    let home_canon =
+        canonicalize_with_ancestor(orbit_home).unwrap_or_else(|| orbit_home.to_path_buf());
+    let Ok(rel) = cand_canon.strip_prefix(&home_canon) else {
+        return true;
+    };
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        // Equal to `orbit_home` itself — never re-expose wholesale.
+        return false;
+    };
+    !ORBIT_HOME_SECRET_ENTRIES
+        .iter()
+        .any(|secret| first.eq_ignore_ascii_case(secret))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn side_denied_credential_paths(
+    spec: &SideSandboxSpec,
+    home: &Path,
+) -> io::Result<BTreeSet<PathBuf>> {
+    let mut raw_paths: Vec<PathBuf> = Vec::new();
+    let expand = |p: &str| -> PathBuf {
+        p.strip_prefix("~/")
+            .map_or_else(|| PathBuf::from(p), |suffix| home.join(suffix))
+    };
+
+    for p in orbit_protocol::SANDBOX_CREDENTIAL_PATHS
+        .iter()
+        .copied()
+        .chain(SIDE_EXTRA_CREDENTIAL_PATHS.iter().copied())
+        .chain(spec.extra_denied_read_paths.iter().map(String::as_str))
+    {
+        raw_paths.push(expand(p));
+    }
+
+    // Cross-provider credential isolation: hide every other provider's auth material.
+    if spec.provider != ProviderKind::Codex {
+        raw_paths.push(home.join(".codex/auth.json"));
+    }
+    if spec.provider != ProviderKind::ClaudeCode {
+        raw_paths.push(home.join(".claude/.credentials.json"));
+        raw_paths.push(home.join(".claude.json"));
+    }
+    if !matches!(
+        spec.provider,
+        ProviderKind::Antigravity | ProviderKind::GeminiCli
+    ) {
+        raw_paths.push(home.join(".gemini/oauth_creds.json"));
+        raw_paths.push(home.join(".gemini/google_accounts.json"));
+        raw_paths.push(home.join(".gemini/antigravity"));
+    }
+    if spec.provider != ProviderKind::Pi {
+        raw_paths.push(home.join(".pi/agent/auth.json"));
+    }
+
+    let mut out = BTreeSet::new();
+    for path in raw_paths {
+        if !path.is_absolute() {
+            return Err(invalid("denied paths must be absolute"));
+        }
+        out.insert(path.clone());
+        if let Some(real) = canonicalize_with_ancestor(&path) {
+            out.insert(real);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn active_provider_runtime_dir(provider: ProviderKind, home: &Path) -> Option<PathBuf> {
+    match provider {
+        ProviderKind::ClaudeCode => Some(home.join(".claude")),
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => Some(home.join(".gemini")),
+        ProviderKind::Pi => Some(home.join(".pi")),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn side_bubblewrap_args(
+    spec: &SideSandboxSpec,
+    port: Option<u16>,
+    scratch_root: Option<&Path>,
+) -> io::Result<Vec<OsString>> {
+    let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| invalid("user home unavailable"))?);
+    let home_canon = canonicalize_with_ancestor(&home).unwrap_or_else(|| home.clone());
+    let cwd_canon = canonicalize_with_ancestor(&spec.cwd).unwrap_or_else(|| spec.cwd.clone());
+    let orbit_home_canon =
+        canonicalize_with_ancestor(&spec.orbit_home).unwrap_or_else(|| spec.orbit_home.clone());
+
+    let mut args: Vec<OsString> = [
+        "--die-with-parent",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+
+    if !spec.allow_network || port.is_some() {
+        args.push("--unshare-net".into());
+    }
+
+    // 1. Copy-on-write `$HOME` overlay (when `KernelOverlay` scratch root is provided).
+    let use_overlay = scratch_root.is_some();
+    if let Some(scratch) = scratch_root {
+        let h_up = scratch.join("home_up");
+        let h_wk = scratch.join("home_wk");
+        fs::create_dir_all(&h_up)?;
+        fs::create_dir_all(&h_wk)?;
+        args.extend([
+            "--overlay-src".into(),
+            home_canon.as_os_str().into(),
+            "--overlay".into(),
+            h_up.into(),
+            h_wk.into(),
+            home_canon.as_os_str().into(),
+        ]);
+
+        // If `cwd` lives outside `$HOME` (e.g. `/srv/repo` or `/tmp/repo`), mount a dedicated CoW
+        // overlay on `cwd_canon` so builds/tests succeed without touching the host workspace.
+        if !cwd_canon.starts_with(&home_canon) && cwd_canon.exists() {
+            let c_up = scratch.join("cwd_up");
+            let c_wk = scratch.join("cwd_wk");
+            fs::create_dir_all(&c_up)?;
+            fs::create_dir_all(&c_wk)?;
+            args.extend([
+                "--overlay-src".into(),
+                cwd_canon.as_os_str().into(),
+                "--overlay".into(),
+                c_up.into(),
+                c_wk.into(),
+                cwd_canon.as_os_str().into(),
+            ]);
+        }
+    } else if cwd_canon.starts_with("/tmp") && cwd_canon.exists() {
+        // Non-overlay RO mode: re-mount `cwd` RO after `--tmpfs /tmp`.
+        args.extend([
+            "--ro-bind".into(),
+            cwd_canon.as_os_str().into(),
+            cwd_canon.as_os_str().into(),
+        ]);
+    }
+
+    // 2. Unconditionally hide entire `$ORBIT_HOME`, while selectively re-exposing safe
+    //    workspace worktrees (`cwd`) and non-secret `extra_dirs` (e.g. `attachments`).
+    let cwd_is_orbit_home = cwd_canon == orbit_home_canon;
+    if !cwd_is_orbit_home && orbit_home_canon.is_dir() {
+        args.extend(["--tmpfs".into(), orbit_home_canon.as_os_str().into()]);
+
+        if cwd_canon.starts_with(&orbit_home_canon)
+            && is_safe_orbit_home_subpath(&cwd_canon, &orbit_home_canon)
+            && cwd_canon.exists()
+        {
+            if let Some(scratch) = scratch_root {
+                let c_up = scratch.join("wt_up");
+                let c_wk = scratch.join("wt_wk");
+                fs::create_dir_all(&c_up)?;
+                fs::create_dir_all(&c_wk)?;
+                args.extend([
+                    "--overlay-src".into(),
+                    cwd_canon.as_os_str().into(),
+                    "--overlay".into(),
+                    c_up.into(),
+                    c_wk.into(),
+                    cwd_canon.as_os_str().into(),
+                ]);
+            } else {
+                args.extend([
+                    "--ro-bind".into(),
+                    cwd_canon.as_os_str().into(),
+                    cwd_canon.as_os_str().into(),
+                ]);
+            }
+        }
+
+        for extra in &spec.extra_dirs {
+            let extra_canon = canonicalize_with_ancestor(extra).unwrap_or_else(|| extra.clone());
+            if extra_canon.starts_with(&orbit_home_canon)
+                && is_safe_orbit_home_subpath(&extra_canon, &orbit_home_canon)
+                && extra_canon.exists()
+                && extra_canon != cwd_canon
+            {
+                args.extend([
+                    "--ro-bind".into(),
+                    extra_canon.as_os_str().into(),
+                    extra_canon.as_os_str().into(),
+                ]);
+            }
+        }
+
+        args.extend(["--remount-ro".into(), orbit_home_canon.as_os_str().into()]);
+    } else if cwd_is_orbit_home {
+        // Bizarre edge case where `cwd == $ORBIT_HOME`: hide every individual secret entry.
+        for entry in ORBIT_HOME_SECRET_ENTRIES {
+            let p = orbit_home_canon.join(entry);
+            if p.is_dir() {
+                args.extend([
+                    "--tmpfs".into(),
+                    p.as_os_str().into(),
+                    "--remount-ro".into(),
+                    p.into(),
+                ]);
+            } else if p.exists() {
+                args.extend(["--ro-bind".into(), "/dev/null".into(), p.into()]);
+            }
+        }
+    }
+
+    // Re-expose any non-secret `extra_dirs` located under `/tmp` (masked by `--tmpfs /tmp`).
+    for extra in &spec.extra_dirs {
+        let extra_canon = canonicalize_with_ancestor(extra).unwrap_or_else(|| extra.clone());
+        if extra_canon.starts_with("/tmp") && extra_canon.exists() && extra_canon != cwd_canon {
+            args.extend([
+                "--ro-bind".into(),
+                extra_canon.as_os_str().into(),
+                extra_canon.as_os_str().into(),
+            ]);
+        }
+    }
+
+    // 3. On non-overlay (`KernelReadOnly`), NEVER bind the provider root directory wholesale
+    //    writable (otherwise missing `settings.json`, `hooks/`, or `CLAUDE.md` could be planted
+    //    on the host!). Bind ONLY known safe runtime-data subdirectories that already exist and
+    //    do not contain `cwd`, keeping the provider root strictly read-only.
+    if !use_overlay
+        && let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon)
+        && prov_dir.is_dir()
+    {
+        let prov_canon = canonicalize_with_ancestor(&prov_dir).unwrap_or(prov_dir);
+        for rel_sub in active_provider_ro_writable_subdirs(spec.provider) {
+            let sub = prov_canon.join(rel_sub);
+            if sub.is_dir() {
+                let sub_canon = canonicalize_with_ancestor(&sub).unwrap_or(sub);
+                if sub_canon.starts_with(&prov_canon) && !cwd_canon.starts_with(&sub_canon) {
+                    args.extend([
+                        "--bind".into(),
+                        sub_canon.as_os_str().into(),
+                        sub_canon.as_os_str().into(),
+                    ]);
+                }
+            }
+        }
+    }
+
+    // 4. Hide expanded credential paths (skipping entries already masked inside hidden `$ORBIT_HOME`
+    //    or overlapping `cwd_canon`).
+    for path in side_denied_credential_paths(spec, &home)? {
+        if !cwd_is_orbit_home && orbit_home_canon.is_dir() && path.starts_with(&orbit_home_canon) {
+            continue;
+        }
+        if cwd_canon == path || cwd_canon.starts_with(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            args.extend([
+                "--tmpfs".into(),
+                path.as_os_str().into(),
+                "--remount-ro".into(),
+                path.into(),
+            ]);
+        } else if path.exists() {
+            args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+        }
+    }
+
+    // 5. Block local IPC sockets (`connect()` succeeds even across RO binds!).
+    let mut blocked_run_user: Option<PathBuf> = None;
+    if let Some(uid) = current_unix_uid() {
+        let run_user = PathBuf::from(format!("/run/user/{uid}"));
+        if run_user.is_dir() && !cwd_canon.starts_with(&run_user) {
+            args.extend([
+                "--tmpfs".into(),
+                run_user.as_os_str().into(),
+                "--remount-ro".into(),
+                run_user.as_os_str().into(),
+            ]);
+            blocked_run_user = Some(run_user);
+        }
+    }
+    let podman_dir = Path::new("/run/podman");
+    if podman_dir.is_dir() && !cwd_canon.starts_with(podman_dir) {
+        args.extend([
+            "--tmpfs".into(),
+            podman_dir.as_os_str().into(),
+            "--remount-ro".into(),
+            podman_dir.as_os_str().into(),
+        ]);
+    }
+    for sock in ["/var/run/docker.sock", "/run/docker.sock"] {
+        let p = Path::new(sock);
+        if p.exists() {
+            args.extend(["--ro-bind".into(), "/dev/null".into(), p.into()]);
+        }
+    }
+    if let Some(ssh_sock) = env::var_os("SSH_AUTH_SOCK") {
+        let p = PathBuf::from(ssh_sock);
+        let already_hidden = p.starts_with("/tmp")
+            || blocked_run_user
+                .as_ref()
+                .is_some_and(|ru| p.starts_with(ru));
+        if !already_hidden && p.is_absolute() && p.exists() {
+            args.extend(["--ro-bind".into(), "/dev/null".into(), p.into()]);
+        }
+    }
+
+    // 6. Single-file RO exposures (e.g. scoped read-only MCP config at `/tmp/.orbit-side-mcp.json`).
+    for (host_file, guest_file) in &spec.ro_expose_files {
+        if host_file.exists() {
+            args.extend([
+                "--ro-bind".into(),
+                host_file.as_os_str().into(),
+                guest_file.as_os_str().into(),
+            ]);
+        }
+    }
+
+    // 7. Optional egress bridge for host-configured domain allow/deny policies.
+    if port.is_some() {
+        let socket = spec
+            .bridge_socket
+            .as_deref()
+            .ok_or_else(|| invalid("missing sandbox egress bridge socket"))?;
+        let exe = match spec.bridge_exe.as_deref() {
+            Some(p) => p.to_path_buf(),
+            None => env::current_exe()?,
+        };
+        args.extend([
+            "--ro-bind".into(),
+            socket.as_os_str().into(),
+            "/tmp/.orbit-egress.sock".into(),
+            "--ro-bind".into(),
+            exe.into(),
+            "/tmp/.orbit-net-bridge".into(),
+        ]);
+    }
+
+    // 8. Always `--chdir` to the exact literal `spec.cwd` (never canonicalized) so Claude `--resume`
+    //    finds `~/.claude/projects/<sanitized-cwd>` and preserves KV Prompt Cache!
+    args.extend(["--chdir".into(), spec.cwd.as_os_str().into(), "--".into()]);
+    if let Some(port) = port {
+        args.extend([
+            "/tmp/.orbit-net-bridge".into(),
+            "sandbox-bridge".into(),
+            port.to_string().into(),
+            "--".into(),
+        ]);
+    }
+    Ok(args)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn sbpl_escape_literal(path: &Path) -> io::Result<String> {
+    let s = path
+        .to_str()
+        .filter(|s| !s.chars().any(char::is_control))
+        .ok_or_else(|| invalid("invalid sandbox path"))?;
+    Ok(format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn sbpl_escape_regex(raw: &str) -> io::Result<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(invalid("invalid sandbox regex path"));
+    }
+    let mut escaped = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '"' => {
+                escaped.push_str("\\\"");
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    Ok(escaped)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
+    use std::fmt::Write;
+    let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| invalid("user home unavailable"))?);
+    let home_canon = canonicalize_with_ancestor(&home).unwrap_or_else(|| home.clone());
+    let cwd_canon = canonicalize_with_ancestor(&spec.cwd).unwrap_or_else(|| spec.cwd.clone());
+    let orbit_home_canon =
+        canonicalize_with_ancestor(&spec.orbit_home).unwrap_or_else(|| spec.orbit_home.clone());
+
+    // Deny-default Seatbelt profile (blocks `launchctl submit`, `open -a`, `osascript` escapes).
+    let mut p = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec process-fork)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow file-read*)\n\
+         (allow file-ioctl (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
+         (allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
+         (allow ipc-posix-shm-read* ipc-posix-shm-write-data)\n\
+         (allow mach-lookup\n\
+           (global-name \"com.apple.SecurityServer\")\n\
+           (global-name \"com.apple.SystemConfiguration.configd\")\n\
+           (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")\n\
+           (global-name \"com.apple.dnssd.service\")\n\
+           (global-name \"com.apple.TrustEvaluationAgent\")\n\
+           (global-name \"com.apple.ocspd\")\n\
+           (global-name \"com.apple.CoreServices.coreservicesd\")\n\
+           (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+           (global-name \"com.apple.system.opendirectoryd.membership\")\n\
+           (global-name \"com.apple.system.logger\")\n\
+           (global-name \"com.apple.system.notification_center\")\n\
+           (global-name \"com.apple.cfprefsd.daemon\")\n\
+           (global-name \"com.apple.cfprefsd.agent\")\n\
+           (global-name \"com.apple.distributed_notifications@Uv3\")\n\
+           (global-name \"com.apple.lsd.mapdb\")\n\
+           (global-name \"com.apple.securityd.xpc\")\n\
+           (global-name \"com.apple.networkd\")\n\
+           (global-name \"com.apple.nesessionmanager.content-filter\"))\n",
+    );
+
+    // 1. Writable scratch locations (`/tmp`, `/private/tmp`, per-user `/private/var/folders/<xx>/<yy>`).
+    let mut scratch_roots = BTreeSet::new();
+    scratch_roots.insert(PathBuf::from("/tmp"));
+    scratch_roots.insert(PathBuf::from("/private/tmp"));
+    if let Ok(tmp) = env::temp_dir().canonicalize() {
+        scratch_roots.insert(tmp.clone());
+        // Include parent `/private/var/folders/<xx>/<yyyy>` covering both `T/` and `C/` caches.
+        if tmp.starts_with("/private/var/folders")
+            && let Some(parent) = tmp.parent()
+            && parent.starts_with("/private/var/folders")
+        {
+            scratch_roots.insert(parent.to_path_buf());
+        }
+    }
+    let provider_cache_name = match spec.provider {
+        ProviderKind::ClaudeCode => Some("claude-cli-nodejs"),
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => Some("gemini"),
+        ProviderKind::Pi => Some("pi"),
+        _ => None,
+    };
+    if let Some(cache_name) = provider_cache_name {
+        let lib_cache = home_canon.join("Library/Caches").join(cache_name);
+        if !cwd_canon.starts_with(&lib_cache) {
+            scratch_roots.insert(lib_cache);
+        }
+    }
+    for root in scratch_roots {
+        if !cwd_canon.starts_with(&root) {
+            let _ = writeln!(
+                p,
+                "(allow file-write* (subpath {}))",
+                sbpl_escape_literal(&root)?
+            );
+        }
+    }
+
+    // 2. Explicit workspace write locks BEFORE provider dir allow so `cwd == $HOME` works cleanly.
+    let mut ro_workspaces = BTreeSet::new();
+    ro_workspaces.insert(spec.cwd.clone());
+    ro_workspaces.insert(cwd_canon.clone());
+    for extra in &spec.extra_dirs {
+        ro_workspaces.insert(extra.clone());
+        if let Some(c) = canonicalize_with_ancestor(extra) {
+            ro_workspaces.insert(c);
+        }
+    }
+    for ws in &ro_workspaces {
+        let _ = writeln!(
+            p,
+            "(deny file-write* (subpath {}))",
+            sbpl_escape_literal(ws)?
+        );
+    }
+
+    // 3. Active provider runtime dir writable (NEVER `~/.config` or `~/.local/share` wholesale!),
+    //    immediately followed by config-poisoning write denies (last-match-wins).
+    if let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon) {
+        let prov_canon = canonicalize_with_ancestor(&prov_dir).unwrap_or(prov_dir);
+        if !cwd_canon.starts_with(&prov_canon) {
+            let _ = writeln!(
+                p,
+                "(allow file-write* (subpath {}))",
+                sbpl_escape_literal(&prov_canon)?
+            );
+            if spec.provider == ProviderKind::ClaudeCode
+                && let Some(home_str) = home_canon.to_str()
+            {
+                let escaped_home = sbpl_escape_regex(home_str)?;
+                let _ = writeln!(
+                    p,
+                    "(allow file-write* (regex \"^{escaped_home}/\\\\.claude\\\\.json(\\\\..*)?$\"))"
+                );
+            }
+            for entry in PROVIDER_CONFIG_POISON_ENTRIES {
+                let locked = prov_canon.join(entry);
+                let _ = writeln!(
+                    p,
+                    "(deny file-write* (subpath {}))",
+                    sbpl_escape_literal(&locked)?
+                );
+            }
+            if let Some(prov_str) = prov_canon.to_str() {
+                let escaped_prov = sbpl_escape_regex(prov_str)?;
+                let _ = writeln!(
+                    p,
+                    "(deny file-write* (regex \"^{escaped_prov}/(.*/)?settings[^/]*\\\\.json$\"))"
+                );
+            }
+        }
+    }
+
+    // 4. Denied credential paths + entire `$ORBIT_HOME`.
+    let mut denied = side_denied_credential_paths(spec, &home)?;
+    denied.insert(spec.orbit_home.clone());
+    denied.insert(orbit_home_canon.clone());
+    for path in denied {
+        if cwd_canon == path
+            || (cwd_canon.starts_with(&path) && path != orbit_home_canon && path != spec.orbit_home)
+        {
+            continue;
+        }
+        let _ = writeln!(
+            p,
+            "(deny file-read* file-write* (subpath {}))",
+            sbpl_escape_literal(&path)?
+        );
+    }
+
+    // 5. Safe read-only re-exposures AFTER `$ORBIT_HOME` deny (last-match-wins; write stays denied!).
+    if cwd_canon.starts_with(&orbit_home_canon)
+        && is_safe_orbit_home_subpath(&cwd_canon, &orbit_home_canon)
+    {
+        for w in [&spec.cwd, &cwd_canon] {
+            let _ = writeln!(
+                p,
+                "(allow file-read* (subpath {}))",
+                sbpl_escape_literal(w)?
+            );
+        }
+    }
+    for extra in &spec.extra_dirs {
+        let extra_canon = canonicalize_with_ancestor(extra).unwrap_or_else(|| extra.clone());
+        if extra_canon.starts_with(&orbit_home_canon)
+            && is_safe_orbit_home_subpath(&extra_canon, &orbit_home_canon)
+        {
+            for e in [extra, &extra_canon] {
+                let _ = writeln!(
+                    p,
+                    "(allow file-read* (subpath {}))",
+                    sbpl_escape_literal(e)?
+                );
+            }
+        }
+    }
+    for (host_file, _) in &spec.ro_expose_files {
+        let _ = writeln!(
+            p,
+            "(allow file-read* (literal {}))",
+            sbpl_escape_literal(host_file)?
+        );
+        if let Some(c) = canonicalize_with_ancestor(host_file)
+            && c != *host_file
+        {
+            let _ = writeln!(
+                p,
+                "(allow file-read* (literal {}))",
+                sbpl_escape_literal(&c)?
+            );
+        }
+    }
+
+    // 6. Network policy (denied by `(deny default)` unless explicitly allowed or egress-proxied).
+    if spec.allow_network && port.is_none() {
+        p.push_str("(allow network*)\n");
+    } else if let Some(port) = port {
+        let _ = writeln!(
+            p,
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))"
+        );
+    }
+
+    Ok(p)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -513,6 +1770,272 @@ mod tests {
         };
         let denied = denied_paths(&p2)?;
         assert!(denied.contains(&dir.path().canonicalize()?.join("nonexistent-secret.json")));
+        Ok(())
+    }
+
+    #[test]
+    fn side_sbpl_is_deny_default_and_handles_cwd_home_and_orbit_worktree() -> io::Result<()> {
+        let home = PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/tmp".into()));
+        let orbit_home = home.join(".orbit");
+        let worktree = orbit_home.join("worktrees/demo-wt");
+        let attachments = orbit_home.join("attachments");
+        let mcp_file = orbit_home.join("runtime/claude-side-mcp-test.json");
+
+        // Case 1: cwd == $HOME (C6 precedence check)
+        let spec_home = SideSandboxSpec {
+            provider: ProviderKind::ClaudeCode,
+            cwd: home.clone(),
+            extra_dirs: vec![attachments.clone()],
+            orbit_home: orbit_home.clone(),
+            ro_expose_files: vec![(mcp_file.clone(), PathBuf::from("/tmp/.orbit-side-mcp.json"))],
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+        let mac_home = side_sbpl(&spec_home, None)?;
+        assert!(mac_home.contains("(deny default)"));
+        assert!(!mac_home.contains("(allow default)"));
+        assert!(!mac_home.contains("launchservicesd"));
+        assert!(!mac_home.contains("appleevents"));
+        assert!(!mac_home.contains("launchd.user"));
+        assert!(mac_home.contains("(allow network*)"));
+        // Workspace deny must appear BEFORE provider runtime allow, which must appear BEFORE
+        // config-poisoning denies (`settings.json`, `hooks`, `CLAUDE.md`)!
+        let ws_deny_idx = mac_home
+            .find(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                home.display()
+            ))
+            .expect("cwd deny present");
+        let claude_allow_idx = mac_home
+            .find(".claude\"))")
+            .expect("claude dir allow present");
+        let settings_deny_idx = mac_home
+            .find("settings.json\"))")
+            .expect("settings.json poison deny present");
+        let orbit_deny_idx = mac_home
+            .find(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                orbit_home.display()
+            ))
+            .expect("orbit_home deny present");
+        let mcp_allow_idx = mac_home
+            .find("claude-side-mcp-test.json\"))")
+            .expect("mcp literal allow present");
+        assert!(ws_deny_idx < claude_allow_idx);
+        assert!(claude_allow_idx < settings_deny_idx);
+        assert!(orbit_deny_idx < mcp_allow_idx);
+        // Cross-provider isolation: codex & gemini creds denied for ClaudeCode
+        assert!(mac_home.contains(".codex/auth.json"));
+        assert!(mac_home.contains(".gemini/oauth_creds.json"));
+        assert!(mac_home.contains(".config/gh"));
+
+        // Case 2: cwd inside ~/.orbit/worktrees/... + allow_network = false
+        let spec_wt = SideSandboxSpec {
+            cwd: worktree.clone(),
+            allow_network: false,
+            ..spec_home
+        };
+        let mac_wt = side_sbpl(&spec_wt, None)?;
+        assert!(!mac_wt.contains("(allow network*)"));
+        let wt_orbit_deny = mac_wt
+            .find(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                orbit_home.display()
+            ))
+            .expect("orbit_home deny");
+        let wt_read_allow = mac_wt
+            .find(&format!(
+                "(allow file-read* (subpath \"{}\"))",
+                worktree.display()
+            ))
+            .expect("worktree read re-exposure");
+        assert!(wt_orbit_deny < wt_read_allow);
+        Ok(())
+    }
+
+    #[test]
+    fn side_bwrap_preserves_literal_chdir_and_scrubs_env() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_ws = dir.path().join("real-ws");
+        fs::create_dir_all(&real_ws)?;
+        let sym_ws = dir.path().join("symlink-ws");
+        std::os::unix::fs::symlink(&real_ws, &sym_ws)?;
+
+        let fake_orbit = dir.path().join(".orbit");
+        fs::create_dir_all(fake_orbit.join("runtime"))?;
+        let mcp_file = fake_orbit.join("runtime/mcp.json");
+        fs::write(&mcp_file, b"{}")?;
+
+        let spec = SideSandboxSpec {
+            provider: ProviderKind::ClaudeCode,
+            cwd: sym_ws.clone(),
+            extra_dirs: Vec::new(),
+            orbit_home: fake_orbit,
+            ro_expose_files: vec![(mcp_file, PathBuf::from("/tmp/.orbit-side-mcp.json"))],
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+        let args = side_bubblewrap_args(&spec, None, None)?;
+        let chdir_pos = args
+            .iter()
+            .position(|a| a == "--chdir")
+            .expect("--chdir present");
+        assert_eq!(
+            args[chdir_pos + 1],
+            sym_ws.as_os_str(),
+            "--chdir must preserve the exact literal symlink cwd for Claude --resume KV cache"
+        );
+        assert!(args.contains(&OsString::from("/tmp/.orbit-side-mcp.json")));
+        assert!(!args.contains(&OsString::from("--unshare-net")));
+
+        let prepared = SideSandboxCommand::prepare_with_tier(
+            "/bin/true".as_ref(),
+            Vec::new(),
+            &spec,
+            SideSandboxTier::None,
+        )?;
+        assert!(prepared.remove.contains(&OsString::from("ORBIT_MCP_TOKEN")));
+        assert!(
+            prepared
+                .remove
+                .contains(&OsString::from("ORBIT_PAIRING_SECRET"))
+        );
+        assert!(prepared.remove.contains(&OsString::from("SSH_AUTH_SOCK")));
+        assert!(prepared.remove.contains(&OsString::from("GITHUB_TOKEN")));
+        assert!(prepared.remove.contains(&OsString::from("OPENAI_API_KEY")));
+        assert!(prepared.remove.contains(&OsString::from("GEMINI_API_KEY")));
+        assert!(
+            !prepared
+                .remove
+                .contains(&OsString::from("ANTHROPIC_API_KEY")),
+            "active provider API key must remain intact"
+        );
+        assert!(
+            prepared
+                .env
+                .iter()
+                .any(|(k, v)| k == "GIT_OPTIONAL_LOCKS" && v == "0")
+        );
+        assert!(
+            prepared
+                .env
+                .iter()
+                .any(|(k, v)| k == "GIT_CONFIG_PARAMETERS" && v == "'credential.helper='")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn side_sandbox_live_enforces_cow_and_ro_tiers() -> io::Result<()> {
+        let _guard = crate::tests::SHIM_TEST_LOCK.lock().await;
+        let probe = probe_side_sandbox_support_uncached(false, None);
+        if !probe.kernel_enforced {
+            return Ok(());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let fake_orbit = tmp.path().join("orbit_home");
+        let worktree = fake_orbit.join("worktrees/repo-1");
+        let attachments = fake_orbit.join("attachments");
+        let runtime = fake_orbit.join("runtime");
+        fs::create_dir_all(&worktree)?;
+        fs::create_dir_all(&attachments)?;
+        fs::create_dir_all(&runtime)?;
+        fs::write(worktree.join("hello.txt"), b"original")?;
+        fs::write(fake_orbit.join("mcp-token"), b"super-secret-token")?;
+        fs::write(attachments.join("img.txt"), b"attached-data")?;
+        let mcp_file = runtime.join("claude-side-mcp.json");
+        fs::write(&mcp_file, b"{\"scoped\":true}")?;
+
+        let spec = SideSandboxSpec {
+            provider: ProviderKind::ClaudeCode,
+            cwd: worktree.clone(),
+            extra_dirs: vec![attachments.clone()],
+            orbit_home: fake_orbit.clone(),
+            ro_expose_files: vec![(mcp_file, PathBuf::from("/tmp/.orbit-side-mcp.json"))],
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+
+        // 1. Test KernelReadOnly tier (always supported when kernel_enforced is true):
+        let home_dir = PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/tmp".into()));
+        let probe_claude_settings =
+            home_dir.join(".claude/orbit-btw-nonexistent-settings-probe.json");
+        let ro_cmd = SideSandboxCommand::prepare_with_tier(
+            "/bin/sh".as_ref(),
+            vec![
+                "-c".into(),
+                format!(
+                    "set -e; \
+                     test \"$(cat hello.txt)\" = 'original'; \
+                     test \"$(cat '{}/img.txt')\" = 'attached-data'; \
+                     test ! -e '{}/mcp-token'; \
+                     ! touch should_fail 2>/dev/null; \
+                     ! touch '{}' 2>/dev/null; \
+                     echo ok > /tmp/scratch_ro && test \"$(cat /tmp/scratch_ro)\" = 'ok'; \
+                     echo 'a\nb' | wc -l >/dev/null",
+                    attachments.display(),
+                    fake_orbit.display(),
+                    probe_claude_settings.display(),
+                )
+                .into(),
+            ],
+            &spec,
+            SideSandboxTier::KernelReadOnly,
+        )?;
+        let ro_out = ro_cmd.command().output().await?;
+        assert!(
+            ro_out.status.success(),
+            "KernelReadOnly live test failed: stderr={}",
+            String::from_utf8_lossy(&ro_out.stderr)
+        );
+        assert!(!worktree.join("should_fail").exists());
+        assert!(
+            !probe_claude_settings.exists(),
+            "KernelReadOnly must NEVER allow planting new files in provider root directory"
+        );
+
+        // 2. Test KernelOverlay tier when supported (Linux bwrap >= 0.8):
+        if probe.tier == SideSandboxTier::KernelOverlay {
+            let ov_cmd = SideSandboxCommand::prepare_with_tier(
+                "/bin/sh".as_ref(),
+                vec![
+                    "-c".into(),
+                    format!(
+                        "set -e; \
+                         test \"$(cat hello.txt)\" = 'original'; \
+                         echo 'modified-in-cow' > hello.txt; \
+                         test \"$(cat hello.txt)\" = 'modified-in-cow'; \
+                         echo 'new-artifact' > build.tmp; \
+                         test -f build.tmp; \
+                         test ! -e '{}/mcp-token'; \
+                         test \"$(cat /tmp/.orbit-side-mcp.json)\" = '{{\"scoped\":true}}'",
+                        fake_orbit.display(),
+                    )
+                    .into(),
+                ],
+                &spec,
+                SideSandboxTier::KernelOverlay,
+            )?;
+            let ov_out = ov_cmd.command().output().await?;
+            assert!(
+                ov_out.status.success(),
+                "KernelOverlay live test failed: stderr={}",
+                String::from_utf8_lossy(&ov_out.stderr)
+            );
+            // Host workspace MUST remain 100% byte-identical!
+            assert_eq!(fs::read_to_string(worktree.join("hello.txt"))?, "original");
+            assert!(!worktree.join("build.tmp").exists());
+        }
         Ok(())
     }
 }

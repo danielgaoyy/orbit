@@ -2404,6 +2404,8 @@ fn contains_orbit_secret_reference(lower: &str) -> bool {
                 return true;
             }
             if let Some(sub) = after.strip_prefix('/') {
+                // Handle JSON-escaped Windows separators (`\\` -> `//`) as well as redundant `/`.
+                let sub = sub.trim_start_matches('/');
                 let tok_end = sub
                     .find(|c: char| {
                         c.is_whitespace()
@@ -5360,6 +5362,48 @@ mod tests {
                 )
                 .is_err(),
                 "expected secret path `{secret}` to remain blocked"
+            );
+        }
+
+        // Windows backslash paths (which `serde_json::to_string` escapes as `\\` -> `//`)
+        assert!(
+            evaluate_side_tool(
+                "Read",
+                &serde_json::json!({
+                    "file_path": r"C:\Users\alice\.orbit\worktrees\feat-1\src\main.rs"
+                }),
+                r"C:\Users\alice\.orbit\worktrees\feat-1",
+                true,
+                &SessionMode::Default,
+            )
+            .is_ok()
+        );
+        assert!(
+            evaluate_side_tool(
+                "Read",
+                &serde_json::json!({
+                    "file_path": r"C:\Users\alice\.orbit\attachments\shot.png"
+                }),
+                r"C:\Users\alice\.orbit\worktrees\feat-1",
+                true,
+                &SessionMode::Default,
+            )
+            .is_ok()
+        );
+        for win_secret in [
+            r"C:\Users\alice\.orbit\mcp-token",
+            r"C:\Users\alice\.orbit\worktrees\feat-1\..\..\mcp-token",
+        ] {
+            assert!(
+                evaluate_side_tool(
+                    "Read",
+                    &serde_json::json!({ "file_path": win_secret }),
+                    r"C:\Users\alice\.orbit\worktrees\feat-1",
+                    true,
+                    &SessionMode::Default,
+                )
+                .is_err(),
+                "expected Windows secret path `{win_secret}` to remain blocked"
             );
         }
 

@@ -975,6 +975,17 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 "Sandbox      : {} (available {}, kernel enforced {})",
                 probe.backend, probe.available, probe.kernel_enforced
             );
+            let side_needs_unshare_net = orbit_daemon::sandbox::Boundary::peek_policy(&home_dir)
+                .await
+                .is_some();
+            let side_probe = orbit_shim::sandbox::probe_side_sandbox_support_uncached(
+                side_needs_unshare_net,
+                Some(&home_dir.join("btw-scratch")),
+            );
+            println!(
+                "Side Sandbox : {} (tier {:?}, kernel enforced {})",
+                side_probe.backend, side_probe.tier, side_probe.kernel_enforced
+            );
             println!("=== Orbit Host Diagnostics ===");
             println!("Host ID      : {}", runtime.host_info.host_id);
             println!("Hostname     : {}", runtime.host_info.hostname);

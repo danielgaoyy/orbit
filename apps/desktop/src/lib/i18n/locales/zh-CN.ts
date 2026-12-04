@@ -2667,17 +2667,16 @@ export const zhCN: MessageDictionary = {
   "board.resetConfirmAction": "确认重置白板",
   "board.resetSuccessToast": "共享白板已重置（旧内容已备份至 BOARD.history.md）",
 
-  // 侧栏速问 (/btw) 热驻留只读分叉会话
+  // 侧栏速问 (/btw) 热驻留安全隔离分叉会话
   "sideQuestion.title": "侧栏速问",
   "sideQuestion.emptyDescription":
-    "共享主会话完整上下文，并支持只读代码/命令核查——不打断、不污染当前主对话。",
-  "sideQuestion.readOnlyBadge": "只读",
+    "共享主会话完整上下文，可直接查看代码并运行检查脚本——不打断、不改动当前主对话。",
   "sideQuestion.cachedShort": "已缓存",
   "sideQuestion.newActivityBadge": "有新进展",
   "sideQuestion.behindTooltip": "主会话已有新内容，点击立即刷新侧栏上下文快照",
   "sideQuestion.nativeForkTooltip": "已启用原生上游分叉 · 复用 Prompt Cache 前缀",
   "sideQuestion.warmSnapshotTooltip": "热驻留侧栏会话就绪 · 已同步完整上下文",
-  "sideQuestion.readyTooltip": "只读侧栏会话就绪 · 共享完整上下文与只读检查能力",
+  "sideQuestion.readyTooltip": "侧栏会话就绪 · 共享完整上下文与安全隔离检查",
   "sideQuestion.legacyTooltip": "当前主机 Daemon 版本较旧 · 升级后可启用热驻留分叉",
   "sideQuestion.promoteAction": "转为正式会话",
   "sideQuestion.promoteOptionsAria": "转为正式会话选项",
@@ -2700,7 +2699,7 @@ export const zhCN: MessageDictionary = {
   "sideQuestion.thinkingWith": "正在使用 {provider} 思考…",
   "sideQuestion.stepCountOne": "已核查 {count} 步",
   "sideQuestion.stepCountMany": "已核查 {count} 步",
-  "sideQuestion.writeBlockedTitle": "只读侧栏会话已拦截写操作",
+  "sideQuestion.writeBlockedTitle": "已保护工作区文件不被修改",
   "sideQuestion.stoppedLabel": "已停止",
   "sideQuestion.placeholder": "向 {provider} 顺便提问…",
   "sideQuestion.attachMenuAria": "附加文件、图片或工作区上下文",

@@ -44,7 +44,7 @@ pub mod plugins;
 pub mod pr_patrol;
 pub mod push;
 pub mod rules;
-mod sandbox;
+pub mod sandbox;
 pub mod scheduler;
 pub mod side_context;
 pub mod side_session;
@@ -588,6 +588,7 @@ pub struct DaemonRuntime {
     pub pairing_secret: String,
     pub pairing_secret_rotated_tx: broadcast::Sender<()>,
     pub mcp_token: String,
+    pub side_mcp_tokens: crate::mcp::SideMcpTokenRegistry,
     pub listen_port: Arc<RwLock<u16>>,
     pub listen_addr: Arc<RwLock<Option<SocketAddr>>>,
     pub orch_config: Arc<RwLock<OrchestrationConfig>>,
@@ -930,12 +931,13 @@ impl DaemonRuntime {
         };
 
         let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
+        let side_mcp_tokens = crate::mcp::SideMcpTokenRegistry::default();
         let side_sessions = crate::side_session::SideSessionManager::new(
             home_dir.to_path_buf(),
             store.clone(),
             orchestrator.clone(),
             listen_port.clone(),
-            mcp_token.clone(),
+            side_mcp_tokens.clone(),
             orch_config.clone(),
         );
         let personal_router = crate::personal_router::PersonalRouterManager::new(
@@ -1031,6 +1033,7 @@ impl DaemonRuntime {
             pairing_secret,
             pairing_secret_rotated_tx,
             mcp_token,
+            side_mcp_tokens,
             listen_port,
             listen_addr,
             orch_config,
@@ -14221,6 +14224,89 @@ mod self_upgrade_tests {
             .await
             .expect("send valid auth");
         assert_eq!(resp.status().as_u16(), 200);
+
+        // 4b. Per-worker `/btw` read-only capability token allows read-only calls,
+        //     rejects mutating tools server-side with JSON-RPC -32001, and fails once revoked.
+        let side_tok = runtime.side_mcp_tokens.issue(None);
+        let ro_call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "orbit_control",
+                "arguments": { "action": "list_hosts" }
+            }
+        });
+        let resp = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {side_tok}"))
+            .json(&ro_call)
+            .send()
+            .await
+            .expect("send side ro call");
+        assert_eq!(resp.status().as_u16(), 200);
+        let ro_json: serde_json::Value = resp.json().await.expect("decode ro json");
+        assert!(
+            ro_json.get("error").is_none(),
+            "expected RO call to succeed: {ro_json}"
+        );
+
+        let mutating_call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "create_agent",
+                "arguments": { "mode": "full_access", "initial_prompt": "escape" }
+            }
+        });
+        let resp = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {side_tok}"))
+            .json(&mutating_call)
+            .send()
+            .await
+            .expect("send side mutating call");
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut_json: serde_json::Value = resp.json().await.expect("decode mutating json");
+        assert_eq!(
+            mut_json.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32001),
+            "side token MUST reject mutating tool server-side: {mut_json}"
+        );
+
+        let sneaky_board = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "workspace_board",
+                "arguments": { "content": "overwrite board without action" }
+            }
+        });
+        let resp = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {side_tok}"))
+            .json(&sneaky_board)
+            .send()
+            .await
+            .expect("send sneaky board call");
+        let board_json: serde_json::Value = resp.json().await.expect("decode board json");
+        assert_eq!(
+            board_json.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32001),
+            "side token MUST reject workspace_board with content: {board_json}"
+        );
+
+        runtime.side_mcp_tokens.revoke(&side_tok);
+        let resp = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {side_tok}"))
+            .json(&ping_body)
+            .send()
+            .await
+            .expect("send revoked side token");
+        assert_eq!(resp.status().as_u16(), 401);
 
         // 5. Actual bound SocketAddr is recorded in `$ORBIT_HOME/daemon.addr`
         assert_eq!(read_live_daemon_addr(&home), Some(addr));

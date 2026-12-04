@@ -129,7 +129,7 @@ struct SideQuestionPanel: View {
                         .foregroundStyle(palette.fgPrimary)
                 }
 
-                Text("Read-only side thread with full context of this session. Does not interrupt or pollute your main agent run.")
+                Text("Side thread with full context of this session. Inspects code and runs checks without interrupting or modifying your main run.")
                     .orbitSubheadStyle()
                     .foregroundStyle(palette.fgSecondary)
             }

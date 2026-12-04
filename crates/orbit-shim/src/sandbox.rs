@@ -841,7 +841,7 @@ pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) {
     }
 }
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(target_os = "linux")]
 fn create_side_scratch_dir(preferred_base: Option<&Path>) -> io::Result<tempfile::TempDir> {
     if let Some(base) = preferred_base
         && crate::ensure_private_dir(base).is_ok()
@@ -953,6 +953,7 @@ fn populate_side_env_scrubbing(
 
 /// Orbit-home subdirectories/files that hold daemon state, sockets, or secrets and must NEVER be
 /// re-exposed into a `/btw` sandbox even if passed as `cwd` or `extra_dirs`.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 const ORBIT_HOME_SECRET_ENTRIES: &[&str] = &[
     "pairing-secret",
     "daemon.json",
@@ -981,6 +982,7 @@ const ORBIT_HOME_SECRET_ENTRIES: &[&str] = &[
 ];
 
 /// Expanded `/btw` credential paths hidden in addition to `SANDBOX_CREDENTIAL_PATHS`.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 const SIDE_EXTRA_CREDENTIAL_PATHS: &[&str] = &[
     "~/.config/gh",
     "~/.git-credentials",
@@ -1317,9 +1319,16 @@ fn side_bubblewrap_args(
         }
     }
 
-    // 4. Hide expanded credential paths (skipping entries already masked inside hidden `$ORBIT_HOME`
-    //    or overlapping `cwd_canon`).
+    // 4. Hide expanded credential paths (canonicalized & deduplicated so `bwrap` never tries to
+    //    mount through absolute symlinks like `/var/run -> /run` on Ubuntu; mounting on the
+    //    canonical path hides the underlying inode through every symlink pointing to it).
+    let mut canonical_denied = BTreeSet::new();
     for path in side_denied_credential_paths(spec, &home)? {
+        if let Ok(real) = fs::canonicalize(&path) {
+            canonical_denied.insert(real);
+        }
+    }
+    for path in canonical_denied {
         if !cwd_is_orbit_home && orbit_home_canon.is_dir() && path.starts_with(&orbit_home_canon) {
             continue;
         }
@@ -1339,21 +1348,27 @@ fn side_bubblewrap_args(
     }
 
     // 5. Block local IPC sockets (`connect()` succeeds even across RO binds!).
+    //    Always canonicalize mount destinations before passing to `bwrap` (on Ubuntu/Debian,
+    //    `/var/run` is an absolute symlink `-> /run`, so binding `/var/run/docker.sock` fails
+    //    with ENOENT inside bwrap's pre-pivot root whereas canonical `/run/docker.sock` hides both).
     let mut blocked_run_user: Option<PathBuf> = None;
-    if let Some(uid) = current_unix_uid() {
-        let run_user = PathBuf::from(format!("/run/user/{uid}"));
-        if run_user.is_dir() && !cwd_canon.starts_with(&run_user) {
-            args.extend([
-                "--tmpfs".into(),
-                run_user.as_os_str().into(),
-                "--remount-ro".into(),
-                run_user.as_os_str().into(),
-            ]);
-            blocked_run_user = Some(run_user);
-        }
+    if let Some(uid) = current_unix_uid()
+        && let Ok(run_user) = fs::canonicalize(format!("/run/user/{uid}"))
+        && run_user.is_dir()
+        && !cwd_canon.starts_with(&run_user)
+    {
+        args.extend([
+            "--tmpfs".into(),
+            run_user.as_os_str().into(),
+            "--remount-ro".into(),
+            run_user.as_os_str().into(),
+        ]);
+        blocked_run_user = Some(run_user);
     }
-    let podman_dir = Path::new("/run/podman");
-    if podman_dir.is_dir() && !cwd_canon.starts_with(podman_dir) {
+    if let Ok(podman_dir) = fs::canonicalize("/run/podman")
+        && podman_dir.is_dir()
+        && !cwd_canon.starts_with(&podman_dir)
+    {
         args.extend([
             "--tmpfs".into(),
             podman_dir.as_os_str().into(),
@@ -1361,20 +1376,30 @@ fn side_bubblewrap_args(
             podman_dir.as_os_str().into(),
         ]);
     }
+    let mut blocked_sockets = BTreeSet::new();
     for sock in ["/var/run/docker.sock", "/run/docker.sock"] {
-        let p = Path::new(sock);
-        if p.exists() {
-            args.extend(["--ro-bind".into(), "/dev/null".into(), p.into()]);
+        if let Ok(real) = fs::canonicalize(sock) {
+            blocked_sockets.insert(real);
         }
     }
     if let Some(ssh_sock) = env::var_os("SSH_AUTH_SOCK") {
         let p = PathBuf::from(ssh_sock);
-        let already_hidden = p.starts_with("/tmp")
+        if p.is_absolute()
+            && let Ok(real) = fs::canonicalize(&p)
+        {
+            blocked_sockets.insert(real);
+        }
+    }
+    for sock_path in blocked_sockets {
+        let already_hidden = sock_path.starts_with("/tmp")
             || blocked_run_user
                 .as_ref()
-                .is_some_and(|ru| p.starts_with(ru));
-        if !already_hidden && p.is_absolute() && p.exists() {
-            args.extend(["--ro-bind".into(), "/dev/null".into(), p.into()]);
+                .is_some_and(|ru| sock_path.starts_with(ru))
+            || (!cwd_is_orbit_home
+                && orbit_home_canon.is_dir()
+                && sock_path.starts_with(&orbit_home_canon));
+        if !already_hidden && sock_path.exists() {
+            args.extend(["--ro-bind".into(), "/dev/null".into(), sock_path.into()]);
         }
     }
 
@@ -1893,6 +1918,10 @@ mod tests {
         );
         assert!(args.contains(&OsString::from("/tmp/.orbit-side-mcp.json")));
         assert!(!args.contains(&OsString::from("--unshare-net")));
+        assert!(
+            !args.contains(&OsString::from("/var/run/docker.sock")),
+            "bwrap mount destinations must be canonicalized (never `/var/run/docker.sock` symlink)"
+        );
 
         let prepared = SideSandboxCommand::prepare_with_tier(
             "/bin/true".as_ref(),

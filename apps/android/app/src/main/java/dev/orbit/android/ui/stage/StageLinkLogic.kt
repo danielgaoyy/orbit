@@ -45,6 +45,10 @@ private val DISALLOWED_SCHEMES = setOf(
     "vbscript:",
     "blob:",
     "about:",
+    "intent:",
+    "content:",
+    "android.resource:",
+    "android-app:",
 )
 
 private val EDITOR_FILE_SCHEMES = setOf(
@@ -244,6 +248,12 @@ fun parseStageLinkTarget(rawHref: String): StageLinkTarget? {
         if (scheme in EDITOR_FILE_SCHEMES) {
             return parseEditorFileSchemeUri(trimmed, scheme.length)
         }
+        if (isSafeNonWebSchemeLink(trimmed)) {
+            return StageLinkTarget(
+                kind = StageLinkTargetKind.EXTERNAL,
+                url = trimmed,
+            )
+        }
         if ("://" in trimmed) return null
     }
 
@@ -358,6 +368,7 @@ fun openStageLink(
     uriHandler: UriHandler,
     onOpenWorkspaceFile: ((path: String, startLine: Int?, endLine: Int?) -> Unit)?,
     onCopyFallback: ((String) -> Unit)? = null,
+    onOpenExternalUrl: ((String) -> Boolean)? = null,
 ) {
     val target = parseStageLinkTarget(rawHref) ?: return
     when (target.kind) {
@@ -375,8 +386,15 @@ fun openStageLink(
             }
         }
         StageLinkTargetKind.EXTERNAL -> {
-            runCatching { uriHandler.openUri(target.url) }
-                .onFailure { onCopyFallback?.invoke(target.url) }
+            if (onOpenExternalUrl != null) {
+                val handled = runCatching { onOpenExternalUrl(target.url) }.getOrDefault(false)
+                if (!handled) {
+                    onCopyFallback?.invoke(target.url)
+                }
+            } else {
+                runCatching { uriHandler.openUri(target.url) }
+                    .onFailure { onCopyFallback?.invoke(target.url) }
+            }
         }
     }
 }

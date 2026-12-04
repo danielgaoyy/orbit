@@ -173,6 +173,7 @@ import {
   normalizeModeSlug,
   normalizeWorkspaceRelPath,
   parseProviderSubagentTimelineJson,
+  parseRfc3339Ms,
   resolveAuthoritativeProjectWorkspaces,
   resolveSubagentActualHostId,
   resolveSubagentDirectParentAgentId,
@@ -503,6 +504,12 @@ export interface OrbitHydratedRootResult {
   hostId: string;
   rootAgentId: string;
   unresolvedHostId: string | null;
+}
+
+export interface ArchivedSessionEntryDto {
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly agent: AgentCardDto;
 }
 
 export type OrbitGitDiffModeState = 'idle' | 'loading' | 'confirmed' | 'unverified';
@@ -863,6 +870,7 @@ export class OrbitHarmonyStore {
   public readonly eventScheduler: OrbitEventFrameScheduler;
 
   @Trace public isNewSessionDraft: boolean = false;
+  @Trace public directoryBrowserHostId: string = '';
   @Trace public keyProtectionMode: string = 'huks_hardware';
   @Trace public showGlobalOverview: boolean = false;
   @Trace public showPersonalAgentSetup: boolean = false;
@@ -1417,12 +1425,20 @@ export class OrbitHarmonyStore {
 
   public handleSchedulerBackgroundHostDirty(hostId: string): void {
     // Strictly avoid polling full HostDetail for unselected background hosts (§3.3),
-    // except when that host is actively visible inside the right side panel.
+    // except when that host is actively visible inside the right side panel or an active modal.
     if (this.shellStore.sidebarOpen || this.shellStore.breakpoint !== 'sm') {
       this.refreshSidebarAsync();
     }
     this.refreshBriefingThrottled(false);
-    if (hostId.length > 0 && this.isHostVisibleInSidePanel(hostId)) {
+    const modalRoute = this.shellStore.modalRoute;
+    const isHostActiveInModal = modalRoute !== null && (
+      modalRoute.hostId === hostId || modalRoute.kind === 'archived'
+    );
+    const isHostActiveInDirBrowser = this.showDirBrowser && this.directoryBrowserHostId === hostId;
+    if (
+      hostId.length > 0 &&
+      (this.isHostVisibleInSidePanel(hostId) || isHostActiveInModal || isHostActiveInDirBrowser)
+    ) {
       this.reloadHostAsync(hostId);
     }
   }
@@ -1739,13 +1755,20 @@ export class OrbitHarmonyStore {
 
   public set showDirBrowser(val: boolean) {
     if (val) {
+      const targetHost = this.directoryBrowserHostId.trim().length > 0
+        ? this.directoryBrowserHostId.trim()
+        : this.selectedHostId;
+      this.directoryBrowserHostId = targetHost;
       this.shellStore.openModal({
         kind: 'directory_browser',
-        hostId: this.selectedHostId,
-        cwd: this.activeCwd
+        hostId: targetHost,
+        cwd: this.getActiveCwdForHost(targetHost) || this.activeCwd
       });
-    } else if (this.shellStore.isModalKindOpen('directory_browser')) {
-      this.shellStore.closeModal();
+    } else {
+      this.directoryBrowserHostId = '';
+      if (this.shellStore.isModalKindOpen('directory_browser')) {
+        this.shellStore.closeModal();
+      }
     }
   }
 
@@ -3842,7 +3865,23 @@ export class OrbitHarmonyStore {
     return presentationId;
   }
 
+  public openExternalBrowserUrl(url: string): void {
+    const clean = url.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    this.shellStore.openExternalBrowser(clean);
+    this.triggerHapticPreset('selection');
+  }
+
   public handlePageBackPress(): boolean {
+    if (this.shellStore.isExternalBrowserPresented) {
+      if (this.shellStore.tryConsumeExternalBrowserBack()) {
+        return true;
+      }
+      this.shellStore.closeExternalBrowser();
+      return true;
+    }
     if (this.shellStore.tryConsumeFullScreenSubpageBack()) {
       return true;
     }
@@ -4076,6 +4115,7 @@ export class OrbitHarmonyStore {
     } else {
       this.refreshSidebarAsync();
     }
+    this.fleetStore.ensureAllHostsDetailsAsync();
     this.personalAgentStore.refreshBriefing(false);
     if (this.pushToken.length > 0) {
       this.syncPushTokenToAllHosts(false);
@@ -4937,8 +4977,12 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public startNewSessionDraft(cwd?: string): void {
+  public startNewSessionDraft(cwd?: string, hostId?: string): void {
     this.navigationSeq += 1;
+    const requestedHost = hostId !== undefined ? hostId.trim() : '';
+    if (requestedHost.length > 0 && requestedHost !== this.selectedHostId) {
+      this.selectHostInternal(requestedHost, false, false);
+    }
     if (this.isCurrentSessionPersonalAgent() && this.selectedHostId.length > 0 && this.selectedAgentId.length > 0) {
       this.markPersonalAgentVisitedNow(this.selectedHostId, this.selectedAgentId);
       this.personalAgentStore.clearActiveVisitKey();
@@ -5757,21 +5801,28 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public pinDirectoryAsProject(dirPath: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || dirPath.trim().length === 0) {
+  public pinDirectoryAsProject(dirPath: string, hostId?: string): void {
+    const targetHost = (hostId !== undefined && hostId.trim().length > 0)
+      ? hostId.trim()
+      : this.selectedHostId;
+    if (this.bridge === null || targetHost.length === 0 || dirPath.trim().length === 0) {
       return;
     }
     try {
       const name = basenameOfPath(dirPath);
-      this.bridge.upsertProjectJson(null, this.selectedHostId, name, JSON.stringify([dirPath]));
-      this.fleetStore.unhideProjectPath(this.selectedHostId, dirPath);
+      this.bridge.upsertProjectJson(null, targetHost, name, JSON.stringify([dirPath]));
+      this.fleetStore.unhideProjectPath(targetHost, dirPath);
       const unhideMap: Record<string, boolean> = {};
-      unhideMap[projectHiddenScopeKey(this.selectedHostId, dirPath)] = false;
+      unhideMap[projectHiddenScopeKey(targetHost, dirPath)] = false;
       const unhidePatch: Record<string, Object> = {};
       unhidePatch['hidden_project_keys'] = unhideMap;
       this.pushUiPreferencesPatch(unhidePatch);
       this.reloadFleet();
-      this.setActiveCwd(dirPath);
+      if (targetHost === this.selectedHostId) {
+        this.setActiveCwd(dirPath);
+      } else {
+        this.hostActiveCwdMap.set(targetHost, dirPath);
+      }
       const displayName = name.trim().length > 0 ? name.trim() : name;
       this.showToast(`Pinned ${displayName}`, false);
       this.triggerHapticPreset('success');
@@ -5924,15 +5975,20 @@ export class OrbitHarmonyStore {
       }
       if (wasSelectedAgent || wasSelectedCwd) {
         let nextCwd = '';
+        let nextHostId = '';
         const remaining = this.fleetStore.sidebarProjectListRows;
         for (let i = 0; i < remaining.length; i += 1) {
           const rowProj = remaining[i].project;
           if (rowProj !== null && rowProj.id !== project.id) {
             nextCwd = rowProj.primary_cwd;
+            nextHostId = rowProj.host_id;
             break;
           }
         }
-        this.startNewSessionDraft(nextCwd.length > 0 ? nextCwd : undefined);
+        this.startNewSessionDraft(
+          nextCwd.length > 0 ? nextCwd : undefined,
+          nextHostId.length > 0 ? nextHostId : undefined
+        );
       }
 
       this.reloadFleet();
@@ -5944,13 +6000,16 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public findPinnedProjectIdForCwd(cwd: string): string {
-    if (cwd.trim().length === 0) {
+  public findPinnedProjectIdForCwd(cwd: string, hostId?: string): string {
+    const targetHost = (hostId !== undefined && hostId.trim().length > 0)
+      ? hostId.trim()
+      : this.selectedHostId;
+    if (cwd.trim().length === 0 || targetHost.length === 0) {
       return '';
     }
     for (let i = 0; i < this.projects.length; i++) {
       const proj = this.projects[i];
-      if (proj.host_id !== this.selectedHostId) {
+      if (proj.host_id !== targetHost) {
         continue;
       }
       for (let j = 0; j < proj.directories.length; j++) {
@@ -5962,8 +6021,8 @@ export class OrbitHarmonyStore {
     return '';
   }
 
-  public unpinWorkspaceByCwd(cwd: string): void {
-    const projId = this.findPinnedProjectIdForCwd(cwd);
+  public unpinWorkspaceByCwd(cwd: string, hostId?: string): void {
+    const projId = this.findPinnedProjectIdForCwd(cwd, hostId);
     if (projId.length === 0) {
       return;
     }
@@ -5984,13 +6043,29 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public browseDirectory(path: string | null): void {
-    if (this.bridge === null || this.selectedHostId.length === 0) {
+  public browseDirectory(path: string | null, hostId?: string): void {
+    const targetHost = (hostId !== undefined && hostId.trim().length > 0)
+      ? hostId.trim()
+      : (this.showDirBrowser && this.directoryBrowserHostId.trim().length > 0
+        ? this.directoryBrowserHostId.trim()
+        : this.selectedHostId);
+    if (this.bridge === null || targetHost.length === 0) {
       return;
     }
-    this.showDirBrowser = true;
+    const alreadyOpen = this.showDirBrowser;
+    this.directoryBrowserHostId = targetHost;
+    this.fleetStore.ensureHostDetailAsync(targetHost);
+    if (!alreadyOpen) {
+      this.shellStore.openModal({
+        kind: 'directory_browser',
+        hostId: targetHost,
+        cwd: path !== null && path.trim().length > 0
+          ? path
+          : (this.getActiveCwdForHost(targetHost) || '~')
+      });
+    }
     try {
-      this.bridge.listDirectory(this.selectedHostId, path);
+      this.bridge.listDirectory(targetHost, path);
     } catch (err) {
       orbitLogWarn('OrbitStore', 'browseDirectory failed', err as Object);
     }
@@ -9687,14 +9762,125 @@ export class OrbitHarmonyStore {
     if (this.shellStore.breakpoint === 'sm') {
       this.sidebarOpen = false;
     }
-    if (this.bridge !== null && this.selectedHostId.length > 0) {
-      this.reloadHost(this.selectedHostId);
+    if (this.bridge !== null) {
+      if (this.hosts.length > 0) {
+        for (let i = 0; i < this.hosts.length; i += 1) {
+          this.reloadHost(this.hosts[i].host_id);
+        }
+      } else if (this.selectedHostId.length > 0) {
+        this.reloadHost(this.selectedHostId);
+      }
     }
     this.shellStore.openModal({
       kind: 'archived',
       hostId: this.selectedHostId
     });
     this.triggerHapticPreset('selection');
+  }
+
+  public allArchivedSessions(): ArchivedSessionEntryDto[] {
+    // Establish reactive V2 dependencies on host details and fleet host list.
+    const _rev = this.fleetStore.hostDetailRevision;
+    const _hostCount = this.hosts.length;
+    if (_rev < 0 || _hostCount < 0) {
+      return [];
+    }
+    const result: ArchivedSessionEntryDto[] = [];
+    const seen: Set<string> = new Set<string>();
+    const hosts = this.hosts;
+    for (let h = 0; h < hosts.length; h += 1) {
+      const host = hosts[h];
+      const detail = this.fleetStore.getCachedHostDetail(host.host_id);
+      if (detail === null) {
+        continue;
+      }
+      for (let i = 0; i < detail.agents.length; i += 1) {
+        const ag = detail.agents[i];
+        const hasArchivedTs = ag.archived_at_rfc3339 !== undefined &&
+          ag.archived_at_rfc3339 !== null &&
+          ag.archived_at_rfc3339.length > 0;
+        if (!hasArchivedTs && ag.status.state !== 'closed') {
+          continue;
+        }
+        const key = `${host.host_id}::${ag.agent_id}`;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        result.push({
+          hostId: host.host_id,
+          hostName: host.display_name,
+          agent: ag
+        });
+      }
+    }
+    if (hosts.length === 0 && this.currentHostDetail !== null && this.selectedHostId.length > 0) {
+      const fallbackHostName = this.currentHostDetail.host.display_name;
+      for (let i = 0; i < this.currentHostDetail.agents.length; i += 1) {
+        const ag = this.currentHostDetail.agents[i];
+        const hasArchivedTs = ag.archived_at_rfc3339 !== undefined &&
+          ag.archived_at_rfc3339 !== null &&
+          ag.archived_at_rfc3339.length > 0;
+        if (hasArchivedTs || ag.status.state === 'closed') {
+          result.push({
+            hostId: this.selectedHostId,
+            hostName: fallbackHostName,
+            agent: ag
+          });
+        }
+      }
+    }
+    result.sort((a: ArchivedSessionEntryDto, b: ArchivedSessionEntryDto): number => {
+      const bMs = parseRfc3339Ms(b.agent.archived_at_rfc3339 ?? b.agent.updated_at_rfc3339);
+      const aMs = parseRfc3339Ms(a.agent.archived_at_rfc3339 ?? a.agent.updated_at_rfc3339);
+      return bMs - aMs;
+    });
+    return result;
+  }
+
+  public totalArchivedSessionsCount(): number {
+    const _rev = this.fleetStore.hostDetailRevision;
+    const _hostCount = this.hosts.length;
+    if (_rev < 0 || _hostCount < 0) {
+      return 0;
+    }
+    let count = 0;
+    const seen: Set<string> = new Set<string>();
+    const hosts = this.hosts;
+    for (let h = 0; h < hosts.length; h += 1) {
+      const host = hosts[h];
+      const detail = this.fleetStore.getCachedHostDetail(host.host_id);
+      if (detail === null) {
+        continue;
+      }
+      for (let i = 0; i < detail.agents.length; i += 1) {
+        const ag = detail.agents[i];
+        const hasArchivedTs = ag.archived_at_rfc3339 !== undefined &&
+          ag.archived_at_rfc3339 !== null &&
+          ag.archived_at_rfc3339.length > 0;
+        if (!hasArchivedTs && ag.status.state !== 'closed') {
+          continue;
+        }
+        const key = `${host.host_id}::${ag.agent_id}`;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        count += 1;
+      }
+    }
+    if (hosts.length === 0 && this.currentHostDetail !== null && this.selectedHostId.length > 0) {
+      for (let i = 0; i < this.currentHostDetail.agents.length; i += 1) {
+        const ag = this.currentHostDetail.agents[i];
+        const hasArchivedTs = ag.archived_at_rfc3339 !== undefined &&
+          ag.archived_at_rfc3339 !== null &&
+          ag.archived_at_rfc3339.length > 0;
+        if (hasArchivedTs || ag.status.state === 'closed') {
+          count += 1;
+        }
+      }
+    }
+    return count;
   }
 
   public archivedAgents(): AgentCardDto[] {
@@ -9726,6 +9912,7 @@ export class OrbitHarmonyStore {
       this.bridge.unarchiveAgent(targetHost, agentId);
       this.clearArchivedSubagentLocalMark(targetHost, agentId);
       this.reloadHost(targetHost);
+      this.refreshSidebarAsync();
       this.showToast('Session restored', false);
       this.triggerHapticPreset('success');
     } catch (err) {
@@ -9734,20 +9921,24 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public deleteSessionPermanently(agentId: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || agentId.length === 0) {
+  public deleteSessionPermanently(agentId: string, hostIdOverride?: string): void {
+    const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
+      ? hostIdOverride.trim()
+      : this.selectedHostId;
+    if (this.bridge === null || targetHost.length === 0 || agentId.length === 0) {
       return;
     }
     try {
-      this.bridge.deleteAgent(this.selectedHostId, agentId);
-      this.disposeDraftExtrasForScope(this.selectedHostId, agentId);
-      const scopeKey = this.sidePanelStore.scopeKeyFor(this.selectedHostId, agentId);
+      this.bridge.deleteAgent(targetHost, agentId);
+      this.disposeDraftExtrasForScope(targetHost, agentId);
+      const scopeKey = this.sidePanelStore.scopeKeyFor(targetHost, agentId);
       this.dropScopeAndRevokeSideQuestion(scopeKey);
-      this.sidePanelStore.removeSubagentTabs(this.selectedHostId, agentId);
-      if (this.selectedAgentId === agentId) {
+      this.sidePanelStore.removeSubagentTabs(targetHost, agentId);
+      if (this.selectedHostId === targetHost && this.selectedAgentId === agentId) {
         this.startNewSessionDraft();
       }
-      this.reloadHost(this.selectedHostId);
+      this.reloadHost(targetHost);
+      this.refreshSidebarAsync();
       this.showToast('Session deleted', false);
       this.triggerHapticPreset('warning');
     } catch (err) {

@@ -597,9 +597,15 @@ export class OrbitShellStore {
   @Trace public mountedSheetPresentationId: number = 0;
   @Trace public sheetLifecycleState: OrbitSheetLifecycleState = 'idle';
   @Trace public pendingModalRoute: OrbitModalRoute | null = null;
+  // Independent non-dismissing external browser cover slot (never overwrites `modalRoute`).
+  @Trace public externalBrowserUrl: string = '';
+  @Trace public isExternalBrowserPresented: boolean = false;
+  @Trace public externalBrowserPresentationId: number = 0;
   private pendingPresentationId: number = 0;
   private activeSheetAppeared: boolean = false;
   private fullScreenSubpageBackHandler: (() => boolean) | null = null;
+  private externalBrowserBackHandler: (() => boolean) | null = null;
+  private externalBrowserBackHandlerId: number = 0;
   private readonly completedSheetDisappearIds: OrbitBoundedCompletedIdSet = new OrbitBoundedCompletedIdSet();
 
   public get isSheetModalPresented(): boolean {
@@ -642,6 +648,84 @@ export class OrbitShellStore {
     }
     try {
       return this.fullScreenSubpageBackHandler();
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  public openExternalBrowser(url: string): number {
+    const clean = url.trim();
+    if (clean.length === 0) {
+      return 0;
+    }
+    this.externalBrowserPresentationId += 1;
+    this.externalBrowserUrl = clean;
+    this.externalBrowserBackHandler = null;
+    this.externalBrowserBackHandlerId = 0;
+    this.isExternalBrowserPresented = true;
+    return this.externalBrowserPresentationId;
+  }
+
+  public closeExternalBrowser(): void {
+    this.closeExternalBrowserById(this.externalBrowserPresentationId);
+  }
+
+  public closeExternalBrowserById(presentationId: number): boolean {
+    if (presentationId <= 0 || presentationId !== this.externalBrowserPresentationId) {
+      return false;
+    }
+    this.isExternalBrowserPresented = false;
+    this.externalBrowserUrl = '';
+    this.externalBrowserBackHandler = null;
+    this.externalBrowserBackHandlerId = 0;
+    return true;
+  }
+
+  public onExternalBrowserDisappeared(presentationId: number): boolean {
+    if (presentationId <= 0 || presentationId !== this.externalBrowserPresentationId) {
+      return false;
+    }
+    this.isExternalBrowserPresented = false;
+    this.externalBrowserUrl = '';
+    this.externalBrowserBackHandler = null;
+    this.externalBrowserBackHandlerId = 0;
+    return true;
+  }
+
+  public setExternalBrowserBackHandler(
+    presentationId: number,
+    handler: (() => boolean) | null
+  ): void {
+    if (presentationId <= 0 || presentationId !== this.externalBrowserPresentationId) {
+      return;
+    }
+    this.externalBrowserBackHandler = handler;
+    this.externalBrowserBackHandlerId = handler !== null ? presentationId : 0;
+  }
+
+  public clearExternalBrowserBackHandler(
+    presentationId: number,
+    handler: () => boolean
+  ): void {
+    if (
+      this.externalBrowserBackHandler === handler &&
+      this.externalBrowserBackHandlerId === presentationId
+    ) {
+      this.externalBrowserBackHandler = null;
+      this.externalBrowserBackHandlerId = 0;
+    }
+  }
+
+  public tryConsumeExternalBrowserBack(): boolean {
+    if (
+      !this.isExternalBrowserPresented ||
+      this.externalBrowserBackHandler === null ||
+      this.externalBrowserBackHandlerId !== this.externalBrowserPresentationId
+    ) {
+      return false;
+    }
+    try {
+      return this.externalBrowserBackHandler();
     } catch (_err) {
       return false;
     }

@@ -979,6 +979,128 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkTrue(OrbitHostConnectionLogic.shouldConnectOnRefresh(.disconnected))
         try checkTrue(OrbitHostConnectionLogic.shouldConnectOnRefresh(nil))
     }
+
+    func testFleetHealthSummaryPillGating() throws {
+        let empty = OrbitFleetHealthLogic.summarize(phases: [])
+        try checkEqual(empty.total, 0)
+        try checkFalse(empty.shouldShowPill)
+
+        let singleOnline = OrbitFleetHealthLogic.summarize(phases: [.onlineDirect])
+        try checkEqual(singleOnline.online, 1)
+        try checkFalse(singleOnline.shouldShowPill)
+
+        let singleOffline = OrbitFleetHealthLogic.summarize(phases: [.disconnected])
+        try checkEqual(singleOffline.offline, 1)
+        try checkTrue(singleOffline.shouldShowPill)
+
+        let singleConnecting = OrbitFleetHealthLogic.summarize(phases: [.connectingRelay])
+        try checkEqual(singleConnecting.connecting, 1)
+        try checkTrue(singleConnecting.shouldShowPill)
+
+        let multi = OrbitFleetHealthLogic.summarize(phases: [.onlineDirect, .onlineRelay, .disconnected])
+        try checkEqual(multi.total, 3)
+        try checkEqual(multi.online, 2)
+        try checkEqual(multi.offline, 1)
+        try checkTrue(multi.shouldShowPill)
+    }
+
+    func testExternalLinkClassificationAndLaunchOrder() throws {
+        for url in [
+            "https://github.com/orbit/orbit/pull/151",
+            "https://acme.feishu.cn/docx/abc123?from=chat#sec",
+            "https://alidocs.dingtalk.com/i/nodes/xyz",
+            "https://172.15.0.1/status",
+            "https://172.32.0.1/status",
+            "http://8.8.8.8:8080/health"
+        ] {
+            try checkEqual(OrbitExternalLinkLogic.classify(url), .publicWeb, "Expected publicWeb for \(url)")
+        }
+
+        for url in [
+            "http://localhost:3000/dashboard",
+            "https://api.localhost:8443/v1",
+            "http://127.0.0.1:6868/",
+            "http://10.0.0.12:5173/",
+            "http://172.16.0.1:3000",
+            "http://172.31.255.254:8000",
+            "http://192.168.1.50:4000",
+            "http://169.254.169.254/latest",
+            "http://100.64.0.10:3000",
+            "http://[::1]:3000/app",
+            "http://[fd00::1]:8080",
+            "http://[fe80::1]:8080",
+            "http://dev-macbook.local:5173/",
+            "http://devbox/build",
+            "https://git.internal/review",
+            "http://nas.lan:8080/logs",
+            "http://router.home.arpa/",
+            "https://devbox.example.ts.net"
+        ] {
+            try checkEqual(OrbitExternalLinkLogic.classify(url), .localOrPrivateWeb, "Expected localOrPrivateWeb for \(url)")
+        }
+
+        for nonWeb in [
+            "mailto:eng@orbit.dev",
+            "tel:+15551234567",
+            "tel:10086",
+            "sms:10086",
+            "slack://open?team=T123"
+        ] {
+            try checkEqual(OrbitExternalLinkLogic.classify(nonWeb), .nonWebScheme, "Expected nonWebScheme for \(nonWeb)")
+        }
+        try checkEqual(
+            OrbitMarkdownLinkLogic.parseLink("tel:+15551234567"),
+            .externalWeb(URL(string: "tel:+15551234567")!)
+        )
+        try checkEqual(
+            OrbitMarkdownLinkLogic.parseLink("tel:10086"),
+            .externalWeb(URL(string: "tel:10086")!)
+        )
+        try checkEqual(
+            OrbitMarkdownLinkLogic.parseLink("javascript:alert(1)"),
+            .unknown("javascript:alert(1)")
+        )
+        if case let .filePath(target) = OrbitMarkdownLinkLogic.parseLink("file:///Users/dev/orbit/README.md#L42") {
+            try checkEqual(target.path, "/Users/dev/orbit/README.md")
+            try checkEqual(target.line, 42)
+        } else {
+            throw LogicTestError("Expected file:// Markdown link to parse as .filePath")
+        }
+        try checkEqual(OrbitMarkdownLinkLogic.parseLink("README:12"), .unknown("README:12"))
+        try checkEqual(OrbitMarkdownLinkLogic.parseLink("README:L12"), .unknown("README:L12"))
+        try checkEqual(OrbitMarkdownLinkLogic.parseLink("word:body"), .unknown("word:body"))
+        if case let .filePath(target) = OrbitMarkdownLinkLogic.parseLink("vscode://file/tmp/a.swift:12") {
+            try checkEqual(target.path, "/tmp/a.swift")
+            try checkEqual(target.line, 12)
+        } else {
+            throw LogicTestError("Expected vscode://file/... Markdown link to parse as .filePath")
+        }
+        try checkEqual(OrbitMarkdownLinkLogic.parseLink("vscode://settings"), .unknown("vscode://settings"))
+        for bad in ["", "   ", "mailto:", "tel:", "javascript:alert(1)", "data:text/html,x", "blob:https://a/1", "file:///tmp/a", "about:blank", "intent://scan/#Intent;end", "content://com.example/1", "android.resource://app/raw/x", "README:12", "README:L12", "word:body", "vscode://file/tmp/a.swift"] {
+            try checkEqual(OrbitExternalLinkLogic.classify(bad), .unsupported, "Expected unsupported for \(bad)")
+        }
+
+        try checkEqual(
+            OrbitExternalLinkLogic.launchOrder(classification: .publicWeb, mode: .smart),
+            [.universalLinkOnly, .inAppSafari, .systemBrowser]
+        )
+        try checkEqual(
+            OrbitExternalLinkLogic.launchOrder(classification: .localOrPrivateWeb, mode: .smart),
+            [.inAppSafari, .systemBrowser]
+        )
+        try checkEqual(
+            OrbitExternalLinkLogic.launchOrder(classification: .publicWeb, mode: .externalBrowser),
+            [.systemBrowser]
+        )
+        try checkEqual(
+            OrbitExternalLinkLogic.launchOrder(classification: .nonWebScheme, mode: .smart),
+            [.systemBrowser]
+        )
+        try checkEqual(
+            OrbitExternalLinkLogic.launchOrder(classification: .unsupported, mode: .smart),
+            []
+        )
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -1033,6 +1155,8 @@ enum OrbitLogicCliMain {
             ("testAuditP1AndP2LogicHelpersAndTerminalScrollbackRingBuffer", suite.testAuditP1AndP2LogicHelpersAndTerminalScrollbackRingBuffer),
             ("testMathFormatterAndLatexUnicode", suite.testMathFormatterAndLatexUnicode),
             ("testHostConnectionRefreshGating", suite.testHostConnectionRefreshGating),
+            ("testFleetHealthSummaryPillGating", suite.testFleetHealthSummaryPillGating),
+            ("testExternalLinkClassificationAndLaunchOrder", suite.testExternalLinkClassificationAndLaunchOrder),
         ]
 
         var passed = 0

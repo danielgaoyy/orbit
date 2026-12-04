@@ -926,6 +926,12 @@ struct SettingsAndQuotasSheet: View {
             if targetHostId.isEmpty {
                 targetHostId = store.selectedHostId ?? store.hosts.first?.hostId ?? ""
             }
+            if let pendingSection = store.pendingSettingsInitialSection {
+                store.pendingSettingsInitialSection = nil
+                if pendingSection == "hosts" && navPath.isEmpty {
+                    navPath = [.hosts()]
+                }
+            }
             Task { @MainActor in
                 store.refreshCloudSyncStatus()
                 if !resolvedHostId.isEmpty {

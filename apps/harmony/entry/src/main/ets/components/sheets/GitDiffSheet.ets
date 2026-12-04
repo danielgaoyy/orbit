@@ -13,6 +13,7 @@ import {
   isAutoCollapsedDiffPath
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { openExternalLinkSmart } from '../../model/OrbitDeviceBridge';
 import { selectDisplayedDiffFiles } from '../../model/OrbitDiffInspectorModel';
 import {
   ORBIT_SHEET_NESTED_SCROLL,
@@ -733,6 +734,22 @@ export struct GitDiffSheet {
                 )
                   .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                   .layoutWeight(1)
+                Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
+                  .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface))
+                  .height(30)
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => {
+                    const prUrl = (this.store.gitPrStatus?.url ?? '').trim();
+                    if (prUrl.length > 0) {
+                      openExternalLinkSmart(
+                        this.getUIContext().getHostContext(),
+                        prUrl,
+                        (url: string): void => {
+                          this.store.openExternalBrowserUrl(url);
+                        }
+                      );
+                    }
+                  })
                 Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
                   .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
                   .height(30)

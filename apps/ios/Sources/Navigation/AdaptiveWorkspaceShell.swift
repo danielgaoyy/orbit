@@ -782,8 +782,8 @@ struct AdaptiveWorkspaceShell: View {
             DirectoryBrowserSheet(store: store)
         case .settings:
             SettingsAndQuotasSheet(store: store, appearanceRaw: $appearanceRaw)
-        case let .workspaceBoard(workspaceId):
-            WorkspaceBoardSheet(store: store, workspaceId: workspaceId)
+        case let .workspaceBoard(workspaceId, hostId):
+            WorkspaceBoardSheet(store: store, workspaceId: workspaceId, hostId: hostId)
         case .sessionOverview:
             SessionOverviewSheet(store: store)
         case .sideQuestion:
@@ -794,11 +794,12 @@ struct AdaptiveWorkspaceShell: View {
             AutomationsSheet(store: store)
         case .archivedThreads:
             ArchivedThreadsSheet(store: store)
-        case let .spawnPeer(workspaceId):
-            SpawnPeerSheet(store: store, workspaceId: workspaceId)
-        case let .createWorkspace(projectRoot, projectName, isGitRepo, moveAgentId):
+        case let .spawnPeer(workspaceId, hostId):
+            SpawnPeerSheet(store: store, workspaceId: workspaceId, hostId: hostId)
+        case let .createWorkspace(hostId, projectRoot, projectName, isGitRepo, moveAgentId):
             CreateWorkspaceSheet(
                 store: store,
+                hostId: hostId,
                 projectRoot: projectRoot,
                 projectName: projectName,
                 isGitRepo: isGitRepo,
@@ -1860,6 +1861,7 @@ private struct StandaloneGroupButton: View {
                 Button {
                     let proj = store.activeProjectGroup
                     store.presentSheetSafely(.createWorkspace(
+                        hostId: store.selectedHostId,
                         projectRoot: store.activeProjectRoot,
                         projectName: proj?.name ?? OrbitFormatters.shortPath(store.activeProjectRoot),
                         isGitRepo: proj?.isGitRepo ?? store.isActiveCwdGitRepo,

@@ -3,6 +3,7 @@ import {
   DirectoryListingDto,
   DiscoveredProjectDto,
   HostCardDto,
+  HostDetailDto,
   basenameOfPath,
   compactPath,
   cwdPathsEquivalent
@@ -62,19 +63,49 @@ export struct DirectoryBrowserSheet {
   }
 
   @Computed
+  get targetHostId(): string {
+    const scoped = this.store.directoryBrowserHostId.trim();
+    return scoped.length > 0 ? scoped : this.store.selectedHostId;
+  }
+
+  @Computed
   get activeHostCard(): HostCardDto | null {
+    const target = this.targetHostId;
+    if (target.length > 0) {
+      const card = this.store.fleetStore.getHostById(target);
+      if (card !== null) {
+        return card;
+      }
+    }
     return resolveSelectedHost(this.store);
   }
 
   @Computed
+  get targetHostDetail(): HostDetailDto | null {
+    const _rev = this.store.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return null;
+    }
+    const target = this.targetHostId;
+    if (target.length > 0) {
+      return this.store.fleetStore.getCachedHostDetail(target);
+    }
+    return this.store.currentHostDetail;
+  }
+
+  @Computed
   get listing(): DirectoryListingDto | null {
-    return this.store.currentHostDetail?.directory_listing ?? null;
+    return this.targetHostDetail?.directory_listing ?? null;
   }
 
   @Computed
   get currentPath(): string {
     const l = this.listing;
-    return resolveDirectoryBrowserCurrentPath(l !== null ? l.current_path : null, this.store.activeCwd);
+    const hostFallbackCwd = this.store.getActiveCwdForHost(this.targetHostId);
+    return resolveDirectoryBrowserCurrentPath(
+      l !== null ? l.current_path : null,
+      hostFallbackCwd.length > 0 ? hostFallbackCwd : '~'
+    );
   }
 
   @Computed
@@ -101,7 +132,7 @@ export struct DirectoryBrowserSheet {
 
   @Computed
   get filteredRepos(): DiscoveredProjectDto[] {
-    const repos = this.store.currentHostDetail?.discovered_projects ?? [];
+    const repos = this.targetHostDetail?.discovered_projects ?? [];
     const q = this.normalizedFilter;
     const out: DiscoveredProjectDto[] = [];
     for (let i = 0; i < repos.length; i++) {
@@ -173,9 +204,10 @@ export struct DirectoryBrowserSheet {
   @Computed
   get isCurrentPinned(): boolean {
     const path = this.currentPath;
+    const target = this.targetHostId;
     for (let i = 0; i < this.store.projects.length; i++) {
       const proj = this.store.projects[i];
-      if (proj.host_id !== this.store.selectedHostId) {
+      if (proj.host_id !== target) {
         continue;
       }
       for (let j = 0; j < proj.directories.length; j++) {
@@ -203,7 +235,7 @@ export struct DirectoryBrowserSheet {
     dismissHarmonyKeyboard(this.getUIContext());
     if (target.trim().length > 0) {
       this.filterQuery = '';
-      this.store.browseDirectory(target);
+      this.store.browseDirectory(target, this.targetHostId);
       this.store.triggerHapticPreset('selection');
     }
   }
@@ -321,7 +353,7 @@ export struct DirectoryBrowserSheet {
                             .borderRadius(OrbitTokens.RADIUS_SM)
                             .onClick(() => {
                               this.filterQuery = '';
-                              this.store.browseDirectory(seg.targetPath);
+                              this.store.browseDirectory(seg.targetPath, this.targetHostId);
                               this.store.triggerHapticPreset('selection');
                             })
                         }
@@ -491,7 +523,7 @@ export struct DirectoryBrowserSheet {
                     .onClick(() => {
                       dismissHarmonyKeyboard(this.getUIContext());
                       this.filterQuery = '';
-                      this.store.browseDirectory(ri.item.path);
+                      this.store.browseDirectory(ri.item.path, this.targetHostId);
                       this.store.triggerHapticPreset('selection');
                     })
                   }
@@ -573,8 +605,9 @@ export struct DirectoryBrowserSheet {
                     .backgroundColor(Color.Transparent)
                     .onClick(() => {
                       dismissHarmonyKeyboard(this.getUIContext());
-                      this.store.startNewSessionDraft(ri.item.path);
+                      const targetHost = this.targetHostId;
                       this.store.showDirBrowser = false;
+                      this.store.startNewSessionDraft(ri.item.path, targetHost);
                     })
                   }
                 })
@@ -664,10 +697,11 @@ export struct DirectoryBrowserSheet {
             )
             .onClick(() => {
               const path = this.currentPath;
+              const targetHost = this.targetHostId;
               if (this.isCurrentPinned) {
-                this.store.unpinWorkspaceByCwd(path);
+                this.store.unpinWorkspaceByCwd(path, targetHost);
               } else {
-                this.store.pinDirectoryAsProject(path);
+                this.store.pinDirectoryAsProject(path, targetHost);
               }
             })
 
@@ -682,8 +716,10 @@ export struct DirectoryBrowserSheet {
               .height(OrbitTokens.HIT_MIN)
               .onClick(() => {
                 dismissHarmonyKeyboard(this.getUIContext());
-                this.store.startNewSessionDraft(this.currentPath);
+                const targetHost = this.targetHostId;
+                const chosenPath = this.currentPath;
                 this.store.showDirBrowser = false;
+                this.store.startNewSessionDraft(chosenPath, targetHost);
               })
           }
           .width('100%')

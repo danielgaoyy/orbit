@@ -15,7 +15,7 @@ import {
   extractQuotedSourceText
 } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { openExternalWebUrl } from '../../model/OrbitDeviceBridge';
+import { openExternalLinkSmart } from '../../model/OrbitDeviceBridge';
 import { parseStageLinkTarget, resolveStageFileLinkPath } from './StageLinkLogic';
 import {
   ORBIT_COLOR,
@@ -192,7 +192,12 @@ function openStageMarkdownLink(
       return;
     }
   }
-  if (target.kind === 'external' && openExternalWebUrl(hostContext, target.url)) {
+  if (
+    target.kind === 'external' &&
+    openExternalLinkSmart(hostContext, target.url, (url: string): void => {
+      store.openExternalBrowserUrl(url);
+    })
+  ) {
     return;
   }
   store.copyToClipboard(href, $r('app.string.stage_copied_link'));

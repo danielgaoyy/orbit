@@ -1,11 +1,10 @@
 import {
-  AgentCardDto,
   basenameOfPath,
   formatCompactRelativeTime,
   formatProviderLabel
 } from '../../model/OrbitTypes';
 import { orbitRuntime } from '../../model/OrbitRuntime';
-import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { ArchivedSessionEntryDto, OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
@@ -29,33 +28,44 @@ export struct ArchivedSessionsSheet {
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   @Computed
-  get archivedList(): AgentCardDto[] {
-    return this.store.archivedAgents();
+  get archivedList(): ArchivedSessionEntryDto[] {
+    return this.store.allArchivedSessions();
   }
 
   @Computed
-  get filteredArchivedList(): AgentCardDto[] {
+  get filteredArchivedList(): ArchivedSessionEntryDto[] {
     const list = this.archivedList;
     const q = this.searchQuery.trim().toLowerCase();
     if (q.length === 0) {
       return list;
     }
-    const out: AgentCardDto[] = [];
+    const out: ArchivedSessionEntryDto[] = [];
     for (let i = 0; i < list.length; i++) {
-      const ag = list[i];
+      const entry = list[i];
+      const ag = entry.agent;
       if (
         ag.title.toLowerCase().includes(q) ||
         ag.cwd.toLowerCase().includes(q) ||
+        entry.hostName.toLowerCase().includes(q) ||
         formatProviderLabel(ag.provider).toLowerCase().includes(q)
       ) {
-        out.push(ag);
+        out.push(entry);
       }
     }
     return out;
   }
 
-  private confirmPermanentDelete(agent: AgentCardDto): void {
-    const originHostId = this.store.selectedHostId;
+  private resolveEntrySecondaryMeta(entry: ArchivedSessionEntryDto): string {
+    const folder = basenameOfPath(entry.agent.cwd);
+    if (this.store.hosts.length > 1 && entry.hostName.trim().length > 0) {
+      return folder.length > 0 ? `${entry.hostName} · ${folder}` : entry.hostName;
+    }
+    return folder;
+  }
+
+  private confirmPermanentDelete(entry: ArchivedSessionEntryDto): void {
+    const agent = entry.agent;
+    const targetHostId = entry.hostId;
     const label = agent.title.trim().length > 0 ? agent.title.trim() : formatProviderLabel(agent.provider);
     this.getUIContext().showAlertDialog({
       title: $r('app.string.archived_delete_title', label),
@@ -72,9 +82,7 @@ export struct ArchivedSessionsSheet {
         value: $r('app.string.action_delete'),
         fontColor: this.store.palette.statusDanger,
         action: () => {
-          if (this.store.selectedHostId === originHostId) {
-            this.store.deleteSessionPermanently(agent.agent_id);
-          }
+          this.store.deleteSessionPermanently(agent.agent_id, targetHostId);
         }
       }
     });
@@ -155,23 +163,25 @@ export struct ArchivedSessionsSheet {
         List({ space: OrbitTokens.SPACE_SM }) {
           ForEach(
             this.filteredArchivedList,
-            (ag: AgentCardDto) => {
+            (entry: ArchivedSessionEntryDto) => {
               ListItem() {
                 Column({ space: 0 }) {
                   OrbitAgentListItem({
                     variant: 'row',
-                    title: ag.title.trim().length > 0 ? ag.title : formatProviderLabel(ag.provider),
-                    status: mapAgentCardToListStatus(ag),
-                    avatarSeedKey: ag.agent_id,
-                    provider: ag.provider,
+                    title: entry.agent.title.trim().length > 0
+                      ? entry.agent.title
+                      : formatProviderLabel(entry.agent.provider),
+                    status: mapAgentCardToListStatus(entry.agent),
+                    avatarSeedKey: entry.agent.agent_id,
+                    provider: entry.agent.provider,
                     modelLabel: resolveCompactAgentModelLabel(
-                      ag,
-                      this.store.currentHostDetail?.provider_catalogs ?? []
+                      entry.agent,
+                      this.store.fleetStore.getCachedHostDetail(entry.hostId)?.provider_catalogs ?? []
                     ),
-                    effortLabel: resolveAgentEffortDisplay(ag),
-                    agentLabel: formatProviderLabel(ag.provider),
-                    secondaryMeta: basenameOfPath(ag.cwd),
-                    titleTrailingText: formatCompactRelativeTime(ag.updated_at_rfc3339),
+                    effortLabel: resolveAgentEffortDisplay(entry.agent),
+                    agentLabel: formatProviderLabel(entry.agent.provider),
+                    secondaryMeta: this.resolveEntrySecondaryMeta(entry),
+                    titleTrailingText: formatCompactRelativeTime(entry.agent.updated_at_rfc3339),
                     interactive: false
                   })
 
@@ -188,7 +198,7 @@ export struct ArchivedSessionsSheet {
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .padding({ left: 14, right: 14 })
                       .onClick(() => {
-                        this.store.unarchiveSession(ag.agent_id);
+                        this.store.unarchiveSession(entry.agent.agent_id, entry.hostId);
                       })
 
                     Button({ type: ButtonType.Circle, stateEffect: true }) {
@@ -204,7 +214,7 @@ export struct ArchivedSessionsSheet {
                     .backgroundColor(Color.Transparent)
                     .accessibilityText($r('app.string.archived_delete_a11y'))
                     .onClick(() => {
-                      this.confirmPermanentDelete(ag);
+                      this.confirmPermanentDelete(entry);
                     })
                   }
                   .width('100%')
@@ -223,7 +233,8 @@ export struct ArchivedSessionsSheet {
                 .clip(true)
               }
             },
-            (ag: AgentCardDto): string => `arch_${ag.agent_id}_${ag.updated_at_rfc3339}`
+            (entry: ArchivedSessionEntryDto): string =>
+              `arch_${entry.hostId}_${entry.agent.agent_id}_${entry.agent.updated_at_rfc3339}`
           )
         }
         .width('100%')

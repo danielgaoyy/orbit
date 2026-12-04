@@ -15,12 +15,37 @@ struct DirectoryBrowserSheet: View {
     @State private var activeRequestScope: OrbitHostRequestScope? = nil
     @FocusState private var isPathFieldFocused: Bool
 
+    private var targetHostId: String? {
+        let explicit = store.directoryBrowserHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let explicit, !explicit.isEmpty {
+            return explicit
+        }
+        return store.selectedHostId
+    }
+
+    private var targetHost: FfiHostCard? {
+        guard let hid = targetHostId else { return nil }
+        return store.hosts.first(where: { $0.hostId == hid })
+    }
+
+    private var targetHostDetail: FfiHostDetail? {
+        guard let hid = targetHostId else { return nil }
+        return store.detail(forHostId: hid)
+    }
+
     private var listing: FfiDirectoryListing? {
-        store.currentHostDetail?.directoryListing
+        targetHostDetail?.directoryListing
+    }
+
+    private var initialTargetCwd: String {
+        if targetHostId == store.selectedHostId {
+            return store.activeCwd
+        }
+        return listing?.currentPath ?? "~"
     }
 
     private var currentPath: String {
-        let raw = listing?.currentPath ?? store.activeCwd
+        let raw = listing?.currentPath ?? initialTargetCwd
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "~" : trimmed
     }
@@ -50,7 +75,7 @@ struct DirectoryBrowserSheet: View {
     }
 
     private var filteredRepos: [FfiDiscoveredProject] {
-        let repos = (store.currentHostDetail?.discoveredProjects ?? []).filter {
+        let repos = (targetHostDetail?.discoveredProjects ?? []).filter {
             !$0.path.contains("/worktrees/")
         }
         guard !normalizedFilter.isEmpty else { return repos }
@@ -62,7 +87,7 @@ struct DirectoryBrowserSheet: View {
     }
 
     private var pinnedProjectForCurrentPath: FfiClientProject? {
-        guard let hostId = store.selectedHostId else { return nil }
+        guard let hostId = targetHostId else { return nil }
         return store.projects.first { proj in
             proj.hostId == hostId
                 && proj.directories.contains { OrbitFormatters.arePathsEquivalent($0, currentPath) }
@@ -184,6 +209,21 @@ struct DirectoryBrowserSheet: View {
             .navigationTitle(OrbitL10n.tr("Choose Workspace"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if store.hosts.count > 1, let hostName = targetHost?.displayName, !hostName.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HStack(spacing: 5) {
+                            if let state = targetHost?.connectionState {
+                                Circle()
+                                    .fill(palette.connectionColor(state))
+                                    .frame(width: 6, height: 6)
+                            }
+                            Text(hostName)
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(OrbitL10n.tr("Close")) {
                         dismiss()
@@ -194,24 +234,23 @@ struct DirectoryBrowserSheet: View {
             }
         }
         .onAppear {
-            activeRequestScope = store.captureHostScope()
-            manualPathInput = store.activeCwd
+            activeRequestScope = store.captureHostScope(hostId: targetHostId)
+            manualPathInput = initialTargetCwd
             if !didRequestInitialListing {
                 didRequestInitialListing = true
                 if listing == nil {
-                    browseDirectoryScoped(store.activeCwd == "~" ? nil : store.activeCwd)
+                    browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
                 }
             }
         }
-        .onChange(of: store.hostSelectionEpoch) { _ in
-            // Guard against cross-host switches (H-47): clear stale errors & manual path state
-            activeRequestScope = store.captureHostScope()
+        .onChange(of: store.directoryBrowserHostId) { _ in
+            activeRequestScope = store.captureHostScope(hostId: targetHostId)
             pendingRequestedPath = nil
             manualPathError = nil
             filterQuery = ""
             isEditingPath = false
-            manualPathInput = store.activeCwd
-            browseDirectoryScoped(store.activeCwd == "~" ? nil : store.activeCwd)
+            manualPathInput = initialTargetCwd
+            browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
         }
         .onChange(of: listing?.currentPath) { newPath in
             if let scope = activeRequestScope, !store.isScopeCurrent(scope) {
@@ -270,8 +309,8 @@ struct DirectoryBrowserSheet: View {
     }
 
     private func browseDirectoryScoped(_ path: String?) {
-        activeRequestScope = store.captureHostScope()
-        store.listRemoteDirectory(path)
+        activeRequestScope = store.captureHostScope(hostId: targetHostId)
+        store.listRemoteDirectory(path, hostId: targetHostId)
     }
 
     // MARK: - Top Inline Breadcrumb Trail / Manual Path + Filter Controls (H-40)
@@ -601,7 +640,7 @@ struct DirectoryBrowserSheet: View {
                     let isCurrent = OrbitFormatters.arePathsEquivalent(repo.path, currentPath)
                     Button {
                         OrbitHaptics.trigger(.selection)
-                        store.startNewSessionDraft(cwd: repo.path)
+                        store.startNewSessionDraft(cwd: repo.path, hostId: targetHostId)
                         dismiss()
                     } label: {
                         HStack(spacing: OrbitSpacing.sm + 2) {
@@ -680,7 +719,8 @@ struct DirectoryBrowserSheet: View {
                         } else {
                             store.pinProject(
                                 name: currentFolderName,
-                                directories: [currentPath]
+                                directories: [currentPath],
+                                hostId: targetHostId
                             )
                         }
                     } label: {
@@ -705,9 +745,9 @@ struct DirectoryBrowserSheet: View {
                     Button {
                         OrbitHaptics.trigger(.action)
                         if pinnedProjectForCurrentPath == nil && currentPath != "~" {
-                            store.addProjectDirectory(name: currentFolderName, path: currentPath)
+                            store.addProjectDirectory(hostId: targetHostId, name: currentFolderName, path: currentPath)
                         }
-                        store.startNewSessionDraft(cwd: currentPath)
+                        store.startNewSessionDraft(cwd: currentPath, hostId: targetHostId)
                         dismiss()
                     } label: {
                         Text(OrbitL10n.fmt("Open %@", currentFolderName))

@@ -9,7 +9,12 @@ import {
 } from '../../model/OrbitTypes';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitFleetStore, OrbitSidebarRow } from '../../model/stores/OrbitFleetStore';
+import {
+  OrbitFleetHealthSummary,
+  OrbitFleetStore,
+  OrbitSidebarRow,
+  computeOrbitFleetHealth
+} from '../../model/stores/OrbitFleetStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitTokens,
@@ -22,7 +27,6 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
-  OrbitHostStatusDot,
   OrbitIcon,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
@@ -30,8 +34,7 @@ import {
   OrbitSpinner,
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource,
-  resolveHostStatusColor,
-  resolveSelectedHost
+  resolveHostStatusColor
 } from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
@@ -65,6 +68,7 @@ struct OrbitSidebarProjectRow {
   private isProjectDraftActive(): boolean {
     return (
       this.store.isNewSessionDraft &&
+      this.store.selectedHostId === this.projectGroup.host_id &&
       cwdPathsEquivalent(this.projectGroup.primary_cwd, this.store.activeCwd)
     );
   }
@@ -78,7 +82,7 @@ struct OrbitSidebarProjectRow {
     if (host === null) {
       return false;
     }
-    return !host.is_local && host.connection_state === 'disconnected';
+    return host.connection_state === 'disconnected' || host.connection_state === 'error';
   }
 
   private canAutoGroup(): boolean {
@@ -349,6 +353,24 @@ struct OrbitSidebarProjectRow {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
 
+      if (this.store.hosts.length > 1 && this.resolveProjectHost() !== null) {
+        Row({ space: 4 }) {
+          Row()
+            .width(OrbitTokens.DOT_SIZE)
+            .height(OrbitTokens.DOT_SIZE)
+            .borderRadius(3)
+            .backgroundColor(resolveHostStatusColor(this.resolveProjectHost()!, this.store))
+            .flexShrink(0)
+          Text(this.resolveProjectHost()!.display_name)
+            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 84 })
+        }
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+      }
+
       if (this.hasCollapsedApproval()) {
         Row()
           .width(OrbitTokens.DOT_SIZE)
@@ -398,7 +420,7 @@ struct OrbitSidebarProjectRow {
           return;
         }
         dismissHarmonyKeyboard(this.getUIContext());
-        this.store.startNewSessionDraft(this.projectGroup.primary_cwd);
+        this.store.startNewSessionDraft(this.projectGroup.primary_cwd, this.projectGroup.host_id);
       })
     }
     .width('100%')
@@ -594,7 +616,7 @@ struct OrbitSidebarConversationRow {
           .attributeModifier(orbitMenuCustomItem())
           .onClick(() => {
             this.showSessionContextMenu = false;
-            this.store.startNewSessionDraft(this.conv.agent.cwd);
+            this.store.startNewSessionDraft(this.conv.agent.cwd, this.conv.host_id);
           })
 
         MenuItem(() => {
@@ -672,6 +694,20 @@ struct OrbitSidebarConversationRow {
     );
   }
 
+  private resolveSecondaryMeta(): string {
+    if (!this.showWorkspaceHint) {
+      return '';
+    }
+    const folder = basenameOfPath(this.conv.agent.cwd);
+    if (this.store.hosts.length > 1) {
+      const host = this.store.fleetStore.getHostById(this.conv.host_id);
+      if (host !== null && host.display_name.trim().length > 0) {
+        return folder.length > 0 ? `${host.display_name} · ${folder}` : host.display_name;
+      }
+    }
+    return folder;
+  }
+
   build() {
     Row() {
       OrbitAgentListItem({
@@ -685,7 +721,7 @@ struct OrbitSidebarConversationRow {
         modelLabel: this.resolveConversationModel(),
         effortLabel: resolveAgentEffortDisplay(this.conv.agent),
         agentLabel: resolveAgentFallbackLabel(this.conv.agent),
-        secondaryMeta: this.showWorkspaceHint ? basenameOfPath(this.conv.agent.cwd) : '',
+        secondaryMeta: this.resolveSecondaryMeta(),
         titleTrailingText: this.resolveConversationRelativeTime(),
         isUnread: this.isRowUnread(),
         isManualUnread: this.conv.agent.attention === 'manual_unread',
@@ -750,8 +786,47 @@ export struct FleetSidebar {
   }
 
   @Computed
-  get selectedHostCard(): HostCardDto | null {
-    return resolveSelectedHost(this.store);
+  get fleetHealth(): OrbitFleetHealthSummary {
+    return computeOrbitFleetHealth(this.fleetStore.hosts);
+  }
+
+  private fleetHealthDotColor(health: OrbitFleetHealthSummary): ResourceColor {
+    if (health.totalCount > 0 && health.onlineCount === health.totalCount) {
+      return this.store.palette.statusDirect;
+    }
+    if (health.onlineCount > 0 || health.connectingCount > 0) {
+      return this.store.palette.statusWarning;
+    }
+    return this.store.palette.statusDanger;
+  }
+
+  private fleetHealthPillLabel(health: OrbitFleetHealthSummary): ResourceStr {
+    if (health.totalCount > 1) {
+      return `${health.onlineCount}/${health.totalCount}`;
+    }
+    if (health.connectingCount > 0) {
+      return $r('app.string.conn_connecting');
+    }
+    return $r('app.string.conn_offline');
+  }
+
+  private fleetHealthA11yLabel(health: OrbitFleetHealthSummary): Resource {
+    if (health.totalCount > 1) {
+      return $r('app.string.sidebar_hostsOnline', health.onlineCount, health.totalCount);
+    }
+    if (health.onlineCount === 0) {
+      return $r('app.string.sidebar_hostOffline');
+    }
+    return $r('app.string.sidebar_manageHosts');
+  }
+
+  private openBrowseDirectoryForHost(hostId: string): void {
+    dismissHarmonyKeyboard(this.getUIContext());
+    if (this.store.windowWidthVp < OrbitTokens.BP_FOLDABLE_MIN) {
+      this.store.sidebarOpen = false;
+    }
+    const hostCwd = this.store.getActiveCwdForHost(hostId);
+    this.store.browseDirectory(hostCwd.length > 0 ? hostCwd : null, hostId);
   }
 
   private hasCustomSortOrFilter(): boolean {
@@ -882,11 +957,11 @@ export struct FleetSidebar {
   }
 
   @Builder
-  private renderHostSwitcherMenu() {
+  private renderAddProjectHostMenu() {
     Menu() {
       MenuItemGroup() {
         MenuItem(() => {
-          this.renderMenuHeader($r('app.string.briefing_hostsTitle'), true);
+          this.renderMenuHeader($r('app.string.sidebar_add_project_from'), true);
         })
           .attributeModifier(orbitMenuHeaderItem(true))
 
@@ -905,38 +980,12 @@ export struct FleetSidebar {
             })
               .attributeModifier(orbitMenuCustomItem(false))
               .onClick(() => {
-                this.store.selectHost(host.host_id);
+                this.openBrowseDirectoryForHost(host.host_id);
                 this.store.triggerHapticPreset('selection');
               })
           },
-          (host: HostCardDto): string => `host_menu_${host.host_id}`
+          (host: HostCardDto): string => `add_proj_host_${host.host_id}`
         )
-      }
-
-      MenuItemGroup() {
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_qr_code'),
-            iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.sidebar_pairNewHost')
-          });
-        })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.store.openHostSettings();
-          })
-
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_zap'),
-            iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.sidebar_connectLocalHost')
-          });
-        })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.store.discoverAndPairLocalDaemon();
-          })
       }
     }
     .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
@@ -1091,29 +1140,46 @@ export struct FleetSidebar {
       .accessibilityText($r('app.string.sidebar_sortAndFilterAria'))
       .bindMenu(this.renderFilterSortMenu())
 
-      Button({ type: ButtonType.Circle, stateEffect: true }) {
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_folder_plus'),
-          iconSize: 15,
-          iconColor: this.store.showDirBrowser
-            ? this.store.palette.accentPrimary
-            : this.store.palette.iconSecondary
+      if (this.store.hosts.length > 1) {
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_folder_plus'),
+            iconSize: 15,
+            iconColor: this.store.showDirBrowser
+              ? this.store.palette.accentPrimary
+              : this.store.palette.iconSecondary
+          })
+        }
+        .width(OrbitTokens.CONTROL_SM)
+        .height(OrbitTokens.CONTROL_SM)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText($r('app.string.sidebar_browseDirectoryAria'))
+        .bindMenu(this.renderAddProjectHostMenu())
+      } else {
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_folder_plus'),
+            iconSize: 15,
+            iconColor: this.store.showDirBrowser
+              ? this.store.palette.accentPrimary
+              : this.store.palette.iconSecondary
+          })
+        }
+        .width(OrbitTokens.CONTROL_SM)
+        .height(OrbitTokens.CONTROL_SM)
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText($r('app.string.sidebar_browseDirectoryAria'))
+        .onClick(() => {
+          if (this.store.hosts.length === 1) {
+            this.openBrowseDirectoryForHost(this.store.hosts[0].host_id);
+          } else {
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.openHostSettings('pair_host');
+          }
         })
       }
-      .width(OrbitTokens.CONTROL_SM)
-      .height(OrbitTokens.CONTROL_SM)
-      .padding(0)
-      .backgroundColor(Color.Transparent)
-      .accessibilityText($r('app.string.sidebar_browseDirectoryAria'))
-      .onClick(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-        if (this.store.windowWidthVp < OrbitTokens.BP_FOLDABLE_MIN) {
-          this.store.sidebarOpen = false;
-        }
-        this.store.browseDirectory(
-          this.store.activeCwd === '~' ? null : this.store.activeCwd
-        );
-      })
     }
     .width('100%')
     .padding({
@@ -1158,48 +1224,6 @@ export struct FleetSidebar {
     .width('100%')
     .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: OrbitTokens.SPACE_MD })
     .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  private renderHostSwitcherPillBody() {
-    OrbitHostStatusDot({
-      host: this.selectedHostCard,
-      dotSize: OrbitTokens.DOT_SIZE
-    })
-
-    Text(this.selectedHostCard !== null ? this.selectedHostCard.display_name : $r('app.string.sidebar_noHostShort'))
-      .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
-      .maxLines(1)
-      .textOverflow({ overflow: TextOverflow.Ellipsis })
-      .layoutWeight(1)
-
-    if (this.selectedHostCard === null) {
-      Text($r('app.string.sidebar_tapToPairHost'))
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .flexShrink(0)
-    }
-
-    if (this.store.otherHostsPendingApprovals() > 0) {
-      Text(`${this.store.otherHostsPendingApprovals()}`)
-        .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Bold))
-        .padding({
-          left: OrbitTokens.SPACE_SM,
-          right: OrbitTokens.SPACE_SM,
-          top: OrbitTokens.SPACE_MICRO,
-          bottom: OrbitTokens.SPACE_MICRO
-        })
-        .borderRadius(OrbitTokens.RADIUS_MD)
-        .backgroundColor(this.store.palette.statusWarningSoft)
-        .flexShrink(0)
-    }
-
-    OrbitIcon({
-      icon: $r('app.media.ic_lucide_chevron_down'),
-      iconSize: 12,
-      iconColor: this.store.palette.fgMuted
-    })
   }
 
   build() {
@@ -1444,17 +1468,56 @@ export struct FleetSidebar {
         )
       }
 
-      // 3. Thumb-Zone Bottom Bar: [ Host Switcher Capsule ] [ Archived ] [ Settings ]
+      // 3. Thumb-Zone Bottom Bar (Desktop Parity + Retained Archived Button):
+      //    [ Settings ] [ Conditional Fleet Health Pill ] [ Archived ]
       Row({ space: OrbitTokens.SPACE_SM }) {
-        if (this.store.hosts.length > 0) {
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_settings'),
+              iconSize: 16,
+              iconColor: this.store.palette.iconSecondary
+            })
+            Text($r('app.string.nav_settings'))
+              .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .layoutWeight(1)
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .backgroundColor(this.store.palette.subtleSurface)
+        .accessibilityText($r('app.string.sidebar_settingsAndHostsAria'))
+        .onClick(() => {
+          dismissHarmonyKeyboard(this.getUIContext());
+          this.store.openHostSettings();
+        })
+
+        if (this.fleetHealth.showPill) {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              this.renderHostSwitcherPillBody()
+            Row({ space: 6 }) {
+              Row()
+                .width(OrbitTokens.DOT_SIZE)
+                .height(OrbitTokens.DOT_SIZE)
+                .borderRadius(3)
+                .backgroundColor(this.fleetHealthDotColor(this.fleetHealth))
+                .flexShrink(0)
+              Text(this.fleetHealthPillLabel(this.fleetHealth))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+                .maxLines(1)
+                .flexShrink(0)
             }
-            .width('100%')
             .alignItems(VerticalAlign.Center)
           }
-          .layoutWeight(1)
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({
             left: OrbitTokens.SPACE_MD,
@@ -1463,17 +1526,26 @@ export struct FleetSidebar {
             bottom: OrbitTokens.SPACE_XS
           })
           .backgroundColor(this.store.palette.subtleSurface)
-          .accessibilityText($r('app.string.sidebar_switchHostAria'))
-          .bindMenu(this.renderHostSwitcherMenu())
-        } else {
+          .accessibilityText(this.fleetHealthA11yLabel(this.fleetHealth))
+          .onClick(() => {
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.openHostSettings('hosts');
+          })
+        } else if (this.store.hosts.length === 0) {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              this.renderHostSwitcherPillBody()
+            Row({ space: 6 }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_server'),
+                iconSize: 14,
+                iconColor: this.store.palette.iconSecondary
+              })
+              Text($r('app.string.sidebar_noHostShort'))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+                .maxLines(1)
+                .flexShrink(0)
             }
-            .width('100%')
             .alignItems(VerticalAlign.Center)
           }
-          .layoutWeight(1)
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({
             left: OrbitTokens.SPACE_MD,
@@ -1484,17 +1556,28 @@ export struct FleetSidebar {
           .backgroundColor(this.store.palette.subtleSurface)
           .accessibilityText($r('app.string.sidebar_pairHostAria'))
           .onClick(() => {
-            this.store.openHostSettings();
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.openHostSettings('pair_host');
           })
         }
 
         if (this.store.hosts.length > 0) {
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_archive'),
-              iconSize: 16,
-              iconColor: this.store.palette.iconPrimary
-            })
+            Stack({ alignContent: Alignment.TopEnd }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_archive'),
+                iconSize: 16,
+                iconColor: this.store.palette.iconPrimary
+              })
+              if (this.store.totalArchivedSessionsCount() > 0) {
+                Row()
+                  .width(6)
+                  .height(6)
+                  .borderRadius(3)
+                  .backgroundColor(this.store.palette.accentPrimary)
+                  .offset({ x: 3, y: -2 })
+              }
+            }
           }
           .width(OrbitTokens.HIT_COMPACT)
           .height(OrbitTokens.HIT_COMPACT)
@@ -1506,23 +1589,6 @@ export struct FleetSidebar {
             this.store.openArchivedSessions();
           })
         }
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_settings'),
-            iconSize: 17,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.sidebar_settingsAndHostsAria'))
-        .onClick(() => {
-          dismissHarmonyKeyboard(this.getUIContext());
-          this.store.openHostSettings();
-        })
       }
       .width('100%')
       .padding({

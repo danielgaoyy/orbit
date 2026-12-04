@@ -5723,5 +5723,45 @@
     "en": "Complex formula",
     "zh-CN": "复杂公式",
     "ja": "複雑な数式"
+  },
+  "sidebar_add_project_from": {
+    "en": "Add project from",
+    "zh-CN": "选择主机添加项目",
+    "ja": "ホストからプロジェクトを追加"
+  },
+  "browser_open_in_system": {
+    "en": "Open in Browser",
+    "zh-CN": "在系统浏览器打开",
+    "ja": "ブラウザで開く"
+  },
+  "browser_copy_link": {
+    "en": "Copy Link",
+    "zh-CN": "复制链接",
+    "ja": "リンクをコピー"
+  },
+  "browser_back_a11y": {
+    "en": "Back",
+    "zh-CN": "后退",
+    "ja": "戻る"
+  },
+  "browser_forward_a11y": {
+    "en": "Forward",
+    "zh-CN": "前进",
+    "ja": "進む"
+  },
+  "browser_reload_a11y": {
+    "en": "Reload",
+    "zh-CN": "刷新",
+    "ja": "再読み込み"
+  },
+  "browser_more_a11y": {
+    "en": "More options",
+    "zh-CN": "更多选项",
+    "ja": "その他のオプション"
+  },
+  "browser_loading_label": {
+    "en": "Loading…",
+    "zh-CN": "正在加载…",
+    "ja": "読み込み中…"
   }
 }

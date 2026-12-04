@@ -11,7 +11,7 @@ struct FleetDrawerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedMoreProjectIds: Set<String> = []
     @State private var isSortFilterPopoverPresented: Bool = false
-    @State private var isHostPickerPresented: Bool = false
+    @State private var isAddWorkspaceHostPickerPresented: Bool = false
     @State private var confirmArchiveWorkspace: (hostId: String, workspace: FfiSidebarWorkspaceGroup, keepUnclassified: Bool)? = nil
     @State private var confirmRemoveProject: FfiSidebarProjectGroup? = nil
 
@@ -47,56 +47,49 @@ struct FleetDrawerView: View {
         store.hosts.first(where: { $0.hostId == hostId })?.displayName
     }
 
-    private var allOrderedProjects: [FfiSidebarProjectGroup] {
-        let all = store.sidebarView?.projects ?? []
-        guard let activeHost = store.selectedHostId else { return all }
-        return all.sorted { lhs, rhs in
-            if (lhs.hostId == activeHost) != (rhs.hostId == activeHost) {
-                return lhs.hostId == activeHost
-            }
-            return false
-        }
+    private func hostCard(for hostId: String) -> FfiHostCard? {
+        store.hosts.first(where: { $0.hostId == hostId })
     }
 
-    private var hostProjects: [FfiSidebarProjectGroup] {
-        guard let hostId = store.selectedHostId else { return [] }
-        return (store.sidebarView?.projects ?? []).filter { $0.hostId == hostId }
+    private var fleetHealth: OrbitFleetHealthSummary {
+        let phases: [OrbitHostConnectionPhase] = store.hosts.map { host in
+            switch host.connectionState {
+            case .onlineDirect: return .onlineDirect
+            case .onlineRelay: return .onlineRelay
+            case .connectingDirect: return .connectingDirect
+            case .connectingRelay: return .connectingRelay
+            case .disconnected: return .disconnected
+            }
+        }
+        return OrbitFleetHealthLogic.summarize(phases: phases)
+    }
+
+    private var allOrderedProjects: [FfiSidebarProjectGroup] {
+        (store.sidebarView?.projects ?? []).filter { !($0.isHomeWorkspace && $0.conversations.isEmpty) }
     }
 
     private var needsAttentionItems: [ScopedConvRow] {
-        let activeHost = store.selectedHostId
         let list = (store.sidebarView?.needsAttention ?? [])
             .filter { !isHiddenSameHostSubagent($0.agent) || $0.agent.isAwaitingPermission }
-            .sorted { lhs, rhs in
-                if (lhs.hostId == activeHost) != (rhs.hostId == activeHost) {
-                    return lhs.hostId == activeHost
-                }
-                return false
-            }
         return list.map { conv in
             ScopedConvRow(
                 id: OrbitSidebarLogic.scopedRowId(section: "attention", hostId: conv.hostId, agentId: conv.agent.agentId),
                 conv: conv,
-                projectName: projectDisplayName(forCwd: conv.agent.cwd)
+                projectName: projectDisplayName(forCwd: conv.agent.cwd, hostId: conv.hostId)
             )
         }
     }
 
     private var pinnedItems: [ScopedConvRow] {
-        let activeHost = store.selectedHostId
+        let attentionKeys = Set(needsAttentionItems.map { "\($0.conv.hostId)::\($0.conv.agent.agentId)" })
         let list = (store.sidebarView?.pinnedConversations ?? [])
             .filter { !isHiddenSameHostSubagent($0.agent) }
-            .sorted { lhs, rhs in
-                if (lhs.hostId == activeHost) != (rhs.hostId == activeHost) {
-                    return lhs.hostId == activeHost
-                }
-                return false
-            }
+            .filter { !attentionKeys.contains("\($0.hostId)::\($0.agent.agentId)") }
         return list.map { conv in
             ScopedConvRow(
                 id: OrbitSidebarLogic.scopedRowId(section: "pinned", hostId: conv.hostId, agentId: conv.agent.agentId),
                 conv: conv,
-                projectName: projectDisplayName(forCwd: conv.agent.cwd)
+                projectName: projectDisplayName(forCwd: conv.agent.cwd, hostId: conv.hostId)
             )
         }
     }
@@ -106,7 +99,10 @@ struct FleetDrawerView: View {
     }
 
     private var activeScheduleCount: Int {
-        (store.currentHostDetail?.schedules ?? []).filter { $0.status == .active }.count
+        store.hosts.reduce(0) { acc, host in
+            let schedules = store.detail(forHostId: host.hostId)?.schedules ?? []
+            return acc + schedules.filter { $0.status == .active }.count
+        }
     }
 
     private var archivedCount: Int {
@@ -182,20 +178,23 @@ struct FleetDrawerView: View {
         return results
     }
 
-    private var searchMatchedProjects: [(id: String, name: String, cwd: String, branch: String?)] {
+    private var searchMatchedProjects: [(id: String, hostId: String, name: String, cwd: String, branch: String?)] {
         guard !trimmedSearchQuery.isEmpty else { return [] }
         let q = trimmedSearchQuery.lowercased()
-        var results: [(id: String, name: String, cwd: String, branch: String?)] = []
-        var seenCwds: Set<String> = []
+        var results: [(id: String, hostId: String, name: String, cwd: String, branch: String?)] = []
+        var seenHostCwds: Set<String> = []
 
         for proj in allOrderedProjects {
+            let hostName = hostDisplayName(for: proj.hostId) ?? ""
             let matched = proj.name.localizedCaseInsensitiveContains(q)
                 || proj.primaryCwd.localizedCaseInsensitiveContains(q)
+                || hostName.localizedCaseInsensitiveContains(q)
                 || (proj.gitBranch?.localizedCaseInsensitiveContains(q) ?? false)
             if matched {
-                seenCwds.insert(proj.primaryCwd)
+                seenHostCwds.insert("\(proj.hostId)::\(proj.primaryCwd)")
                 results.append((
                     id: proj.id,
+                    hostId: proj.hostId,
                     name: proj.name,
                     cwd: proj.primaryCwd,
                     branch: proj.gitBranch
@@ -203,20 +202,26 @@ struct FleetDrawerView: View {
             }
         }
 
-        for dp in store.currentHostDetail?.discoveredProjects ?? [] {
-            let clean = dp.path.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, !seenCwds.contains(clean) else { continue }
-            let matched = dp.name.localizedCaseInsensitiveContains(q)
-                || clean.localizedCaseInsensitiveContains(q)
-                || (dp.gitBranch?.localizedCaseInsensitiveContains(q) ?? false)
-            if matched {
-                seenCwds.insert(clean)
-                results.append((
-                    id: "repo::\(clean)",
-                    name: dp.name.isEmpty ? OrbitFormatters.shortPath(clean) : dp.name,
-                    cwd: clean,
-                    branch: dp.gitBranch
-                ))
+        for host in store.hosts {
+            let discovered = store.detail(forHostId: host.hostId)?.discoveredProjects ?? []
+            for dp in discovered {
+                let clean = dp.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                let dedupKey = "\(host.hostId)::\(clean)"
+                guard !clean.isEmpty, !seenHostCwds.contains(dedupKey) else { continue }
+                let matched = dp.name.localizedCaseInsensitiveContains(q)
+                    || clean.localizedCaseInsensitiveContains(q)
+                    || host.displayName.localizedCaseInsensitiveContains(q)
+                    || (dp.gitBranch?.localizedCaseInsensitiveContains(q) ?? false)
+                if matched {
+                    seenHostCwds.insert(dedupKey)
+                    results.append((
+                        id: "repo::\(host.hostId)::\(clean)",
+                        hostId: host.hostId,
+                        name: dp.name.isEmpty ? OrbitFormatters.shortPath(clean) : dp.name,
+                        cwd: clean,
+                        branch: dp.gitBranch
+                    ))
+                }
             }
         }
         return results
@@ -507,12 +512,23 @@ struct FleetDrawerView: View {
 
             Button {
                 OrbitHaptics.trigger(.selection)
-                if isCompactOverlay {
-                    OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                        store.isDrawerOpen = false
+                if store.hosts.isEmpty {
+                    if isCompactOverlay {
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                            store.isDrawerOpen = false
+                        }
                     }
+                    store.presentSheetSafely(.qrPair)
+                } else if store.hosts.count == 1, let onlyHost = store.hosts.first {
+                    if isCompactOverlay {
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                            store.isDrawerOpen = false
+                        }
+                    }
+                    store.openDirectoryBrowser(hostId: onlyHost.hostId)
+                } else {
+                    isAddWorkspaceHostPickerPresented.toggle()
                 }
-                store.openDirectoryBrowser()
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 13.5, weight: .medium))
@@ -522,6 +538,53 @@ struct FleetDrawerView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(OrbitL10n.tr("Add Workspace"))
+            .orbitCompactPopover(
+                isPresented: $isAddWorkspaceHostPickerPresented,
+                arrowEdge: .top,
+                palette: palette
+            ) {
+                VStack(alignment: .leading, spacing: 6) {
+                    OrbitPopoverSectionHeader(title: OrbitL10n.tr("Add project from"))
+                        .padding(.horizontal, 10)
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(store.hosts, id: \.hostId) { host in
+                                let route = OrbitFormatters.compactTopBarConnectionLabel(for: host)
+                                OrbitPopoverOptionRow(
+                                    title: host.displayName,
+                                    subtitle: route,
+                                    isSelected: false,
+                                    action: {
+                                        OrbitHaptics.trigger(.selection)
+                                        isAddWorkspaceHostPickerPresented = false
+                                        if isCompactOverlay {
+                                            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                                                store.isDrawerOpen = false
+                                            }
+                                        }
+                                        store.openDirectoryBrowser(hostId: host.hostId)
+                                    },
+                                    leading: {
+                                        Circle()
+                                            .fill(palette.connectionColor(host.connectionState))
+                                            .frame(width: 7, height: 7)
+                                            .frame(width: 16, alignment: .center)
+                                    },
+                                    trailingBadge: {
+                                        EmptyView()
+                                    }
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                    }
+                    .frame(height: min(CGFloat(max(1, store.hosts.count)) * 46 + 8, 220))
+                }
+                .padding(.vertical, 10)
+                .frame(width: 248)
+                .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.leading, OrbitSpacing.lg)
         .padding(.trailing, OrbitSpacing.md)
@@ -752,7 +815,7 @@ struct FleetDrawerView: View {
                 sectionHeaderRow("Projects", topPadding: searchMatchedConversations.isEmpty ? 6 : 14)
                 ForEach(searchMatchedProjects, id: \.id) { item in
                     Button {
-                        store.startNewSessionDraft(cwd: item.cwd)
+                        store.startNewSessionDraft(cwd: item.cwd, hostId: item.hostId)
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "folder")
@@ -764,6 +827,18 @@ struct FleetDrawerView: View {
                                 .font(OrbitTypography.body(.medium))
                                 .foregroundStyle(palette.fgPrimary.opacity(0.90))
                                 .lineLimit(1)
+
+                            if store.hosts.count > 1,
+                               let hostName = hostDisplayName(for: item.hostId),
+                               !hostName.isEmpty {
+                                Text(hostName)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(softSurfaceFill, in: Capsule())
+                                    .lineLimit(1)
+                            }
 
                             Spacer(minLength: 4)
 
@@ -809,7 +884,11 @@ struct FleetDrawerView: View {
                 topPadding: needsAttentionItems.isEmpty ? 4 : 12
             )
             ForEach(pinnedItems) { row in
-                sessionRow(conv: row.conv, project: projectForCwd(row.conv.agent.cwd))
+                sessionRow(
+                    conv: row.conv,
+                    project: projectForCwd(row.conv.agent.cwd, hostId: row.conv.hostId),
+                    showHostBadge: true
+                )
             }
         }
 
@@ -845,7 +924,7 @@ struct FleetDrawerView: View {
                 let curatedWorkspaces = project.workspaces.filter { $0.isCurated || $0.isMultiAgent }
                 let visibleUnclassified = (curatedWorkspaces.isEmpty ? project.conversations : project.unclassifiedConversations)
                     .filter { !isHiddenSameHostSubagent($0.agent) }
-                let orgStatus = store.organizeStatus(forProjectRoot: project.primaryCwd)
+                let orgStatus = store.organizeStatus(forProjectRoot: project.primaryCwd, hostId: hostId)
 
                 projectHeaderRow(
                     project: project,
@@ -930,7 +1009,9 @@ struct FleetDrawerView: View {
         indented: Bool
     ) -> some View {
         let selectedIdx = conversations.firstIndex {
-            !store.isDraftNewSession && store.selectedAgentId == $0.agent.agentId
+            !store.isDraftNewSession
+                && store.selectedHostId == $0.hostId
+                && store.selectedAgentId == $0.agent.agentId
         } ?? -1
         let isExpandedAll = expandedMoreProjectIds.contains(project.id)
             || selectedIdx >= Self.maxVisibleConversationsPerProject
@@ -1041,7 +1122,7 @@ struct FleetDrawerView: View {
 
             Button {
                 if isCompactOverlay { store.isDrawerOpen = false }
-                store.openWorkspaceBoard(workspaceId: workspace.workspaceId)
+                store.openWorkspaceBoard(workspaceId: workspace.workspaceId, hostId: project.hostId)
             } label: {
                 Image(systemName: "doc.richtext")
                     .font(.system(size: 11.5, weight: .medium))
@@ -1056,7 +1137,8 @@ struct FleetDrawerView: View {
                 store.startNewSessionDraft(
                     cwd: workspace.cwd,
                     extraDirs: extraDirs,
-                    workspaceId: workspace.workspaceId
+                    workspaceId: workspace.workspaceId,
+                    hostId: project.hostId
                 )
             } label: {
                 Image(systemName: "plus")
@@ -1077,7 +1159,8 @@ struct FleetDrawerView: View {
                 store.startNewSessionDraft(
                     cwd: workspace.cwd,
                     extraDirs: extraDirs,
-                    workspaceId: workspace.workspaceId
+                    workspaceId: workspace.workspaceId,
+                    hostId: project.hostId
                 )
             } label: {
                 Label("New Conversation in Workspace", systemImage: "square.and.pencil")
@@ -1085,14 +1168,14 @@ struct FleetDrawerView: View {
 
             Button {
                 if isCompactOverlay { store.isDrawerOpen = false }
-                store.openWorkspaceBoard(workspaceId: workspace.workspaceId)
+                store.openWorkspaceBoard(workspaceId: workspace.workspaceId, hostId: project.hostId)
             } label: {
                 Label("Open Mission Board", systemImage: "doc.richtext")
             }
 
             Button {
                 if isCompactOverlay { store.isDrawerOpen = false }
-                store.activeSheet = .spawnPeer(workspaceId: workspace.workspaceId)
+                store.activeSheet = .spawnPeer(workspaceId: workspace.workspaceId, hostId: project.hostId)
             } label: {
                 Label("Add Workspace Peer", systemImage: "person.badge.plus")
             }
@@ -1115,7 +1198,8 @@ struct FleetDrawerView: View {
                         Button(target.title) {
                             store.mergeWorkspaces(
                                 sourceWorkspaceId: workspace.workspaceId,
-                                targetWorkspaceId: target.workspaceId
+                                targetWorkspaceId: target.workspaceId,
+                                hostId: project.hostId
                             )
                         }
                     }
@@ -1151,7 +1235,8 @@ struct FleetDrawerView: View {
             store.startNewSessionDraft(
                 cwd: workspace.cwd,
                 extraDirs: Array(project.directories.dropFirst()),
-                workspaceId: workspace.workspaceId
+                workspaceId: workspace.workspaceId,
+                hostId: project.hostId
             )
         } label: {
             HStack(spacing: 6) {
@@ -1211,7 +1296,8 @@ struct FleetDrawerView: View {
                 store.organizeProjectWorkspaces(
                     projectRoot: project.primaryCwd,
                     agentIds: unclassifiedIds,
-                    autoApply: true
+                    autoApply: true,
+                    hostId: project.hostId
                 )
             } label: {
                 HStack(spacing: 3) {
@@ -1280,11 +1366,14 @@ struct FleetDrawerView: View {
                     || $0.agent.attentionLabel == "error"
                     || ($0.isUnread && !$0.agent.isSessionInFlight)
             }
-        let isActiveDraft = store.isDraftNewSession && project.directories.contains {
-            OrbitFormatters.arePathsEquivalent($0, store.activeCwd)
-        }
+        let isActiveDraft = store.isDraftNewSession
+            && store.selectedHostId == hostId
+            && project.directories.contains {
+                OrbitFormatters.arePathsEquivalent($0, store.activeCwd)
+            }
         let projectActiveWorkspaces = activeWorkspaces(for: project)
         let projectArchivedWorkspaces = archivedWorkspaces(for: project)
+        let projectHost = hostCard(for: hostId)
 
         return HStack(spacing: 4) {
             Button {
@@ -1311,15 +1400,21 @@ struct FleetDrawerView: View {
                         .lineLimit(1)
 
                     if store.hosts.count > 1,
-                       let hostLabel = store.hosts.first(where: { $0.hostId == hostId })?.displayName,
-                       !hostLabel.isEmpty {
-                        Text(hostLabel)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(palette.subtleFill, in: Capsule())
-                            .lineLimit(1)
+                       let host = projectHost,
+                       !host.displayName.isEmpty {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(palette.connectionColor(host.connectionState))
+                                .frame(width: 5.5, height: 5.5)
+                            Text(host.displayName)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(palette.subtleFill, in: Capsule())
+                        .frame(maxWidth: 96, alignment: .leading)
                     }
 
                     Spacer(minLength: 4)
@@ -1348,7 +1443,7 @@ struct FleetDrawerView: View {
 
             Button {
                 OrbitHaptics.trigger(.selection)
-                store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs)
+                store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs, hostId: hostId)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 13.5, weight: .medium))
@@ -1365,11 +1460,22 @@ struct FleetDrawerView: View {
                 .fill(isActiveDraft ? selectedRowFill.opacity(0.55) : Color.clear)
         )
         .contextMenu {
+            if let host = projectHost, host.connectionState == .disconnected {
+                Section {
+                    Button {
+                        OrbitHaptics.trigger(.action)
+                        store.reconnectHost(hostId)
+                    } label: {
+                        Label(OrbitL10n.fmt("Reconnect %@", host.displayName), systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+
             // Group 1: Session & Directory Actions (Desktop SharedProjectMenu parity, H-03)
             Section {
                 Button {
                     OrbitHaptics.trigger(.selection)
-                    store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs)
+                    store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs, hostId: hostId)
                 } label: {
                     Label(OrbitL10n.tr("New Session Here"), systemImage: "square.and.pencil")
                 }
@@ -1377,7 +1483,7 @@ struct FleetDrawerView: View {
                 Button {
                     OrbitHaptics.trigger(.selection)
                     if isCompactOverlay { store.isDrawerOpen = false }
-                    store.openDirectoryBrowser(initialPath: project.primaryCwd)
+                    store.openDirectoryBrowser(initialPath: project.primaryCwd, hostId: hostId)
                 } label: {
                     Label(OrbitL10n.tr("Open Directory"), systemImage: "folder")
                 }
@@ -1387,6 +1493,7 @@ struct FleetDrawerView: View {
                         OrbitHaptics.trigger(.selection)
                         if isCompactOverlay { store.isDrawerOpen = false }
                         store.presentSheetSafely(.createWorkspace(
+                            hostId: hostId,
                             projectRoot: project.primaryCwd,
                             projectName: project.name,
                             isGitRepo: project.isGitRepo,
@@ -1421,7 +1528,7 @@ struct FleetDrawerView: View {
                     }
                 } else {
                     Button {
-                        store.pinProject(name: project.name, directories: [project.primaryCwd])
+                        store.pinProject(name: project.name, directories: [project.primaryCwd], hostId: hostId)
                     } label: {
                         Label(OrbitL10n.tr("Pin Project"), systemImage: "pin")
                     }
@@ -1439,7 +1546,8 @@ struct FleetDrawerView: View {
                                         store.startNewSessionDraft(
                                             cwd: ws.cwd,
                                             extraDirs: extraDirs,
-                                            workspaceId: ws.workspaceId
+                                            workspaceId: ws.workspaceId,
+                                            hostId: hostId
                                         )
                                     } label: {
                                         Label(OrbitL10n.tr("New Session Here"), systemImage: "square.and.pencil")
@@ -1514,7 +1622,8 @@ struct FleetDrawerView: View {
                         store.organizeProjectWorkspaces(
                             projectRoot: project.primaryCwd,
                             agentIds: project.unclassifiedConversations.map(\.agent.agentId),
-                            autoApply: true
+                            autoApply: true,
+                            hostId: hostId
                         )
                     } label: {
                         Label(OrbitL10n.tr("AI Organize Workspaces"), systemImage: "sparkles")
@@ -1523,20 +1632,20 @@ struct FleetDrawerView: View {
 
                 Button {
                     if isCompactOverlay { store.isDrawerOpen = false }
-                    store.selectWorkspaceDirectory(project.primaryCwd)
+                    store.selectWorkspaceDirectory(project.primaryCwd, hostId: hostId)
                     store.openWorkspaceFiles()
                 } label: {
                     Label(OrbitL10n.tr("Files"), systemImage: "doc.text.magnifyingglass")
                 }
 
                 Button {
-                    store.inspectGitDiff(inCwd: project.primaryCwd)
+                    store.inspectGitDiff(inCwd: project.primaryCwd, hostId: hostId)
                 } label: {
                     Label(OrbitL10n.tr("Git Review"), systemImage: "arrow.left.arrow.right")
                 }
 
                 Button {
-                    store.openTerminal(inCwd: project.primaryCwd)
+                    store.openTerminal(inCwd: project.primaryCwd, hostId: hostId)
                 } label: {
                     Label(OrbitL10n.tr("Terminal"), systemImage: "terminal")
                 }
@@ -1626,7 +1735,7 @@ struct FleetDrawerView: View {
 
                         if store.hosts.count > 1,
                            let hostName = hostDisplayName(for: hostId),
-                           hostId != store.selectedHostId {
+                           !hostName.isEmpty {
                             Text(hostName)
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
@@ -1678,7 +1787,8 @@ struct FleetDrawerView: View {
         conv: FfiSidebarConversation,
         project: FfiSidebarProjectGroup? = nil,
         isInsideWorkspace: Bool = false,
-        trailingTag: String? = nil
+        trailingTag: String? = nil,
+        showHostBadge: Bool = false
     ) -> some View {
         let hostId = conv.hostId
         let agent = conv.agent
@@ -1757,9 +1867,10 @@ struct FleetDrawerView: View {
                                 .fixedSize()
                         }
 
-                        if store.hosts.count > 1,
+                        if (showHostBadge || trailingTag != nil),
+                           store.hosts.count > 1,
                            let hostName = hostDisplayName(for: hostId),
-                           hostId != store.selectedHostId {
+                           !hostName.isEmpty {
                             Text(hostName)
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
@@ -1825,14 +1936,15 @@ struct FleetDrawerView: View {
                     store.organizeProjectWorkspaces(
                         projectRoot: effectiveProjectRoot,
                         agentIds: [agent.agentId],
-                        autoApply: true
+                        autoApply: true,
+                        hostId: hostId
                     )
                 } label: {
                     Label("AI Classify Session", systemImage: "sparkles")
                 }
 
                 Button {
-                    store.summarizeAgent(agent.agentId)
+                    store.summarizeAgent(agent.agentId, hostId: hostId)
                 } label: {
                     Label("AI Update Summary", systemImage: "text.badge.star")
                 }
@@ -1842,7 +1954,8 @@ struct FleetDrawerView: View {
                         Button {
                             store.moveAgentToWorkspace(
                                 agentId: agent.agentId,
-                                targetWorkspaceId: ws.workspaceId
+                                targetWorkspaceId: ws.workspaceId,
+                                hostId: hostId
                             )
                         } label: {
                             Label(
@@ -1854,6 +1967,7 @@ struct FleetDrawerView: View {
                     Button {
                         if isCompactOverlay { store.isDrawerOpen = false }
                         store.activeSheet = .createWorkspace(
+                            hostId: hostId,
                             projectRoot: effectiveProjectRoot,
                             projectName: project?.name ?? OrbitFormatters.shortPath(effectiveProjectRoot),
                             isGitRepo: project?.isGitRepo ?? false,
@@ -1866,7 +1980,8 @@ struct FleetDrawerView: View {
                         store.moveAgentToWorkspace(
                             agentId: agent.agentId,
                             targetWorkspaceId: nil,
-                            makeUnclassified: true
+                            makeUnclassified: true,
+                            hostId: hostId
                         )
                     } label: {
                         Label("Move to Unassigned", systemImage: "tray")
@@ -1899,13 +2014,13 @@ struct FleetDrawerView: View {
             }
 
             Button {
-                store.startNewSessionDraft(cwd: agent.cwd, provider: agent.provider)
+                store.startNewSessionDraft(cwd: agent.cwd, provider: agent.provider, hostId: hostId)
             } label: {
                 Label("New Conversation Here", systemImage: "square.and.pencil")
             }
 
             Button {
-                store.openTerminal(inCwd: agent.cwd)
+                store.openTerminal(inCwd: agent.cwd, hostId: hostId)
             } label: {
                 Label("Terminal", systemImage: "terminal")
             }
@@ -2060,91 +2175,23 @@ struct FleetDrawerView: View {
         .listRowSeparator(.hidden)
     }
 
-    // MARK: - Bottom Bar: Thumb-Zone Host Switcher + Settings Circle
+    // MARK: - Bottom Bar: Desktop-Parity Settings + Conditional Fleet Health Pill + Archived
 
     private var drawerFooterBar: some View {
-        HStack(spacing: OrbitSpacing.sm) {
-            if let host = store.activeHost {
-                Button {
-                    store.hapticLight()
-                    isHostPickerPresented.toggle()
-                } label: {
-                    HStack(spacing: OrbitSpacing.xs + 2) {
-                        Circle()
-                            .fill(palette.connectionColor(host.connectionState))
-                            .frame(width: 7, height: 7)
-
-                        Text(host.displayName)
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-
-                        Text(hostCompactDetailLabel(for: host))
-                            .font(OrbitTypography.meta(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        if store.otherHostsPendingApprovals > 0 {
-                            Text("\(store.otherHostsPendingApprovals)")
-                                .font(OrbitTypography.meta(.semibold))
-                                .foregroundStyle(palette.warning)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(palette.warning.opacity(0.16), in: Capsule())
-                        }
-
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
-                    .background(softSurfaceFill, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Switch Host: \(host.displayName)")
-                .orbitCompactPopover(
-                    isPresented: $isHostPickerPresented,
-                    arrowEdge: .bottom,
-                    palette: palette
-                ) {
-                    OrbitHostPickerPopover(
-                        store: store,
-                        showPairingActions: true,
-                        onSelectHost: { hostId in
-                            store.hapticLight()
-                            store.selectHost(hostId)
-                            isHostPickerPresented = false
-                        },
-                        onPairNewHost: {
-                            store.hapticLight()
-                            isHostPickerPresented = false
-                            if isCompactOverlay {
-                                store.isDrawerOpen = false
-                            }
-                            store.presentSheetSafely(.qrPair)
-                        },
-                        onConnectLocalHost: {
-                            isHostPickerPresented = false
-                            _ = store.connectLocalSimulatorHost()
-                        }
-                    )
-                }
-            } else {
+        let health = fleetHealth
+        return HStack(spacing: OrbitSpacing.sm) {
+            if store.hosts.isEmpty {
                 Button {
                     store.hapticLight()
                     if isCompactOverlay {
                         store.isDrawerOpen = false
                     }
-                    store.activeSheet = .qrPair
+                    store.presentSheetSafely(.qrPair)
                 } label: {
                     HStack(spacing: OrbitSpacing.xs) {
                         Image(systemName: "qrcode.viewfinder")
                             .font(OrbitTypography.iconSmall)
-                        Text("Pair Host")
+                        Text(OrbitL10n.tr("Pair Host"))
                             .font(OrbitTypography.subhead(.medium))
                     }
                     .foregroundStyle(palette.fgPrimary)
@@ -2153,9 +2200,89 @@ struct FleetDrawerView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-            }
 
-            if !store.hosts.isEmpty {
+                Button {
+                    openDrawerSettings(initialSection: nil)
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(softSurfaceFill, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("orbit.drawer.settingsButton")
+                .accessibilityLabel(OrbitL10n.tr("Settings"))
+            } else {
+                Button {
+                    openDrawerSettings(initialSection: nil)
+                } label: {
+                    HStack(spacing: OrbitSpacing.xs + 2) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(palette.fgPrimary)
+
+                            if !store.outdatedOnlineHosts.isEmpty {
+                                Circle()
+                                    .fill(palette.accentSky)
+                                    .frame(width: 6.5, height: 6.5)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
+
+                        Text(OrbitL10n.tr("Settings"))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                    .background(softSurfaceFill, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("orbit.drawer.settingsButton")
+                .accessibilityLabel(OrbitL10n.tr("Settings"))
+
+                if health.shouldShowPill {
+                    let dotColor: Color = {
+                        if health.offline == health.total { return palette.danger }
+                        if health.offline > 0 || health.connecting > 0 { return palette.warning }
+                        return palette.direct
+                    }()
+                    let pillLabel: String = {
+                        if health.total > 1 { return "\(health.online)/\(health.total)" }
+                        if health.offline > 0 { return OrbitL10n.tr("Offline") }
+                        return OrbitL10n.tr("Connecting")
+                    }()
+                    Button {
+                        openDrawerSettings(initialSection: "hosts")
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 6.5, height: 6.5)
+                            Text(pillLabel)
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.fgSecondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 38, maxHeight: 38)
+                        .background(softSurfaceFill, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("orbit.drawer.fleetHealthPill")
+                    .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
+                }
+
+                // Archived Threads Circle Button (retained per UX contract, spanning all hosts)
                 Button {
                     OrbitHaptics.trigger(.selection)
                     if isCompactOverlay {
@@ -2191,51 +2318,24 @@ struct FleetDrawerView: View {
                         : OrbitL10n.tr("Archived Conversations")
                 )
             }
-
-            Button {
-                OrbitHaptics.trigger(.selection)
-                if isCompactOverlay {
-                    OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                        store.isDrawerOpen = false
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                        store.presentSheetSafely(.settings)
-                    }
-                } else {
-                    store.presentSheetSafely(.settings)
-                }
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 15.5, weight: .medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 38, height: 38)
-                        .background(softSurfaceFill, in: Circle())
-                        .contentShape(Circle())
-
-                    if !store.outdatedOnlineHosts.isEmpty {
-                        Circle()
-                            .fill(palette.accentSky)
-                            .frame(width: 7.5, height: 7.5)
-                            .offset(x: -2, y: 2)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("orbit.drawer.settingsButton")
-            .accessibilityLabel("Settings")
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.top, 6)
         .padding(.bottom, OrbitSpacing.sm + 4)
     }
 
-    private func hostCompactDetailLabel(for host: FfiHostCard) -> String {
-        let route = OrbitFormatters.compactTopBarConnectionLabel(for: host)
-        if let ping = host.lastPingMs {
-            return "\(route) · \(ping)ms"
+    private func openDrawerSettings(initialSection: String?) {
+        OrbitHaptics.trigger(.selection)
+        if isCompactOverlay {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                store.isDrawerOpen = false
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                store.openSettings(initialSection: initialSection)
+            }
+        } else {
+            store.openSettings(initialSection: initialSection)
         }
-        return route
     }
 
     // MARK: - Sidebar Helpers & Wave 0 Workspace v2 Actions
@@ -2351,15 +2451,17 @@ struct FleetDrawerView: View {
         }
     }
 
-    private func projectForCwd(_ cwd: String) -> FfiSidebarProjectGroup? {
-        hostProjects.first(where: { grp in
-            grp.directories.contains { OrbitFormatters.arePathsEquivalent($0, cwd) }
-                || OrbitFormatters.arePathsEquivalent(grp.primaryCwd, cwd)
+    private func projectForCwd(_ cwd: String, hostId: String) -> FfiSidebarProjectGroup? {
+        allOrderedProjects.first(where: { grp in
+            grp.hostId == hostId && (
+                grp.directories.contains { OrbitFormatters.arePathsEquivalent($0, cwd) }
+                    || OrbitFormatters.arePathsEquivalent(grp.primaryCwd, cwd)
+            )
         })
     }
 
-    private func projectDisplayName(forCwd cwd: String) -> String {
-        if let matched = projectForCwd(cwd) {
+    private func projectDisplayName(forCwd cwd: String, hostId: String) -> String {
+        if let matched = projectForCwd(cwd, hostId: hostId) {
             return matched.name
         }
         return OrbitFormatters.shortPath(cwd)

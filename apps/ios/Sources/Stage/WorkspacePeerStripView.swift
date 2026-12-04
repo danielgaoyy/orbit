@@ -221,7 +221,7 @@ struct WorkspacePeerStripView: View {
                 if let ws = activeWorkspace, isCuratedWorkspace || peers.count > 1 {
                     Button {
                         store.hapticLight()
-                        store.activeSheet = .spawnPeer(workspaceId: ws.workspaceId)
+                        store.activeSheet = .spawnPeer(workspaceId: ws.workspaceId, hostId: store.selectedHostId)
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "plus")
@@ -542,6 +542,7 @@ struct WorkspacePeerStripView: View {
                 ) {
                     isWorkspaceSwitcherPresented = false
                     store.activeSheet = .createWorkspace(
+                        hostId: store.selectedHostId,
                         projectRoot: projectRoot,
                         projectName: projectName,
                         isGitRepo: isGitRepo,

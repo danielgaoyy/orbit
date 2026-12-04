@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,12 +55,19 @@ import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 
+data class ArchivedSessionEntry(
+    val hostId: String,
+    val hostName: String,
+    val agent: FfiAgentCard,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ArchivedSessionsSheet(
-    archivedAgents: List<FfiAgentCard>,
-    onUnarchive: (String) -> Unit,
-    onDeletePermanently: (String) -> Unit,
+    archivedEntries: List<ArchivedSessionEntry>,
+    showHostBadge: Boolean,
+    onUnarchive: (hostId: String, agentId: String) -> Unit,
+    onDeletePermanently: (hostId: String, agentId: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
@@ -68,28 +76,31 @@ fun ArchivedSessionsSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var searchQuery by remember { mutableStateOf("") }
-    var confirmDeleteAgent by remember { mutableStateOf<FfiAgentCard?>(null) }
+    var confirmDeleteEntry by remember { mutableStateOf<ArchivedSessionEntry?>(null) }
 
-    val filtered = remember(archivedAgents, searchQuery) {
+    val filtered = remember(archivedEntries, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) {
-            archivedAgents
+            archivedEntries
         } else {
-            archivedAgents.filter { ag ->
+            archivedEntries.filter { entry ->
+                val ag = entry.agent
                 ag.title.lowercase().contains(q) ||
                     ag.cwd.lowercase().contains(q) ||
+                    entry.hostName.lowercase().contains(q) ||
                     OrbitFormatters.providerLabel(ag.provider).lowercase().contains(q) ||
                     (ag.handle?.lowercase()?.contains(q) == true)
             }
         }
     }
 
-    confirmDeleteAgent?.let { agent ->
+    confirmDeleteEntry?.let { entry ->
+        val agent = entry.agent
         val displayTitle = agent.title.trim().ifEmpty {
             stringResource(R.string.wave1_shell_untitled_session)
         }
         AlertDialog(
-            onDismissRequest = { confirmDeleteAgent = null },
+            onDismissRequest = { confirmDeleteEntry = null },
             containerColor = colors.surfaceOverlay,
             titleContentColor = colors.fgPrimary,
             textContentColor = colors.fgSecondary,
@@ -109,8 +120,8 @@ fun ArchivedSessionsSheet(
                 TextButton(
                     onClick = {
                         haptics.perform(OrbitHapticTier.WARNING)
-                        onDeletePermanently(agent.agentId)
-                        confirmDeleteAgent = null
+                        onDeletePermanently(entry.hostId, agent.agentId)
+                        confirmDeleteEntry = null
                     },
                 ) {
                     Text(
@@ -121,7 +132,7 @@ fun ArchivedSessionsSheet(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteAgent = null }) {
+                TextButton(onClick = { confirmDeleteEntry = null }) {
                     Text(
                         text = stringResource(R.string.nav_cancel),
                         color = colors.fgSecondary,
@@ -166,7 +177,7 @@ fun ArchivedSessionsSheet(
                     Text(
                         text = stringResource(
                             R.string.wave1_shell_archived_subtitle_count,
-                            archivedAgents.size,
+                            archivedEntries.size,
                         ),
                         style = typography.meta,
                         color = colors.fgMuted,
@@ -194,7 +205,7 @@ fun ArchivedSessionsSheet(
             }
 
             // Search bar (inset card contrast over groupedCanvas)
-            if (archivedAgents.isNotEmpty()) {
+            if (archivedEntries.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -306,7 +317,8 @@ fun ArchivedSessionsSheet(
                     ),
                     verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                 ) {
-                    items(filtered, key = { it.agentId }) { agent ->
+                    items(filtered, key = { "${it.hostId}::${it.agent.agentId}" }) { entry ->
+                        val agent = entry.agent
                         OrbitGroupedInsetCard {
                             Column(
                                 modifier = Modifier
@@ -373,6 +385,22 @@ fun ArchivedSessionsSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (showHostBadge && entry.hostName.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(colors.subtleFill, RoundedCornerShape(4.dp))
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = entry.hostName,
+                                                style = typography.meta.copy(fontSize = 10.sp),
+                                                color = colors.fgSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                     val cwdShort = OrbitFormatters.shortPath(agent.cwd)
                                     if (cwdShort.isNotEmpty()) {
                                         Text(
@@ -415,7 +443,7 @@ fun ArchivedSessionsSheet(
                                         .background(colors.primary, CircleShape)
                                         .clickable {
                                             haptics.perform(OrbitHapticTier.SUCCESS)
-                                            onUnarchive(agent.agentId)
+                                            onUnarchive(entry.hostId, agent.agentId)
                                             onDismiss()
                                         }
                                         .padding(horizontal = 12.dp),
@@ -442,7 +470,7 @@ fun ArchivedSessionsSheet(
                                         .background(colors.dangerRemoved.copy(alpha = 0.10f), CircleShape)
                                         .clickable {
                                             haptics.perform(OrbitHapticTier.WARNING)
-                                            confirmDeleteAgent = agent
+                                            confirmDeleteEntry = entry
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {

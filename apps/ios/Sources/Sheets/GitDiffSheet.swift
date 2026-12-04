@@ -1263,11 +1263,26 @@ private struct GitDiffWorkspacePanel: View {
 
             if let urlStr = pr.url, let url = URL(string: urlStr) {
                 Button(OrbitL10n.tr("Open")) {
-                    UIApplication.shared.open(url)
+                    OrbitHaptics.trigger(.selection)
+                    OrbitExternalLinkRouter.open(url)
                 }
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.accentSky)
                 .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        OrbitExternalLinkRouter.open(url, mode: .externalBrowser)
+                    } label: {
+                        Label(OrbitL10n.tr("Open in Browser"), systemImage: "safari")
+                    }
+                    Button {
+                        UIPasteboard.general.string = urlStr
+                        OrbitHaptics.trigger(.selection)
+                        store.showToast(OrbitL10n.tr("Link copied"))
+                    } label: {
+                        Label(OrbitL10n.tr("Copy Link"), systemImage: "doc.on.doc")
+                    }
+                }
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)

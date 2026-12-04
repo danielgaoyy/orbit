@@ -229,6 +229,173 @@ data class QueuedPromptItem(
 )
 
 @Immutable
+data class ScopedComposerExtras(
+    val mentionedFiles: List<String> = emptyList(),
+    val stagedAttachments: List<StagedAttachmentItem> = emptyList(),
+    val inlineMentions: List<InlineMentionRegistration> = emptyList(),
+    val includeGitDiff: Boolean = false,
+    val includeStagedDiff: Boolean = false,
+    val includeTerminal: Boolean = false,
+    val activeSlashCommand: String? = null,
+    val quotedSnippets: List<QuotedDiffSnippet> = emptyList(),
+    val extraDirs: List<String> = emptyList(),
+    val worktreeBranch: String? = null,
+) {
+    val isEmpty: Boolean
+        get() = mentionedFiles.isEmpty() &&
+            stagedAttachments.isEmpty() &&
+            inlineMentions.isEmpty() &&
+            !includeGitDiff &&
+            !includeStagedDiff &&
+            !includeTerminal &&
+            activeSlashCommand == null &&
+            quotedSnippets.isEmpty() &&
+            extraDirs.isEmpty() &&
+            worktreeBranch == null
+}
+
+internal fun ComposerDraftState.extractScopedExtras(): ScopedComposerExtras = ScopedComposerExtras(
+    mentionedFiles = mentionedFiles,
+    stagedAttachments = stagedAttachments,
+    inlineMentions = inlineMentions,
+    includeGitDiff = includeGitDiff,
+    includeStagedDiff = includeStagedDiff,
+    includeTerminal = includeTerminal,
+    activeSlashCommand = activeSlashCommand,
+    quotedSnippets = quotedSnippets,
+    extraDirs = extraDirs,
+    worktreeBranch = worktreeBranch,
+)
+
+internal fun applyScopedComposerTransition(
+    base: ComposerDraftState,
+    restoredText: String,
+    restoredExtras: ScopedComposerExtras?,
+    provider: FfiProviderKind = base.provider,
+    model: String? = base.model,
+    effort: FfiReasoningEffort? = base.effort,
+    mode: FfiSessionMode = base.mode,
+): ComposerDraftState {
+    val extras = restoredExtras ?: ScopedComposerExtras()
+    return base.copy(
+        text = restoredText,
+        provider = provider,
+        model = model,
+        effort = effort,
+        mode = mode,
+        mentionedFiles = extras.mentionedFiles,
+        stagedAttachments = extras.stagedAttachments,
+        inlineMentions = extras.inlineMentions,
+        isStagingAttachment = false,
+        includeGitDiff = extras.includeGitDiff,
+        includeStagedDiff = extras.includeStagedDiff,
+        includeTerminal = extras.includeTerminal,
+        activeSlashCommand = extras.activeSlashCommand,
+        quotedSnippets = extras.quotedSnippets,
+        extraDirs = extras.extraDirs,
+        worktreeBranch = extras.worktreeBranch,
+    )
+}
+
+internal fun buildComposerScopeKey(hostId: String?, agentId: String?, isNewSession: Boolean): String? {
+    val cleanHost = hostId?.trim().orEmpty()
+    if (cleanHost.isEmpty()) return null
+    val scope = if (isNewSession || agentId.isNullOrBlank()) "__draft__" else agentId.trim()
+    return "$cleanHost::$scope"
+}
+
+/**
+ * Pure, retry-safe composer scope save + restore executed atomically inside `MutableStateFlow.update`.
+ * Reads the authoritative `prev` scope from `prev` itself and updates the immutable
+ * `composerExtrasByScope` map in the same state transition as switching host/agent/draft.
+ */
+internal fun transitionScopedComposerInState(
+    prev: OrbitUiState,
+    nextScope: String?,
+    restoredText: String,
+    provider: FfiProviderKind = prev.composer.provider,
+    model: String? = prev.composer.model,
+    effort: FfiReasoningEffort? = prev.composer.effort,
+    mode: FfiSessionMode = prev.composer.mode,
+): Pair<ComposerDraftState, Map<String, ScopedComposerExtras>> {
+    val livePrevScope = buildComposerScopeKey(
+        hostId = prev.selectedHostId,
+        agentId = prev.selectedAgentId,
+        isNewSession = prev.isNewSessionMode,
+    )
+    if (livePrevScope != null && livePrevScope == nextScope) {
+        return prev.composer.copy(
+            provider = provider,
+            model = model,
+            effort = effort,
+            mode = mode,
+        ) to prev.composerExtrasByScope
+    }
+    val updatedExtrasMap = if (livePrevScope == null) {
+        prev.composerExtrasByScope
+    } else {
+        val extras = prev.composer.extractScopedExtras()
+        if (extras.isEmpty) {
+            prev.composerExtrasByScope - livePrevScope
+        } else {
+            prev.composerExtrasByScope + (livePrevScope to extras)
+        }
+    }
+    val restoredExtras = nextScope?.let { updatedExtrasMap[it] }
+    val nextComposer = applyScopedComposerTransition(
+        base = prev.composer,
+        restoredText = restoredText,
+        restoredExtras = restoredExtras,
+        provider = provider,
+        model = model,
+        effort = effort,
+        mode = mode,
+    )
+    return nextComposer to updatedExtrasMap
+}
+
+/**
+ * Pure, atomic, retry-safe state transition for asynchronous attachment upload completion.
+ * Keeps live composer and per-scope attachment cache in a single `OrbitUiState` CAS update so
+ * switching B -> A concurrently with upload completion can never lose or duplicate an attachment.
+ */
+internal fun applyStagedAttachmentCompletionAtomic(
+    prev: OrbitUiState,
+    originHostId: String,
+    originScope: String?,
+    item: StagedAttachmentItem?,
+): OrbitUiState {
+    val liveScope = buildComposerScopeKey(
+        hostId = prev.selectedHostId,
+        agentId = prev.selectedAgentId,
+        isNewSession = prev.isNewSessionMode,
+    )
+    if (originScope != null && liveScope == originScope) {
+        return prev.copy(
+            composer = prev.composer.copy(
+                stagedAttachments = if (item != null) {
+                    prev.composer.stagedAttachments + item
+                } else {
+                    prev.composer.stagedAttachments
+                },
+                isStagingAttachment = false,
+            ),
+        )
+    }
+    if (item != null && originScope != null && prev.hosts.any { it.hostId == originHostId }) {
+        val existing = prev.composerExtrasByScope[originScope] ?: ScopedComposerExtras()
+        val updated = existing.copy(stagedAttachments = existing.stagedAttachments + item)
+        return prev.copy(
+            composerExtrasByScope = prev.composerExtrasByScope + (originScope to updated),
+        )
+    }
+    return prev
+}
+
+internal fun scheduleRunsCacheKey(hostId: String, scheduleId: String): String =
+    "${hostId.trim()}::$scheduleId"
+
+@Immutable
 data class ComposerDraftState(
     val text: String = "",
     val provider: FfiProviderKind = FfiProviderKind.CLAUDE_CODE,
@@ -322,6 +489,7 @@ data class OrbitUiState(
     val selectedHostId: String? = null,
     val hostSelectionEpoch: Long = 0L,
     val hostDetail: FfiHostDetail? = null,
+    val hostDetailsByHostId: Map<String, FfiHostDetail> = emptyMap(),
     val selectedAgentId: String? = null,
     val isNewSessionMode: Boolean = false,
     val draftUseWorktree: Boolean = false,
@@ -340,6 +508,7 @@ data class OrbitUiState(
     val terminalCols: UShort = 84u,
     val terminalRows: UShort = 28u,
     val composer: ComposerDraftState = ComposerDraftState(),
+    val composerExtrasByScope: Map<String, ScopedComposerExtras> = emptyMap(),
     val queuedPromptsByAgent: Map<String, List<QueuedPromptItem>> = emptyMap(),
     val drawerSearchQuery: String = "",
     val sidebarProjectSort: OrbitSidebarProjectSort = OrbitSidebarProjectSort.RECENT,
@@ -420,6 +589,54 @@ data class OrbitUiState(
         get() = sideQuestionDraftsByScope[activeSideQuestionScopeKey].orEmpty()
     val selectedHost: FfiHostCard?
         get() = hostDetail?.host?.takeIf { it.hostId == selectedHostId } ?: hosts.firstOrNull { it.hostId == selectedHostId }
+
+    fun detailForHost(hostId: String?): FfiHostDetail? {
+        val clean = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return hostDetail?.takeIf { it.host.hostId == clean } ?: hostDetailsByHostId[clean]
+    }
+
+    val allArchivedAgents: List<Pair<String, FfiAgentCard>>
+        get() {
+            val seen = HashSet<String>()
+            val out = ArrayList<Pair<String, FfiAgentCard>>()
+            val orderedHostIds = buildList {
+                hosts.forEach { add(it.hostId) }
+                selectedHostId?.let { if (it !in this) add(it) }
+                hostDetailsByHostId.keys.forEach { if (it !in this) add(it) }
+            }
+            for (hid in orderedHostIds) {
+                val detail = detailForHost(hid) ?: continue
+                for (ag in detail.archivedAgents) {
+                    val key = "$hid::${ag.agentId}"
+                    if (seen.add(key)) {
+                        out.add(hid to ag)
+                    }
+                }
+            }
+            return out.sortedByDescending { (_, ag) ->
+                ag.archivedAtRfc3339?.takeIf { it.isNotBlank() } ?: ag.updatedAtRfc3339
+            }
+        }
+
+    val totalArchivedAgentsCount: Int
+        get() {
+            var count = 0
+            val seen = HashSet<String>()
+            val orderedHostIds = if (hosts.isNotEmpty()) {
+                hosts.map { it.hostId }
+            } else {
+                listOfNotNull(selectedHostId)
+            }
+            for (hid in orderedHostIds) {
+                val detail = detailForHost(hid) ?: continue
+                for (ag in detail.archivedAgents) {
+                    if (seen.add("$hid::${ag.agentId}")) {
+                        count += 1
+                    }
+                }
+            }
+            return count
+        }
 
     val activeAgent: FfiAgentCard?
         get() {
@@ -851,6 +1068,12 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     private val composerDraftsByScope = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    private fun saveComposerTextForScope(scope: String?, text: String) {
+        if (scope == null) return
+        if (text.isEmpty()) composerDraftsByScope.remove(scope)
+        else composerDraftsByScope[scope] = text
+    }
+
     private val listener = object : MobileCoreListener {
         override fun onCoreEvent(event: FfiCoreEvent) {
             viewModelScope.launch(coreEventDispatcher) {
@@ -1021,12 +1244,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun composerScopeKey(hostId: String?, agentId: String?, isNewSession: Boolean): String? {
-        val cleanHost = hostId?.trim().orEmpty()
-        if (cleanHost.isEmpty()) return null
-        val scope = if (isNewSession || agentId.isNullOrBlank()) "__draft__" else agentId.trim()
-        return "$cleanHost::$scope"
-    }
+    private fun composerScopeKey(hostId: String?, agentId: String?, isNewSession: Boolean): String? =
+        buildComposerScopeKey(hostId, agentId, isNewSession)
 
     private fun currentLiveComposerDraftConfig(composer: ComposerDraftState): FfiComposerDraftConfig =
         FfiComposerDraftConfig(
@@ -1747,13 +1966,21 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             val currentValid = prev.selectedHostId?.takeIf { id -> snap.hosts.any { it.hostId == id } }
             val fallbackSaved = savedHostId?.takeIf { id -> snap.hosts.any { it.hostId == id } }
             val nextHostId = currentValid ?: fallbackSaved ?: snap.hosts.firstOrNull()?.hostId
+            val activeHostIds = snap.hosts.mapTo(HashSet()) { it.hostId }
             prev.copy(
                 hosts = snap.hosts,
                 projects = snap.projects,
                 totalPendingApprovals = snap.totalPendingApprovals,
                 selectedHostId = nextHostId,
                 hostSelectionEpoch = prev.nextHostSelectionEpoch(nextHostId),
+                hostDetailsByHostId = prev.hostDetailsByHostId.filterKeys { it in activeHostIds },
             )
+        }
+        val cachedDetails = _state.value.hostDetailsByHostId
+        snap.hosts.forEach { host ->
+            if (!cachedDetails.containsKey(host.hostId)) {
+                refreshCachedHostDetailInternal(host.hostId)
+            }
         }
         refreshSidebarInternal()
     }
@@ -1962,8 +2189,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             }
 
             stateUpdated = true
+            val prevCached = prev.hostDetailsByHostId[hostId]
+            val nextDetailsByHost = if (prevCached == null || detail.revision >= prevCached.revision) {
+                prev.hostDetailsByHostId + (hostId to detail)
+            } else {
+                prev.hostDetailsByHostId
+            }
             prev.copy(
                 hostDetail = detail,
+                hostDetailsByHostId = nextDetailsByHost,
                 selectedAgentId = nextSelectedAgentId,
                 isNewSessionMode = nextNewSessionMode,
                 agentStage = nextAgentStage,
@@ -2019,11 +2253,62 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     private fun reloadHostDetailIfSelected(hostId: String) {
         if (_state.value.selectedHostId == hostId) {
             reloadHostDetailInternal(hostId)
+        } else {
+            refreshCachedHostDetailInternal(hostId)
+        }
+    }
+
+    private fun refreshCachedHostDetailInternal(hostId: String): FfiHostDetail? {
+        val clean = hostId.trim()
+        if (clean.isEmpty()) return null
+        val detail = runCatching { core?.hostDetail(clean) }.getOrNull() ?: return null
+        _state.update { prev ->
+            if (prev.hosts.isNotEmpty() && prev.hosts.none { it.hostId == clean } && prev.selectedHostId != clean) {
+                return@update prev
+            }
+            val existing = prev.hostDetailsByHostId[clean]
+            if (existing != null && detail.revision < existing.revision) {
+                return@update prev
+            }
+            val updatedMap = prev.hostDetailsByHostId + (clean to detail)
+            if (prev.selectedHostId == clean && (prev.hostDetail == null || detail.revision >= prev.hostDetail.revision)) {
+                prev.copy(hostDetail = detail, hostDetailsByHostId = updatedMap)
+            } else {
+                prev.copy(hostDetailsByHostId = updatedMap)
+            }
+        }
+        return detail
+    }
+
+    fun ensureHostDetailCached(hostId: String, forceRefresh: Boolean = false) {
+        val clean = hostId.trim()
+        if (clean.isEmpty()) return
+        if (!forceRefresh && _state.value.detailForHost(clean) != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (_state.value.selectedHostId == clean) {
+                reloadHostDetailInternal(clean)
+            } else {
+                refreshCachedHostDetailInternal(clean)
+            }
+        }
+    }
+
+    fun refreshAllHostsCachedDetails() {
+        val hostIds = _state.value.hosts.map { it.hostId }
+        if (hostIds.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            hostIds.forEach { hid ->
+                if (_state.value.selectedHostId == hid) {
+                    reloadHostDetailInternal(hid)
+                } else {
+                    refreshCachedHostDetailInternal(hid)
+                }
+            }
         }
     }
 
     private fun checkHostNotifications(hostId: String) {
-        val detail = runCatching { core?.hostDetail(hostId) }.getOrNull() ?: return
+        val detail = refreshCachedHostDetailInternal(hostId) ?: return
         dispatchAgentNotificationsAndQueues(
             hostId = hostId,
             agents = detail.agents,
@@ -2283,26 +2568,32 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         lastObservedOccupancyRunning = false
         val prevSnapshot = _state.value
         val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
-        if (prevScope != null) {
-            if (prevSnapshot.composer.text.isEmpty()) composerDraftsByScope.remove(prevScope)
-            else composerDraftsByScope[prevScope] = prevSnapshot.composer.text
-        }
+        saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
+        val nextScope = composerScopeKey(hostId, null, false)
+        val restoredText = nextScope?.let { composerDraftsByScope[it] }.orEmpty()
         prefs.edit().putString(KEY_LAST_HOST_ID, hostId).apply()
-        _state.update {
-            it.copy(
+        _state.update { prev ->
+            val (nextComposer, nextExtrasMap) = transitionScopedComposerInState(
+                prev = prev,
+                nextScope = nextScope,
+                restoredText = restoredText,
+            )
+            prev.copy(
                 selectedHostId = hostId,
-                hostSelectionEpoch = it.nextHostSelectionEpoch(hostId),
+                hostSelectionEpoch = prev.nextHostSelectionEpoch(hostId),
                 selectedAgentId = null,
                 isNewSessionMode = false,
                 agentStage = null,
                 contextOccupancy = null,
                 usageInsights = null,
                 gitReview = null,
-                hostDetail = null,
+                hostDetail = prev.detailForHost(hostId),
                 workspaceFiles = emptyList(),
                 pushDevicesSnapshot = null,
                 activeCwd = "~",
                 terminalScreen = null,
+                composer = nextComposer,
+                composerExtrasByScope = nextExtrasMap,
                 lastError = null,
             )
         }
@@ -2486,12 +2777,20 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     if (k.startsWith(hostPrefix)) composerDraftsByScope.remove(k)
                 }
                 _state.update { prev ->
+                    val cleanedHosts = prev.hosts.filterNot { it.hostId == hostId }
                     val cleanedQueues = prev.queuedPromptsByAgent.filterKeys { !it.startsWith(hostPrefix) }
+                    val cleanedDetails = prev.hostDetailsByHostId - hostId
+                    val cleanedScheduleRuns = prev.scheduleRunsById.filterKeys { !it.startsWith(hostPrefix) }
+                    val cleanedExtras = prev.composerExtrasByScope.filterKeys { !it.startsWith(hostPrefix) }
                     if (prev.selectedHostId == hostId) {
                         prev.copy(
+                            hosts = cleanedHosts,
                             selectedHostId = null,
                             hostSelectionEpoch = prev.nextHostSelectionEpoch(null),
                             hostDetail = null,
+                            hostDetailsByHostId = cleanedDetails,
+                            scheduleRunsById = cleanedScheduleRuns,
+                            composerExtrasByScope = cleanedExtras,
                             selectedAgentId = null,
                             agentStage = null,
                             contextOccupancy = null,
@@ -2502,7 +2801,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             queuedPromptsByAgent = cleanedQueues,
                         )
                     } else {
-                        prev.copy(queuedPromptsByAgent = cleanedQueues)
+                        prev.copy(
+                            hosts = cleanedHosts,
+                            hostDetailsByHostId = cleanedDetails,
+                            scheduleRunsById = cleanedScheduleRuns,
+                            composerExtrasByScope = cleanedExtras,
+                            queuedPromptsByAgent = cleanedQueues,
+                        )
                     }
                 }
                 observeContextOccupancySignals()
@@ -2547,15 +2852,25 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun startNewSession(cwd: String? = null) {
-        startNewSessionInWorkspace(cwd = cwd, provider = null)
+    fun startNewSession(cwd: String? = null, hostId: String? = null) {
+        startNewSessionInWorkspace(cwd = cwd, provider = null, hostId = hostId)
     }
 
-    fun startNewSessionInWorkspace(cwd: String? = null, provider: FfiProviderKind? = null) {
+    fun startNewSessionInWorkspace(
+        cwd: String? = null,
+        provider: FfiProviderKind? = null,
+        hostId: String? = null,
+    ) {
         pendingDeepLink = null
-        val nextCwd = cwd?.trim()?.takeIf { it.isNotBlank() } ?: _state.value.activeCwd
-        prefs.edit().putString(KEY_LAST_CWD, nextCwd).apply()
         val prevSnapshot = _state.value
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: prevSnapshot.selectedHostId
+        val switchingHost = targetHostId != null && targetHostId != prevSnapshot.selectedHostId
+        val nextCwd = cwd?.trim()?.takeIf { it.isNotBlank() }
+            ?: if (switchingHost) "~" else prevSnapshot.activeCwd
+        prefs.edit().putString(KEY_LAST_CWD, nextCwd).apply()
+        if (switchingHost) {
+            prefs.edit().putString(KEY_LAST_HOST_ID, targetHostId).apply()
+        }
         val targetProvider = provider ?: prevSnapshot.composer.provider
         val saved = draftSelectionsByProvider[targetProvider]
         val desiredModel = if (hasUserCustomizedDraftModel && prevSnapshot.composer.provider == targetProvider) {
@@ -2569,14 +2884,12 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             saved?.second
         }
         val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
-        if (prevScope != null) {
-            if (prevSnapshot.composer.text.isEmpty()) composerDraftsByScope.remove(prevScope)
-            else composerDraftsByScope[prevScope] = prevSnapshot.composer.text
-        }
-        val nextDraftScope = composerScopeKey(prevSnapshot.selectedHostId, null, true)
+        saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
+        val nextDraftScope = composerScopeKey(targetHostId, null, true)
         val restoredDraftText = nextDraftScope?.let { composerDraftsByScope[it] }.orEmpty()
         val navGen = navigationGeneration.incrementAndGet()
         val selectionGen = modelSelectionGeneration.incrementAndGet()
+        val usageGen = if (switchingHost) usageInsightsGeneration.incrementAndGet() else usageInsightsGeneration.get()
         val defaultPermissionMode = loadSavedDefaultPermissionMode(getApplication())
         contextOccupancyGeneration.incrementAndGet()
         contextOccupancyPollJob?.cancel()
@@ -2585,31 +2898,53 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         lastObservedOccupancySeq = 0uL
         lastObservedOccupancyRunning = false
         _state.update { prev ->
-            val nextComposer = prev.composer.copy(
-                text = restoredDraftText,
+            val (nextComposer, nextExtrasMap) = transitionScopedComposerInState(
+                prev = prev,
+                nextScope = nextDraftScope,
+                restoredText = restoredDraftText,
                 provider = targetProvider,
                 model = desiredModel,
                 effort = desiredEffort,
                 mode = defaultPermissionMode,
             )
+            val cachedTargetDetail = if (switchingHost) prev.detailForHost(targetHostId) else prev.hostDetail
             prev.copy(
+                selectedHostId = targetHostId,
+                hostSelectionEpoch = prev.nextHostSelectionEpoch(targetHostId),
+                hostDetail = cachedTargetDetail,
                 selectedAgentId = null,
                 isNewSessionMode = true,
                 showGlobalOverview = false,
                 agentStage = null,
                 contextOccupancy = null,
+                usageInsights = if (switchingHost) null else prev.usageInsights,
+                gitReview = if (switchingHost) null else prev.gitReview,
+                terminalScreen = if (switchingHost) null else prev.terminalScreen,
+                pushDevicesSnapshot = if (switchingHost) null else prev.pushDevicesSnapshot,
+                workspaceFiles = if (switchingHost) emptyList() else prev.workspaceFiles,
                 stageHasOlderTurns = false,
                 stageOldestLoadedSeq = 0uL,
                 stageAuxRevision = 0uL,
                 activeCwd = nextCwd,
                 composer = nextComposer,
+                composerExtrasByScope = nextExtrasMap,
                 lastError = null,
             )
         }
-        val hostId = _state.value.selectedHostId
         viewModelScope.launch(Dispatchers.IO) {
+            if (switchingHost) {
+                connectHostIfDisconnected(core, targetHostId)
+                if (navigationGeneration.get() != navGen || _state.value.selectedHostId != targetHostId) return@launch
+                reloadHostDetailInternal(targetHostId)
+                if (navigationGeneration.get() != navGen || _state.value.selectedHostId != targetHostId) return@launch
+                runCatching { core?.refreshProviderModels(targetHostId, false) }
+                runCatching { core?.refreshQuotas(targetHostId) }
+                refreshUsageInsightsInternal(targetHostId, _state.value.usageInsightsDays, usageGen)
+            }
+            if (navigationGeneration.get() != navGen) return@launch
+            val detailForModel = _state.value.detailForHost(targetHostId)
             val (resolvedModel, resolvedEffort) = syncDefaultModelAndEffort(
-                detail = _state.value.hostDetail,
+                detail = detailForModel,
                 provider = targetProvider,
                 desiredModel = desiredModel,
                 desiredEffort = desiredEffort,
@@ -2617,7 +2952,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             if (modelSelectionGeneration.get() == selectionGen && navigationGeneration.get() == navGen) {
                 draftSelectionsByProvider[targetProvider] = resolvedModel to resolvedEffort
                 _state.update { prev ->
-                    if (prev.selectedHostId != hostId || !prev.isNewSessionMode || prev.composer.provider != targetProvider) {
+                    if (prev.selectedHostId != targetHostId || !prev.isNewSessionMode || prev.composer.provider != targetProvider) {
                         prev
                     } else {
                         prev.copy(
@@ -2629,18 +2964,18 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     }
                 }
             }
-            if (hostId == null || navigationGeneration.get() != navGen) return@launch
+            if (targetHostId == null || navigationGeneration.get() != navGen) return@launch
             val checkBeforeHydrate = _state.value
-            if (checkBeforeHydrate.selectedHostId != hostId || !checkBeforeHydrate.isNewSessionMode) return@launch
-            hydrateRemoteSyncedComposerDraft(hostId, null, true)
-            runCatching { core?.fetchWorkspaceFiles(hostId, nextCwd) }
-            runCatching { core?.fetchGitStatus(hostId, nextCwd) }
-            runCatching { core?.fetchGitDiff(hostId, nextCwd, null, _state.value.gitStagedMode) }
+            if (checkBeforeHydrate.selectedHostId != targetHostId || !checkBeforeHydrate.isNewSessionMode) return@launch
+            hydrateRemoteSyncedComposerDraft(targetHostId, null, true)
+            runCatching { core?.fetchWorkspaceFiles(targetHostId, nextCwd) }
+            runCatching { core?.fetchGitStatus(targetHostId, nextCwd) }
+            runCatching { core?.fetchGitDiff(targetHostId, nextCwd, null, _state.value.gitStagedMode) }
             if (navigationGeneration.get() != navGen) return@launch
-            val files = runCatching { core?.workspaceFiles(hostId, nextCwd) }.getOrNull().orEmpty()
-            val review = runCatching { core?.gitReview(hostId, nextCwd, null) }.getOrNull()
+            val files = runCatching { core?.workspaceFiles(targetHostId, nextCwd) }.getOrNull().orEmpty()
+            val review = runCatching { core?.gitReview(targetHostId, nextCwd, null) }.getOrNull()
             _state.update { prev ->
-                if (prev.selectedHostId != hostId || !prev.isNewSessionMode || !OrbitFormatters.pathsEquivalent(prev.activeCwd, nextCwd)) {
+                if (prev.selectedHostId != targetHostId || !prev.isNewSessionMode || !OrbitFormatters.pathsEquivalent(prev.activeCwd, nextCwd)) {
                     prev
                 } else {
                     prev.copy(workspaceFiles = files, gitReview = review)
@@ -2650,38 +2985,123 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun inspectGitDiffAtCwd(cwd: String) {
+    fun inspectGitDiffAtCwd(cwd: String, hostId: String? = null) {
         val cleanCwd = cwd.trim().ifEmpty { "~" }
+        val prevSnapshot = _state.value
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: prevSnapshot.selectedHostId ?: return
+        val switchingHost = targetHostId != prevSnapshot.selectedHostId
         prefs.edit().putString(KEY_LAST_CWD, cleanCwd).apply()
-        _state.update {
-            it.copy(
+        val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
+        val nextDraftScope = composerScopeKey(targetHostId, null, true)
+        val restoredDraftText = nextDraftScope?.let { composerDraftsByScope[it] }.orEmpty()
+        if (switchingHost) {
+            prefs.edit().putString(KEY_LAST_HOST_ID, targetHostId).apply()
+            saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
+            navigationGeneration.incrementAndGet()
+            modelSelectionGeneration.incrementAndGet()
+            contextOccupancyGeneration.incrementAndGet()
+            contextOccupancyPollJob?.cancel()
+            contextOccupancyPollJob = null
+        }
+        val navGen = navigationGeneration.get()
+        _state.update { prev ->
+            val (nextComposer, nextExtrasMap) = if (switchingHost) {
+                transitionScopedComposerInState(prev, nextDraftScope, restoredDraftText)
+            } else {
+                prev.composer to prev.composerExtrasByScope
+            }
+            prev.copy(
+                selectedHostId = targetHostId,
+                hostSelectionEpoch = prev.nextHostSelectionEpoch(targetHostId),
+                hostDetail = if (switchingHost) prev.detailForHost(targetHostId) else prev.hostDetail,
+                selectedAgentId = if (switchingHost) null else prev.selectedAgentId,
+                isNewSessionMode = if (switchingHost) true else prev.isNewSessionMode,
+                agentStage = if (switchingHost) null else prev.agentStage,
+                contextOccupancy = if (switchingHost) null else prev.contextOccupancy,
+                composer = nextComposer,
+                composerExtrasByScope = nextExtrasMap,
+                showGlobalOverview = false,
                 activeCwd = cleanCwd,
                 isDiffInspectorOpen = true,
                 gitSelectedPath = null,
+                gitReview = if (switchingHost) null else prev.gitReview,
             )
         }
-        loadGitReview(cwd = cleanCwd, path = null)
+        if (switchingHost) {
+            viewModelScope.launch(Dispatchers.IO) {
+                connectHostIfDisconnected(core, targetHostId)
+                if (navigationGeneration.get() != navGen || _state.value.selectedHostId != targetHostId) return@launch
+                reloadHostDetailInternal(targetHostId)
+                if (navigationGeneration.get() != navGen || _state.value.selectedHostId != targetHostId) return@launch
+                loadGitReview(cwd = cleanCwd, path = null)
+                refreshSidebarInternal()
+            }
+        } else {
+            loadGitReview(cwd = cleanCwd, path = null)
+        }
     }
 
-    fun openTerminalAtCwd(cwd: String) {
+    fun openTerminalAtCwd(cwd: String, hostId: String? = null) {
         val cleanCwd = cwd.trim().ifEmpty { "~" }
+        val prevSnapshot = _state.value
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: prevSnapshot.selectedHostId ?: return
+        val switchingHost = targetHostId != prevSnapshot.selectedHostId
         prefs.edit().putString(KEY_LAST_CWD, cleanCwd).apply()
-        _state.update { it.copy(activeCwd = cleanCwd) }
+        val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
+        val nextDraftScope = composerScopeKey(targetHostId, null, true)
+        val restoredDraftText = nextDraftScope?.let { composerDraftsByScope[it] }.orEmpty()
+        if (switchingHost) {
+            prefs.edit().putString(KEY_LAST_HOST_ID, targetHostId).apply()
+            saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
+            navigationGeneration.incrementAndGet()
+            modelSelectionGeneration.incrementAndGet()
+            contextOccupancyGeneration.incrementAndGet()
+            contextOccupancyPollJob?.cancel()
+            contextOccupancyPollJob = null
+        }
+        val navGen = navigationGeneration.get()
+        _state.update { prev ->
+            val (nextComposer, nextExtrasMap) = if (switchingHost) {
+                transitionScopedComposerInState(prev, nextDraftScope, restoredDraftText)
+            } else {
+                prev.composer to prev.composerExtrasByScope
+            }
+            prev.copy(
+                selectedHostId = targetHostId,
+                hostSelectionEpoch = prev.nextHostSelectionEpoch(targetHostId),
+                hostDetail = if (switchingHost) prev.detailForHost(targetHostId) else prev.hostDetail,
+                selectedAgentId = if (switchingHost) null else prev.selectedAgentId,
+                isNewSessionMode = if (switchingHost) true else prev.isNewSessionMode,
+                agentStage = if (switchingHost) null else prev.agentStage,
+                contextOccupancy = if (switchingHost) null else prev.contextOccupancy,
+                terminalScreen = if (switchingHost) null else prev.terminalScreen,
+                composer = nextComposer,
+                composerExtrasByScope = nextExtrasMap,
+                showGlobalOverview = false,
+                activeCwd = cleanCwd,
+            )
+        }
         val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val detail = runCatching { core?.hostDetail(hostId) }.getOrNull()
+            if (switchingHost) {
+                connectHostIfDisconnected(core, targetHostId)
+                if (navigationGeneration.get() != navGen || _state.value.selectedHostId != targetHostId) return@launch
+            }
+            val detail = runCatching { core?.hostDetail(targetHostId) }.getOrNull()
             val matching = detail?.terminals?.firstOrNull { term ->
                 OrbitFormatters.pathsEquivalent(term.cwd, cleanCwd)
             }
             if (matching != null) {
-                runCatching { core?.attachTerminal(hostId, matching.terminalId, 1u) }
+                runCatching { core?.attachTerminal(targetHostId, matching.terminalId, 1u) }
             } else {
-                runCatching { core?.startTerminal(hostId, cleanCwd, cur.terminalCols, cur.terminalRows) }
+                runCatching { core?.startTerminal(targetHostId, cleanCwd, cur.terminalCols, cur.terminalRows) }
             }
-            reloadHostDetailInternal(hostId)
-            val scr = runCatching { core?.terminalScreen(hostId) }.getOrNull()
-            _state.update { it.copy(terminalScreen = scr) }
+            reloadHostDetailInternal(targetHostId)
+            val scr = runCatching { core?.terminalScreen(targetHostId) }.getOrNull()
+            _state.update { if (it.selectedHostId == targetHostId) it.copy(terminalScreen = scr) else it }
+            if (switchingHost) {
+                refreshSidebarInternal()
+            }
         }
     }
 
@@ -2697,20 +3117,19 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             contextOccupancyPollJob = null
         }
         val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
-        if (prevScope != null) {
-            if (prevSnapshot.composer.text.isEmpty()) composerDraftsByScope.remove(prevScope)
-            else composerDraftsByScope[prevScope] = prevSnapshot.composer.text
-        }
+        saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
         val nextScope = composerScopeKey(hostId, agentId, false)
-        val restoredText = if (prevScope == nextScope) prevSnapshot.composer.text else nextScope?.let { composerDraftsByScope[it] }.orEmpty()
+        val restoredText = nextScope?.let { composerDraftsByScope[it] }.orEmpty()
         _state.update { prev ->
             val keepStage = prev.agentStage?.hostId == hostId && prev.agentStage.agent?.agentId == agentId
             val keepOccupancy = !prev.isNewSessionMode && prev.selectedHostId == hostId && prev.contextOccupancy?.agentId == agentId
+            val (nextComposer, nextExtrasMap) = transitionScopedComposerInState(prev, nextScope, restoredText)
             prev.copy(
                 selectedAgentId = agentId,
                 isNewSessionMode = false,
                 showGlobalOverview = false,
-                composer = prev.composer.copy(text = restoredText),
+                composer = nextComposer,
+                composerExtrasByScope = nextExtrasMap,
                 agentStage = if (keepStage) prev.agentStage else null,
                 contextOccupancy = if (keepOccupancy) prev.contextOccupancy else null,
                 isLoadingOlderTurns = false,
@@ -2756,15 +3175,16 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun archiveAgent(agentId: String) {
-        val hostId = _state.value.selectedHostId ?: return
-        val qKey = agentQueueKey(hostId, agentId)
+    fun archiveAgent(agentId: String, hostId: String? = null) {
+        val resolvedHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
+        val qKey = agentQueueKey(resolvedHostId, agentId)
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { core?.archiveAgent(hostId, agentId) }
+            runCatching { core?.archiveAgent(resolvedHostId, agentId) }
             runningAgentKeys.remove(qKey)
             notifiedApprovalAgentKeys.remove(qKey)
             drainingAgentKeys.remove(qKey)
-            if (_state.value.selectedAgentId == agentId) {
+            val cur = _state.value
+            if (cur.selectedHostId == resolvedHostId && cur.selectedAgentId == agentId) {
                 val defaultMode = loadSavedDefaultPermissionMode(getApplication())
                 contextOccupancyGeneration.incrementAndGet()
                 contextOccupancyPollJob?.cancel()
@@ -2779,7 +3199,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     )
                 }
             }
-            reloadHostDetailIfSelected(hostId)
+            reloadHostDetailIfSelected(resolvedHostId)
+            refreshSidebarInternal()
         }
     }
 
@@ -2837,26 +3258,28 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun selectWorkspaceCwd(cwd: String) {
+    fun selectWorkspaceCwd(cwd: String, hostId: String? = null) {
         val clean = cwd.trim().ifEmpty { "~" }
         prefs.edit().putString(KEY_LAST_CWD, clean).apply()
-        startNewSession(clean)
+        startNewSession(cwd = clean, hostId = hostId)
     }
 
-    fun browseDirectory(path: String? = null) {
-        val hostId = _state.value.selectedHostId ?: return
-        val target = path ?: _state.value.activeCwd.takeIf { it != "~" }
+    fun browseDirectory(path: String? = null, hostId: String? = null) {
+        val cur = _state.value
+        val resolvedHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val target = path ?: if (resolvedHostId == cur.selectedHostId) cur.activeCwd.takeIf { it != "~" } else null
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { core?.listDirectory(hostId, target) }
+            runCatching { core?.listDirectory(resolvedHostId, target) }
+            refreshCachedHostDetailInternal(resolvedHostId)
         }
     }
 
-    fun pinProject(name: String, directory: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun pinProject(name: String, directory: String, hostId: String? = null) {
+        val resolvedHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         val cleanName = name.trim().ifEmpty { OrbitFormatters.shortPath(directory) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                core?.upsertProject(null, hostId, cleanName, listOf(directory))
+                core?.upsertProject(null, resolvedHostId, cleanName, listOf(directory))
                 reloadFleetInternal()
                 postToast("Pinned $cleanName")
             } catch (t: Throwable) {
@@ -3183,10 +3606,16 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         bytes: ByteArray,
         isImage: Boolean,
     ) {
-        val hostId = _state.value.selectedHostId ?: run {
+        val originSnapshot = _state.value
+        val hostId = originSnapshot.selectedHostId ?: run {
             postToast("Select a host first to attach files")
             return
         }
+        val originScope = composerScopeKey(
+            originSnapshot.selectedHostId,
+            originSnapshot.selectedAgentId,
+            originSnapshot.isNewSessionMode,
+        )
         val safeName = filename.trim().ifEmpty { if (isImage) "image.png" else "attachment.bin" }
         _state.update { it.copy(composer = it.composer.copy(isStagingAttachment = true)) }
         viewModelScope.launch(Dispatchers.IO) {
@@ -3201,15 +3630,22 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     previewBytes = if (isImage) bytes else null,
                 )
                 _state.update { prev ->
-                    prev.copy(
-                        composer = prev.composer.copy(
-                            stagedAttachments = prev.composer.stagedAttachments + item,
-                            isStagingAttachment = false,
-                        )
+                    applyStagedAttachmentCompletionAtomic(
+                        prev = prev,
+                        originHostId = hostId,
+                        originScope = originScope,
+                        item = item,
                     )
                 }
             } catch (t: Throwable) {
-                _state.update { it.copy(composer = it.composer.copy(isStagingAttachment = false)) }
+                _state.update { prev ->
+                    applyStagedAttachmentCompletionAtomic(
+                        prev = prev,
+                        originHostId = hostId,
+                        originScope = originScope,
+                        item = null,
+                    )
+                }
                 postToast(extractErrorMessage(t, "Failed to stage attachment"))
             }
         }
@@ -3685,6 +4121,11 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             val sameScope = prev.selectedHostId == hostId &&
                 prev.isNewSessionMode == isNewSession &&
                 (if (isNewSession) prev.selectedAgentId == null else prev.selectedAgentId == agentId)
+            val nextExtrasMap = if (clearAttachments && scopeKey != null) {
+                prev.composerExtrasByScope - scopeKey
+            } else {
+                prev.composerExtrasByScope
+            }
             val nextComposer = if (
                 sameScope &&
                 prev.composer.text == draftSnapshot.text &&
@@ -3711,8 +4152,18 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             if (sameScope) {
                 nextComposerForPublish = nextComposer
             }
-            if (toast != null) prev.copy(composer = nextComposer, toastMessage = toast)
-            else prev.copy(composer = nextComposer)
+            if (toast != null) {
+                prev.copy(
+                    composer = nextComposer,
+                    composerExtrasByScope = nextExtrasMap,
+                    toastMessage = toast,
+                )
+            } else {
+                prev.copy(
+                    composer = nextComposer,
+                    composerExtrasByScope = nextExtrasMap,
+                )
+            }
         }
         publishLiveComposerDraft(
             hostId = hostId,
@@ -4685,17 +5136,19 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     // --- Automations (Schedules, Timers, Goals, Monitors, Workflows) ---
 
-    fun refreshAutomations() {
-        val hostId = _state.value.selectedHostId ?: return
+    fun refreshAutomations(hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { core?.refreshHost(hostId) }
-            runCatching { core?.listConditionalTimers(hostId, null, true) }
-            runCatching { core?.listGoalRuns(hostId, null) }
-            runCatching { core?.listMonitorWatches(hostId, null) }
-            runCatching { core?.listWorkflowRuns(hostId, true) }
-            reloadHostDetailIfSelected(hostId)
+            runCatching { core?.refreshHost(targetHostId) }
+            runCatching { core?.listConditionalTimers(targetHostId, null, true) }
+            runCatching { core?.listGoalRuns(targetHostId, null) }
+            runCatching { core?.listMonitorWatches(targetHostId, null) }
+            runCatching { core?.listWorkflowRuns(targetHostId, true) }
+            reloadHostDetailIfSelected(targetHostId)
         }
-        refreshPermissionRulesAndGuardian()
+        if (targetHostId == _state.value.selectedHostId) {
+            refreshPermissionRulesAndGuardian()
+        }
     }
 
     fun createSchedule(
@@ -4707,25 +5160,28 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         mode: FfiSessionMode,
         worktree: Boolean,
         archiveOnFinish: Boolean,
+        hostId: String? = null,
     ) {
-        val hostId = _state.value.selectedHostId ?: return
+        val cur = _state.value
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val workspaceId = if (targetHostId == cur.selectedHostId) cur.activeWorkspaceId else null
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
                 activeCore.createSchedule(
                     FfiCreateScheduleRequest(
-                        hostId = hostId,
+                        hostId = targetHostId,
                         name = name,
                         cronExpr = cronExpr,
                         timezone = null,
                         prompt = prompt,
                         cwd = cwd.ifBlank { "~" },
-                        workspaceId = _state.value.activeWorkspaceId,
+                        workspaceId = workspaceId,
                         provider = provider,
                         acpAgentId = null,
-                        model = _state.value.composer.model,
-                        effort = _state.value.composer.effort,
-                        fastMode = _state.value.composer.fastMode,
+                        model = cur.composer.model,
+                        effort = cur.composer.effort,
+                        fastMode = cur.composer.fastMode,
                         mode = mode,
                         worktree = worktree,
                         archiveOnFinish = archiveOnFinish,
@@ -4734,119 +5190,123 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 )
             }.onSuccess {
                 postToast("Created automation \"$name\"")
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to create automation"))
             }
         }
     }
 
-    fun pauseSchedule(scheduleId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun pauseSchedule(scheduleId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.pauseSchedule(hostId, scheduleId)
+                activeCore.pauseSchedule(targetHostId, scheduleId)
             }.onSuccess {
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to pause automation"))
             }
         }
     }
 
-    fun resumeSchedule(scheduleId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun resumeSchedule(scheduleId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.resumeSchedule(hostId, scheduleId)
+                activeCore.resumeSchedule(targetHostId, scheduleId)
             }.onSuccess {
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to resume automation"))
             }
         }
     }
 
-    fun runScheduleOnce(scheduleId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun runScheduleOnce(scheduleId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.runScheduleOnce(hostId, scheduleId)
+                activeCore.runScheduleOnce(targetHostId, scheduleId)
             }.onSuccess {
                 postToast("Triggered automation run")
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to trigger automation"))
             }
         }
     }
 
-    fun deleteSchedule(scheduleId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun deleteSchedule(scheduleId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.deleteSchedule(hostId, scheduleId)
+                activeCore.deleteSchedule(targetHostId, scheduleId)
             }.onSuccess {
                 postToast("Deleted automation")
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to delete automation"))
             }
         }
     }
 
-    fun fetchScheduleRuns(scheduleId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun fetchScheduleRuns(scheduleId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { core?.fetchScheduleRuns(hostId, scheduleId, 16u) }
+            runCatching { core?.fetchScheduleRuns(targetHostId, scheduleId, 16u) }
                 .onFailure { t -> postToast(extractErrorMessage(t, "Failed to fetch run history")) }
             delay(250)
-            if (_state.value.selectedHostId != hostId) return@launch
-            val runs = runCatching { core?.scheduleRuns(hostId, scheduleId) }.getOrNull().orEmpty()
+            val runs = runCatching { core?.scheduleRuns(targetHostId, scheduleId) }.getOrNull().orEmpty()
+            val cacheKey = scheduleRunsCacheKey(targetHostId, scheduleId)
             _state.update { prev ->
-                prev.copy(scheduleRunsById = prev.scheduleRunsById + (scheduleId to runs))
+                if (prev.hosts.none { it.hostId == targetHostId }) {
+                    prev
+                } else {
+                    prev.copy(scheduleRunsById = prev.scheduleRunsById + (cacheKey to runs))
+                }
             }
         }
     }
 
-    fun cancelConditionalTimer(timerId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun cancelConditionalTimer(timerId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.cancelConditionalTimer(hostId, timerId)
+                activeCore.cancelConditionalTimer(targetHostId, timerId)
                 postToast("Timer canceled")
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to cancel timer"))
             }
         }
     }
 
-    fun fireConditionalTimerNow(timerId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun fireConditionalTimerNow(timerId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.fireConditionalTimerNow(hostId, timerId)
+                activeCore.fireConditionalTimerNow(targetHostId, timerId)
                 postToast("Timer fired")
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to fire timer"))
             }
         }
     }
 
-    fun controlGoalRun(goalId: String, action: FfiGoalControlAction) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun controlGoalRun(goalId: String, action: FfiGoalControlAction, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.controlGoalRun(hostId, goalId, action)
+                activeCore.controlGoalRun(targetHostId, goalId, action)
                 val label = when (action) {
                     FfiGoalControlAction.PAUSE -> "Goal paused"
                     FfiGoalControlAction.RESUME -> "Goal resumed"
@@ -4854,35 +5314,35 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     FfiGoalControlAction.VERIFY_NOW -> "Verification triggered"
                 }
                 postToast(label)
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to update goal"))
             }
         }
     }
 
-    fun stopMonitorWatch(monitorId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun stopMonitorWatch(monitorId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.stopMonitorWatch(hostId, monitorId)
+                activeCore.stopMonitorWatch(targetHostId, monitorId)
                 postToast("Monitor stopped")
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to stop monitor"))
             }
         }
     }
 
-    fun cancelWorkflowRun(runId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun cancelWorkflowRun(runId: String, hostId: String? = null) {
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.cancelWorkflowRun(hostId, runId)
+                activeCore.cancelWorkflowRun(targetHostId, runId)
                 postToast("Workflow canceled")
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(targetHostId)
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to cancel workflow"))
             }
@@ -5385,17 +5845,16 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     // --- Archived Sessions ---
 
-    fun unarchiveAgent(agentId: String) {
-        val hostId = _state.value.selectedHostId ?: return
+    fun unarchiveAgent(agentId: String, hostId: String? = null) {
+        val resolvedHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.unarchiveAgent(hostId, agentId)
+                activeCore.unarchiveAgent(resolvedHostId, agentId)
             }.onSuccess {
-                if (_state.value.selectedHostId == hostId) {
-                    reloadHostDetailInternal(hostId)
-                    selectAgent(agentId)
-                }
+                reloadHostDetailIfSelected(resolvedHostId)
+                refreshSidebarInternal()
+                selectHostAndAgent(resolvedHostId, agentId)
                 postToast("Session restored")
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to restore session"))
@@ -5403,21 +5862,23 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun deleteAgentPermanently(agentId: String) {
-        val hostId = _state.value.selectedHostId ?: return
-        val qKey = agentQueueKey(hostId, agentId)
+    fun deleteAgentPermanently(agentId: String, hostId: String? = null) {
+        val resolvedHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
+        val qKey = agentQueueKey(resolvedHostId, agentId)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
-                activeCore.deleteAgent(hostId, agentId)
+                activeCore.deleteAgent(resolvedHostId, agentId)
             }.onSuccess {
                 runningAgentKeys.remove(qKey)
                 notifiedApprovalAgentKeys.remove(qKey)
                 drainingAgentKeys.remove(qKey)
-                composerDraftsByScope.remove("$hostId::$agentId")
+                val deletedScope = "$resolvedHostId::$agentId"
+                composerDraftsByScope.remove(deletedScope)
                 _state.update { prev ->
                     val cleanedQueues = prev.queuedPromptsByAgent - qKey
-                    if (prev.selectedHostId == hostId && prev.selectedAgentId == agentId) {
+                    val cleanedExtras = prev.composerExtrasByScope - deletedScope
+                    if (prev.selectedHostId == resolvedHostId && prev.selectedAgentId == agentId) {
                         contextOccupancyGeneration.incrementAndGet()
                         contextOccupancyPollJob?.cancel()
                         contextOccupancyPollJob = null
@@ -5427,12 +5888,17 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             agentStage = null,
                             contextOccupancy = null,
                             queuedPromptsByAgent = cleanedQueues,
+                            composerExtrasByScope = cleanedExtras,
                         )
                     } else {
-                        prev.copy(queuedPromptsByAgent = cleanedQueues)
+                        prev.copy(
+                            queuedPromptsByAgent = cleanedQueues,
+                            composerExtrasByScope = cleanedExtras,
+                        )
                     }
                 }
-                reloadHostDetailIfSelected(hostId)
+                reloadHostDetailIfSelected(resolvedHostId)
+                refreshSidebarInternal()
                 postToast("Session deleted")
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to delete session"))
@@ -6027,11 +6493,109 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     }
 
     fun selectHostAndAgent(hostId: String, agentId: String) {
-        _state.update { it.copy(showGlobalOverview = false) }
-        if (_state.value.selectedHostId == hostId) {
-            selectAgent(agentId)
-        } else {
-            openThreadFromDeepLink(hostId, agentId)
+        val cleanHost = hostId.trim()
+        val cleanAgent = agentId.trim()
+        if (cleanHost.isEmpty() || cleanAgent.isEmpty()) return
+        val prevSnapshot = _state.value
+        if (prevSnapshot.selectedHostId == cleanHost) {
+            _state.update { it.copy(showGlobalOverview = false) }
+            selectAgent(cleanAgent)
+            return
+        }
+        pendingDeepLink = null
+        val navGen = navigationGeneration.incrementAndGet()
+        modelSelectionGeneration.incrementAndGet()
+        contextOccupancyGeneration.incrementAndGet()
+        val usageGen = usageInsightsGeneration.incrementAndGet()
+        contextOccupancyPollJob?.cancel()
+        contextOccupancyPollJob = null
+        lastObservedOccupancyScopeKey = null
+        lastObservedOccupancySeq = 0uL
+        lastObservedOccupancyRunning = false
+
+        val prevScope = composerScopeKey(
+            prevSnapshot.selectedHostId,
+            prevSnapshot.selectedAgentId,
+            prevSnapshot.isNewSessionMode,
+        )
+        saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
+        val nextScope = composerScopeKey(cleanHost, cleanAgent, false)
+        val restoredText = nextScope?.let { composerDraftsByScope[it] }.orEmpty()
+        prefs.edit().putString(KEY_LAST_HOST_ID, cleanHost).apply()
+
+        _state.update { prev ->
+            val cachedDetail = prev.detailForHost(cleanHost)
+            val cachedAgent = cachedDetail?.agents?.firstOrNull { it.agentId == cleanAgent }
+            val keepStage = prev.agentStage?.hostId == cleanHost && prev.agentStage.agent?.agentId == cleanAgent
+            val (nextComposer, nextExtrasMap) = transitionScopedComposerInState(prev, nextScope, restoredText)
+            prev.copy(
+                selectedHostId = cleanHost,
+                hostSelectionEpoch = prev.nextHostSelectionEpoch(cleanHost),
+                hostDetail = cachedDetail,
+                selectedAgentId = cleanAgent,
+                isNewSessionMode = false,
+                showGlobalOverview = false,
+                activeCwd = cachedAgent?.cwd?.takeIf { it.isNotBlank() } ?: "~",
+                composer = nextComposer,
+                composerExtrasByScope = nextExtrasMap,
+                agentStage = if (keepStage) prev.agentStage else null,
+                contextOccupancy = null,
+                usageInsights = null,
+                gitReview = null,
+                terminalScreen = null,
+                pushDevicesSnapshot = null,
+                workspaceFiles = emptyList(),
+                isLoadingOlderTurns = false,
+                stageHasOlderTurns = if (keepStage) prev.stageHasOlderTurns else false,
+                stageOldestLoadedSeq = if (keepStage) prev.stageOldestLoadedSeq else 0uL,
+                stageAuxRevision = if (keepStage) prev.stageAuxRevision else 0uL,
+                lastError = null,
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeCore = core ?: coreReady.await() ?: return@launch
+            connectHostIfDisconnected(activeCore, cleanHost)
+            if (navigationGeneration.get() != navGen || _state.value.selectedHostId != cleanHost) return@launch
+            reloadHostDetailInternal(cleanHost)
+            if (navigationGeneration.get() != navGen) return@launch
+            val curBeforeHydrate = _state.value
+            if (curBeforeHydrate.selectedHostId != cleanHost || curBeforeHydrate.isNewSessionMode || curBeforeHydrate.selectedAgentId != cleanAgent) {
+                return@launch
+            }
+            hydrateRemoteSyncedComposerDraft(cleanHost, cleanAgent, false)
+            val matchedSeq = curBeforeHydrate.detailForHost(cleanHost)
+                ?.agents
+                ?.firstOrNull { it.agentId == cleanAgent }
+                ?.latestSeq ?: 0uL
+            runCatching { activeCore.markAgentSeen(cleanHost, cleanAgent, matchedSeq) }
+            runCatching { activeCore.openAgentTimeline(cleanHost, cleanAgent) }
+            if (navigationGeneration.get() != navGen) return@launch
+            reloadStageInternal(cleanHost, cleanAgent)
+            refreshContextOccupancy(force = true)
+            runCatching { activeCore.refreshProviderModels(cleanHost, false) }
+            runCatching { activeCore.refreshQuotas(cleanHost) }
+            refreshUsageInsightsInternal(cleanHost, _state.value.usageInsightsDays, usageGen)
+            if (navigationGeneration.get() != navGen) return@launch
+            val curForGit = _state.value
+            if (curForGit.selectedHostId != cleanHost || curForGit.isNewSessionMode || curForGit.selectedAgentId != cleanAgent) {
+                return@launch
+            }
+            val cwd = curForGit.activeCwd
+            runCatching { activeCore.fetchWorkspaceFiles(cleanHost, cwd) }
+            runCatching { activeCore.fetchGitStatus(cleanHost, cwd) }
+            runCatching { activeCore.fetchGitDiff(cleanHost, cwd, null, curForGit.gitStagedMode) }
+            if (navigationGeneration.get() != navGen) return@launch
+            val files = runCatching { activeCore.workspaceFiles(cleanHost, cwd) }.getOrNull().orEmpty()
+            val review = runCatching { activeCore.gitReview(cleanHost, cwd, null) }.getOrNull()
+            _state.update { prev ->
+                if (prev.selectedHostId != cleanHost || prev.isNewSessionMode || prev.selectedAgentId != cleanAgent) {
+                    prev
+                } else {
+                    prev.copy(workspaceFiles = files, gitReview = review)
+                }
+            }
+            refreshSidebarInternal()
         }
     }
 
@@ -6379,18 +6943,27 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     // --- Automations Creation, Permission Rules (Hooks) & Guardian ---
 
-    fun startGoalRun(objective: String, criteria: List<String>, verifyCommand: String?, maxIterations: UInt?) {
+    fun startGoalRun(
+        objective: String,
+        criteria: List<String>,
+        verifyCommand: String?,
+        maxIterations: UInt?,
+        hostId: String? = null,
+    ) {
         val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
-        val agentId = cur.selectedAgentId ?: cur.hostDetail?.agents?.firstOrNull()?.agentId ?: run {
-            postToast("Open or create a session first to start a Goal")
-            return
-        }
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val targetDetail = cur.detailForHost(targetHostId)
+        val agentId = (if (targetHostId == cur.selectedHostId) cur.selectedAgentId else null)
+            ?: targetDetail?.agents?.firstOrNull()?.agentId
+            ?: run {
+                postToast("Open or create a session first to start a Goal")
+                return
+            }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 core?.startGoal(
                     StartGoalRunRequest(
-                        hostId = hostId,
+                        hostId = targetHostId,
                         agentId = agentId,
                         objective = objective.trim(),
                         criteria = criteria.filter { it.isNotBlank() },
@@ -6401,7 +6974,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         dispatchInitialPrompt = null,
                     )
                 )
-                refreshAutomations()
+                refreshAutomations(targetHostId)
                 postToast("Goal started")
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to start goal"))
@@ -6409,25 +6982,33 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun createMonitorWatch(name: String, kind: MonitorKind, expiresInSecs: ULong? = null) {
+    fun createMonitorWatch(
+        name: String,
+        kind: MonitorKind,
+        expiresInSecs: ULong? = null,
+        hostId: String? = null,
+    ) {
         val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
-        val agentId = cur.selectedAgentId ?: cur.hostDetail?.agents?.firstOrNull()?.agentId ?: run {
-            postToast("Open or create a session first to add a Monitor")
-            return
-        }
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val targetDetail = cur.detailForHost(targetHostId)
+        val agentId = (if (targetHostId == cur.selectedHostId) cur.selectedAgentId else null)
+            ?: targetDetail?.agents?.firstOrNull()?.agentId
+            ?: run {
+                postToast("Open or create a session first to add a Monitor")
+                return
+            }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 core?.createMonitor(
                     StartMonitorWatchRequest(
-                        hostId = hostId,
+                        hostId = targetHostId,
                         agentId = agentId,
                         name = name.trim(),
                         kind = kind,
                         expiresInSecs = expiresInSecs,
                     )
                 )
-                refreshAutomations()
+                refreshAutomations(targetHostId)
                 postToast("Monitor created")
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to create monitor"))
@@ -6435,17 +7016,25 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun createConditionalTimer(durationSecs: ULong, prompt: String, condition: TimerCondition = TimerCondition.Never) {
+    fun createConditionalTimer(
+        durationSecs: ULong,
+        prompt: String,
+        condition: TimerCondition = TimerCondition.Never,
+        hostId: String? = null,
+    ) {
         val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
-        val agentId = cur.selectedAgentId ?: cur.hostDetail?.agents?.firstOrNull()?.agentId ?: run {
-            postToast("Open a session first to arm a timer")
-            return
-        }
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val targetDetail = cur.detailForHost(targetHostId)
+        val agentId = (if (targetHostId == cur.selectedHostId) cur.selectedAgentId else null)
+            ?: targetDetail?.agents?.firstOrNull()?.agentId
+            ?: run {
+                postToast("Open a session first to arm a timer")
+                return
+            }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                core?.createTimer(hostId, agentId, durationSecs, prompt.trim(), condition)
-                refreshAutomations()
+                core?.createTimer(targetHostId, agentId, durationSecs, prompt.trim(), condition)
+                refreshAutomations(targetHostId)
                 postToast("Timer armed")
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to create timer"))
@@ -6453,9 +7042,23 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun startSimpleDagWorkflow(name: String, prompt: String) {
+    fun startSimpleDagWorkflow(
+        name: String,
+        prompt: String,
+        hostId: String? = null,
+        cwd: String? = null,
+    ) {
         val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
+        val targetHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val resolvedCwd = cwd?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (targetHostId == cur.selectedHostId) {
+                cur.activeCwd
+            } else {
+                cur.projects.firstOrNull { it.hostId == targetHostId }?.directories?.firstOrNull()
+                    ?: cur.detailForHost(targetHostId)?.discoveredProjects?.firstOrNull()?.path
+                    ?: cur.detailForHost(targetHostId)?.workspaces?.firstOrNull()?.cwd
+                    ?: "~"
+            }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val step = DagStepSpec(
@@ -6471,16 +7074,16 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 )
                 core?.startWorkflow(
                     StartDagWorkflowRequest(
-                        hostId = hostId,
+                        hostId = targetHostId,
                         name = name.trim(),
-                        cwd = cur.activeCwd,
+                        cwd = resolvedCwd,
                         steps = listOf(step),
                         defaultProvider = OrbitFfiTypeBridge.toProviderKind(cur.composer.provider),
                         defaultMode = OrbitFfiTypeBridge.toSessionMode(cur.composer.mode),
                         maxConcurrency = 1u,
                     )
                 )
-                refreshAutomations()
+                refreshAutomations(targetHostId)
                 postToast("Workflow launched")
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to launch workflow"))

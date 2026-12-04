@@ -132,7 +132,7 @@ internal enum class SettingsGroupId {
     CONTEXT_EXTENSIONS,
 }
 
-internal enum class SettingsDestination {
+enum class SettingsDestination {
     ROOT,
     GENERAL,
     APPEARANCE,
@@ -660,6 +660,7 @@ fun SettingsSheet(
     onRefreshQuotas: () -> Unit,
     onShowToast: (String) -> Unit,
     onDismiss: () -> Unit,
+    initialDestination: SettingsDestination? = null,
 ) {
     val colors = OrbitTheme.colors
     val haptics = rememberOrbitHaptics()
@@ -679,8 +680,25 @@ fun SettingsSheet(
     }
     var rootScopeEpoch by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
-    var navStack by remember { mutableStateOf<List<SettingsRoute>>(emptyList()) }
-    var nextRouteSeq by remember { mutableStateOf(1L) }
+    var navStack by remember(initialDestination) {
+        mutableStateOf(
+            if (initialDestination != null && initialDestination != SettingsDestination.ROOT) {
+                listOf(
+                    SettingsRoute(
+                        destination = initialDestination,
+                        hostId = effectiveSelectedHostId ?: effectiveHosts.firstOrNull()?.hostId.orEmpty(),
+                        focusKey = initialDestination.name.lowercase(),
+                        routeId = 1L,
+                    ),
+                )
+            } else {
+                emptyList()
+            },
+        )
+    }
+    var nextRouteSeq by remember(initialDestination) {
+        mutableStateOf(if (initialDestination != null && initialDestination != SettingsDestination.ROOT) 2L else 1L)
+    }
     var lastTransitionIsPush by remember { mutableStateOf(true) }
 
     // Keep targetHostId valid when hosts change or global selected host switches

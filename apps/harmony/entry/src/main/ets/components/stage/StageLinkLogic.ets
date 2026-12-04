@@ -7,6 +7,8 @@
  * - `javascript:` / `data:` / `vbscript:` / `blob:` / `about:` -> safely rejected
  */
 
+import { isSafeNonWebSchemeLink } from './OrbitExternalLinkLogic';
+
 export type StageLinkTargetKind = 'external' | 'file' | 'anchor';
 
 export interface StageLinkTarget {
@@ -34,7 +36,11 @@ const DISALLOWED_SCHEMES: string[] = [
   'data:',
   'vbscript:',
   'blob:',
-  'about:'
+  'about:',
+  'intent:',
+  'content:',
+  'android.resource:',
+  'android-app:'
 ];
 
 const EDITOR_FILE_SCHEMES: string[] = [
@@ -245,6 +251,16 @@ export function parseStageLinkTarget(rawHref: string): StageLinkTarget | null {
     }
     if (EDITOR_FILE_SCHEMES.indexOf(scheme) >= 0) {
       return parseEditorFileSchemeUri(trimmed, scheme.length);
+    }
+    if (isSafeNonWebSchemeLink(trimmed)) {
+      return {
+        kind: 'external',
+        url: trimmed,
+        rawPath: '',
+        startLine: null,
+        endLine: null,
+        fragment: ''
+      };
     }
     if (trimmed.indexOf('://') >= 0) {
       return null;

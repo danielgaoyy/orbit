@@ -1,4 +1,9 @@
-import { common, Want, wantAgent } from '@kit.AbilityKit';
+import { common, OpenLinkOptions, Want, wantAgent } from '@kit.AbilityKit';
+import {
+  OrbitExternalLinkMode,
+  classifyExternalLink,
+  resolveExternalLinkLaunchOrder
+} from '../components/stage/OrbitExternalLinkLogic';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -579,7 +584,8 @@ export async function readUriBytesAsync(
 
 export function openExternalWebUrl(context: common.Context | undefined, rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
-  if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+  const kind = classifyExternalLink(trimmed);
+  if (kind === 'blocked_or_invalid') {
     return false;
   }
   if (context === undefined) {
@@ -587,11 +593,17 @@ export function openExternalWebUrl(context: common.Context | undefined, rawUrl: 
   }
   try {
     const uiAbilityCtx = context as common.UIAbilityContext;
-    const want: Want = {
-      action: 'ohos.want.action.viewData',
-      entities: ['entity.system.browsable'],
-      uri: trimmed
-    };
+    const isWeb = kind === 'public_web' || kind === 'local_or_private_web';
+    const want: Want = isWeb
+      ? {
+          action: 'ohos.want.action.viewData',
+          entities: ['entity.system.browsable'],
+          uri: trimmed
+        }
+      : {
+          action: 'ohos.want.action.viewData',
+          uri: trimmed
+        };
     uiAbilityCtx.startAbility(want).catch((err: Object) => {
       orbitLogWarn('OrbitLink', 'Failed to open external URL', err);
     });
@@ -600,6 +612,60 @@ export function openExternalWebUrl(context: common.Context | undefined, rawUrl: 
     orbitLogWarn('OrbitLink', 'External URL launch unavailable', err as Object);
     return false;
   }
+}
+
+/**
+ * First-principles universal external link router for HarmonyOS (zero vendor/domain hardcoding):
+ * 1. Public HTTP(S) links probe HarmonyOS native App Linking (`openLink(..., { appLinkingOnly: true })`).
+ * 2. When no verified native app claims the URL (or for local/private/intranet web URLs), opens
+ *    Orbit's persistent-cookie in-app browser via `onOpenInAppBrowser` (falling back to the system
+ *    browser if unavailable).
+ * 3. Non-web safe schemes (`mailto:`, `tel:`, custom app schemes) launch directly via OS `startAbility`.
+ */
+export function openExternalLinkSmart(
+  context: common.Context | undefined,
+  rawUrl: string,
+  onOpenInAppBrowser?: (url: string) => void,
+  mode: OrbitExternalLinkMode = 'smart'
+): boolean {
+  const trimmed = rawUrl.trim();
+  const classification = classifyExternalLink(trimmed);
+  const steps = resolveExternalLinkLaunchOrder(classification, mode);
+  if (steps.length === 0) {
+    return false;
+  }
+  const firstStep = steps[0];
+  if (firstStep === 'native_app_only') {
+    if (context !== undefined) {
+      try {
+        const uiAbilityCtx = context as common.UIAbilityContext;
+        const opts: OpenLinkOptions = { appLinkingOnly: true };
+        uiAbilityCtx.openLink(trimmed, opts).catch((_err: Object) => {
+          if (onOpenInAppBrowser !== undefined) {
+            onOpenInAppBrowser(trimmed);
+          } else {
+            openExternalWebUrl(context, trimmed);
+          }
+        });
+        return true;
+      } catch (_err) {
+        // Fall through to in-app persistent browser below.
+      }
+    }
+    if (onOpenInAppBrowser !== undefined) {
+      onOpenInAppBrowser(trimmed);
+      return true;
+    }
+    return openExternalWebUrl(context, trimmed);
+  }
+  if (firstStep === 'in_app_browser') {
+    if (onOpenInAppBrowser !== undefined) {
+      onOpenInAppBrowser(trimmed);
+      return true;
+    }
+    return openExternalWebUrl(context, trimmed);
+  }
+  return openExternalWebUrl(context, trimmed);
 }
 
 export async function registerHarmonyPushToken(): Promise<PushTokenOutcome> {

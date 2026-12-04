@@ -72,6 +72,7 @@ import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitScopedOutcome
 import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.runScopedCoreRpc
+import dev.orbit.android.store.scheduleRunsCacheKey
 import dev.orbit.android.store.updateSchedule
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitGroupedSectionHeader
@@ -135,15 +136,16 @@ private enum class AutomationKind(
 
 private sealed interface AutomationRoute {
     data object ListScreen : AutomationRoute
-    data class Detail(val kind: AutomationKind, val id: String) : AutomationRoute
+    data class Detail(val hostId: String, val kind: AutomationKind, val id: String) : AutomationRoute
     data class Create(
+        val hostId: String,
         val initialKind: AutomationKind,
         val prefillName: String = "",
         val prefillCron: String = "0 9 * * *",
         val prefillPrompt: String = "",
     ) : AutomationRoute
 
-    data class EditSchedule(val scheduleId: String) : AutomationRoute
+    data class EditSchedule(val hostId: String, val scheduleId: String) : AutomationRoute
 }
 
 private sealed interface AutomationListEntry {
@@ -239,16 +241,12 @@ private val AUTOMATION_TEMPLATES: List<AutomationTemplate> = listOf(
 fun AutomationsSheet(
     ui: OrbitUiState,
     store: OrbitAndroidStore,
-    schedules: List<FfiScheduleSpec>,
     scheduleRunsById: Map<String, List<FfiScheduleRunRecord>>,
-    conditionalTimers: List<FfiConditionalTimerRecord>,
-    goalRuns: List<FfiGoalRunRecord>,
-    monitorWatches: List<FfiMonitorWatchRecord>,
-    workflowRuns: List<FfiWorkflowRunRecord>,
     activeCwd: String,
     defaultProvider: FfiProviderKind,
-    onRefreshAll: () -> Unit,
+    onRefreshAll: (hostId: String) -> Unit,
     onCreateSchedule: (
+        hostId: String,
         name: String,
         cronExpr: String,
         prompt: String,
@@ -258,16 +256,16 @@ fun AutomationsSheet(
         worktree: Boolean,
         archiveOnFinish: Boolean,
     ) -> Unit,
-    onPauseSchedule: (String) -> Unit,
-    onResumeSchedule: (String) -> Unit,
-    onRunScheduleOnce: (String) -> Unit,
-    onDeleteSchedule: (String) -> Unit,
-    onFetchScheduleRuns: (String) -> Unit,
-    onCancelTimer: (String) -> Unit,
-    onFireTimerNow: (String) -> Unit,
-    onControlGoal: (goalId: String, action: FfiGoalControlAction) -> Unit,
-    onStopMonitor: (String) -> Unit,
-    onCancelWorkflow: (String) -> Unit,
+    onPauseSchedule: (hostId: String, scheduleId: String) -> Unit,
+    onResumeSchedule: (hostId: String, scheduleId: String) -> Unit,
+    onRunScheduleOnce: (hostId: String, scheduleId: String) -> Unit,
+    onDeleteSchedule: (hostId: String, scheduleId: String) -> Unit,
+    onFetchScheduleRuns: (hostId: String, scheduleId: String) -> Unit,
+    onCancelTimer: (hostId: String, timerId: String) -> Unit,
+    onFireTimerNow: (hostId: String, timerId: String) -> Unit,
+    onControlGoal: (hostId: String, goalId: String, action: FfiGoalControlAction) -> Unit,
+    onStopMonitor: (hostId: String, monitorId: String) -> Unit,
+    onCancelWorkflow: (hostId: String, runId: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
@@ -275,20 +273,88 @@ fun AutomationsSheet(
     val reducedMotion = rememberReducedMotionEnabled()
     val focusManager = LocalFocusManager.current
 
+    var targetHostId by remember {
+        mutableStateOf(ui.selectedHostId ?: ui.hosts.firstOrNull()?.hostId.orEmpty())
+    }
+    LaunchedEffect(ui.hosts, ui.selectedHostId) {
+        val currentValid = targetHostId.takeIf { id ->
+            id.isNotBlank() && ui.hosts.any { it.hostId == id }
+        }
+        val next = currentValid
+            ?: ui.selectedHostId?.takeIf { id -> ui.hosts.any { it.hostId == id } }
+            ?: ui.hosts.firstOrNull()?.hostId.orEmpty()
+        if (next != targetHostId) {
+            targetHostId = next
+        }
+    }
+    val resolvedHostId = remember(targetHostId, ui.selectedHostId, ui.hosts) {
+        targetHostId.takeIf { id -> id.isNotBlank() && ui.hosts.any { it.hostId == id } }
+            ?: ui.selectedHostId?.takeIf { id -> ui.hosts.any { it.hostId == id } }
+            ?: ui.hosts.firstOrNull()?.hostId.orEmpty()
+    }
+    val targetDetail = remember(ui.hostDetail, ui.hostDetailsByHostId, resolvedHostId) {
+        ui.detailForHost(resolvedHostId)
+    }
+    val schedules = targetDetail?.schedules.orEmpty()
+    val conditionalTimers = targetDetail?.conditionalTimers.orEmpty()
+    val goalRuns = targetDetail?.goalRuns.orEmpty()
+    val monitorWatches = targetDetail?.monitorWatches.orEmpty()
+    val workflowRuns = targetDetail?.workflowRuns.orEmpty()
+    val targetCwd = remember(resolvedHostId, ui.selectedHostId, ui.projects, activeCwd, targetDetail) {
+        if (resolvedHostId == ui.selectedHostId) {
+            activeCwd
+        } else {
+            ui.projects.firstOrNull { it.hostId == resolvedHostId }?.directories?.firstOrNull()
+                ?: targetDetail?.discoveredProjects?.firstOrNull()?.path
+                ?: targetDetail?.workspaces?.firstOrNull()?.cwd
+                ?: "~"
+        }
+    }
+
     var selectedFilter by remember { mutableStateOf(AutomationFilter.ALL) }
     var route by remember { mutableStateOf<AutomationRoute>(AutomationRoute.ListScreen) }
     var isPushTransition by remember { mutableStateOf(true) }
     var historyExpanded by remember { mutableStateOf(false) }
     var historyLimit by remember { mutableIntStateOf(10) }
 
-    // Initial load when entering Automations or switching active host
-    LaunchedEffect(ui.selectedHostId) {
-        onRefreshAll()
+    // If the host captured by an open Detail/Create/Edit sub-route disappears (unpaired),
+    // return immediately to ListScreen rather than silently retargeting another host.
+    LaunchedEffect(ui.hosts, route) {
+        val pinnedHostId = when (val cur = route) {
+            AutomationRoute.ListScreen -> null
+            is AutomationRoute.Detail -> cur.hostId
+            is AutomationRoute.Create -> cur.hostId
+            is AutomationRoute.EditSchedule -> cur.hostId
+        }
+        if (pinnedHostId != null && ui.hosts.none { it.hostId == pinnedHostId }) {
+            isPushTransition = false
+            route = AutomationRoute.ListScreen
+        }
+    }
+
+    fun hostStillPaired(hostId: String): Boolean =
+        hostId.isNotBlank() && ui.hosts.any { it.hostId == hostId }
+
+    fun cwdForHost(hostId: String): String {
+        if (hostId == ui.selectedHostId) return activeCwd
+        val detail = ui.detailForHost(hostId)
+        return ui.projects.firstOrNull { it.hostId == hostId }?.directories?.firstOrNull()
+            ?: detail?.discoveredProjects?.firstOrNull()?.path
+            ?: detail?.workspaces?.firstOrNull()?.cwd
+            ?: "~"
+    }
+
+    // Initial load when entering Automations or switching local target host
+    LaunchedEffect(resolvedHostId) {
+        if (resolvedHostId.isNotBlank()) {
+            store.ensureHostDetailCached(resolvedHostId)
+            onRefreshAll(resolvedHostId)
+        }
     }
 
     suspend fun performPullRefresh() {
-        val hid = ui.selectedHostId
-        if (!hid.isNullOrBlank()) {
+        val hid = resolvedHostId
+        if (hid.isNotBlank()) {
             store.runScopedCoreRpc(
                 hostId = hid,
                 fallbackError = "Failed to refresh automations",
@@ -299,8 +365,8 @@ fun AutomationsSheet(
                 runCatching { core.listMonitorWatches(resolvedHost, null) }
                 runCatching { core.listWorkflowRuns(resolvedHost, true) }
             }
+            onRefreshAll(hid)
         }
-        onRefreshAll()
     }
 
     fun navigateTo(next: AutomationRoute, push: Boolean = true) {
@@ -319,7 +385,14 @@ fun AutomationsSheet(
             }
 
             is AutomationRoute.EditSchedule -> {
-                navigateTo(AutomationRoute.Detail(AutomationKind.SCHEDULE, current.scheduleId), push = false)
+                navigateTo(
+                    AutomationRoute.Detail(
+                        hostId = current.hostId,
+                        kind = AutomationKind.SCHEDULE,
+                        id = current.scheduleId,
+                    ),
+                    push = false,
+                )
             }
 
             is AutomationRoute.Detail,
@@ -363,6 +436,7 @@ fun AutomationsSheet(
                 AutomationRoute.ListScreen -> {
                     AutomationsListPage(
                         ui = ui,
+                        targetHostId = resolvedHostId,
                         schedules = schedules,
                         conditionalTimers = conditionalTimers,
                         goalRuns = goalRuns,
@@ -373,7 +447,7 @@ fun AutomationsSheet(
                         historyLimit = historyLimit,
                         onSelectHost = { hostId ->
                             haptics.perform(OrbitHapticTier.SELECTION)
-                            store.selectHost(hostId)
+                            targetHostId = hostId
                         },
                         onSelectFilter = { filter ->
                             if (filter != selectedFilter) {
@@ -391,102 +465,151 @@ fun AutomationsSheet(
                         },
                         onRefresh = { performPullRefresh() },
                         onOpenNew = {
-                            val defaultKind = when (selectedFilter) {
-                                AutomationFilter.GOALS -> AutomationKind.GOAL
-                                AutomationFilter.TIMERS -> AutomationKind.TIMER
-                                AutomationFilter.MONITORS -> AutomationKind.MONITOR
-                                AutomationFilter.WORKFLOWS -> AutomationKind.WORKFLOW
-                                AutomationFilter.ALL, AutomationFilter.SCHEDULES -> AutomationKind.SCHEDULE
+                            if (hostStillPaired(resolvedHostId)) {
+                                val defaultKind = when (selectedFilter) {
+                                    AutomationFilter.GOALS -> AutomationKind.GOAL
+                                    AutomationFilter.TIMERS -> AutomationKind.TIMER
+                                    AutomationFilter.MONITORS -> AutomationKind.MONITOR
+                                    AutomationFilter.WORKFLOWS -> AutomationKind.WORKFLOW
+                                    AutomationFilter.ALL, AutomationFilter.SCHEDULES -> AutomationKind.SCHEDULE
+                                }
+                                navigateTo(AutomationRoute.Create(hostId = resolvedHostId, initialKind = defaultKind))
                             }
-                            navigateTo(AutomationRoute.Create(initialKind = defaultKind))
                         },
                         onOpenTemplate = { tplTitle, tplCron, tplPrompt ->
-                            navigateTo(
-                                AutomationRoute.Create(
-                                    initialKind = AutomationKind.SCHEDULE,
-                                    prefillName = tplTitle,
-                                    prefillCron = tplCron,
-                                    prefillPrompt = tplPrompt,
-                                ),
-                            )
+                            if (hostStillPaired(resolvedHostId)) {
+                                navigateTo(
+                                    AutomationRoute.Create(
+                                        hostId = resolvedHostId,
+                                        initialKind = AutomationKind.SCHEDULE,
+                                        prefillName = tplTitle,
+                                        prefillCron = tplCron,
+                                        prefillPrompt = tplPrompt,
+                                    ),
+                                )
+                            }
                         },
                         onToggleSchedule = { spec, enabled ->
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            if (enabled) {
-                                onResumeSchedule(spec.scheduleId)
-                            } else {
-                                onPauseSchedule(spec.scheduleId)
+                            if (hostStillPaired(resolvedHostId)) {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                if (enabled) {
+                                    onResumeSchedule(resolvedHostId, spec.scheduleId)
+                                } else {
+                                    onPauseSchedule(resolvedHostId, spec.scheduleId)
+                                }
                             }
                         },
                         onOpenDetail = { kind, id ->
-                            navigateTo(AutomationRoute.Detail(kind = kind, id = id))
+                            if (hostStillPaired(resolvedHostId)) {
+                                navigateTo(AutomationRoute.Detail(hostId = resolvedHostId, kind = kind, id = id))
+                            }
                         },
                         onBack = { handleBack() },
                     )
                 }
 
                 is AutomationRoute.Detail -> {
+                    val routeHostId = currentRoute.hostId
+                    val routeDetail = ui.detailForHost(routeHostId)
                     AutomationDetailPage(
                         targetKind = currentRoute.kind,
                         targetId = currentRoute.id,
-                        hostId = ui.selectedHostId.orEmpty(),
-                        schedules = schedules,
+                        hostId = routeHostId,
+                        schedules = routeDetail?.schedules.orEmpty(),
                         scheduleRunsById = scheduleRunsById,
-                        conditionalTimers = conditionalTimers,
-                        goalRuns = goalRuns,
-                        monitorWatches = monitorWatches,
-                        workflowRuns = workflowRuns,
+                        conditionalTimers = routeDetail?.conditionalTimers.orEmpty(),
+                        goalRuns = routeDetail?.goalRuns.orEmpty(),
+                        monitorWatches = routeDetail?.monitorWatches.orEmpty(),
+                        workflowRuns = routeDetail?.workflowRuns.orEmpty(),
                         onRefresh = {
-                            performPullRefresh()
-                            if (currentRoute.kind == AutomationKind.SCHEDULE) {
-                                onFetchScheduleRuns(currentRoute.id)
+                            if (hostStillPaired(routeHostId)) {
+                                store.runScopedCoreRpc(
+                                    hostId = routeHostId,
+                                    fallbackError = "Failed to refresh automations",
+                                ) { core, hid ->
+                                    runCatching { core.refreshHost(hid) }
+                                    runCatching { core.listConditionalTimers(hid, null, true) }
+                                    runCatching { core.listGoalRuns(hid, null) }
+                                    runCatching { core.listMonitorWatches(hid, null) }
+                                    runCatching { core.listWorkflowRuns(hid, true) }
+                                }
+                                onRefreshAll(routeHostId)
+                                if (currentRoute.kind == AutomationKind.SCHEDULE) {
+                                    onFetchScheduleRuns(routeHostId, currentRoute.id)
+                                }
                             }
                         },
-                        onFetchScheduleRuns = onFetchScheduleRuns,
-                        onPauseSchedule = onPauseSchedule,
-                        onResumeSchedule = onResumeSchedule,
-                        onRunScheduleOnce = onRunScheduleOnce,
+                        onFetchScheduleRuns = { schedId ->
+                            if (hostStillPaired(routeHostId)) onFetchScheduleRuns(routeHostId, schedId)
+                        },
+                        onPauseSchedule = { schedId ->
+                            if (hostStillPaired(routeHostId)) onPauseSchedule(routeHostId, schedId)
+                        },
+                        onResumeSchedule = { schedId ->
+                            if (hostStillPaired(routeHostId)) onResumeSchedule(routeHostId, schedId)
+                        },
+                        onRunScheduleOnce = { schedId ->
+                            if (hostStillPaired(routeHostId)) onRunScheduleOnce(routeHostId, schedId)
+                        },
                         onEditSchedule = { schedId ->
-                            navigateTo(AutomationRoute.EditSchedule(schedId))
+                            if (hostStillPaired(routeHostId)) {
+                                navigateTo(AutomationRoute.EditSchedule(hostId = routeHostId, scheduleId = schedId))
+                            }
                         },
                         onDeleteSchedule = { schedId ->
-                            onDeleteSchedule(schedId)
+                            if (hostStillPaired(routeHostId)) onDeleteSchedule(routeHostId, schedId)
                             navigateTo(AutomationRoute.ListScreen, push = false)
                         },
-                        onControlGoal = onControlGoal,
-                        onFireTimerNow = onFireTimerNow,
-                        onCancelTimer = onCancelTimer,
-                        onStopMonitor = onStopMonitor,
-                        onCancelWorkflow = onCancelWorkflow,
+                        onControlGoal = { goalId, action ->
+                            if (hostStillPaired(routeHostId)) onControlGoal(routeHostId, goalId, action)
+                        },
+                        onFireTimerNow = { timerId ->
+                            if (hostStillPaired(routeHostId)) onFireTimerNow(routeHostId, timerId)
+                        },
+                        onCancelTimer = { timerId ->
+                            if (hostStillPaired(routeHostId)) onCancelTimer(routeHostId, timerId)
+                        },
+                        onStopMonitor = { monitorId ->
+                            if (hostStillPaired(routeHostId)) onStopMonitor(routeHostId, monitorId)
+                        },
+                        onCancelWorkflow = { runId ->
+                            if (hostStillPaired(routeHostId)) onCancelWorkflow(routeHostId, runId)
+                        },
                         onBack = { handleBack() },
                     )
                 }
 
                 is AutomationRoute.Create -> {
+                    val routeHostId = currentRoute.hostId
+                    val routeCwd = cwdForHost(routeHostId)
                     AutomationCreatePage(
                         ui = ui,
                         store = store,
+                        targetHostId = routeHostId,
                         initialKind = currentRoute.initialKind,
                         prefillName = currentRoute.prefillName,
                         prefillCron = currentRoute.prefillCron,
                         prefillPrompt = currentRoute.prefillPrompt,
-                        activeCwd = activeCwd,
+                        activeCwd = routeCwd,
                         defaultProvider = defaultProvider,
                         onCreateSchedule = { name, cron, prompt, worktree, archive ->
-                            onCreateSchedule(
-                                name,
-                                cron,
-                                prompt,
-                                activeCwd,
-                                defaultProvider,
-                                ui.composer.mode,
-                                worktree,
-                                archive,
-                            )
+                            if (hostStillPaired(routeHostId)) {
+                                onCreateSchedule(
+                                    routeHostId,
+                                    name,
+                                    cron,
+                                    prompt,
+                                    routeCwd,
+                                    defaultProvider,
+                                    ui.composer.mode,
+                                    worktree,
+                                    archive,
+                                )
+                            }
                             navigateTo(AutomationRoute.ListScreen, push = false)
                         },
                         onCreatedOther = {
-                            onRefreshAll()
+                            if (hostStillPaired(routeHostId)) onRefreshAll(routeHostId)
                             navigateTo(AutomationRoute.ListScreen, push = false)
                         },
                         onBack = { handleBack() },
@@ -494,17 +617,27 @@ fun AutomationsSheet(
                 }
 
                 is AutomationRoute.EditSchedule -> {
-                    val spec = schedules.firstOrNull { it.scheduleId == currentRoute.scheduleId }
+                    val routeHostId = currentRoute.hostId
+                    val routeSchedules = ui.detailForHost(routeHostId)?.schedules.orEmpty()
+                    val spec = routeSchedules.firstOrNull { it.scheduleId == currentRoute.scheduleId }
                     AutomationEditSchedulePage(
                         store = store,
-                        hostId = ui.selectedHostId,
+                        hostId = routeHostId.takeIf { hostStillPaired(it) },
                         schedule = spec,
                         onSaved = {
-                            onRefreshAll()
-                            navigateTo(
-                                AutomationRoute.Detail(AutomationKind.SCHEDULE, currentRoute.scheduleId),
-                                push = false,
-                            )
+                            if (hostStillPaired(routeHostId)) {
+                                onRefreshAll(routeHostId)
+                                navigateTo(
+                                    AutomationRoute.Detail(
+                                        hostId = routeHostId,
+                                        kind = AutomationKind.SCHEDULE,
+                                        id = currentRoute.scheduleId,
+                                    ),
+                                    push = false,
+                                )
+                            } else {
+                                navigateTo(AutomationRoute.ListScreen, push = false)
+                            }
                         },
                         onBack = { handleBack() },
                     )
@@ -521,6 +654,7 @@ fun AutomationsSheet(
 @Composable
 private fun AutomationsListPage(
     ui: OrbitUiState,
+    targetHostId: String,
     schedules: List<FfiScheduleSpec>,
     conditionalTimers: List<FfiConditionalTimerRecord>,
     goalRuns: List<FfiGoalRunRecord>,
@@ -656,7 +790,7 @@ private fun AutomationsListPage(
             onBack = onBack,
             backContentDescription = stringResource(R.string.w2_settings_close),
             trailing = {
-                val canCreate = !ui.selectedHostId.isNullOrBlank()
+                val canCreate = targetHostId.isNotBlank()
                 Row(
                     modifier = Modifier
                         .heightIn(min = 34.dp)
@@ -686,7 +820,7 @@ private fun AutomationsListPage(
         )
 
         OrbitSettingsPullRefreshContainer(
-            scopeKey = "automations:${ui.selectedHostId.orEmpty()}",
+            scopeKey = "automations:$targetHostId",
             onRefresh = onRefresh,
             minSettleMs = 200L,
             maxWaitMs = 10_000L,
@@ -714,7 +848,7 @@ private fun AutomationsListPage(
                             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                         ) {
                             ui.hosts.forEach { host ->
-                                val selected = host.hostId == ui.selectedHostId
+                                val selected = host.hostId == targetHostId
                                 Row(
                                     modifier = Modifier
                                         .heightIn(min = 32.dp)
@@ -828,7 +962,7 @@ private fun AutomationsListPage(
                     }
                 }
 
-                if (ui.selectedHostId.isNullOrBlank()) {
+                if (targetHostId.isBlank()) {
                     item(key = "auto_no_host") {
                         OrbitSettingsMessageCard(text = stringResource(R.string.w2_settings_no_host_selected))
                     }
@@ -1234,7 +1368,7 @@ private fun AutomationDetailPage(
     val haptics = rememberOrbitHaptics()
     var confirmDeleteSchedule by remember { mutableStateOf<FfiScheduleSpec?>(null) }
 
-    LaunchedEffect(targetKind, targetId) {
+    LaunchedEffect(hostId, targetKind, targetId) {
         if (targetKind == AutomationKind.SCHEDULE) {
             onFetchScheduleRuns(targetId)
         }
@@ -1375,7 +1509,7 @@ private fun AutomationDetailPage(
                             return@LazyColumn
                         }
                         val isActive = schedule.status == FfiScheduleStatus.ACTIVE
-                        val runs = scheduleRunsById[schedule.scheduleId].orEmpty()
+                        val runs = scheduleRunsById[scheduleRunsCacheKey(hostId, schedule.scheduleId)].orEmpty()
 
                         item(key = "sched_actions") {
                             Row(
@@ -2133,6 +2267,7 @@ private enum class TimerFormCondition(@StringRes val labelRes: Int) {
 private fun AutomationCreatePage(
     ui: OrbitUiState,
     store: OrbitAndroidStore,
+    targetHostId: String,
     initialKind: AutomationKind,
     prefillName: String,
     prefillCron: String,
@@ -2184,7 +2319,7 @@ private fun AutomationCreatePage(
     var wfName by remember { mutableStateOf("") }
     var wfPrompt by remember { mutableStateOf("") }
 
-    val canSubmit = !ui.selectedHostId.isNullOrBlank() && when (kind) {
+    val canSubmit = targetHostId.isNotBlank() && when (kind) {
         AutomationKind.SCHEDULE -> schedName.isNotBlank() && schedCron.isNotBlank() && schedPrompt.isNotBlank()
         AutomationKind.GOAL -> goalObjective.isNotBlank()
         AutomationKind.TIMER -> (timerSeconds.trim().toULongOrNull() ?: 0uL) > 0uL && timerPrompt.isNotBlank()
@@ -2605,6 +2740,7 @@ private fun AutomationCreatePage(
                                         criteria = criteria,
                                         verifyCommand = verify,
                                         maxIterations = maxIt,
+                                        hostId = targetHostId,
                                     )
                                     onCreatedOther()
                                 }
@@ -2621,6 +2757,7 @@ private fun AutomationCreatePage(
                                         durationSecs = secs,
                                         prompt = timerPrompt.trim(),
                                         condition = cond,
+                                        hostId = targetHostId,
                                     )
                                     onCreatedOther()
                                 }
@@ -2656,6 +2793,7 @@ private fun AutomationCreatePage(
                                     store.createMonitorWatch(
                                         name = monName.trim(),
                                         kind = ffiKind,
+                                        hostId = targetHostId,
                                     )
                                     onCreatedOther()
                                 }
@@ -2664,6 +2802,8 @@ private fun AutomationCreatePage(
                                     store.startSimpleDagWorkflow(
                                         name = wfName.trim(),
                                         prompt = wfPrompt.trim(),
+                                        hostId = targetHostId,
+                                        cwd = activeCwd,
                                     )
                                     onCreatedOther()
                                 }

@@ -20,6 +20,7 @@ import {
   OrbitScopedGitCollabData
 } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
+import { openExternalLinkSmart } from '../../model/OrbitDeviceBridge';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
   ORBIT_CODE_HIGHLIGHT_PAGE_LINES,
@@ -1504,6 +1505,22 @@ export struct OrbitScopedGitTabView {
                 )
                   .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                   .layoutWeight(1)
+                Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
+                  .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface))
+                  .height(28)
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => {
+                    const prUrl = (this.collabData.prStatus?.url ?? '').trim();
+                    if (prUrl.length > 0) {
+                      openExternalLinkSmart(
+                        this.getUIContext().getHostContext(),
+                        prUrl,
+                        (url: string): void => {
+                          this.store.openExternalBrowserUrl(url);
+                        }
+                      );
+                    }
+                  })
                 Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
                   .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
                   .height(28)

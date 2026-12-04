@@ -283,6 +283,15 @@ public enum OrbitMarkdownLinkLogic {
         }
 
         let lower = trimmed.lowercased()
+        if lower.hasPrefix("file://") {
+            return .filePath(OrbitPathLogic.parseFileTargetAndLine(trimmed, cwd: workspaceCwd))
+        }
+        if let editorFilePath = extractEditorSchemeFilePath(trimmed) {
+            return .filePath(OrbitPathLogic.parseFileTargetAndLine(editorFilePath, cwd: workspaceCwd))
+        }
+        if OrbitExternalLinkLogic.isDangerousScheme(trimmed) {
+            return .unknown(trimmed)
+        }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             if let url = URL(string: trimmed) {
                 return .externalWeb(url)
@@ -293,18 +302,34 @@ public enum OrbitMarkdownLinkLogic {
                 return .mailto(url)
             }
         }
-        if lower.hasPrefix("file://")
-            || trimmed.hasPrefix("/")
+        if OrbitExternalLinkLogic.isSafeNonWebSchemeLink(trimmed), let url = URL(string: trimmed) {
+            return .externalWeb(url)
+        }
+        if trimmed.contains("://") {
+            return .unknown(trimmed)
+        }
+        if trimmed.hasPrefix("/")
             || trimmed.hasPrefix("./")
             || trimmed.hasPrefix("../")
             || trimmed.hasPrefix("~/")
             || looksLikeWorkspaceFilePath(trimmed) {
             return .filePath(OrbitPathLogic.parseFileTargetAndLine(trimmed, cwd: workspaceCwd))
         }
-        if let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty {
-            return .externalWeb(url)
-        }
         return .unknown(trimmed)
+    }
+
+    private static func extractEditorSchemeFilePath(_ raw: String) -> String? {
+        let lower = raw.lowercased()
+        let prefixes = ["vscode://file", "vscode-insiders://file", "cursor://file", "zed://file"]
+        for prefix in prefixes where lower.hasPrefix(prefix) {
+            var rest = String(raw.dropFirst(prefix.count))
+            guard rest.hasPrefix("/") else { return nil }
+            if rest.hasPrefix("//") {
+                rest = String(rest.dropFirst())
+            }
+            return rest.isEmpty ? nil : rest
+        }
+        return nil
     }
 
     private static func looksLikeWorkspaceFilePath(_ raw: String) -> Bool {
@@ -2278,6 +2303,275 @@ public enum OrbitHostConnectionLogic {
     /// their live encrypted session so in-band refresh requests run without re-handshaking.
     public static func shouldConnectOnRefresh(_ phase: OrbitHostConnectionPhase?) -> Bool {
         !isOnline(phase) && !isConnecting(phase)
+    }
+}
+
+// MARK: - Multi-Host Fleet Health Summary (Sidebar Footer Pill)
+
+public struct OrbitFleetHealthSummary: Equatable, Sendable {
+    public let total: Int
+    public let online: Int
+    public let connecting: Int
+    public let offline: Int
+    public let shouldShowPill: Bool
+
+    public init(total: Int, online: Int, connecting: Int, offline: Int, shouldShowPill: Bool) {
+        self.total = total
+        self.online = online
+        self.connecting = connecting
+        self.offline = offline
+        self.shouldShowPill = shouldShowPill
+    }
+}
+
+public enum OrbitFleetHealthLogic {
+    public static func summarize(phases: [OrbitHostConnectionPhase]) -> OrbitFleetHealthSummary {
+        var online = 0
+        var connecting = 0
+        var offline = 0
+        for phase in phases {
+            if OrbitHostConnectionLogic.isOnline(phase) {
+                online += 1
+            } else if OrbitHostConnectionLogic.isConnecting(phase) {
+                connecting += 1
+            } else {
+                offline += 1
+            }
+        }
+        let total = phases.count
+        return OrbitFleetHealthSummary(
+            total: total,
+            online: online,
+            connecting: connecting,
+            offline: offline,
+            shouldShowPill: total > 1 || offline > 0 || connecting > 0
+        )
+    }
+}
+
+// MARK: - Universal First-Principles External Link Classification & Routing
+
+public enum OrbitExternalLinkMode: Equatable, Sendable {
+    /// Probe OS-registered Universal Links first for public web URLs, then fall back to
+    /// an in-app `SFSafariViewController` that preserves cookies, AutoFill, Passkeys, and
+    /// does not dismiss currently presented Orbit modal sheets.
+    case smart
+    /// Skip Universal Links probe and in-app Safari; open directly in the default system browser.
+    case externalBrowser
+}
+
+public enum OrbitExternalLinkClassification: Equatable, Sendable {
+    case publicWeb
+    case localOrPrivateWeb
+    case nonWebScheme
+    case unsupported
+}
+
+public enum OrbitExternalLinkLaunchStep: Equatable, Sendable {
+    case universalLinkOnly
+    case inAppSafari
+    case systemBrowser
+}
+
+public enum OrbitExternalLinkLogic {
+    private static let dangerousSchemes: Set<String> = [
+        "javascript", "data", "vbscript", "blob", "file", "about", "intent",
+        "content", "android.resource", "android-app"
+    ]
+
+    private static let internalOrEditorSchemes: Set<String> = [
+        "orbit-link", "orbit-math", "vscode", "vscode-insiders", "cursor", "zed"
+    ]
+
+    private static let opaqueSafeNonWebSchemes: Set<String> = [
+        "mailto", "tel", "sms", "smsto", "facetime", "facetime-audio", "geo"
+    ]
+
+    public static func extractValidScheme(from rawUrl: String) -> String? {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colonIdx = trimmed.firstIndex(of: ":") else { return nil }
+        let scheme = String(trimmed[..<colonIdx]).lowercased()
+        // Reject single-letter prefixes (e.g. Windows drive `C:\...`) and non-RFC3986 characters.
+        guard scheme.count > 1,
+              let first = scheme.first,
+              first.isASCII && first.isLetter,
+              scheme.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "." || $0 == "-") }) else {
+            return nil
+        }
+        return scheme
+    }
+
+    public static func isDangerousScheme(_ rawUrl: String) -> Bool {
+        guard let scheme = extractValidScheme(from: rawUrl) else { return false }
+        return dangerousSchemes.contains(scheme)
+    }
+
+    /// Returns true for safe non-web external schemes (`mailto:`, `tel:`, `sms:`, custom `app://...`)
+    /// while excluding dangerous schemes, Orbit/editor file schemes, and `file:line` suffixes like `README:12`.
+    public static func isSafeNonWebSchemeLink(_ rawUrl: String) -> Bool {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let scheme = extractValidScheme(from: trimmed) else { return false }
+        if scheme == "http" || scheme == "https"
+            || dangerousSchemes.contains(scheme)
+            || internalOrEditorSchemes.contains(scheme) {
+            return false
+        }
+        let afterColon = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: scheme.count + 1)...])
+        guard !afterColon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if afterColon.hasPrefix("//") {
+            return afterColon.count > 2
+        }
+        return opaqueSafeNonWebSchemes.contains(scheme)
+    }
+
+    public static func classify(_ rawUrl: String) -> OrbitExternalLinkClassification {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let scheme = extractValidScheme(from: trimmed) else {
+            return .unsupported
+        }
+
+        if dangerousSchemes.contains(scheme) || internalOrEditorSchemes.contains(scheme) {
+            return .unsupported
+        }
+
+        if scheme == "http" || scheme == "https" {
+            guard let host = extractNormalizedHost(from: trimmed) else {
+                return .unsupported
+            }
+            return isLoopbackOrPrivateHost(host) ? .localOrPrivateWeb : .publicWeb
+        }
+
+        return isSafeNonWebSchemeLink(trimmed) ? .nonWebScheme : .unsupported
+    }
+
+    public static func launchOrder(
+        classification: OrbitExternalLinkClassification,
+        mode: OrbitExternalLinkMode = .smart
+    ) -> [OrbitExternalLinkLaunchStep] {
+        switch classification {
+        case .unsupported:
+            return []
+        case .nonWebScheme:
+            return [.systemBrowser]
+        case .publicWeb:
+            switch mode {
+            case .smart:
+                return [.universalLinkOnly, .inAppSafari, .systemBrowser]
+            case .externalBrowser:
+                return [.systemBrowser]
+            }
+        case .localOrPrivateWeb:
+            switch mode {
+            case .smart:
+                return [.inAppSafari, .systemBrowser]
+            case .externalBrowser:
+                return [.systemBrowser]
+            }
+        }
+    }
+
+    public static func extractNormalizedHost(from rawUrl: String) -> String? {
+        let candidateHost: String?
+        if let components = URLComponents(string: rawUrl), let h = components.host, !h.isEmpty {
+            candidateHost = h
+        } else {
+            candidateHost = extractHostFallback(from: rawUrl)
+        }
+        guard var host = candidateHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return nil
+        }
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count > 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        let lower = host.lowercased()
+        return lower.isEmpty ? nil : lower
+    }
+
+    private static func extractHostFallback(from rawUrl: String) -> String? {
+        guard let range = rawUrl.range(of: "://") else { return nil }
+        let afterScheme = rawUrl[range.upperBound...]
+        let endIdx = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = String(afterScheme[..<endIdx])
+        let hostPort: String
+        if let atIdx = authority.lastIndex(of: "@") {
+            hostPort = String(authority[authority.index(after: atIdx)...])
+        } else {
+            hostPort = authority
+        }
+        guard !hostPort.isEmpty else { return nil }
+        if hostPort.hasPrefix("[") {
+            guard let closeIdx = hostPort.firstIndex(of: "]") else { return nil }
+            let inner = String(hostPort[hostPort.index(after: hostPort.startIndex)..<closeIdx])
+            return inner.isEmpty ? nil : inner
+        }
+        let host = hostPort.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        return host.isEmpty ? nil : host
+    }
+
+    public static func isLoopbackOrPrivateHost(_ normalizedHost: String) -> Bool {
+        if normalizedHost == "localhost"
+            || normalizedHost.hasSuffix(".localhost")
+            || normalizedHost.hasSuffix(".local")
+            || normalizedHost.hasSuffix(".internal")
+            || normalizedHost.hasSuffix(".lan")
+            || normalizedHost.hasSuffix(".home.arpa")
+            || normalizedHost.hasSuffix(".ts.net")
+            || normalizedHost == "::1"
+            || normalizedHost == "::"
+            || normalizedHost == "0:0:0:0:0:0:0:1" {
+            return true
+        }
+
+        if !normalizedHost.contains(".") && !normalizedHost.contains(":") {
+            // Single-label intranet hostname (e.g. `devbox`, `gitlab`, `jira`)
+            return !normalizedHost.isEmpty
+        }
+
+        if let octets = parseIpv4Octets(normalizedHost) {
+            let b0 = octets[0]
+            let b1 = octets[1]
+            return b0 == 127
+                || b0 == 10
+                || b0 == 0
+                || (b0 == 172 && (16...31).contains(b1))
+                || (b0 == 192 && b1 == 168)
+                || (b0 == 169 && b1 == 254)
+                || (b0 == 100 && (64...127).contains(b1))
+        }
+
+        if normalizedHost.contains(":") {
+            let firstHextet = normalizedHost.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            if firstHextet.hasPrefix("fc") || firstHextet.hasPrefix("fd") {
+                return true
+            }
+            if firstHextet.hasPrefix("fe8")
+                || firstHextet.hasPrefix("fe9")
+                || firstHextet.hasPrefix("fea")
+                || firstHextet.hasPrefix("feb") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func parseIpv4Octets(_ host: String) -> [Int]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [Int] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let val = Int(part), (0...255).contains(val) else {
+                return nil
+            }
+            octets.append(val)
+        }
+        return octets
     }
 }
 

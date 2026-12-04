@@ -50,6 +50,7 @@ import {
   resolveTopBarDisplayModel
 } from './TopBarDisplayModel';
 import { FleetSidebar } from './FleetSidebar';
+import { OrbitExternalBrowserOverlay } from './OrbitExternalBrowserOverlay';
 import { OrbitModalContentRouter } from './OrbitModalContentRouter';
 import { OrbitSidePanelContainer } from '../panel/OrbitSidePanelContainer';
 import { SubagentCrewMiniDock } from '../panel/SubagentCrewMiniDock';
@@ -745,6 +746,31 @@ export struct AdaptiveWorkspace {
         })
       },
       (pageId: number): string => `fspage_${pageId}`
+    )
+  }
+
+  private externalBrowserPresentationIds(): number[] {
+    const id = this.shellStore.externalBrowserPresentationId;
+    return this.shellStore.isExternalBrowserPresented && id > 0 ? [id] : [];
+  }
+
+  @Builder
+  private buildExternalBrowserCover() {
+    ForEach(
+      this.externalBrowserPresentationIds(),
+      (browserId: number) => {
+        OrbitExternalBrowserOverlay({
+          initialUrl: this.shellStore.externalBrowserUrl,
+          presentationId: browserId,
+          onClose: (id: number) => {
+            this.shellStore.closeExternalBrowserById(id);
+          },
+          onNativeDisappear: (id: number) => {
+            this.shellStore.onExternalBrowserDisappeared(id);
+          }
+        })
+      },
+      (browserId: number): string => `ext_browser_${browserId}`
     )
   }
 
@@ -1791,6 +1817,34 @@ export struct AdaptiveWorkspace {
             onWillDismiss: (action: DismissContentCoverAction) => {
               if (action.reason === DismissReason.PRESS_BACK) {
                 if (this.shellStore.tryConsumeFullScreenSubpageBack()) {
+                  return;
+                }
+              }
+              dismissHarmonyKeyboard(this.getUIContext());
+              action.dismiss();
+            }
+          }
+        )
+
+      // Independent Non-Dismissing External Link In-App Browser Cover.
+      // Stacks above any open sheet (`bindSheet`) or full-screen page (`bindContentCover`) without
+      // touching `shellStore.modalRoute` so Board / `/btw` / Files / Scripts stay intact underneath.
+      // Exit cleanup is routed EXCLUSIVELY through the mounted overlay's immutable `presentationId`
+      // (`aboutToDisappear` / `onClose`) so a late exit from A can NEVER close a newer browser B.
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindContentCover(
+          $$this.store.shellStore.isExternalBrowserPresented,
+          this.buildExternalBrowserCover(),
+          {
+            backgroundColor: this.store.palette.canvas,
+            enableSafeArea: false,
+            transition: this.fullScreenPageTransition(),
+            onWillDismiss: (action: DismissContentCoverAction) => {
+              if (action.reason === DismissReason.PRESS_BACK) {
+                if (this.shellStore.tryConsumeExternalBrowserBack()) {
                   return;
                 }
               }

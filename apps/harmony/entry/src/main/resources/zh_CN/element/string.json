@@ -1573,6 +1573,34 @@
       "value": "你离开期间：替你处理 %d 项决策"
     },
     {
+      "name": "browser_back_a11y",
+      "value": "后退"
+    },
+    {
+      "name": "browser_copy_link",
+      "value": "复制链接"
+    },
+    {
+      "name": "browser_forward_a11y",
+      "value": "前进"
+    },
+    {
+      "name": "browser_loading_label",
+      "value": "正在加载…"
+    },
+    {
+      "name": "browser_more_a11y",
+      "value": "更多选项"
+    },
+    {
+      "name": "browser_open_in_system",
+      "value": "在系统浏览器打开"
+    },
+    {
+      "name": "browser_reload_a11y",
+      "value": "刷新"
+    },
+    {
       "name": "code_block_line_count",
       "value": "%d 行"
     },
@@ -4143,6 +4171,10 @@
     {
       "name": "sidebar_addProject",
       "value": "添加项目"
+    },
+    {
+      "name": "sidebar_add_project_from",
+      "value": "选择主机添加项目"
     },
     {
       "name": "sidebar_archiveConversation",

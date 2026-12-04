@@ -124,4 +124,15 @@
     <string name="wave1_shell_handoff_no_changes">No pending worktree changes to hand off.</string>
     <string name="wave1_shell_handoff_done">Handoff completed</string>
     <string name="wave1_shell_subagents_empty">No subagents spawned in this session yet.</string>
+
+    <!-- Multi-Host Sidebar & Universal External Links -->
+    <string name="wave1_shell_sidebar_add_project_from">Add project from</string>
+    <string name="wave1_shell_sidebar_fleet_offline">Offline</string>
+    <string name="wave1_shell_sidebar_fleet_connecting">Connecting</string>
+    <string name="wave1_shell_sidebar_manage_hosts_a11y">Manage hosts</string>
+    <string name="wave1_shell_sidebar_reconnect_host">Reconnect %1$s</string>
+    <string name="wave1_shell_link_open">Open</string>
+    <string name="wave1_shell_link_open_in_browser">Open in Browser</string>
+    <string name="wave1_shell_link_copy">Copy Link</string>
+    <string name="wave1_shell_link_copied_toast">Link copied</string>
 </resources>

@@ -124,4 +124,15 @@
     <string name="wave1_shell_handoff_no_changes">ハンドオフする変更はありません。</string>
     <string name="wave1_shell_handoff_done">ハンドオフが完了しました</string>
     <string name="wave1_shell_subagents_empty">このセッションにはまだサブエージェントがありません。</string>
+
+    <!-- Multi-Host Sidebar & Universal External Links -->
+    <string name="wave1_shell_sidebar_add_project_from">プロジェクトを追加するホスト</string>
+    <string name="wave1_shell_sidebar_fleet_offline">オフライン</string>
+    <string name="wave1_shell_sidebar_fleet_connecting">接続中</string>
+    <string name="wave1_shell_sidebar_manage_hosts_a11y">ホストを管理</string>
+    <string name="wave1_shell_sidebar_reconnect_host">%1$s に再接続</string>
+    <string name="wave1_shell_link_open">開く</string>
+    <string name="wave1_shell_link_open_in_browser">ブラウザで開く</string>
+    <string name="wave1_shell_link_copy">リンクをコピー</string>
+    <string name="wave1_shell_link_copied_toast">リンクをコピーしました</string>
 </resources>

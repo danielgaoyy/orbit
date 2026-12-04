@@ -124,4 +124,15 @@
     <string name="wave1_shell_handoff_no_changes">当前没有待交接的 Worktree 变更。</string>
     <string name="wave1_shell_handoff_done">交接已完成</string>
     <string name="wave1_shell_subagents_empty">当前会话暂无子代理。</string>
+
+    <!-- Multi-Host Sidebar & Universal External Links -->
+    <string name="wave1_shell_sidebar_add_project_from">选择主机添加项目</string>
+    <string name="wave1_shell_sidebar_fleet_offline">离线</string>
+    <string name="wave1_shell_sidebar_fleet_connecting">连接中</string>
+    <string name="wave1_shell_sidebar_manage_hosts_a11y">管理主机</string>
+    <string name="wave1_shell_sidebar_reconnect_host">重连 %1$s</string>
+    <string name="wave1_shell_link_open">打开</string>
+    <string name="wave1_shell_link_open_in_browser">在浏览器中打开</string>
+    <string name="wave1_shell_link_copy">复制链接</string>
+    <string name="wave1_shell_link_copied_toast">已复制链接</string>
 </resources>

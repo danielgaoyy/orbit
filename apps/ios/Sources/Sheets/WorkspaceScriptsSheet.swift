@@ -257,7 +257,7 @@ public struct WorkspaceScriptsSheet: View {
                     Spacer(minLength: 4)
                     Button {
                         OrbitHaptics.trigger(.selection)
-                        UIApplication.shared.open(url)
+                        OrbitExternalLinkRouter.open(url)
                     } label: {
                         HStack(spacing: 3) {
                             Text(OrbitL10n.tr("Open"))
@@ -268,6 +268,20 @@ public struct WorkspaceScriptsSheet: View {
                         .foregroundStyle(palette.accentSky)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            OrbitExternalLinkRouter.open(url, mode: .externalBrowser)
+                        } label: {
+                            Label(OrbitL10n.tr("Open in Browser"), systemImage: "safari")
+                        }
+                        Button {
+                            UIPasteboard.general.string = urlStr
+                            OrbitHaptics.trigger(.selection)
+                            store.showToast(OrbitL10n.tr("Link copied"))
+                        } label: {
+                            Label(OrbitL10n.tr("Copy Link"), systemImage: "doc.on.doc")
+                        }
+                    }
                 }
                 .padding(.top, 2)
             }

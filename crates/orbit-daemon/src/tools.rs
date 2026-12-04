@@ -9855,6 +9855,7 @@ mod tests {
         assert!(!agent_enum.iter().any(|v| v == "inherit"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn mcp_authority_ceilings_ownership_explicit_ask_and_schedule_inheritance() {
         let exe = if std::path::Path::new("/usr/bin/true").exists() {

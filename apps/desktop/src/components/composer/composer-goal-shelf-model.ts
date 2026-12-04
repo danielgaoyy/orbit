@@ -36,6 +36,8 @@ function defaultStorage(): GoalShelfStorageLike | null {
 export function createDismissedGoalStore(storage: GoalShelfStorageLike | null = defaultStorage()) {
   const ordered: string[] = [];
   const lookup = new Set<string>();
+  const listeners = new Set<() => void>();
+  let version = 0;
 
   if (storage) {
     try {
@@ -64,6 +66,18 @@ export function createDismissedGoalStore(storage: GoalShelfStorageLike | null = 
     has(goalId: string): boolean {
       return lookup.has(goalId);
     },
+    list(): string[] {
+      return [...ordered];
+    },
+    getVersion(): number {
+      return version;
+    },
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     add(goalId: string): void {
       if (!goalId || lookup.has(goalId)) return;
       ordered.push(goalId);
@@ -72,6 +86,7 @@ export function createDismissedGoalStore(storage: GoalShelfStorageLike | null = 
         const oldest = ordered.shift();
         if (oldest) lookup.delete(oldest);
       }
+      version += 1;
       if (storage) {
         try {
           storage.setItem(GOAL_DISMISSED_STORAGE_KEY, JSON.stringify(ordered));
@@ -79,8 +94,21 @@ export function createDismissedGoalStore(storage: GoalShelfStorageLike | null = 
           // Ignore storage quota / privacy mode failures.
         }
       }
+      for (const listener of listeners) {
+        listener();
+      }
     },
   };
+}
+
+export const sharedDismissedGoals = createDismissedGoalStore();
+
+export function mergeSyncedDismissedGoalIds(ids: readonly string[]): void {
+  for (const id of ids) {
+    if (typeof id === "string" && id.trim().length > 0) {
+      sharedDismissedGoals.add(id.trim());
+    }
+  }
 }
 
 export function createGoalShelfCache(limit = MAX_CACHED_GOAL_SCOPES) {

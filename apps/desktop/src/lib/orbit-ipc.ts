@@ -1987,13 +1987,15 @@ export interface TableRowView {
 }
 
 export type RichBlockView =
-  | { kind: "heading"; level: number; spans: InlineSpanView[] }
-  | { kind: "paragraph"; spans: InlineSpanView[] }
+  | { kind: "heading"; level: number; spans: InlineSpanView[]; content_hash?: string }
+  | { kind: "paragraph"; spans: InlineSpanView[]; content_hash?: string }
   | {
       kind: "code_block";
       language: string;
       raw_code: string;
       lines: HighlightedLineView[];
+      diagram_kind?: DiagramKind | string | null;
+      content_hash?: string;
     }
   | {
       kind: "list_item";
@@ -2002,15 +2004,23 @@ export type RichBlockView =
       checked: boolean | null;
       depth?: number;
       spans: InlineSpanView[];
+      content_hash?: string;
     }
-  | { kind: "block_quote"; spans: InlineSpanView[] }
+  | { kind: "block_quote"; spans: InlineSpanView[]; content_hash?: string }
   | {
       kind: "table";
       alignments: TableAlignmentView[];
       headers: TableCellView[];
       rows: TableRowView[];
+      content_hash?: string;
     }
-  | { kind: "math_block"; tex: string; math_ml: string }
+  | {
+      kind: "math_block";
+      tex: string;
+      math_ml: string;
+      unicode_fallback?: string;
+      content_hash?: string;
+    }
   | { kind: "horizontal_rule" };
 
 export type DiffLineKind = "meta" | "hunk_header" | "context" | "added" | "removed";
@@ -2092,19 +2102,58 @@ export interface BackgroundTaskInfo {
   log_path?: string | null;
 }
 
+export interface RetryNoticeView {
+  attempt: number;
+  max_attempts?: number | null;
+  merged_count: number;
+  recovered: boolean;
+  summary: string;
+  detail: string;
+}
+
+export type ToolIconKindView =
+  | "shell"
+  | "file_read"
+  | "file_create"
+  | "file_edit"
+  | "search_text"
+  | "search_files"
+  | "web"
+  | "subagent"
+  | "timer"
+  | "message"
+  | "plan"
+  | "mcp"
+  | "generic";
+
+export type AgentMessageVisibility = "hidden" | "direct_prompt_bubble" | "inline_card";
+
+export interface TurnFoldHintView {
+  threshold: number;
+  recent_visible: number;
+  hidden_count: number;
+  is_worked_only_foldable: boolean;
+  trailing_failure_start?: number | null;
+}
+
 export type TimelineItemView =
   | {
       item_type: "user_prompt";
       seq: number;
+      turn_id?: string | null;
       message_id: string;
       text: string;
+      display_text?: string;
+      slash_directive?: string | null;
       badges?: PromptBadge[];
+      inferred_badges?: PromptBadge[];
       blocks: RichBlockView[];
       timestamp_ms?: number | null;
     }
   | {
       item_type: "assistant_thinking";
       seq: number;
+      turn_id?: string | null;
       item_id: string;
       text: string;
       timestamp_ms?: number | null;
@@ -2112,6 +2161,7 @@ export type TimelineItemView =
   | {
       item_type: "assistant_message";
       seq: number;
+      turn_id?: string | null;
       item_id: string;
       text: string;
       streaming: boolean;
@@ -2121,17 +2171,20 @@ export type TimelineItemView =
   | {
       item_type: "tool_call";
       seq: number;
+      turn_id?: string | null;
       call_id: string;
       status: "running" | "completed" | "failed" | "denied";
       summary_title: string;
       detail: ToolCallDetail;
       background_task?: BackgroundTaskInfo | null;
+      step_descriptor?: ToolStepDescriptorView | null;
       diff_files: DiffFileView[];
       timestamp_ms?: number | null;
     }
   | {
       item_type: "permission_request";
       seq: number;
+      turn_id?: string | null;
       request_id: string;
       title: string;
       detail: ToolCallDetail;
@@ -2139,11 +2192,13 @@ export type TimelineItemView =
       resolved_decision: string | null;
       guardian_assessment?: GuardianAssessment | null;
       plan_approval?: PlanApprovalPayload | null;
+      diff_files?: DiffFileView[];
       timestamp_ms?: number | null;
     }
   | {
       item_type: "question_request";
       seq: number;
+      turn_id?: string | null;
       request_id: string;
       questions: QuestionItem[];
       resolved_answers: string[][] | null;
@@ -2152,19 +2207,26 @@ export type TimelineItemView =
   | {
       item_type: "notice";
       seq: number;
+      turn_id?: string | null;
       level: string;
       message: string;
+      retry?: RetryNoticeView | null;
       timestamp_ms?: number | null;
     }
   | {
       item_type: "agent_message";
       seq: number;
+      turn_id?: string | null;
       message_id: string;
       kind: AgentMessageKind;
       source_agent_id?: string | null;
       source_host_id?: string | null;
       source_title?: string | null;
       event?: string | null;
+      display_source_agent_id?: string | null;
+      display_source_host_id?: string | null;
+      display_source_title?: string | null;
+      display_event?: string | null;
       text: string;
       permission_context?: PermissionCheckpointRef | null;
       delivery_status?: AgentMessageDeliveryStatus | null;
@@ -2173,6 +2235,8 @@ export type TimelineItemView =
       queued_at_ms?: number | null;
       dispatched_at_ms?: number | null;
       settled_at_ms?: number | null;
+      visibility?: AgentMessageVisibility;
+      clean_text?: string | null;
       blocks: RichBlockView[];
       timestamp_ms?: number | null;
     };
@@ -2800,6 +2864,7 @@ export type ToolStepKind =
 
 export interface ToolStepDescriptorView {
   kind: ToolStepKind;
+  icon_kind?: ToolIconKindView;
   verb: string;
   target: string;
   secondary_meta: string | null;
@@ -2865,6 +2930,8 @@ export type TurnLiveSegmentView =
       latest_activity_ms?: number | null;
       has_following_content: boolean;
       has_running_step: boolean;
+      work_ordinal?: number;
+      fold_hint?: TurnFoldHintView | null;
     }
   | {
       kind: "assistant_message";
@@ -2921,6 +2988,50 @@ export interface StageTurnView {
   completed_at_ms: number | null;
   latest_activity_ms?: number | null;
   latest_visible_progress_ms?: number | null;
+  fold_hint?: TurnFoldHintView | null;
+  display_segments?: TurnLiveSegmentView[] | null;
+  has_visible_body?: boolean;
+  fork_up_to_seq?: number | null;
+  footer_reply_text?: string | null;
+  effective_work_duration_ms?: number | null;
+}
+
+export interface AgentStagePrependRequest {
+  host_id: string;
+  agent_id: string;
+  since_revision?: number;
+  since_aux_revision?: number | null;
+  known_first_turn_key?: string;
+  known_second_turn_key?: string;
+  known_tail_turn_key?: string;
+  known_turn_count?: number;
+  known_latest_seq?: number | null;
+  omit_session_diffs?: boolean;
+}
+
+export interface AgentStagePrependDeltaView {
+  revision: number;
+  host_id: string;
+  agent: AgentCardView | null;
+  fallback_full: boolean;
+  replace_head_count: number;
+  prepended_turns: StageTurnView[];
+  tail_replace_from_turn_index: number;
+  tail_changed_turns: StageTurnView[];
+  total_turn_count: number;
+  window_start_turn_index: number;
+  has_older_turns: boolean;
+  has_older_history: boolean;
+  oldest_loaded_seq: number;
+  latest_seq: number;
+  aux_revision: number;
+  aux_unchanged: boolean;
+  pending_permissions: TimelineItemView[];
+  pending_questions: TimelineItemView[];
+  pending_plan_approval?: PendingPlanApprovalView | null;
+  session_turn_diffs: DiffFileView[];
+  insights: SessionInsightsView;
+  active_turn_key?: string | null;
 }
 
 export type SessionTouchedFileAction = "created" | "edited" | "read";
@@ -2970,6 +3081,7 @@ export interface SessionSubagentEntryView {
   parent_host_id?: string | null;
   depth?: number;
   lineage?: SubagentLineageStepView[];
+  avatar_slug?: string | null;
 }
 
 export type RewindCheckpointKind = "git_tree" | "recorded_diffs" | "none";
@@ -3134,6 +3246,8 @@ export interface SidebarWorkspaceGroupView {
   unread_count: number;
   is_multi_agent: boolean;
   is_curated?: boolean;
+  scope_key?: string;
+  is_collapsed?: boolean;
   conversations: SidebarConversationView[];
 }
 
@@ -3150,6 +3264,8 @@ export interface SidebarProjectGroupView {
   is_home_workspace: boolean;
   sort_weight_ms: number;
   sort_order_key?: string;
+  scope_key?: string;
+  is_collapsed?: boolean;
   conversations: SidebarConversationView[];
   workspaces?: SidebarWorkspaceGroupView[];
   unclassified_conversations?: SidebarConversationView[];
@@ -3167,10 +3283,78 @@ export interface LaunchpadProjectView {
 
 export interface FleetSidebarView {
   revision: number;
+  sort?: SidebarProjectSort;
+  filter?: SidebarThreadFilter;
   projects: SidebarProjectGroupView[];
   launchpad_projects: LaunchpadProjectView[];
   needs_attention: SidebarConversationView[];
   pinned_conversations: SidebarConversationView[];
+}
+
+export interface ClientUiPreferencesView {
+  revision: number;
+  updated_at_ms: number;
+  sidebar_sort_mode: SidebarProjectSort;
+  sidebar_filter_mode: SidebarThreadFilter;
+  collapsed_project_ids: string[];
+  collapsed_workspace_ids: string[];
+  hidden_project_keys: string[];
+  thread_manual_order: Record<string, string[]>;
+  active_turn_send_behavior: "queue" | "steer";
+  coalesce_exploration: boolean;
+  default_session_mode: SessionMode;
+  default_provider?: ProviderKind | null;
+  default_model_by_provider: Record<string, string>;
+  default_effort_by_provider: Record<string, ReasoningEffort>;
+  default_fast_mode_by_provider: Record<string, boolean>;
+  default_use_worktree: boolean;
+  worktree_branch_prefix: string;
+  theme_mode: "system" | "light" | "dark";
+  locale: "system" | "en" | "zh-CN" | "ja";
+  enter_to_send: boolean;
+  notify_on_approval: boolean;
+  notify_on_turn_complete: boolean;
+  notify_on_agent_error: boolean;
+  notify_on_goal_finished: boolean;
+  notify_sound_enabled: boolean;
+  notify_quiet_hours_enabled: boolean;
+  notify_quiet_start_hour: number;
+  notify_quiet_end_hour: number;
+  pa_last_visit_ms: Record<string, number>;
+  dismissed_goal_ids: string[];
+  custom_keybindings: Record<string, string>;
+}
+
+export interface ClientUiPreferencesPatch {
+  sidebar_sort_mode?: SidebarProjectSort;
+  sidebar_filter_mode?: SidebarThreadFilter;
+  collapsed_project_ids?: Record<string, boolean>;
+  collapsed_workspace_ids?: Record<string, boolean>;
+  hidden_project_keys?: Record<string, boolean>;
+  thread_manual_order?: Record<string, string[]>;
+  active_turn_send_behavior?: "queue" | "steer";
+  coalesce_exploration?: boolean;
+  default_session_mode?: string;
+  default_provider?: string;
+  default_model_by_provider?: Record<string, string | null>;
+  default_effort_by_provider?: Record<string, string | null>;
+  default_fast_mode_by_provider?: Record<string, boolean>;
+  default_use_worktree?: boolean;
+  worktree_branch_prefix?: string;
+  theme_mode?: string;
+  locale?: string;
+  enter_to_send?: boolean;
+  notify_on_approval?: boolean;
+  notify_on_turn_complete?: boolean;
+  notify_on_agent_error?: boolean;
+  notify_on_goal_finished?: boolean;
+  notify_sound_enabled?: boolean;
+  notify_quiet_hours_enabled?: boolean;
+  notify_quiet_start_hour?: number;
+  notify_quiet_end_hour?: number;
+  pa_last_visit_ms?: Record<string, number>;
+  dismissed_goal_ids_add?: string[];
+  custom_keybindings?: Record<string, string>;
 }
 
 export interface ClientThreadPrefSeed {
@@ -3380,12 +3564,15 @@ export interface ContextSegment {
   percent: number;
 }
 
+export type ContextOccupancyLevel = "normal" | "warning" | "critical";
+
 export interface ContextOccupancyBreakdown {
   agent_id: string;
   model: string;
   context_window_tokens: number;
   total_used_tokens: number;
   occupancy_percent: number;
+  level?: ContextOccupancyLevel;
   segments: ContextSegment[];
 }
 
@@ -3667,6 +3854,10 @@ export type CoreNotification =
       revision: number;
       host_id: string;
       scope_key: string;
+    }
+  | {
+      kind: "ui_preferences_changed";
+      revision: number;
     };
 
 export function isTauriRuntime(): boolean {
@@ -4297,6 +4488,51 @@ export const orbitIpc = {
     });
   },
 
+  async getAgentStagePrependDelta(
+    req: AgentStagePrependRequest,
+  ): Promise<AgentStagePrependDeltaView> {
+    if (!transport()) {
+      return {
+        revision: 0,
+        host_id: req.host_id,
+        agent: null,
+        fallback_full: true,
+        replace_head_count: 0,
+        prepended_turns: [],
+        tail_replace_from_turn_index: 0,
+        tail_changed_turns: [],
+        total_turn_count: 0,
+        window_start_turn_index: 0,
+        has_older_turns: false,
+        has_older_history: false,
+        oldest_loaded_seq: 0,
+        latest_seq: 0,
+        aux_revision: 0,
+        aux_unchanged: false,
+        pending_permissions: [],
+        pending_questions: [],
+        session_turn_diffs: [],
+        insights: {
+          touched_files: [],
+          background_tasks: [],
+          subagents: [],
+          detected_local_urls: [],
+        },
+        active_turn_key: null,
+      };
+    }
+    return invoke("get_agent_stage_prepend_delta", { req });
+  },
+
+  async getToolCallDiff(
+    hostId: string,
+    agentId: string,
+    seq: number,
+  ): Promise<DiffFileView[]> {
+    if (!transport()) return [];
+    return invoke("get_tool_call_diff", { hostId, agentId, seq });
+  },
+
   async loadOlderAgentTimeline(
     hostId: string,
     agentId: string,
@@ -4572,6 +4808,46 @@ export const orbitIpc = {
   getProjectOrder: async (): Promise<string[]> => {
     if (!transport()) return [];
     return invoke<string[]>("get_project_order");
+  },
+
+  getUiPreferences: async (): Promise<ClientUiPreferencesView | null> => {
+    if (!transport()) return null;
+    try {
+      return await invoke<ClientUiPreferencesView>("get_ui_preferences");
+    } catch {
+      return null;
+    }
+  },
+
+  updateUiPreferences: async (
+    patch: ClientUiPreferencesPatch,
+  ): Promise<ClientUiPreferencesView | null> => {
+    if (!transport()) return null;
+    try {
+      return await invoke<ClientUiPreferencesView>("update_ui_preferences", { patch });
+    } catch {
+      return null;
+    }
+  },
+
+  seedUiPreferences: async (
+    patch: ClientUiPreferencesPatch,
+  ): Promise<ClientUiPreferencesView | null> => {
+    if (!transport()) return null;
+    try {
+      return await invoke<ClientUiPreferencesView>("seed_ui_preferences", { patch });
+    } catch {
+      return null;
+    }
+  },
+
+  reorderPinnedAgents: async (orderedKeys: string[]): Promise<string[]> => {
+    if (!transport()) return orderedKeys;
+    try {
+      return await invoke<string[]>("reorder_pinned_agents", { orderedKeys });
+    } catch {
+      return orderedKeys;
+    }
   },
 
   inspectGitRepos: async (

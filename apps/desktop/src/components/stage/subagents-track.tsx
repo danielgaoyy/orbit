@@ -223,12 +223,16 @@ export const AgentMessageCard = memo(function AgentMessageCard({
   const [expanded, setExpanded] = useState(false);
   const heartbeat = useAnchoredOpenChange(setExpanded, holdViewport);
 
-  const cleanBody = useMemo(() => extractCleanAgentMessageBody(item.text), [item.text]);
+  const cleanBody = useMemo(
+    () => (item.clean_text != null ? item.clean_text : extractCleanAgentMessageBody(item.text)),
+    [item.clean_text, item.text],
+  );
   const cleanPreview = useMemo(() => formatCleanAgentMessagePreview(cleanBody), [cleanBody]);
 
   const perm = item.permission_context;
-  const senderId = perm?.child_agent_id || item.source_agent_id;
-  const senderHostId = perm?.child_host_id || item.source_host_id;
+  const senderId = perm?.child_agent_id || item.display_source_agent_id || item.source_agent_id;
+  const senderHostId = perm?.child_host_id || item.display_source_host_id || item.source_host_id;
+  const effectiveSourceTitle = item.display_source_title || item.source_title;
   const sender = useMemo(() => {
     if (senderId) {
       return sessionSubagents?.find((sa) =>
@@ -236,15 +240,15 @@ export const AgentMessageCard = memo(function AgentMessageCard({
         (sa.childAgentId === senderId || sa.providerSubagentId === senderId || sa.callId === senderId),
       );
     }
-    const title = item.source_title?.trim().toLowerCase();
+    const title = effectiveSourceTitle?.trim().toLowerCase();
     if (!title) return undefined;
     const matches = sessionSubagents?.filter((sa) =>
       (!senderHostId || sa.childHostId === senderHostId) && sa.title.trim().toLowerCase() === title,
     );
     return matches?.length === 1 ? matches[0] : undefined;
-  }, [sessionSubagents, senderId, senderHostId, item.source_title]);
-  const senderLabel = item.source_title || sender?.title || senderId || t("approval.subagent");
-  const targetHost = perm?.child_host_id || sender?.childHostId || item.source_host_id || hostId;
+  }, [sessionSubagents, senderId, senderHostId, effectiveSourceTitle]);
+  const senderLabel = effectiveSourceTitle || sender?.title || senderId || t("approval.subagent");
+  const targetHost = perm?.child_host_id || sender?.childHostId || item.display_source_host_id || item.source_host_id || hostId;
   const isStillPending = useOrbitSelector((s) => {
     if (!perm) return false;
     const pending = s.hostDetails[targetHost]?.pending_permissions;
@@ -311,9 +315,9 @@ export const AgentMessageCard = memo(function AgentMessageCard({
       <div className={wrapperClass}>
         <div
           data-status="awaiting_permission"
-          className="group/msgrow -mx-[7px] flex min-h-[32px] flex-wrap items-center gap-x-2 gap-y-1 rounded-[8px] border border-signal-warning-border bg-signal-warning-bg/55 px-[6px] py-1.5 text-[13px] leading-[18px]"
+          className="group/msgrow -mx-[7px] flex min-h-[32px] flex-wrap items-start gap-x-2 gap-y-1 rounded-[8px] border border-signal-warning-border bg-signal-warning-bg/55 px-[6px] py-1.5 text-[13px] leading-[18px]"
         >
-          <span aria-hidden="true" className="inline-flex size-4 shrink-0 items-center justify-center">
+          <span aria-hidden="true" className="inline-flex h-[18px] w-4 shrink-0 items-center justify-center">
             <AlertTriangle className="size-3.5 text-signal-warning" />
           </span>
           <div className="min-w-0 flex-1 basis-32">
@@ -322,8 +326,10 @@ export const AgentMessageCard = memo(function AgentMessageCard({
             </div>
             <div className="text-ink-secondary break-words">{perm.title}</div>
           </div>
-          <span className="text-signal-warning text-[11px]">{t("stage.awaitingDecision")}</span>
-          <SubagentPanelAction name={senderLabel} inspect alwaysVisible onClick={openSender} />
+          <div className="flex min-h-[18px] shrink-0 items-center gap-2">
+            <span className="text-signal-warning text-[11px]">{t("stage.awaitingDecision")}</span>
+            <SubagentPanelAction name={senderLabel} inspect alwaysVisible onClick={openSender} />
+          </div>
         </div>
       </div>
     );

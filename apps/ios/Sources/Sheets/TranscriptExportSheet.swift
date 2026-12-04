@@ -261,8 +261,15 @@ struct TranscriptExportSheet: View {
         var lines: [String] = ["# Orbit Demo Transcript", ""]
         for turn in turns {
             if let prompt = turn.userPrompt,
-               case let .userPrompt(_, _, text, _, _, _) = prompt {
-                lines.append("## User\n\(text)\n")
+               case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _) = prompt {
+                let resolved = OrbitAgentLogic.resolvedUserPromptText(
+                    displayText: displayText,
+                    slashDirective: slashDirective,
+                    rawText: text
+                )
+                if !resolved.isEmpty {
+                    lines.append("## User\n\(resolved)\n")
+                }
             }
             if let reply = turn.terminalReply ?? turn.lastAssistantReply,
                case let .assistantMessage(_, _, text, _, _, _) = reply {

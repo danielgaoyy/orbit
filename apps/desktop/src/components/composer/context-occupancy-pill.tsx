@@ -378,8 +378,11 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     : 0;
   const pct = Math.min(100, Math.max(0, rawOccupancyPct));
   const roundedPct = Math.round(pct);
-  const isWarning = pct >= 70 && pct < 90;
-  const isCritical = pct >= 90;
+  const resolvedLevel =
+    activeBreakdown.level ??
+    (pct >= 90 ? "critical" : pct >= 70 ? "warning" : "normal");
+  const isWarning = resolvedLevel === "warning";
+  const isCritical = resolvedLevel === "critical";
   const showCompactPct = pct >= 75;
   const windowTokens = Number.isFinite(activeBreakdown.context_window_tokens)
     ? activeBreakdown.context_window_tokens

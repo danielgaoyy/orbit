@@ -966,6 +966,15 @@ export interface PermissionCheckpointRefDto {
   allowed_decisions: string[];
 }
 
+export interface RetryNoticeDto {
+  attempt: number;
+  max_attempts?: number | null;
+  merged_count: number;
+  recovered: boolean;
+  summary: string;
+  detail: string;
+}
+
 export interface TimelineItemDto {
   item_type: string;
   seq: number;
@@ -997,6 +1006,7 @@ export interface TimelineItemDto {
   resolved_answers?: string[][] | null;
   level?: string;
   message?: string;
+  retry?: RetryNoticeDto | null;
   kind?: string;
   source_agent_id?: string | null;
   source_host_id?: string | null;
@@ -1032,12 +1042,15 @@ export interface ContextOccupancySegmentDto {
   percent: number;
 }
 
+export type ContextOccupancyLevelDto = 'normal' | 'warning' | 'critical';
+
 export interface ContextOccupancyBreakdownDto {
   agent_id: string;
   model: string;
   context_window_tokens: number;
   total_used_tokens: number;
   occupancy_percent: number;
+  level?: ContextOccupancyLevelDto;
   segments: ContextOccupancySegmentDto[];
 }
 
@@ -1237,6 +1250,7 @@ export interface SessionSubagentEntryDto {
   parent_host_id?: string | null;
   depth?: number;
   lineage?: SubagentLineageStepDto[];
+  avatar_slug?: string | null;
 }
 
 export function isSubagentSettledStatus(status: string): boolean {
@@ -1357,6 +1371,7 @@ export interface AgentStageDeltaDto {
 export interface FleetSidebarRequestDto {
   sort: string;
   filter: string;
+  use_persisted_prefs?: boolean;
   query: string;
   active_host_id: string | null;
   active_agent_id: string | null;
@@ -1372,6 +1387,25 @@ export interface SidebarConversationDto {
   seen_seq: number;
 }
 
+export interface SidebarWorkspaceGroupDto {
+  workspace_id: string;
+  title: string;
+  mission_goal?: string | null;
+  cwd: string;
+  git_branch: string | null;
+  is_worktree: boolean;
+  board_revision?: number;
+  has_conflict?: boolean;
+  peer_count: number;
+  running_count: number;
+  unread_count: number;
+  is_multi_agent: boolean;
+  is_curated?: boolean;
+  scope_key?: string;
+  is_collapsed?: boolean;
+  conversations: SidebarConversationDto[];
+}
+
 export interface SidebarProjectGroupDto {
   id: string;
   host_id: string;
@@ -1382,16 +1416,55 @@ export interface SidebarProjectGroupDto {
   pinned_project_id: string | null;
   is_home_workspace: boolean;
   sort_weight_ms: number;
+  scope_key?: string;
+  is_collapsed?: boolean;
   conversations: SidebarConversationDto[];
+  workspaces?: SidebarWorkspaceGroupDto[];
   workspace_ids?: string[];
 }
 
 export interface FleetSidebarDto {
   revision: number;
+  sort?: string;
+  filter?: string;
   projects: SidebarProjectGroupDto[];
   launchpad_projects: LaunchpadProjectDto[];
   needs_attention: SidebarConversationDto[];
   pinned_conversations: SidebarConversationDto[];
+}
+
+export interface ClientUiPreferencesDto {
+  revision: number;
+  updated_at_ms: number;
+  sidebar_sort_mode: string;
+  sidebar_filter_mode: string;
+  collapsed_project_ids: string[];
+  collapsed_workspace_ids: string[];
+  hidden_project_keys: string[];
+  thread_manual_order: Record<string, string[]>;
+  active_turn_send_behavior: string;
+  coalesce_exploration: boolean;
+  default_session_mode: string;
+  default_provider?: string | null;
+  default_model_by_provider: Record<string, string>;
+  default_effort_by_provider: Record<string, string>;
+  default_fast_mode_by_provider: Record<string, boolean>;
+  default_use_worktree: boolean;
+  worktree_branch_prefix: string;
+  theme_mode: string;
+  locale: string;
+  enter_to_send: boolean;
+  notify_on_approval: boolean;
+  notify_on_turn_complete: boolean;
+  notify_on_agent_error: boolean;
+  notify_on_goal_finished: boolean;
+  notify_sound_enabled: boolean;
+  notify_quiet_hours_enabled: boolean;
+  notify_quiet_start_hour: number;
+  notify_quiet_end_hour: number;
+  pa_last_visit_ms: Record<string, number>;
+  dismissed_goal_ids: string[];
+  custom_keybindings: Record<string, string>;
 }
 
 export interface ThreadPrefSeedDto {
@@ -3048,6 +3121,12 @@ export interface RouterStatusSnapshotDto {
   host_capabilities: RouterHostCapabilitiesDto;
   managed_workers_count: number;
   pending_approvals_count: number;
+}
+
+export interface PrimaryRouterSelectionDto {
+  host_id: string;
+  agent_id?: string | null;
+  updated_at_ms: number;
 }
 
 export interface ConnectedHostSummaryDto {

@@ -49,9 +49,11 @@ import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitSubagentAvatarForSlug
 import kotlinx.coroutines.delay
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
 import uniffi.orbit_ffi_uniffi.FfiProviderSubagentEvent
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
@@ -198,7 +200,11 @@ internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                OrbitSubagentAvatar(seed = child.id, size = 18.dp)
+                OrbitSubagentAvatar(
+                    seed = child.id,
+                    size = 18.dp,
+                    assetOverride = orbitSubagentAvatarForSlug(child.avatarSlug),
+                )
                 Text(
                     text = child.role.ifBlank { child.id },
                     style = typography.metaMedium,
@@ -265,8 +271,13 @@ internal fun AgentMessageBody(
     onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
     currentHostId: String? = null,
 ) {
-    // Delegated incoming direct message with source title -> right-aligned "From <source>" bubble (`H-12`)
-    if (message.kind == FfiAgentMessageKind.DIRECT_MESSAGE && !message.sourceTitle.isNullOrBlank()) {
+    if (message.visibility == FfiAgentMessageVisibility.HIDDEN) return
+
+    val resolvedSourceTitle = (message.displaySourceTitle ?: message.sourceTitle)?.takeIf { it.isNotBlank() }
+    // Delegated incoming direct message -> right-aligned "From <source>" bubble (`H-12`)
+    if (message.visibility == FfiAgentMessageVisibility.DIRECT_PROMPT_BUBBLE ||
+        (message.kind == FfiAgentMessageKind.DIRECT_MESSAGE && resolvedSourceTitle != null)
+    ) {
         DelegatedPromptBubbleRow(
             message = message,
             onOpenSourceAgent = onOpenSourceAgent,
@@ -278,12 +289,14 @@ internal fun AgentMessageBody(
 
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val cleanBody = message.cleanText
+    val useRawBlocks = canRenderAgentMessageBlocks(message)
+    val displayText = cleanBody ?: message.text
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
-        val sourceTitle = message.sourceTitle?.takeIf { it.isNotBlank() }
-        if (sourceTitle != null) {
+        if (resolvedSourceTitle != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -295,13 +308,16 @@ internal fun AgentMessageBody(
                     size = 12.dp,
                 )
                 Text(
-                    text = stringResource(R.string.stage_w1_from_source, sourceTitle),
+                    text = stringResource(R.string.stage_w1_from_source, resolvedSourceTitle),
                     style = typography.metaMedium,
                     color = colors.fgMuted,
                 )
             }
         }
-        MarkdownBlocks(blocks = message.blocks, fallbackText = message.text)
+        MarkdownBlocks(
+            blocks = if (useRawBlocks) message.blocks else emptyList(),
+            fallbackText = displayText,
+        )
         message.deliveryStatus?.let { status ->
             val label = when (status) {
                 FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued

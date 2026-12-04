@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowUpRight, ChevronRight } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, ChevronRight, RotateCw } from "lucide-react";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
 import { AgentMessageCard } from "@/components/stage/subagents-track";
 import { ContextBanner } from "@/components/ui/context-banner";
@@ -66,17 +66,130 @@ import {
 
 const StageNoticeSegment = memo(function StageNoticeSegment({
   item,
+  isLiveTrailing = false,
+  holdViewport,
 }: {
   item: Extract<TimelineItemView, { item_type: "notice" }>;
+  isLiveTrailing?: boolean;
+  holdViewport?: ViewportAnchorHoldFn;
 }) {
+  const { t } = useI18n();
+  const [detailOpen, setDetailOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const retry = item.retry ?? null;
+
+  if (retry?.recovered) {
+    const label =
+      retry.attempt <= 1
+        ? t("stage.apiRetryRecoveredOne")
+        : t("stage.apiRetryRecoveredMany", { count: retry.attempt });
+    const hasDetail = Boolean(retry.detail);
+    return (
+      <div className="orbit-stage-enter min-w-0 rounded-[10px] border border-border-subtle bg-surface-recessed/70 transition-[background-color,border-color] duration-[var(--dur-ui)] ease-[var(--ease-out-quart)]">
+        {hasDetail ? (
+          <button
+            ref={triggerRef}
+            type="button"
+            aria-expanded={detailOpen}
+            onClick={() => {
+              const next = !detailOpen;
+              if (holdViewport) {
+                holdViewport(triggerRef.current, () => setDetailOpen(next), "top", {
+                  intent: next ? "expand" : "collapse",
+                });
+              } else {
+                setDetailOpen(next);
+              }
+            }}
+            className="flex min-h-[32px] w-full min-w-0 items-start gap-2 rounded-[10px] px-3 py-1.5 text-left text-[13px] leading-[1.45] hover:bg-surface-raised/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong"
+          >
+            <span className="flex h-[1lh] shrink-0 items-center">
+              <RotateCw className="size-3.5 shrink-0 text-signal-warning" />
+            </span>
+            <span className="min-w-0 font-medium text-ink-secondary tabular-nums">{label}</span>
+            {retry.summary && (
+              <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-tertiary">
+                {retry.summary}
+              </span>
+            )}
+            <span className="ml-auto flex h-[1lh] shrink-0 items-center">
+              <ChevronRight
+                className={cn(
+                  "size-3.5 shrink-0 text-ink-faint transition-transform duration-[var(--dur-ui)] ease-[var(--ease-panel)]",
+                  detailOpen && "rotate-90",
+                )}
+              />
+            </span>
+          </button>
+        ) : (
+          <div className="flex min-h-[32px] w-full min-w-0 items-start gap-2 px-3 py-1.5 text-left text-[13px] leading-[1.45]">
+            <span className="flex h-[1lh] shrink-0 items-center">
+              <RotateCw className="size-3.5 shrink-0 text-signal-warning" />
+            </span>
+            <span className="min-w-0 font-medium text-ink-secondary tabular-nums">{label}</span>
+            {retry.summary && (
+              <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-tertiary">
+                {retry.summary}
+              </span>
+            )}
+          </div>
+        )}
+        {detailOpen && hasDetail && (
+          <div className="border-t border-border-subtle px-3 py-2">
+            <p className="selectable-text min-w-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.45] text-ink-secondary">
+              {retry.detail}
+            </p>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const tone =
     item.level === "error" ? "danger" : item.level === "warning" ? "warning" : "neutral";
+
+  if (retry) {
+    const attemptBadge = retry.max_attempts
+      ? t("stage.retryAttemptBounded", { attempt: retry.attempt, max: retry.max_attempts })
+      : t("stage.retryAttemptCount", { attempt: retry.attempt });
+    return (
+      <ContextBanner
+        variant="inline"
+        tone={tone}
+        icon={
+          isLiveTrailing ? (
+            <RotateCw className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+          ) : (
+            <AlertTriangle className="size-3.5 shrink-0" />
+          )
+        }
+        className="py-2 text-[13px]"
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 leading-[1.45]">
+            <span className="font-medium text-ink-primary">
+              {isLiveTrailing ? t("stage.retryingApiError") : t("stage.apiErrorTitle")}
+            </span>
+            <span className="rounded-sm border border-border-default bg-surface-base/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-ink-secondary tabular-nums">
+              {attemptBadge}
+            </span>
+          </div>
+          {retry.detail && (
+            <span className="selectable-text min-w-0 whitespace-pre-wrap break-words text-[12px] leading-[1.45] text-ink-secondary">
+              {retry.detail}
+            </span>
+          )}
+        </div>
+      </ContextBanner>
+    );
+  }
+
   return (
     <ContextBanner
       variant="inline"
       tone={tone}
       icon={<AlertTriangle className="size-3.5 shrink-0" />}
-      className="items-start py-2 text-[13px]"
+      className="py-2 text-[13px]"
     >
       <span className="selectable-text min-w-0 whitespace-pre-wrap break-words">
         {item.message}
@@ -283,10 +396,14 @@ const PersonalAgentReportDetailCard = memo(function PersonalAgentReportDetailCar
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [parsedBlocks, setParsedBlocks] = useState<RichBlockView[] | null>(null);
-  const cleanDetail = useMemo(() => extractCleanAgentMessageBody(item.text), [item.text]);
-  const targetHostId = item.source_host_id ?? fallbackHostId;
-  const targetAgentId = item.source_agent_id ?? null;
-  const sourceLabel = item.source_title?.trim() || targetAgentId || "Worker";
+  const cleanDetail = useMemo(
+    () => (item.clean_text != null ? item.clean_text : extractCleanAgentMessageBody(item.text)),
+    [item.clean_text, item.text],
+  );
+  const targetHostId = item.display_source_host_id ?? item.source_host_id ?? fallbackHostId;
+  const targetAgentId = item.display_source_agent_id ?? item.source_agent_id ?? null;
+  const sourceLabel =
+    item.display_source_title?.trim() || item.source_title?.trim() || targetAgentId || "Worker";
 
   useEffect(() => {
     if (!expanded || !cleanDetail) return;
@@ -418,20 +535,50 @@ export const TurnStageSection = memo(function TurnStageSection({
   );
   const lastRawSeg = rawSegments[rawSegments.length - 1] ?? null;
 
-  const { segments, finishStatuses } = useMemo(() => {
-    const out: typeof rawSegments = [];
-    for (const seg of rawSegments) {
+  const { segments, finishStatuses, clientFilteredWakeupOrPlan } = useMemo(() => {
+    const coreDisplaySegments =
+      !isPersonalAgentSession && turn.display_segments != null ? turn.display_segments : null;
+    const sourceSegments = coreDisplaySegments
+      ? hasPlanSteps
+        ? coreDisplaySegments.filter((seg) => {
+            if (seg.kind !== "notice" || seg.item.item_type !== "notice") return true;
+            return !/^Plan:\n\[[x~ !-]\] /.test(seg.item.message);
+          })
+        : coreDisplaySegments
+      : rawSegments;
+
+    let filteredAny = sourceSegments.length !== (coreDisplaySegments ?? turn.live_segments).length;
+    const out: typeof sourceSegments = [];
+    for (const seg of sourceSegments) {
       if (seg.kind === "wakeup") {
-        if (isHiddenWakeupLabel(seg.label)) continue;
+        if (isHiddenWakeupLabel(seg.label)) {
+          filteredAny = true;
+          continue;
+        }
         const prev = out[out.length - 1];
-        if (prev?.kind === "wakeup" && prev.label === seg.label) continue;
+        if (prev?.kind === "wakeup" && prev.label === seg.label) {
+          filteredAny = true;
+          continue;
+        }
       }
       out.push(seg);
     }
-    return coalescePeerFinishes(turn.agent_message, out, hostId, {
+
+    // Fast path: Rust `display_segments` already suppressed hidden `agent_message` segments
+    // and rejoined adjacent `step_group`s. Only run `coalescePeerFinishes` if wakeups/plan notices
+    // were removed client-side (which could expose adjacent step_groups) or `display_segments` is absent.
+    if (coreDisplaySegments && !filteredAny) {
+      return {
+        segments: out,
+        finishStatuses: new Map<Extract<TimelineItemView, { item_type: "agent_message" }>, "completed" | "canceled">(),
+        clientFilteredWakeupOrPlan: false,
+      };
+    }
+    const coalesced = coalescePeerFinishes(turn.agent_message, out, hostId, {
       preserveFinishReports: isPersonalAgentSession,
     });
-  }, [rawSegments, turn.agent_message, hostId, isPersonalAgentSession]);
+    return { ...coalesced, clientFilteredWakeupOrPlan: filteredAny };
+  }, [rawSegments, turn.display_segments, turn.live_segments, turn.agent_message, hostId, hasPlanSteps, isPersonalAgentSession]);
 
   const isWaitingOnlyOnBackgroundTasks =
     hasLiveBackgroundTasks &&
@@ -693,7 +840,14 @@ export const TurnStageSection = memo(function TurnStageSection({
 
                 if (seg.kind === "notice") {
                   if (seg.item.item_type !== "notice") return null;
-                  return <StageNoticeSegment key={seg.key} item={seg.item} />;
+                  return (
+                    <StageNoticeSegment
+                      key={seg.key}
+                      item={seg.item}
+                      isLiveTrailing={isTurnActive && isLastSeg}
+                      holdViewport={holdViewport}
+                    />
+                  );
                 }
 
                 if (seg.kind === "assistant_message") {
@@ -806,6 +960,7 @@ export const TurnStageSection = memo(function TurnStageSection({
                       turnIndex={turn.turn_index}
                       turnAnchorSeq={turn.anchor_seq}
                       workOrdinal={workOrdinal}
+                      foldHint={seg.fold_hint}
                       thinkingSignature={_thinkingSignature}
                       getThinkingDurationMs={getThinkingDurationMs}
                       holdViewport={holdViewport}
@@ -901,17 +1056,23 @@ export const TurnStageSection = memo(function TurnStageSection({
               };
 
               const lastSeg = displaySegments[displaySegments.length - 1] ?? null;
+              const canTrustTurnFoldHint =
+                !clientFilteredWakeupOrPlan &&
+                !isPersonalAgentSession &&
+                displaySegments.length === segments.length;
               const workFold = resolveCompletedTurnWorkFold({
                 segments: displaySegments,
                 isTurnActive,
                 turnHasUnrecoveredError: turn.has_unrecovered_error,
                 locale,
                 stepGroupSplits,
+                turnFoldHint: canTrustTurnFoldHint ? turn.fold_hint : null,
               });
 
               if (workFold.shouldWrap && lastSeg) {
                 const turnWorkedDurationMs =
                   timing?.workDurationMs ??
+                  turn.effective_work_duration_ms ??
                   turn.work_duration_ms ??
                   timing?.durationMs ??
                   turn.turn_duration_ms ??
@@ -945,6 +1106,11 @@ export const TurnStageSection = memo(function TurnStageSection({
                           turnIndex={turn.turn_index}
                           turnAnchorSeq={turn.anchor_seq}
                           workOrdinal={-1}
+                          foldHint={
+                            canTrustTurnFoldHint && turn.fold_hint?.is_worked_only_foldable
+                              ? turn.fold_hint
+                              : null
+                          }
                           thinkingSignature={_thinkingSignature}
                           getThinkingDurationMs={getThinkingDurationMs}
                           sessionSubagents={sessionSubagents}

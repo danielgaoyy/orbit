@@ -512,6 +512,8 @@ pub enum TimelineItemView {
         turn_id: Option<String>,
         level: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry: Option<orbit_protocol::RetryNoticeView>,
         #[serde(default)]
         timestamp_ms: Option<i64>,
     },
@@ -1510,13 +1512,13 @@ pub(crate) fn render_timeline_event_view(
             streaming,
         } => {
             if let Some(warning_msg) = extract_legacy_provider_warning_text(text) {
-                Some(TimelineItemView::Notice {
-                    seq: ev.seq,
+                Some(build_projected_notice_item(
+                    ev.seq,
                     turn_id,
-                    level: "warning".into(),
-                    message: warning_msg,
-                    timestamp_ms: ts_ms,
-                })
+                    "warning".into(),
+                    warning_msg,
+                    ts_ms,
+                ))
             } else if *streaming {
                 let slot_key = (
                     agent_id.to_string(),
@@ -1632,13 +1634,13 @@ pub(crate) fn render_timeline_event_view(
             resolved_answers: all_resolved_questions.get(request_id).cloned(),
             timestamp_ms: ts_ms,
         }),
-        TimelinePayload::Notice { level, message } => Some(TimelineItemView::Notice {
-            seq: ev.seq,
+        TimelinePayload::Notice { level, message } => Some(build_projected_notice_item(
+            ev.seq,
             turn_id,
-            level: level.clone(),
-            message: message.clone(),
-            timestamp_ms: ts_ms,
-        }),
+            level.clone(),
+            message.clone(),
+            ts_ms,
+        )),
         TimelinePayload::AgentMessage {
             message_id,
             kind,
@@ -1744,12 +1746,8 @@ pub(crate) fn render_timeline_event_view(
         }
         TimelinePayload::StatusChanged {
             status: AgentStatus::Error { message, .. },
-        } => (!message.trim().is_empty()).then(|| TimelineItemView::Notice {
-            seq: ev.seq,
-            turn_id,
-            level: "error".into(),
-            message: message.clone(),
-            timestamp_ms: ts_ms,
+        } => (!message.trim().is_empty()).then(|| {
+            build_projected_notice_item(ev.seq, turn_id, "error".into(), message.clone(), ts_ms)
         }),
         TimelinePayload::StatusChanged {
             status: AgentStatus::AutonomousWakeup { source, .. },
@@ -1766,6 +1764,7 @@ pub(crate) fn render_timeline_event_view(
                     turn_id,
                     level: "wakeup".into(),
                     message: format_autonomous_wakeup_notice(source),
+                    retry: None,
                     timestamp_ms: ts_ms,
                 })
             }
@@ -1775,6 +1774,110 @@ pub(crate) fn render_timeline_event_view(
         | TimelinePayload::AgentMessageDeliveryUpdated { .. }
         | TimelinePayload::StatusChanged { .. } => None,
     }
+}
+
+pub(crate) fn build_projected_notice_item(
+    seq: u64,
+    turn_id: Option<String>,
+    level: String,
+    message: String,
+    timestamp_ms: Option<i64>,
+) -> TimelineItemView {
+    if level != "wakeup"
+        && level != "compaction"
+        && level != "compaction_live"
+        && let Some((attempt, max_attempts, merged_count, already_recovered, detail)) =
+            parse_projected_retry_notice(&message)
+    {
+        let normalized_msg = orbit_protocol::format_api_retry_notice_message(
+            attempt,
+            max_attempts,
+            merged_count,
+            already_recovered,
+            &detail,
+        );
+        let effective_level = if already_recovered && level == "error" {
+            "warning".to_string()
+        } else {
+            level
+        };
+        let retry = Some(orbit_protocol::build_retry_notice_view(
+            attempt,
+            max_attempts,
+            merged_count,
+            already_recovered,
+            &detail,
+        ));
+        return TimelineItemView::Notice {
+            seq,
+            turn_id,
+            level: effective_level,
+            message: normalized_msg,
+            retry,
+            timestamp_ms,
+        };
+    }
+
+    TimelineItemView::Notice {
+        seq,
+        turn_id,
+        level,
+        message,
+        retry: None,
+        timestamp_ms,
+    }
+}
+
+fn parse_projected_retry_notice(message: &str) -> Option<(u32, Option<u32>, u32, bool, String)> {
+    if !message.contains('\n') {
+        let parsed = orbit_protocol::parse_api_retry_notice(message)?;
+        return Some((
+            parsed.attempt,
+            parsed.max_attempts,
+            1,
+            parsed.already_recovered,
+            parsed.detail,
+        ));
+    }
+
+    let mut max_attempt = 0u32;
+    let mut max_attempts: Option<u32> = None;
+    let mut merged_count = 0u32;
+    let mut any_recovered = false;
+    let mut latest_detail = String::new();
+
+    for line in message.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = orbit_protocol::parse_api_retry_notice(trimmed)?;
+        merged_count = merged_count.saturating_add(1);
+        if parsed.attempt >= max_attempt {
+            max_attempt = parsed.attempt;
+            if !parsed.detail.is_empty() {
+                latest_detail = parsed.detail;
+            }
+        }
+        if parsed.max_attempts.is_some() {
+            max_attempts = parsed.max_attempts;
+        }
+        if parsed.already_recovered {
+            any_recovered = true;
+        }
+    }
+
+    if merged_count == 0 {
+        return None;
+    }
+
+    Some((
+        max_attempt,
+        max_attempts,
+        merged_count,
+        any_recovered,
+        latest_detail,
+    ))
 }
 
 pub(crate) fn extract_legacy_provider_warning_text(text: &str) -> Option<String> {
@@ -1788,16 +1891,7 @@ pub(crate) fn extract_legacy_provider_warning_text(text: &str) -> Option<String>
             continue;
         }
         let rest = trimmed.strip_prefix('⚠')?.trim();
-        let lower = rest.to_ascii_lowercase();
-        let is_runtime_warning = lower.starts_with("api error")
-            || lower.starts_with("the stream was interrupted")
-            || lower.starts_with("rate limit")
-            || lower.starts_with("request failed")
-            || lower.starts_with("connection ")
-            || lower.starts_with("network ")
-            || lower.starts_with("retrying")
-            || lower.starts_with("error:");
-        if !is_runtime_warning {
+        if !orbit_protocol::is_provider_runtime_warning_body(rest) {
             return None;
         }
         warnings.push(rest);

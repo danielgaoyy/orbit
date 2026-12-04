@@ -1,4 +1,4 @@
-export type ActiveTurnSendBehavior = 'queue' | 'steer' | 'interrupt';
+export type ActiveTurnSendBehavior = 'queue' | 'steer';
 
 export type ComposerRightActionKind =
   | 'voice_stop'
@@ -35,7 +35,6 @@ export function resolveHarmonyComposerRightAction(
 export type PromptDispatchMode =
   | 'send_idle'
   | 'steer'
-  | 'interrupt'
   | 'enqueue_server'
   | 'enqueue_local';
 
@@ -51,7 +50,6 @@ export interface ResolvePromptDispatchInput {
   hasArmedTimers?: boolean;
   supportsServerQueue: boolean;
   wantsSteer: boolean;
-  wantsInterrupt?: boolean;
   isVoice?: boolean;
 }
 
@@ -152,10 +150,6 @@ export function resolvePromptDispatchMode(
 
   if (!foregroundRunning) {
     return 'send_idle';
-  }
-
-  if (input.wantsInterrupt === true) {
-    return 'interrupt';
   }
 
   if (input.wantsSteer) {

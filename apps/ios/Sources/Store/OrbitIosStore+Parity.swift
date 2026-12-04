@@ -179,14 +179,14 @@ extension OrbitIosStore {
             inout [OrbitGlobalPendingDecision]
         ) -> Void = { hostId, hostName, agentId, agentTitle, stage, seenKeys, out in
             for item in stage.pendingPermissions {
-                guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _) = item else { continue }
+                guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _, planApproval, _, _) = item else { continue }
                 let key = "\(hostId)::\(agentId)::\(rid)"
                 guard seenKeys.insert(key).inserted else { continue }
                 let (toolName, argsJson): (String?, String?) = {
                     if case let .generic(tn, args) = detail { return (tn, args) }
                     return (nil, nil)
                 }()
-                let isPlan = OrbitPlanApprovalLogic.isPlanApprovalPermission(
+                let isPlan = planApproval != nil || OrbitPlanApprovalLogic.isPlanApprovalPermission(
                     title: title,
                     commandOrPath: cmdOrPath,
                     toolName: toolName,
@@ -950,7 +950,11 @@ extension OrbitIosStore {
     // MARK: - Personal Router & Fleet Mesh Management
 
     public var primaryRouterCandidate: RouterHostCapabilities? {
-        routerHostCandidates.first(where: { $0.routerEnabled && $0.online })
+        if let savedHostId = syncedPrimaryRouterSelection?.hostId,
+           let matched = routerHostCandidates.first(where: { $0.hostId == savedHostId }) {
+            return matched
+        }
+        return routerHostCandidates.first(where: { $0.routerEnabled && $0.online })
             ?? routerHostCandidates.sorted(by: { $0.recommendedScore > $1.recommendedScore }).first
     }
 
@@ -959,7 +963,7 @@ extension OrbitIosStore {
         routerBusy = true
         let hostIds = hosts.map(\.hostId)
         Task { @MainActor [weak self] in
-            let fetched: ([RouterHostCapabilities], [String: [ConnectedHostSummary]], [String: RouterStatusSnapshot]) =
+            let fetched: ([RouterHostCapabilities], [String: [ConnectedHostSummary]], [String: RouterStatusSnapshot], FfiPrimaryRouterSelection?) =
                 await Task.detached(priority: .userInitiated) {
                     let candidates = (try? core.discoverFleetRouterHosts()) ?? []
                     let mesh = (try? core.getFleetMeshSnapshot()) ?? [:]
@@ -969,12 +973,14 @@ extension OrbitIosStore {
                             statuses[hid] = snap
                         }
                     }
-                    return (candidates, mesh, statuses)
+                    let primarySelection = core.getPrimaryRouterSelection()
+                    return (candidates, mesh, statuses, primarySelection)
                 }.value
             guard let self else { return }
             self.routerHostCandidates = fetched.0
             self.fleetMeshSnapshot = fetched.1
             self.routerStatusByHost = fetched.2
+            self.syncedPrimaryRouterSelection = fetched.3
             self.routerBusy = false
         }
     }
@@ -999,6 +1005,12 @@ extension OrbitIosStore {
                 }.value
                 guard let self else { return }
                 self.routerStatusByHost[hostId] = updated
+                if activate || config.enabled {
+                    self.setPrimaryRouterSelection(
+                        hostId: hostId,
+                        agentId: updated.config.routerAgentId ?? updated.routerAgent?.agentId
+                    )
+                }
                 self.routerBusy = false
                 self.hapticSuccess()
                 self.showToast("Updated Personal Agent")

@@ -388,6 +388,34 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn get_ui_preferences_json(&self) -> Result<String> {
+        self.facade
+            .get_ui_preferences_json()
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn update_ui_preferences_json(&self, patch_json: String) -> Result<String> {
+        self.facade
+            .update_ui_preferences_json(&patch_json)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn seed_ui_preferences_json(&self, patch_json: String) -> Result<String> {
+        self.facade
+            .seed_ui_preferences_json(&patch_json)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn reorder_pinned_agents_json(&self, ordered_keys_json: String) -> Result<String> {
+        self.facade
+            .reorder_pinned_agents_json(&ordered_keys_json)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
     pub fn rewind_agent_request_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
         run_mobile_job(&self.facade, move |facade| {
             facade.rewind_agent_request_json(req_json)
@@ -447,6 +475,23 @@ impl OrbitHarmonyCore {
     pub fn update_agent_json(&self, req_json: String) -> Result<()> {
         self.facade
             .update_agent_json(&req_json)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn get_primary_router_selection_json(&self) -> Result<String> {
+        self.facade
+            .get_primary_router_selection_json()
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn set_primary_router_selection_json(
+        &self,
+        selection_json: Option<String>,
+    ) -> Result<String> {
+        self.facade
+            .set_primary_router_selection_json(selection_json)
             .map_err(Error::from_reason)
     }
 }

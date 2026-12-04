@@ -225,8 +225,8 @@ export default function orbitPr3Test(): void {
       expect(reconcileEarlierStepsRevealOnAnchorChange(42, 0, true)).assertFalse();
       expect(reconcileEarlierStepsRevealOnAnchorChange(0, 42, false)).assertFalse();
 
-      expect(isTurnStalled(true, 200_000, 79_999)).assertTrue();
-      expect(isTurnStalled(true, 200_000, 80_000)).assertFalse();
+      expect(isTurnStalled(true, 200_000, 110_000)).assertTrue();
+      expect(isTurnStalled(true, 200_000, 110_001)).assertFalse();
       expect(isTurnStalled(false, 500_000, 0)).assertFalse();
     });
 
@@ -792,8 +792,7 @@ export default function orbitPr3Test(): void {
         hasPendingQuestions: false,
         hasBackgroundTasks: false,
         supportsServerQueue: true,
-        wantsSteer: true,
-        wantsInterrupt: true
+        wantsSteer: true
       })).assertEqual('enqueue_server');
 
       expect(resolvePromptDispatchMode({

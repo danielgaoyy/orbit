@@ -21,8 +21,14 @@ import dev.orbit.android.notifications.PendingDeepLinkConfirmation
 import dev.orbit.android.notifications.PendingDeepLinkKind
 import dev.orbit.android.ui.sheets.SideQuestionEntry
 import dev.orbit.android.ui.sheets.SideQuestionStepItem
+import dev.orbit.android.ui.sheets.KEY_ACTIVE_TURN_SEND_BEHAVIOR
+import dev.orbit.android.ui.sheets.ORBIT_SETTINGS_PREFS_NAME
+import dev.orbit.android.ui.sheets.hasSavedDefaultPermissionMode
 import dev.orbit.android.ui.sheets.loadSavedDefaultPermissionMode
+import dev.orbit.android.ui.sheets.loadSavedSendBehaviorSlug
+import dev.orbit.android.ui.sheets.normalizeSendBehaviorSlug
 import dev.orbit.android.ui.sheets.saveDefaultPermissionMode
+import dev.orbit.android.ui.sheets.saveSendBehaviorSlug
 import dev.orbit.android.ui.theme.OrbitAppearanceMode
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
@@ -44,6 +50,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.orbit_ffi_uniffi.ConnectedHostSummary
 import uniffi.orbit_ffi_uniffi.ConversationSearchHit
 import uniffi.orbit_ffi_uniffi.DagStepSpec
+import uniffi.orbit_ffi_uniffi.FfiActiveTurnSendBehavior
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentStage
 import uniffi.orbit_ffi_uniffi.FfiAgentStageDelta
@@ -51,6 +58,8 @@ import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependRequest
 import uniffi.orbit_ffi_uniffi.FfiAskSideQuestionRequest
 import uniffi.orbit_ffi_uniffi.FfiClientPlatform
 import uniffi.orbit_ffi_uniffi.FfiClientProject
+import uniffi.orbit_ffi_uniffi.FfiClientUiPreferences
+import uniffi.orbit_ffi_uniffi.FfiClientUiPreferencesPatch
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncDevicePollStatus
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncStatus
 import uniffi.orbit_ffi_uniffi.FfiComposePromptRequest
@@ -262,6 +271,14 @@ enum class OrbitSidebarProjectSort(val label: String) {
         NAME -> FfiSidebarProjectSort.ALPHABETICAL
         MANUAL -> FfiSidebarProjectSort.MANUAL
     }
+
+    companion object {
+        fun fromFfi(ffi: FfiSidebarProjectSort): OrbitSidebarProjectSort = when (ffi) {
+            FfiSidebarProjectSort.RECENT -> RECENT
+            FfiSidebarProjectSort.ALPHABETICAL -> NAME
+            FfiSidebarProjectSort.MANUAL -> MANUAL
+        }
+    }
 }
 
 enum class OrbitSidebarThreadFilter(val label: String) {
@@ -272,6 +289,13 @@ enum class OrbitSidebarThreadFilter(val label: String) {
     fun toFfi(): FfiSidebarThreadFilter = when (this) {
         ALL -> FfiSidebarThreadFilter.ALL
         ACTIVE_AND_UNREAD -> FfiSidebarThreadFilter.ACTIVE_UNREAD
+    }
+
+    companion object {
+        fun fromFfi(ffi: FfiSidebarThreadFilter): OrbitSidebarThreadFilter = when (ffi) {
+            FfiSidebarThreadFilter.ALL -> ALL
+            FfiSidebarThreadFilter.ACTIVE_UNREAD -> ACTIVE_AND_UNREAD
+        }
     }
 }
 
@@ -320,6 +344,10 @@ data class OrbitUiState(
     val sidebarProjectSort: OrbitSidebarProjectSort = OrbitSidebarProjectSort.RECENT,
     val sidebarThreadFilter: OrbitSidebarThreadFilter = OrbitSidebarThreadFilter.ALL,
     val collapsedProjectIds: Set<String> = emptySet(),
+    val collapsedWorkspaceIds: Set<String> = emptySet(),
+    val coalesceExploration: Boolean = true,
+    val activeTurnSendBehavior: String = "queue",
+    val dismissedGoalIds: List<String> = emptyList(),
     val harnessRequestId: Long = 0L,
     val harnessSheetTarget: String? = null,
     val pendingPtyCommand: String? = null,
@@ -717,6 +745,8 @@ object OrbitFormatters {
 }
 
 fun FfiAgentCard.isBackgroundWaiting(): Boolean {
+    if (this.isBackgroundWaiting) return true
+    if (this.isForegroundRunning) return false
     if (hasBackgroundTasks) return true
     val lower = statusLabel.trim().lowercase()
     return lower.startsWith("waiting")
@@ -724,7 +754,11 @@ fun FfiAgentCard.isBackgroundWaiting(): Boolean {
         || (lower.contains("background task") && lower.startsWith("running ("))
 }
 
-fun FfiAgentCard.isForegroundRunning(): Boolean = isRunning && !isBackgroundWaiting()
+fun FfiAgentCard.isForegroundRunning(): Boolean {
+    if (this.isForegroundRunning) return true
+    if (this.isBackgroundWaiting) return false
+    return isRunning && !isBackgroundWaiting()
+}
 
 fun FfiAgentCard.isTimerWaiting(): Boolean = !isForegroundRunning() && hasArmedTimers
 
@@ -865,6 +899,11 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     .getOrDefault(emptyList())
                 _state.update { it.copy(slashCommands = commands) }
 
+                // Seed legacy SharedPreferences UI prefs once (only_if_unset semantics in Rust)
+                // and hydrate unified cross-device preferences before initial sidebar render.
+                seedLegacyUiPreferencesInternal(instance)
+                hydrateUiPreferencesInternal(instance, refreshSidebarAfter = false)
+
                 instance.subscribeThrottled(listener, 24u)
                 networkObserver.start()
                 val discovered = runCatching { instance.discoverLocalDaemonUri() }.getOrNull()
@@ -969,6 +1008,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             }
             is FfiCoreEvent.ComposerDraftChanged -> {
                 handleRemoteComposerDraftChanged(event.hostId, event.scopeKey)
+            }
+            is FfiCoreEvent.UiPreferencesChanged -> {
+                hydrateUiPreferencesInternal()
             }
         }
     }
@@ -1139,6 +1181,12 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     fun setAppearanceMode(mode: OrbitAppearanceMode) {
         prefs.edit().putString(KEY_APPEARANCE, mode.name).apply()
         _state.update { it.copy(appearanceMode = mode) }
+        val wireTheme = when (mode) {
+            OrbitAppearanceMode.LIGHT -> "light"
+            OrbitAppearanceMode.DARK -> "dark"
+            OrbitAppearanceMode.SYSTEM -> "system"
+        }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(themeMode = wireTheme))
     }
 
     fun togglePermanentDrawerCollapsed() {
@@ -1153,6 +1201,34 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     fun setDraftUseWorktree(useWorktree: Boolean) {
         prefs.edit().putBoolean(KEY_DRAFT_USE_WORKTREE, useWorktree).apply()
         _state.update { it.copy(draftUseWorktree = useWorktree) }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(defaultUseWorktree = useWorktree))
+    }
+
+    fun setActiveTurnSendBehavior(rawSlug: String) {
+        val normalized = normalizeSendBehaviorSlug(rawSlug)
+        saveSendBehaviorSlug(getApplication(), normalized)
+        _state.update { it.copy(activeTurnSendBehavior = normalized) }
+        val ffiBehavior = if (normalized == "steer") {
+            FfiActiveTurnSendBehavior.STEER
+        } else {
+            FfiActiveTurnSendBehavior.QUEUE
+        }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(activeTurnSendBehavior = ffiBehavior))
+    }
+
+    fun setCoalesceExploration(enabled: Boolean) {
+        _state.update { it.copy(coalesceExploration = enabled) }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(coalesceExploration = enabled))
+    }
+
+    fun dismissGoalInShelf(goalId: String) {
+        val clean = goalId.trim()
+        if (clean.isEmpty()) return
+        _state.update { prev ->
+            val merged = (prev.dismissedGoalIds.filter { it != clean } + clean).takeLast(64)
+            prev.copy(dismissedGoalIds = merged)
+        }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(dismissedGoalIdsAdd = listOf(clean)))
     }
 
     fun updateDrawerSearchQuery(query: String) {
@@ -1164,6 +1240,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     fun setSidebarProjectSort(sort: OrbitSidebarProjectSort) {
         _state.update { it.copy(sidebarProjectSort = sort) }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(sidebarSortMode = sort.toFfi()))
         viewModelScope.launch(Dispatchers.IO) {
             refreshSidebarInternal()
         }
@@ -1171,19 +1248,183 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     fun setSidebarThreadFilter(filter: OrbitSidebarThreadFilter) {
         _state.update { it.copy(sidebarThreadFilter = filter) }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(sidebarFilterMode = filter.toFfi()))
         viewModelScope.launch(Dispatchers.IO) {
             refreshSidebarInternal()
         }
     }
 
     fun toggleProjectCollapsed(projectId: String) {
+        var nextCollapsed = true
         _state.update { prev ->
             val next = if (prev.collapsedProjectIds.contains(projectId)) {
+                nextCollapsed = false
                 prev.collapsedProjectIds - projectId
             } else {
+                nextCollapsed = true
                 prev.collapsedProjectIds + projectId
             }
             prev.copy(collapsedProjectIds = next)
+        }
+        updateUiPreferencesPatch(
+            FfiClientUiPreferencesPatch(collapsedProjectIds = mapOf(projectId to nextCollapsed)),
+        )
+    }
+
+    fun toggleWorkspaceCollapsed(workspaceId: String) {
+        var nextCollapsed = true
+        _state.update { prev ->
+            val next = if (prev.collapsedWorkspaceIds.contains(workspaceId)) {
+                nextCollapsed = false
+                prev.collapsedWorkspaceIds - workspaceId
+            } else {
+                nextCollapsed = true
+                prev.collapsedWorkspaceIds + workspaceId
+            }
+            prev.copy(collapsedWorkspaceIds = next)
+        }
+        updateUiPreferencesPatch(
+            FfiClientUiPreferencesPatch(collapsedWorkspaceIds = mapOf(workspaceId to nextCollapsed)),
+        )
+    }
+
+    private fun seedLegacyUiPreferencesInternal(instance: OrbitMobileCore) {
+        val app = getApplication<Application>()
+        val settingsPrefs = app.getSharedPreferences(ORBIT_SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+        val seedTheme = if (prefs.contains(KEY_APPEARANCE)) {
+            when (OrbitAppearanceMode.fromStorage(prefs.getString(KEY_APPEARANCE, null))) {
+                OrbitAppearanceMode.LIGHT -> "light"
+                OrbitAppearanceMode.DARK -> "dark"
+                OrbitAppearanceMode.SYSTEM -> "system"
+            }
+        } else {
+            null
+        }
+        val seedWorktree = if (prefs.contains(KEY_DRAFT_USE_WORKTREE)) {
+            prefs.getBoolean(KEY_DRAFT_USE_WORKTREE, false)
+        } else {
+            null
+        }
+        val seedMode = if (hasSavedDefaultPermissionMode(app)) {
+            when (OrbitFormatters.normalizeSessionMode(loadSavedDefaultPermissionMode(app))) {
+                FfiSessionMode.Auto -> "auto"
+                FfiSessionMode.AcceptEdits -> "accept_edits"
+                FfiSessionMode.FullAccess -> "full_access"
+                else -> "default"
+            }
+        } else {
+            null
+        }
+        val seedSendBehavior = if (settingsPrefs.contains(KEY_ACTIVE_TURN_SEND_BEHAVIOR)) {
+            if (loadSavedSendBehaviorSlug(app) == "steer") {
+                FfiActiveTurnSendBehavior.STEER
+            } else {
+                FfiActiveTurnSendBehavior.QUEUE
+            }
+        } else {
+            null
+        }
+        if (seedTheme != null || seedWorktree != null || seedMode != null || seedSendBehavior != null) {
+            runCatching {
+                instance.seedUiPreferences(
+                    FfiClientUiPreferencesPatch(
+                        themeMode = seedTheme,
+                        defaultUseWorktree = seedWorktree,
+                        defaultSessionMode = seedMode,
+                        activeTurnSendBehavior = seedSendBehavior,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun hydrateUiPreferencesInternal(
+        instanceOverride: OrbitMobileCore? = null,
+        refreshSidebarAfter: Boolean = true,
+    ) {
+        val activeCore = instanceOverride ?: core ?: return
+        val uiPrefs = runCatching { activeCore.uiPreferences() }.getOrNull() ?: return
+        applyUiPreferences(uiPrefs, refreshSidebarAfter)
+    }
+
+    private fun applyUiPreferences(
+        uiPrefs: FfiClientUiPreferences,
+        refreshSidebarAfter: Boolean,
+    ) {
+        if (uiPrefs.updatedAtMs <= 0L) return
+        val app = getApplication<Application>()
+        val nextSort = OrbitSidebarProjectSort.fromFfi(uiPrefs.sidebarSortMode)
+        val nextFilter = OrbitSidebarThreadFilter.fromFfi(uiPrefs.sidebarFilterMode)
+        val nextCollapsedProjects = uiPrefs.collapsedProjectIds.toSet()
+        val nextCollapsedWorkspaces = uiPrefs.collapsedWorkspaceIds.toSet()
+        val nextSendSlug = when (uiPrefs.activeTurnSendBehavior) {
+            FfiActiveTurnSendBehavior.STEER -> "steer"
+            FfiActiveTurnSendBehavior.QUEUE -> "queue"
+        }
+        val nextTheme = when (uiPrefs.themeMode.trim().lowercase()) {
+            "light" -> OrbitAppearanceMode.LIGHT
+            "dark" -> OrbitAppearanceMode.DARK
+            "system" -> OrbitAppearanceMode.SYSTEM
+            else -> _state.value.appearanceMode
+        }
+        val nextDefaultMode: FfiSessionMode? = when (uiPrefs.defaultSessionMode.trim().lowercase()) {
+            "default" -> FfiSessionMode.Default
+            "auto" -> FfiSessionMode.Auto
+            "accept_edits" -> FfiSessionMode.AcceptEdits
+            "full_access" -> FfiSessionMode.FullAccess
+            else -> null
+        }
+
+        prefs.edit()
+            .putString(KEY_APPEARANCE, nextTheme.name)
+            .putBoolean(KEY_DRAFT_USE_WORKTREE, uiPrefs.defaultUseWorktree)
+            .apply()
+        saveSendBehaviorSlug(app, nextSendSlug)
+        if (nextDefaultMode != null) {
+            saveDefaultPermissionMode(app, nextDefaultMode)
+        }
+
+        var sidebarChanged = false
+        _state.update { prev ->
+            sidebarChanged = prev.sidebarProjectSort != nextSort ||
+                prev.sidebarThreadFilter != nextFilter ||
+                prev.collapsedProjectIds != nextCollapsedProjects ||
+                prev.collapsedWorkspaceIds != nextCollapsedWorkspaces
+            val mergedDismissed = if (uiPrefs.dismissedGoalIds.isEmpty()) {
+                prev.dismissedGoalIds
+            } else {
+                (prev.dismissedGoalIds + uiPrefs.dismissedGoalIds).distinct().takeLast(64)
+            }
+            val nextComposer = if (
+                nextDefaultMode != null &&
+                (prev.isNewSessionMode || prev.selectedAgentId == null)
+            ) {
+                prev.composer.copy(mode = nextDefaultMode)
+            } else {
+                prev.composer
+            }
+            prev.copy(
+                appearanceMode = nextTheme,
+                draftUseWorktree = uiPrefs.defaultUseWorktree,
+                sidebarProjectSort = nextSort,
+                sidebarThreadFilter = nextFilter,
+                collapsedProjectIds = nextCollapsedProjects,
+                collapsedWorkspaceIds = nextCollapsedWorkspaces,
+                coalesceExploration = uiPrefs.coalesceExploration,
+                activeTurnSendBehavior = nextSendSlug,
+                dismissedGoalIds = mergedDismissed,
+                composer = nextComposer,
+            )
+        }
+        if (refreshSidebarAfter && sidebarChanged) {
+            refreshSidebarInternal()
+        }
+    }
+
+    private fun updateUiPreferencesPatch(patch: FfiClientUiPreferencesPatch) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeCore = core ?: coreReady.await() ?: return@launch
+            runCatching { activeCore.updateUiPreferences(patch) }
         }
     }
 
@@ -1318,6 +1559,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             ),
             allowedDecisions = listOf("allow", "allow_session", "deny"),
             resolvedDecision = null,
+            guardianAssessment = null,
+            planApproval = null,
+            diffFiles = emptyList(),
             timestampMs = System.currentTimeMillis(),
         )
 
@@ -2849,10 +3093,19 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 prev
             }
         }
+        val modeSlug = when (normalized) {
+            FfiSessionMode.Auto -> "auto"
+            FfiSessionMode.AcceptEdits -> "accept_edits"
+            FfiSessionMode.FullAccess -> "full_access"
+            else -> "default"
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val activeCore = core ?: coreReady.await()
                 activeCore?.setAccountDefaultMode(normalized, System.currentTimeMillis())
+                activeCore?.updateUiPreferences(
+                    FfiClientUiPreferencesPatch(defaultSessionMode = modeSlug),
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -2868,8 +3121,19 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         if (prev.isNewSessionMode || prev.selectedAgentId == null) {
             val updated = _state.value
             saveDefaultPermissionMode(getApplication(), normalized)
+            val modeSlug = when (normalized) {
+                FfiSessionMode.Auto -> "auto"
+                FfiSessionMode.AcceptEdits -> "accept_edits"
+                FfiSessionMode.FullAccess -> "full_access"
+                else -> "default"
+            }
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { core?.setAccountDefaultMode(normalized, System.currentTimeMillis()) }
+                runCatching {
+                    core?.updateUiPreferences(
+                        FfiClientUiPreferencesPatch(defaultSessionMode = modeSlug),
+                    )
+                }
             }
             publishLiveComposerDraft(
                 hostId = updated.selectedHostId,
@@ -3001,6 +3265,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return emptyList()
         val cwd = cur.activeCwd
+        val workspaceId = cur.activeWorkspaceId
+        val activeAgentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
         return withContext(Dispatchers.IO) {
             runCatching {
                 core?.rankMentionCandidates(
@@ -3009,6 +3275,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         cwd = cwd,
                         query = query,
                         limit = limit,
+                        workspaceId = workspaceId,
+                        activeAgentId = activeAgentId,
                     )
                 )
             }.getOrNull().orEmpty()

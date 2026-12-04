@@ -1,3 +1,5 @@
+import { sharedDismissedGoals } from "@/components/composer/composer-goal-shelf-model";
+import { readStoredPaLastVisitMap } from "@/components/personal-agent/personal-agent-briefing-model";
 import type { ComposerInlineDirective } from "@/lib/slash-commands";
 import {
   DRAFTS_STORAGE_KEY,
@@ -480,8 +482,124 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           cloudSyncStatus,
           primaryRouterHostId: primaryRouterSel?.host_id ?? s.primaryRouterHostId,
         }));
-        if (cloudSyncStatus?.state === "ready") {
-          void ctx.actions.hydrateSyncedPreferencesFromCore();
+        {
+          const cur = getState();
+          const threadManualOrderWithoutPinned: Record<string, string[]> = {};
+          for (const [scope, ids] of Object.entries(cur.threadManualOrder)) {
+            if (scope !== PINNED_MANUAL_ORDER_SCOPE && ids.length > 0) {
+              threadManualOrderWithoutPinned[scope] = ids;
+            }
+          }
+          const seedPatch: Parameters<typeof orbitIpc.seedUiPreferences>[0] = {};
+          if (initialPrefs.sidebarProjectSort) {
+            seedPatch.sidebar_sort_mode = initialPrefs.sidebarProjectSort;
+          }
+          if (initialPrefs.sidebarThreadFilter) {
+            seedPatch.sidebar_filter_mode = initialPrefs.sidebarThreadFilter;
+          }
+          if (
+            initialPrefs.collapsedProjectIds &&
+            Object.keys(initialPrefs.collapsedProjectIds).length > 0
+          ) {
+            seedPatch.collapsed_project_ids = initialPrefs.collapsedProjectIds;
+          }
+          if (
+            initialPrefs.collapsedWorkspaceIds &&
+            Object.keys(initialPrefs.collapsedWorkspaceIds).length > 0
+          ) {
+            seedPatch.collapsed_workspace_ids = initialPrefs.collapsedWorkspaceIds;
+          }
+          if (
+            initialPrefs.hiddenProjectKeys &&
+            Object.keys(initialPrefs.hiddenProjectKeys).length > 0
+          ) {
+            seedPatch.hidden_project_keys = initialPrefs.hiddenProjectKeys;
+          }
+          if (Object.keys(threadManualOrderWithoutPinned).length > 0) {
+            seedPatch.thread_manual_order = threadManualOrderWithoutPinned;
+          }
+          if (initialPrefs.activeTurnSendBehavior) {
+            seedPatch.active_turn_send_behavior = initialPrefs.activeTurnSendBehavior;
+          }
+          if (typeof initialPrefs.coalesceExploration === "boolean") {
+            seedPatch.coalesce_exploration = initialPrefs.coalesceExploration;
+          }
+          if (
+            typeof initialPrefs.draftMode === "string" &&
+            initialPrefs.draftMode !== "plan"
+          ) {
+            seedPatch.default_session_mode = initialPrefs.draftMode;
+          }
+          if (initialPrefs.draftProvider) {
+            seedPatch.default_provider = initialPrefs.draftProvider;
+          }
+          if (initialPrefs.draftModels && Object.keys(initialPrefs.draftModels).length > 0) {
+            seedPatch.default_model_by_provider = initialPrefs.draftModels;
+          }
+          const seedProvider = initialPrefs.draftProvider ?? cur.draftProvider;
+          if (initialPrefs.draftEffort !== undefined) {
+            seedPatch.default_effort_by_provider = { [seedProvider]: initialPrefs.draftEffort };
+          }
+          if (typeof initialPrefs.draftFastMode === "boolean") {
+            seedPatch.default_fast_mode_by_provider = { [seedProvider]: initialPrefs.draftFastMode };
+          }
+          if (typeof initialPrefs.draftUseWorktree === "boolean") {
+            seedPatch.default_use_worktree = initialPrefs.draftUseWorktree;
+          }
+          if (typeof initialPrefs.worktreeBranchPrefix === "string") {
+            seedPatch.worktree_branch_prefix = initialPrefs.worktreeBranchPrefix;
+          }
+          if (initialPrefs.theme) {
+            seedPatch.theme_mode = initialPrefs.theme;
+          }
+          if (initialPrefs.locale) {
+            seedPatch.locale = initialPrefs.locale;
+          }
+          if (typeof initialPrefs.enterToSend === "boolean") {
+            seedPatch.enter_to_send = initialPrefs.enterToSend;
+          }
+          if (typeof initialPrefs.notifyOnApproval === "boolean") {
+            seedPatch.notify_on_approval = initialPrefs.notifyOnApproval;
+          }
+          if (typeof initialPrefs.notifyOnTurnComplete === "boolean") {
+            seedPatch.notify_on_turn_complete = initialPrefs.notifyOnTurnComplete;
+          }
+          if (typeof initialPrefs.notifyOnAgentError === "boolean") {
+            seedPatch.notify_on_agent_error = initialPrefs.notifyOnAgentError;
+          }
+          if (typeof initialPrefs.notifyOnGoalFinished === "boolean") {
+            seedPatch.notify_on_goal_finished = initialPrefs.notifyOnGoalFinished;
+          }
+          if (typeof initialPrefs.notifySoundEnabled === "boolean") {
+            seedPatch.notify_sound_enabled = initialPrefs.notifySoundEnabled;
+          }
+          if (typeof initialPrefs.notifyQuietHoursEnabled === "boolean") {
+            seedPatch.notify_quiet_hours_enabled = initialPrefs.notifyQuietHoursEnabled;
+          }
+          if (typeof initialPrefs.notifyQuietStartHour === "number") {
+            seedPatch.notify_quiet_start_hour = initialPrefs.notifyQuietStartHour;
+          }
+          if (typeof initialPrefs.notifyQuietEndHour === "number") {
+            seedPatch.notify_quiet_end_hour = initialPrefs.notifyQuietEndHour;
+          }
+          if (
+            initialPrefs.customKeybindings &&
+            Object.keys(initialPrefs.customKeybindings).length > 0
+          ) {
+            seedPatch.custom_keybindings = initialPrefs.customKeybindings;
+          }
+          const localDismissedGoals = sharedDismissedGoals.list();
+          if (localDismissedGoals.length > 0) {
+            seedPatch.dismissed_goal_ids_add = localDismissedGoals;
+          }
+          const localPaLastVisit = readStoredPaLastVisitMap();
+          if (Object.keys(localPaLastVisit).length > 0) {
+            seedPatch.pa_last_visit_ms = localPaLastVisit;
+          }
+          if (Object.keys(seedPatch).length > 0) {
+            await orbitIpc.seedUiPreferences(seedPatch).catch(() => null);
+          }
+          await ctx.actions.hydrateSyncedPreferencesFromCore();
         }
         maybeAutoSyncOutdatedHosts();
 
@@ -1043,17 +1161,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         }
       }
 
-      const prevSyncUpdatedAt = getState().hostDetails[hostId]?.host_sync_state?.updated_at_ms ?? 0;
-      const nextSync = detail.host_sync_state ?? null;
-      const syncedSortMode =
-        nextSync &&
-        nextSync.updated_at_ms > prevSyncUpdatedAt &&
-        (nextSync.project_sort_mode === "recent" ||
-          nextSync.project_sort_mode === "alphabetical" ||
-          nextSync.project_sort_mode === "manual")
-          ? (nextSync.project_sort_mode as SidebarProjectSort)
-          : null;
-
       setState((s) => {
         const prevDetail = s.hostDetails[hostId];
         const stabilizedDetail = stabilizeHostDetail(prevDetail, detail);
@@ -1290,7 +1397,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             : {}),
           hostDetails: nextDetails,
           gitReposCache: nextGitReposCache,
-          ...(syncedSortMode ? { sidebarProjectSort: syncedSortMode } : {}),
           selectedAgentId: nextAgentId,
           isDraftNewSession: nextDraft,
           selectedWorkspaceCwd: nextCwd,
@@ -2485,6 +2591,13 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         },
         true,
       );
+      if (keysToUnhide.size > 0) {
+        const unhidePatch: Record<string, boolean> = {};
+        for (const k of keysToUnhide) {
+          unhidePatch[k] = false;
+        }
+        void orbitIpc.updateUiPreferences({ hidden_project_keys: unhidePatch });
+      }
       void orbitIpc.unarchiveAgent(hostId, agentId);
       ctx.actions.refreshSidebarView();
       if (shouldOpen) {
@@ -2845,6 +2958,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         }),
         true,
       );
+      void orbitIpc.updateUiPreferences({
+        ...(patch.projectSort ? { sidebar_sort_mode: patch.projectSort } : {}),
+        ...(patch.threadFilter ? { sidebar_filter_mode: patch.threadFilter } : {}),
+      });
       ctx.actions.refreshSidebarView();
     },
 
@@ -2863,6 +2980,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         }),
         true,
       );
+      void orbitIpc.updateUiPreferences({
+        sidebar_sort_mode: "manual",
+        thread_manual_order: { [scopeKey]: orderedAgentIds },
+      });
       if (prevSort !== "manual") {
         ctx.actions.refreshSidebarView();
         notifyToast(t("sidebar.switchedToCustomOrder"));
@@ -2872,19 +2993,25 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
     reorderPinnedThreads(orderedThreadKeys: string[]): void {
       if (orderedThreadKeys.length === 0) return;
+      const mergedKeys = mergeSubsetOrder(
+        getState().threadManualOrder[PINNED_MANUAL_ORDER_SCOPE],
+        orderedThreadKeys,
+      );
       setState(
         (s) => ({
           ...s,
           threadManualOrder: {
             ...s.threadManualOrder,
-            [PINNED_MANUAL_ORDER_SCOPE]: mergeSubsetOrder(
-              s.threadManualOrder[PINNED_MANUAL_ORDER_SCOPE],
-              orderedThreadKeys,
-            ),
+            [PINNED_MANUAL_ORDER_SCOPE]: mergedKeys,
           },
         }),
         true,
       );
+      if (mergedKeys.length > 0) {
+        void orbitIpc.reorderPinnedAgents(mergedKeys).then(() => {
+          ctx.actions.refreshSidebarView();
+        });
+      }
     },
 
 
@@ -3027,21 +3154,29 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
 
     toggleProjectCollapsed(projectId: string): void {
+      const nextCollapsed = !getState().collapsedProjectIds[projectId];
       setState(
         (s) => ({
           ...s,
           collapsedProjectIds: {
             ...s.collapsedProjectIds,
-            [projectId]: !s.collapsedProjectIds[projectId],
+            [projectId]: nextCollapsed,
           },
         }),
         true,
       );
+      void orbitIpc.updateUiPreferences({
+        collapsed_project_ids: { [projectId]: nextCollapsed },
+      });
     },
 
 
     setAllProjectsCollapsed(projectIds: string[], collapsed: boolean): void {
       if (projectIds.length === 0) return;
+      const patchMap: Record<string, boolean> = {};
+      for (const id of projectIds) {
+        patchMap[id] = collapsed;
+      }
       setState(
         (s) => {
           const next = { ...s.collapsedProjectIds };
@@ -3055,6 +3190,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         },
         true,
       );
+      void orbitIpc.updateUiPreferences({
+        collapsed_project_ids: patchMap,
+      });
     },
 
 
@@ -3092,6 +3230,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         if (created.directories[0]) {
           keysToUnhide.add(projectPathScopeKey(hostId, created.directories[0]));
         }
+        const hiddenFalsePatch: Record<string, boolean> = {};
+        for (const k of keysToUnhide) {
+          hiddenFalsePatch[k] = false;
+        }
         setState(
           (s) => ({
             ...s,
@@ -3104,6 +3246,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           }),
           true,
         );
+        void orbitIpc.updateUiPreferences({
+          hidden_project_keys: hiddenFalsePatch,
+          collapsed_project_ids: { [created.project_id]: false },
+        });
         await ctx.actions.reloadFleetOnly();
         ctx.actions.startNewThreadDraft(hostId, created.directories[0] ?? cleanPath);
       } catch (err) {
@@ -3310,6 +3456,16 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         draftPersistence.removeScopes(deletedThreadKeys, true);
         ctx.pruneStageKeyAccess(deletedThreadKeys);
 
+        const hiddenTruePatch: Record<string, boolean> = {
+          [projectPathScopeKey(hostId, project.primary_cwd)]: true,
+        };
+        for (const dir of project.directories) {
+          hiddenTruePatch[projectPathScopeKey(hostId, dir)] = true;
+        }
+        void orbitIpc.updateUiPreferences({
+          hidden_project_keys: hiddenTruePatch,
+          collapsed_project_ids: { [project.id]: false },
+        });
         await ctx.actions.reloadFleetOnly();
         await ctx.actions.reloadHostDetail(hostId, false);
         ctx.actions.refreshSidebarView();
@@ -3375,6 +3531,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       }
       try {
         await orbitIpc.reorderProjects(orderedKeys);
+        void orbitIpc.updateUiPreferences({ sidebar_sort_mode: "manual" });
         if (prevSort !== "manual") {
           notifyToast(t("sidebar.switchedToCustomOrder"));
         }
@@ -3394,16 +3551,20 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
 
     toggleWorkspaceCollapsed(workspaceId: string): void {
+      const nextCollapsed = !getState().collapsedWorkspaceIds[workspaceId];
       setState(
         (s) => ({
           ...s,
           collapsedWorkspaceIds: {
             ...s.collapsedWorkspaceIds,
-            [workspaceId]: !s.collapsedWorkspaceIds[workspaceId],
+            [workspaceId]: nextCollapsed,
           },
         }),
         true,
       );
+      void orbitIpc.updateUiPreferences({
+        collapsed_workspace_ids: { [workspaceId]: nextCollapsed },
+      });
     },
 
 

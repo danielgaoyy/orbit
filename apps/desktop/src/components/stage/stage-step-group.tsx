@@ -28,7 +28,7 @@ import {
 } from "@/components/ui/trace";
 import { useI18n } from "@/lib/i18n";
 import { sharedDisclosureStateStore } from "@/lib/disclosure-state";
-import type { TimelineItemView, WorkSummaryResultView } from "@/lib/orbit-ipc";
+import type { TimelineItemView, TurnFoldHintView, WorkSummaryResultView } from "@/lib/orbit-ipc";
 import {
   type ResolvedSubagentItem,
   extractSubagentMessageCall,
@@ -164,6 +164,7 @@ export const StepTimelineRail = memo(function StepTimelineRail({
   turnIndex,
   turnAnchorSeq,
   workOrdinal,
+  foldHint,
   thinkingSignature: _thinkingSignature,
   getThinkingDurationMs,
   sessionSubagents,
@@ -180,6 +181,7 @@ export const StepTimelineRail = memo(function StepTimelineRail({
   turnIndex?: number;
   turnAnchorSeq?: number;
   workOrdinal?: number;
+  foldHint?: TurnFoldHintView | null;
   thinkingSignature: string;
   getThinkingDurationMs: ThinkingDurationLookupFn;
   sessionSubagents?: readonly SubagentMaybeWithAvatar[];
@@ -202,10 +204,17 @@ export const StepTimelineRail = memo(function StepTimelineRail({
   ) {
     setRevealedEarlier({ scopeKey, anchorSeq: turnAnchorSeq });
   }
-  const { hiddenCount } = resolveStepTimelineRailVisibility(items.length, showEarlier);
+  const { hiddenCount } = resolveStepTimelineRailVisibility(
+    items.length,
+    showEarlier,
+    foldHint?.threshold ?? LONG_STEP_LIST_THRESHOLD,
+    foldHint?.recent_visible ?? RECENT_VISIBLE_STEP_COUNT,
+  );
   const visibleItems = hiddenCount > 0 ? items.slice(hiddenCount) : items;
   const trailingFailureStartIdx = autoExpandErrors
-    ? findTrailingUnrecoveredFailureStartIndex(items)
+    ? foldHint
+      ? (foldHint.trailing_failure_start ?? items.length)
+      : findTrailingUnrecoveredFailureStartIndex(items)
     : items.length;
   const lastSeq = items[items.length - 1]?.seq;
 
@@ -668,6 +677,7 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   turnIndex,
   turnAnchorSeq,
   workOrdinal,
+  foldHint,
   thinkingSignature,
   getThinkingDurationMs,
   holdViewport,
@@ -694,6 +704,7 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   turnIndex?: number;
   turnAnchorSeq?: number;
   workOrdinal?: number;
+  foldHint?: TurnFoldHintView | null;
   thinkingSignature: string;
   getThinkingDurationMs: ThinkingDurationLookupFn;
   holdViewport: ViewportAnchorHoldFn;
@@ -835,6 +846,7 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
               turnIndex={turnIndex}
               turnAnchorSeq={turnAnchorSeq}
               workOrdinal={workOrdinal}
+              foldHint={foldHint}
               thinkingSignature={thinkingSignature}
               getThinkingDurationMs={getThinkingDurationMs}
               sessionSubagents={sessionSubagents}

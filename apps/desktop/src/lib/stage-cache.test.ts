@@ -631,6 +631,89 @@ describe("git review snapshot merge & CWD normalization", () => {
     assert.equal(cleared.diff_files.length, 0);
     assert.equal(cleared.selected_path, null);
   });
+
+  it("changes subagent turn fingerprint when in-place retry attempt count advances with same message length", () => {
+    const attempt1 = makeBaseTurn({
+      notices: [
+        {
+          item_type: "notice",
+          seq: 10,
+          level: "warning",
+          message: "API error (attempt 1): No capacity available",
+          retry: {
+            attempt: 1,
+            max_attempts: null,
+            merged_count: 1,
+            recovered: false,
+            summary: "No capacity available",
+            detail: "No capacity available",
+          },
+        },
+      ],
+      live_segments: [
+        {
+          kind: "notice",
+          key: "notice-10",
+          item: {
+            item_type: "notice",
+            seq: 10,
+            level: "warning",
+            message: "API error (attempt 1): No capacity available",
+            retry: {
+              attempt: 1,
+              max_attempts: null,
+              merged_count: 1,
+              recovered: false,
+              summary: "No capacity available",
+              detail: "No capacity available",
+            },
+          },
+        },
+      ],
+    });
+    const attempt2 = makeBaseTurn({
+      notices: [
+        {
+          item_type: "notice",
+          seq: 10,
+          level: "warning",
+          message: "API error (attempt 2): No capacity available",
+          retry: {
+            attempt: 2,
+            max_attempts: null,
+            merged_count: 2,
+            recovered: false,
+            summary: "No capacity available",
+            detail: "No capacity available",
+          },
+        },
+      ],
+      live_segments: [
+        {
+          kind: "notice",
+          key: "notice-10",
+          item: {
+            item_type: "notice",
+            seq: 10,
+            level: "warning",
+            message: "API error (attempt 2): No capacity available",
+            retry: {
+              attempt: 2,
+              max_attempts: null,
+              merged_count: 2,
+              recovered: false,
+              summary: "No capacity available",
+              detail: "No capacity available",
+            },
+          },
+        },
+      ],
+    });
+    assert.notEqual(
+      computeSubagentTurnsFingerprint([attempt1]),
+      computeSubagentTurnsFingerprint([attempt2]),
+    );
+  });
 });
 
 

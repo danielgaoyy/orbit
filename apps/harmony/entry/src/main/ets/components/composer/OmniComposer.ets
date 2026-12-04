@@ -746,19 +746,6 @@ export struct OmniComposer {
             .onClick(() => {
               this.dispatchWithBehavior('steer');
             })
-
-          MenuItem(() => {
-            this.renderMenuAction({
-              icon: $r('app.media.ic_lucide_zap'),
-              iconColor: this.store.palette.statusWarning,
-              label: $r('app.string.settings_send_interrupt'),
-              labelInfo: $r('app.string.composer_delivery_interrupt_hint')
-            });
-          })
-            .attributeModifier(orbitMenuCustomItem(false))
-            .onClick(() => {
-              this.dispatchWithBehavior('interrupt');
-            })
         }
 
         MenuItem(() => {

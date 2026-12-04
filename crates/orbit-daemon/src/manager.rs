@@ -15733,6 +15733,34 @@ impl AgentOrchestrator {
         Ok(state)
     }
 
+    pub fn merge_host_client_ui_prefs(
+        &self,
+        prefs: orbit_protocol::ClientUiPrefsState,
+    ) -> anyhow::Result<HostSyncState> {
+        let (state, changed) = self.store.merge_host_client_ui_prefs(&prefs)?;
+        if changed {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::HostSyncStateUpdated(state.clone()));
+        }
+        Ok(state)
+    }
+
+    pub fn reorder_pinned_agents(
+        &self,
+        ordered_agent_ids: Vec<String>,
+        updated_at_ms: i64,
+    ) -> anyhow::Result<usize> {
+        let updated = self
+            .store
+            .reorder_pinned_agents(&ordered_agent_ids, updated_at_ms)?;
+        let count = updated.len();
+        for ag in updated {
+            let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+        }
+        Ok(count)
+    }
+
     // --- Mission Workspace Shared Blackboard, Peer Collaboration & Conflict Radar ---
 
     pub fn get_workspace_board(
@@ -23008,6 +23036,7 @@ impl AgentOrchestrator {
             DriverEvent::ProviderSubagentTimeline {
                 subagent_id,
                 mut payload,
+                dedupe_key,
             } => {
                 sanitize_timeline_payload(&mut payload);
                 let aid = agent_id.to_string();
@@ -23018,20 +23047,24 @@ impl AgentOrchestrator {
                             Option<(orbit_protocol::ProviderSubagentEvent, bool)>,
                         > {
                             if let Some(ref cp) = cp_opt {
-                                Ok(s.append_provider_subagent_timeline_event_with_replay_checkpoint(
-                                &aid,
-                                &subagent_id,
-                                payload,
-                                &cp.message_id,
-                                &cp.turn_id,
-                                cp.spill_index,
-                                cp.next_byte_offset,
-                            )?)
+                                Ok(
+                                    s.append_provider_subagent_timeline_event_with_replay_checkpoint_and_key(
+                                        &aid,
+                                        &subagent_id,
+                                        payload,
+                                        dedupe_key.as_deref(),
+                                        &cp.message_id,
+                                        &cp.turn_id,
+                                        cp.spill_index,
+                                        cp.next_byte_offset,
+                                    )?,
+                                )
                             } else {
-                                Ok(Some(s.append_provider_subagent_event_upsert(
+                                Ok(Some(s.append_provider_subagent_event_upsert_with_key(
                                     &aid,
                                     &subagent_id,
                                     payload,
+                                    dedupe_key.as_deref(),
                                 )?))
                             }
                         },
@@ -35646,6 +35679,7 @@ mod fast_mode_orchestrator_tests {
                         level: "info".into(),
                         message: "r11_04_subagent_event_4099".into(),
                     },
+                    dedupe_key: None,
                 },
             )
             .await;

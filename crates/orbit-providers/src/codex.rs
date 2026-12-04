@@ -4108,6 +4108,7 @@ async fn handle_codex_notification(
                                     text: out.to_string(),
                                     streaming: false,
                                 },
+                                dedupe_key: None,
                             })
                             .await;
                     }

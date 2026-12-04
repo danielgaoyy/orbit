@@ -48,8 +48,13 @@ struct SessionOverviewPanel: View {
     private var turnOutlineItems: [(turnKey: String, index: Int, preview: String)] {
         let turns = stageState.agentStage?.turns ?? []
         return turns.enumerated().compactMap { idx, turn in
-            if case let .userPrompt(_, _, text, _, _, _)? = turn.userPrompt {
-                let clean = text
+            if case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt {
+                let source = OrbitAgentLogic.resolvedUserPromptText(
+                    displayText: displayText,
+                    slashDirective: slashDirective,
+                    rawText: text
+                )
+                let clean = source
                     .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty {

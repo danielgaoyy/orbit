@@ -18,6 +18,29 @@ use crate::viewmodel::AgentCardView;
 /// Maximum number of non-PA foreground sessions included in `other_active`.
 pub const MAX_OTHER_ACTIVE_WORKERS: usize = 12;
 
+/// Canonical duration (ms) before a succeeded Goal shelf auto-dismisses across all 4 clients.
+pub const GOAL_SUCCEEDED_AUTO_DISMISS_MS: u64 = 4_000;
+
+/// Single source of truth for whether a Personal Agent briefing decision may be approved
+/// in a 1-tap low-risk batch across Desktop, iOS, Android, and HarmonyOS.
+/// Enforces daemon `ResolvePermissionsBatch` Security Invariant 2 (`permits_allow_decision`).
+pub fn is_safe_for_batch_allow(
+    kind: BriefingDecisionKind,
+    has_request_id: bool,
+    human_only: bool,
+    risk_level: Option<&str>,
+    allowed_decisions: &[String],
+) -> bool {
+    kind == BriefingDecisionKind::Permission
+        && has_request_id
+        && !human_only
+        && orbit_protocol::permits_allow_decision(allowed_decisions)
+        && risk_level
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|r| r.eq_ignore_ascii_case("low"))
+}
+
 /// Window (24 hours) for counting recently completed missions in `BriefingCounts.done_recent`.
 const RECENT_DONE_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -567,11 +590,13 @@ pub fn build_personal_agent_briefing(
                 .guardian_assessment
                 .as_ref()
                 .map(|a| a.risk_level.as_str().to_string());
-            let batch_eligible = !is_plan
-                && !human_only
-                && risk_level
-                    .as_deref()
-                    .is_none_or(|r| r.eq_ignore_ascii_case("low"));
+            let batch_eligible = is_safe_for_batch_allow(
+                kind,
+                !perm.request_id.trim().is_empty(),
+                human_only,
+                risk_level.as_deref(),
+                &perm.allowed_decisions,
+            );
 
             let agent_title = non_empty_or(
                 &entry.agent.title,
@@ -1904,5 +1929,89 @@ mod tests {
         assert_eq!(view.goal_snapshots[0].agent_id, "ag_regular");
         assert_eq!(view.goal_snapshots[0].goal_id, "goal_42");
         assert_eq!(view.goal_snapshots[0].status, "succeeded");
+    }
+
+    #[test]
+    fn goal_auto_dismiss_and_batch_allow_safety_are_authoritative() {
+        assert_eq!(GOAL_SUCCEEDED_AUTO_DISMISS_MS, 4_000);
+        let allow = vec!["allow".to_string(), "deny".to_string()];
+        let allow_once = vec!["allow_once".to_string()];
+        let accept = vec!["accept".to_string()];
+        let deny_only = vec!["deny".to_string()];
+        let custom_only = vec![
+            "approve_and_build".to_string(),
+            "request_changes".to_string(),
+        ];
+        let empty: Vec<String> = Vec::new();
+        assert!(is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            false,
+            Some("low"),
+            &allow
+        ));
+        assert!(is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            false,
+            None,
+            &allow_once
+        ));
+        assert!(is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            false,
+            Some("low"),
+            &accept
+        ));
+        assert!(!is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            false,
+            Some("low"),
+            &deny_only
+        ));
+        assert!(!is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            false,
+            None,
+            &custom_only
+        ));
+        assert!(!is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            false,
+            Some("low"),
+            &empty
+        ));
+        assert!(!is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            false,
+            Some("medium"),
+            &allow
+        ));
+        assert!(!is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            true,
+            true,
+            Some("low"),
+            &allow
+        ));
+        assert!(!is_safe_for_batch_allow(
+            BriefingDecisionKind::Plan,
+            true,
+            false,
+            Some("low"),
+            &allow
+        ));
+        assert!(!is_safe_for_batch_allow(
+            BriefingDecisionKind::Permission,
+            false,
+            false,
+            Some("low"),
+            &allow
+        ));
     }
 }

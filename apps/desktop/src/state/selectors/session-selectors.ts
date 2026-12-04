@@ -27,6 +27,7 @@ import {
 import {
   type SubagentCharacterSpec,
   assignSubagentCharacters,
+  getSubagentCharacterById,
 } from "../../lib/subagent-avatar.ts";
 import type { OrbitUiState, TerminalTabSession } from "../store-types.ts";
 
@@ -91,7 +92,7 @@ export function selectSessionSubagents(
 
   const all: SessionSubagentWithAvatar[] = resolved.map((sa) => ({
     ...sa,
-    character: characterByKey.get(sa.key)!,
+    character: getSubagentCharacterById(sa.avatarSlug) ?? characterByKey.get(sa.key)!,
   }));
 
   const visible = filterVisibleSubagents(

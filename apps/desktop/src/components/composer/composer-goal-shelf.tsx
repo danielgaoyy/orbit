@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertCircle,
   Check,
@@ -27,20 +27,20 @@ import {
 } from "@/lib/goal-format";
 import { useI18n } from "@/lib/i18n";
 import { useLiveSecondClock } from "@/lib/live-clock";
-import type { GoalControlAction, GoalRunRecord } from "@/lib/orbit-ipc";
+import { type GoalControlAction, type GoalRunRecord, orbitIpc } from "@/lib/orbit-ipc";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { selectDockGoalForAgent } from "@/state/selectors/session-selectors";
 import {
   GOAL_SUCCEEDED_AUTO_DISMISS_MS,
-  createDismissedGoalStore,
   createGoalShelfCache,
   reconcileGoalShelf,
+  sharedDismissedGoals,
   type GoalShelfPreference,
 } from "./composer-goal-shelf-model";
 
 const sessionPreferences = createGoalShelfCache();
-const dismissedGoals = createDismissedGoalStore();
+const dismissedGoals = sharedDismissedGoals;
 const COLLAPSE_HOVER_RESYNC_MS = 220;
 
 const GoalElapsedLabel = memo(function GoalElapsedLabel({ goal }: { goal: GoalRunRecord }) {
@@ -110,8 +110,16 @@ function SessionGoalShelf({
   hasPendingDecisions: boolean;
 }) {
   const goal = useOrbitSelector((s) => selectDockGoalForAgent(s.hostDetails[hostId], agentId));
+  const dismissedVersion = useSyncExternalStore(
+    dismissedGoals.subscribe,
+    dismissedGoals.getVersion,
+    dismissedGoals.getVersion,
+  );
   const [saved, setSaved] = useState<GoalShelfPreference | null>(() => sessionPreferences.get(scope));
-  const isDismissed = useCallback((goalId: string) => dismissedGoals.has(goalId), []);
+  const isDismissed = useCallback(
+    (goalId: string) => dismissedVersion >= 0 && dismissedGoals.has(goalId),
+    [dismissedVersion],
+  );
   const preference = reconcileGoalShelf(saved, goal, latestTurnAnchorSeq, isDismissed, Date.now());
   if (preference !== saved) setSaved(preference);
 
@@ -121,6 +129,7 @@ function SessionGoalShelf({
 
   const handleDismissSucceeded = useCallback((goalId: string) => {
     dismissedGoals.add(goalId);
+    void orbitIpc.updateUiPreferences({ dismissed_goal_ids_add: [goalId] });
     setSaved((prev) =>
       prev && prev.goalId === goalId
         ? { ...prev, open: false, dismissed: true, settledLive: false }

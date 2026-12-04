@@ -37,6 +37,9 @@ pub(crate) enum OhosCoreNotification {
         host_id: String,
         scope_key: String,
     },
+    UiPreferencesChanged {
+        revision: u64,
+    },
 }
 
 impl From<CoreNotification> for OhosCoreNotification {
@@ -83,6 +86,9 @@ impl From<CoreNotification> for OhosCoreNotification {
                 host_id,
                 scope_key,
             },
+            CoreNotification::UiPreferencesChanged { revision } => {
+                Self::UiPreferencesChanged { revision }
+            }
         }
     }
 }

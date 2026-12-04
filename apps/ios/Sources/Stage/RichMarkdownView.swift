@@ -819,9 +819,18 @@ private enum MarkdownRenderSegment {
     case checkListItem(checked: Bool, depth: UInt8, spans: [FfiInlineSpan])
     case blockQuote([FfiInlineSpan])
     case horizontalRule
-    case mathBlock(tex: String, mathMl: String)
-    case codeBlock(language: String, rawCode: String, lines: [FfiHighlightedLine])
+    case mathBlock(tex: String, mathMl: String, unicodeFallback: String?)
+    case codeBlock(language: String, rawCode: String, lines: [FfiHighlightedLine], diagramKind: String?, contentHash: String)
     case table(MarkdownTableModel)
+}
+
+private func resolveRustDiagramKind(_ raw: String?) -> FfiDiagramKind? {
+    switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "mermaid": return .mermaid
+    case "svg": return .svg
+    case "graphviz", "dot": return .graphviz
+    default: return nil
+    }
 }
 
 struct RichMarkdownView: View {
@@ -901,17 +910,17 @@ struct RichMarkdownView: View {
             case .horizontalRule:
                 flushProseBuffer()
                 out.append(.horizontalRule)
-            case let .codeBlock(language, rawCode, lines):
+            case let .codeBlock(language, rawCode, lines, diagramKind, contentHash):
                 flushProseBuffer()
                 let lowerLang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if lowerLang == "math" || lowerLang == "latex" || lowerLang == "tex" {
-                    out.append(.mathBlock(tex: rawCode, mathMl: ""))
+                    out.append(.mathBlock(tex: rawCode, mathMl: "", unicodeFallback: nil))
                 } else {
-                    out.append(.codeBlock(language: language, rawCode: rawCode, lines: lines))
+                    out.append(.codeBlock(language: language, rawCode: rawCode, lines: lines, diagramKind: diagramKind, contentHash: contentHash))
                 }
-            case let .mathBlock(tex, mathMl):
+            case let .mathBlock(tex, mathMl, unicodeFallback, _):
                 flushProseBuffer()
-                out.append(.mathBlock(tex: tex, mathMl: mathMl))
+                out.append(.mathBlock(tex: tex, mathMl: mathMl, unicodeFallback: unicodeFallback))
             case .table:
                 break
             }
@@ -1023,17 +1032,20 @@ struct RichMarkdownView: View {
             OrbitHairline()
                 .padding(.vertical, OrbitSpacing.xs)
 
-        case let .mathBlock(tex, mathMl):
+        case let .mathBlock(tex, mathMl, unicodeFallback):
             MathFormulaBlockView(
                 tex: tex,
                 mathMl: mathMl.isEmpty ? nil : mathMl,
+                unicodeFallback: unicodeFallback,
                 onExpandLightbox: { content in
                     mathLightboxContent = content
                 }
             )
 
-        case let .codeBlock(language, rawCode, lines):
-            if let diagramKind = detectDiagramKind(language: language, source: rawCode) {
+        case let .codeBlock(language, rawCode, lines, rustDiagramKind, contentHash):
+            let resolvedDiagramKind = resolveRustDiagramKind(rustDiagramKind)
+                ?? (contentHash.isEmpty ? detectDiagramKind(language: language, source: rawCode) : nil)
+            if let diagramKind = resolvedDiagramKind {
                 DiagramBlockView(
                     kind: diagramKind,
                     language: language,
@@ -1793,6 +1805,7 @@ struct MarkdownTableView: View {
 struct MathFormulaBlockView: View {
     let tex: String
     var mathMl: String? = nil
+    var unicodeFallback: String? = nil
     var onExpandLightbox: ((OrbitLightboxContent) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
@@ -1805,7 +1818,11 @@ struct MathFormulaBlockView: View {
     }
 
     private var renderedMath: String {
-        showSourceTex ? cleanedTex : OrbitMathFormatter.format(cleanedTex)
+        if showSourceTex { return cleanedTex }
+        if let fb = unicodeFallback?.trimmingCharacters(in: .whitespacesAndNewlines), !fb.isEmpty {
+            return fb
+        }
+        return OrbitMathFormatter.format(cleanedTex)
     }
 
     var body: some View {

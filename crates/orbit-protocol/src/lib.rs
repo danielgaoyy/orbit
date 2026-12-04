@@ -20,10 +20,12 @@ pub mod plugins;
 pub mod push;
 pub mod router;
 pub mod rules;
+pub mod runtime_notice;
 pub mod side_question;
 pub mod skills;
 pub mod timers;
 pub mod triggers;
+pub mod ui_prefs;
 pub mod usage;
 pub mod voice;
 pub mod workflows;
@@ -47,10 +49,12 @@ pub use plugins::*;
 pub use push::*;
 pub use router::*;
 pub use rules::*;
+pub use runtime_notice::*;
 pub use side_question::*;
 pub use skills::*;
 pub use timers::*;
 pub use triggers::*;
+pub use ui_prefs::*;
 pub use usage::*;
 pub use voice::*;
 pub use workflows::*;
@@ -3406,6 +3410,20 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_sort_mode: Option<String>,
     },
+    /// Merge strongly-typed cross-device UI preferences into the daemon (`host_kv["client_ui_prefs_v2"]`)
+    /// using deterministic field-level LWW and broadcast `HostSyncStateUpdated` to all connected clients.
+    MergeHostClientUiPrefs {
+        request_id: Uuid,
+        prefs: ClientUiPrefsState,
+    },
+    /// Reorder pinned agents on this host (`ordered_agent_ids` from top to bottom) and broadcast
+    /// updated `AgentSummary` rows to all connected clients.
+    ReorderPinnedAgents {
+        request_id: Uuid,
+        ordered_agent_ids: Vec<String>,
+        #[serde(default)]
+        updated_at_ms: i64,
+    },
 
     // Real-Time Multi-Device Live Composer Draft & Pre-Creation Config Sync (Ephemeral In-Memory)
     /// Fire-and-forget live composer text/config update from a client (no `Ack` round-trip).
@@ -6614,6 +6632,7 @@ mod tests {
                     context_window_tokens: 200_000,
                     total_used_tokens: 68_000,
                     occupancy_percent: 34.0,
+                    level: ContextOccupancyLevel::Normal,
                     segments: vec![
                         ContextSegment {
                             category: "instructions".into(),

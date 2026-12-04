@@ -1150,7 +1150,6 @@ struct OmniComposerView: View {
 
         case .sendBusy:
             let behavior = effectiveBusyDeliveryBehavior
-            let isInterrupt = behavior == .interrupt
             let isSteer = behavior == .steer
             Button {
                 guard !isSendBehaviorMenuPresented,
@@ -1161,7 +1160,7 @@ struct OmniComposerView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(isInterrupt ? palette.warning : palette.primary)
+                        .fill(palette.primary)
                         .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
                         .overlay(
                             Circle()
@@ -1171,8 +1170,8 @@ struct OmniComposerView: View {
                                 )
                         )
 
-                    Image(systemName: isInterrupt ? "bolt.fill" : "arrow.up")
-                        .font(.system(size: isInterrupt ? 13 : 14, weight: .semibold))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.onPrimary)
 
                     if isSteer {
@@ -1205,11 +1204,9 @@ struct OmniComposerView: View {
                     }
             )
             .accessibilityLabel(
-                isInterrupt
-                    ? OrbitL10n.tr("Interrupt & Send")
-                    : (isSteer ? OrbitL10n.tr("Steer Active Turn") : OrbitL10n.tr("Send Prompt"))
+                isSteer ? OrbitL10n.tr("Steer Active Turn") : OrbitL10n.tr("Send Prompt")
             )
-            .accessibilityHint(OrbitL10n.tr("Hold to choose Queue, Steer, Interrupt, or Stop"))
+            .accessibilityHint(OrbitL10n.tr("Hold to choose Queue, Steer, or Stop"))
             .accessibilityAction(named: OrbitL10n.tr("Delivery Options")) {
                 isSendBehaviorMenuPresented = true
             }
@@ -1294,11 +1291,7 @@ struct OmniComposerView: View {
                     iconColor: palette.fgPrimary,
                     isSelected: activeBehavior == .queue
                 ) {
-                    composer.deliveryBehavior = .queue
-                    UserDefaults.standard.set(
-                        OrbitComposerDeliveryBehavior.queue.rawValue,
-                        forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
-                    )
+                    store.setDefaultSendBehavior(.queue)
                     isSendBehaviorMenuPresented = false
                     store.submitComposerWithDeliveryBehavior(.queue)
                 }
@@ -1311,29 +1304,9 @@ struct OmniComposerView: View {
                         iconColor: palette.accentSky,
                         isSelected: activeBehavior == .steer
                     ) {
-                        composer.deliveryBehavior = .steer
-                        UserDefaults.standard.set(
-                            OrbitComposerDeliveryBehavior.steer.rawValue,
-                            forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
-                        )
+                        store.setDefaultSendBehavior(.steer)
                         isSendBehaviorMenuPresented = false
                         store.submitComposerWithDeliveryBehavior(.steer)
-                    }
-
-                    OrbitPopoverOptionRow(
-                        title: OrbitL10n.tr("Interrupt & Send"),
-                        subtitle: OrbitL10n.tr("Stop current output and apply immediately"),
-                        systemImage: "bolt.fill",
-                        iconColor: palette.warning,
-                        isSelected: activeBehavior == .interrupt
-                    ) {
-                        composer.deliveryBehavior = .interrupt
-                        UserDefaults.standard.set(
-                            OrbitComposerDeliveryBehavior.interrupt.rawValue,
-                            forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
-                        )
-                        isSendBehaviorMenuPresented = false
-                        store.submitComposerWithDeliveryBehavior(.interrupt)
                     }
                 } else {
                     Text(OrbitL10n.tr("Pending approval — follow-ups queue safely"))

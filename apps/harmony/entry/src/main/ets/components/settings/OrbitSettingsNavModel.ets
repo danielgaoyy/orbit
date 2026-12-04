@@ -62,7 +62,7 @@ export interface OrbitSettingsSearchHit {
 
 export const ORBIT_APPEARANCE_MODES: string[] = ['system', 'light', 'dark'];
 export const ORBIT_LANGUAGE_MODES: string[] = ['system', 'en', 'zh_CN', 'ja_JP'];
-export const ORBIT_ACTIVE_TURN_SEND_MODES: string[] = ['queue', 'steer', 'interrupt'];
+export const ORBIT_ACTIVE_TURN_SEND_MODES: string[] = ['queue', 'steer'];
 export const ORBIT_ROUTE_MODES: string[] = ['auto', 'direct_only', 'relay_only'];
 export const ORBIT_USAGE_PERIOD_DAYS: number[] = [7, 30];
 

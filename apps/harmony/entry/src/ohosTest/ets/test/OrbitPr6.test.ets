@@ -890,7 +890,7 @@ export default function orbitPr6Test(): void {
       store.setActiveTurnSendBehavior('steer');
       expect(store.activeTurnSendBehavior).assertEqual('steer');
       store.setActiveTurnSendBehavior('interrupt');
-      expect(store.activeTurnSendBehavior).assertEqual('interrupt');
+      expect(store.activeTurnSendBehavior).assertEqual('queue');
       store.setActiveTurnSendBehavior('bogus');
       expect(store.activeTurnSendBehavior).assertEqual('queue');
     });

@@ -10,6 +10,93 @@ use crate::viewmodel::AgentCardView;
 /// Hard cap on recursive subagent traversal depth (Parent -> Child -> ... up to 8 levels).
 pub const MAX_SUBAGENT_LINEAGE_DEPTH: u32 = 8;
 
+/// Canonical 24-animal subagent avatar roster shared across Desktop, iOS, Android, and HarmonyOS.
+pub const SUBAGENT_AVATAR_SLUGS: [&str; 24] = [
+    "red-fox",
+    "shiba-inu",
+    "orange-tabby",
+    "giant-panda",
+    "sea-otter",
+    "barn-owl",
+    "emperor-penguin",
+    "capybara",
+    "red-panda",
+    "holland-lop",
+    "corgi",
+    "sika-deer",
+    "koala",
+    "raccoon",
+    "arctic-fox",
+    "russian-blue",
+    "husky",
+    "cream-alpaca",
+    "european-hedgehog",
+    "red-squirrel",
+    "harbor-seal",
+    "snowy-owl",
+    "mallard-duck",
+    "gray-chinchilla",
+];
+
+/// Deterministic FNV-1a 32-bit hash over UTF-16 code units, matching JS/ArkTS/Swift/Kotlin.
+pub fn hash_subagent_avatar_seed(seed: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in seed.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Resolves a deterministic animal avatar slug for a standalone subagent identity key.
+pub fn resolve_subagent_avatar_slug(seed: &str) -> &'static str {
+    let trimmed = seed.trim();
+    let normalized = if trimmed.is_empty() {
+        "subagent"
+    } else {
+        trimmed
+    };
+    let idx = (hash_subagent_avatar_seed(normalized) as usize) % SUBAGENT_AVATAR_SLUGS.len();
+    SUBAGENT_AVATAR_SLUGS[idx]
+}
+
+/// Assigns collision-free animal avatar slugs to a collection of `(key, seed)` pairs via
+/// canonical seed-sorted linear probing, guaranteeing zero duplicates for the first 24 items
+/// and zero mid-session face swaps when status ordering changes.
+pub fn assign_subagent_avatars(items: &[(String, String)]) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(items.len());
+    if items.is_empty() {
+        return out;
+    }
+    let roster_size = SUBAGENT_AVATAR_SLUGS.len();
+    let mut canonical: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(key, raw_seed)| {
+            let trimmed = raw_seed.trim();
+            let seed = if trimmed.is_empty() {
+                key.as_str()
+            } else {
+                trimmed
+            };
+            (key.as_str(), seed)
+        })
+        .collect();
+    canonical.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut used_indices: HashSet<usize> = HashSet::with_capacity(roster_size.min(canonical.len()));
+    for (key, seed) in canonical {
+        let mut chosen = (hash_subagent_avatar_seed(seed) as usize) % roster_size;
+        if used_indices.len() < roster_size {
+            while used_indices.contains(&chosen) {
+                chosen = (chosen + 1) % roster_size;
+            }
+            used_indices.insert(chosen);
+        }
+        out.insert(key.to_string(), SUBAGENT_AVATAR_SLUGS[chosen].to_string());
+    }
+    out
+}
+
 /// Single hop in a subagent lineage breadcrumb (`Root -> Child -> Grandchild`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentLineageStepView {
@@ -492,6 +579,7 @@ mod tests {
                     parent_host_id: Some("h1".into()),
                     depth: 1,
                     lineage: Vec::new(),
+                    avatar_slug: None,
                 },
                 SessionSubagentEntryView {
                     id: "call_2".into(),
@@ -507,6 +595,7 @@ mod tests {
                     parent_host_id: Some("h1".into()),
                     depth: 1,
                     lineage: Vec::new(),
+                    avatar_slug: None,
                 },
             ],
             ..Default::default()
@@ -516,5 +605,43 @@ mod tests {
         assert_eq!(insights.subagents.len(), 2);
         assert_eq!(insights.subagents[0].status, ToolCallStatus::Completed);
         assert_eq!(insights.subagents[1].status, ToolCallStatus::Completed);
+        assert!(insights.subagents[0].avatar_slug.is_some());
+        assert!(insights.subagents[1].avatar_slug.is_some());
+        assert_ne!(
+            insights.subagents[0].avatar_slug,
+            insights.subagents[1].avatar_slug
+        );
+    }
+
+    #[test]
+    fn subagent_avatar_hash_and_linear_probing_match_cross_client_golden_vectors() {
+        assert_eq!(hash_subagent_avatar_seed("hello"), 0x4f9f_2cab);
+        assert_eq!(resolve_subagent_avatar_slug("hello"), "giant-panda");
+        assert_eq!(
+            resolve_subagent_avatar_slug("  codebase-researcher  "),
+            "orange-tabby"
+        );
+        assert_eq!(resolve_subagent_avatar_slug("  "), "emperor-penguin");
+
+        // 25 items sharing the same colliding seed resolve through all 24 slots before reusing slot 0.
+        let items: Vec<(String, String)> = (0..25)
+            .map(|i| (format!("{i:02}"), " hello ".to_string()))
+            .collect();
+        let assigned = assign_subagent_avatars(&items);
+        assert_eq!(assigned.len(), 25);
+        let unique_first_24: HashSet<&str> = items[..24]
+            .iter()
+            .filter_map(|(k, _)| assigned.get(k).map(String::as_str))
+            .collect();
+        assert_eq!(unique_first_24.len(), 24);
+        assert_eq!(
+            assigned.get("00").map(String::as_str),
+            Some(resolve_subagent_avatar_slug("hello"))
+        );
+        assert_eq!(assigned.get("24"), assigned.get("00"));
+
+        let mut reversed = items.clone();
+        reversed.reverse();
+        assert_eq!(assign_subagent_avatars(&reversed), assigned);
     }
 }

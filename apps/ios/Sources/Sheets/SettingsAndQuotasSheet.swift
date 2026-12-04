@@ -1314,7 +1314,7 @@ struct OrbitSettingsGeneralPage: View {
     ]
 
     private var activeDeliveryBehavior: OrbitComposerDeliveryBehavior {
-        OrbitComposerDeliveryBehavior(rawValue: savedSendBehaviorRaw) ?? store.composerState.deliveryBehavior
+        OrbitComposerDeliveryBehavior.fromStorage(savedSendBehaviorRaw)
     }
 
     private var appVersionLabel: String {
@@ -1384,12 +1384,6 @@ struct OrbitSettingsGeneralPage: View {
                             behavior: .steer,
                             title: OrbitL10n.tr("Steer"),
                             subtitle: OrbitL10n.tr("Inject guidance mid-turn where supported")
-                        )
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        sendBehaviorRow(
-                            behavior: .interrupt,
-                            title: OrbitL10n.tr("Interrupt & Send"),
-                            subtitle: OrbitL10n.tr("Stop the running turn and send immediately")
                         )
                     }
                     .orbitGroupedInsetCard()
@@ -1526,16 +1520,16 @@ struct OrbitSettingsGeneralPage: View {
             }
         }
         .onChange(of: savedSendBehaviorRaw) { newRaw in
-            if let parsed = OrbitComposerDeliveryBehavior(rawValue: newRaw),
-               store.composerState.deliveryBehavior != parsed {
+            let parsed = OrbitComposerDeliveryBehavior.fromStorage(newRaw)
+            if store.composerState.deliveryBehavior != parsed {
                 store.composerState.deliveryBehavior = parsed
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            if let raw = UserDefaults.standard.string(forKey: Self.defaultSendBehaviorDefaultsKey),
-               let parsed = OrbitComposerDeliveryBehavior(rawValue: raw) {
-                if savedSendBehaviorRaw != raw {
-                    savedSendBehaviorRaw = raw
+            if let raw = UserDefaults.standard.string(forKey: Self.defaultSendBehaviorDefaultsKey) {
+                let parsed = OrbitComposerDeliveryBehavior.fromStorage(raw)
+                if savedSendBehaviorRaw != parsed.rawValue {
+                    savedSendBehaviorRaw = parsed.rawValue
                 }
                 if store.composerState.deliveryBehavior != parsed {
                     store.composerState.deliveryBehavior = parsed
@@ -1553,8 +1547,7 @@ struct OrbitSettingsGeneralPage: View {
         return Button {
             OrbitHaptics.trigger(.selection)
             savedSendBehaviorRaw = behavior.rawValue
-            UserDefaults.standard.set(behavior.rawValue, forKey: Self.defaultSendBehaviorDefaultsKey)
-            store.composerState.deliveryBehavior = behavior
+            store.setDefaultSendBehavior(behavior)
             NotificationCenter.default.post(
                 name: Notification.Name("orbit.ios.defaultSendBehaviorDidChange"),
                 object: nil,
@@ -1613,6 +1606,7 @@ struct OrbitSettingsAppearancePage: View {
                                     OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                                         appearanceRaw = mode.rawValue
                                     }
+                                    store.setAppearanceMode(mode.rawValue)
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: mode.systemImage)

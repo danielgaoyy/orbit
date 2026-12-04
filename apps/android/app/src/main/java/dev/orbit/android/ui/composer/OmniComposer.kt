@@ -151,7 +151,6 @@ private inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
 private fun parseSavedSendBehavior(context: Context): FfiActiveTurnBehavior =
     when (loadSavedSendBehaviorSlug(context)) {
         "steer" -> FfiActiveTurnBehavior.STEER
-        "interrupt" -> FfiActiveTurnBehavior.INTERRUPT
         else -> FfiActiveTurnBehavior.QUEUE
     }
 
@@ -867,12 +866,7 @@ fun OmniComposer(
                         if (keySnapshot != null) {
                             runSuspendCatching { s.deleteLocalComposerDraft(keySnapshot) }
                         }
-                        val toastRes = if (effectiveBehavior == FfiActiveTurnBehavior.INTERRUPT) {
-                            R.string.composer_delivery_interrupting_toast
-                        } else {
-                            R.string.composer_delivery_steering_toast
-                        }
-                        s.showToast(context.getString(toastRes))
+                        s.showToast(context.getString(R.string.composer_delivery_steering_toast))
                     }
                     is OrbitScopedOutcome.Failure -> {
                         s.showToast(outcome.message)
@@ -1077,6 +1071,8 @@ fun OmniComposer(
                 tailTurnKey = stageTurns.lastOrNull()?.key.orEmpty(),
                 turnCount = stageTurns.size,
                 onControlGoal = { goalId, action -> resolvedStore.controlGoalRun(goalId, action) },
+                syncedDismissedGoalIds = storeUi?.dismissedGoalIds.orEmpty(),
+                onDismissGoal = { goalId -> resolvedStore.dismissGoalInShelf(goalId) },
             )
         }
 

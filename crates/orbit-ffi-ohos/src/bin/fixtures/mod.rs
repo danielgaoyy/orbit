@@ -200,8 +200,8 @@ fn timeline_examples() -> Vec<TimelineItemView> {
             7,
             Some("turn-0"),
             TimelinePayload::Notice {
-                level: "info".into(),
-                message: "Ready".into(),
+                level: "warning".into(),
+                message: "API error (attempt 2/5): transport error (Unavailable, HTTP 503): No capacity available".into(),
             },
         ),
         make_event(
@@ -358,10 +358,27 @@ pub(super) fn contracts() -> Result<Vec<(String, Value)>, Box<dyn Error>> {
             "FleetSidebarView".into(),
             to_value(FleetSidebarView {
                 revision: 1,
+                sort: Default::default(),
+                filter: Default::default(),
                 projects: vec![],
                 launchpad_projects: vec![],
                 needs_attention: vec![],
                 pinned_conversations: vec![],
+            })?,
+        ),
+        (
+            "ClientUiPreferencesView".into(),
+            to_value({
+                let mut ui = orbit_protocol::ClientUiPrefsState::default();
+                ui.apply_patch(
+                    orbit_protocol::ClientUiPreferencesPatch {
+                        default_provider: Some("codex".into()),
+                        ..Default::default()
+                    },
+                    1,
+                    false,
+                );
+                ui.to_view(1)
             })?,
         ),
         (

@@ -7,6 +7,7 @@ import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.ui.theme.OrbitSpacing
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
 import uniffi.orbit_ffi_uniffi.FfiDiagramKind
 import uniffi.orbit_ffi_uniffi.FfiRichBlock
 import uniffi.orbit_ffi_uniffi.FfiStageTurn
@@ -425,8 +426,7 @@ fun isHiddenWakeupLabel(label: String?): Boolean {
 }
 
 fun effectiveDisplaySegments(turn: FfiStageTurn): List<FfiTurnLiveSegment> {
-    val display = turn.displaySegments
-    return if (!display.isNullOrEmpty()) display else turn.liveSegments
+    return turn.displaySegments ?: turn.liveSegments
 }
 
 fun filterVisibleDisplaySegments(rawSegments: List<FfiTurnLiveSegment>): List<FfiTurnLiveSegment> {
@@ -503,7 +503,10 @@ fun resolveTurnForkUpToSeq(turn: FfiStageTurn): ULong? {
 }
 
 private fun isAgentMessageDelegatedBubble(msg: FfiTimelineItem.AgentMessage): Boolean =
-    msg.kind == FfiAgentMessageKind.DIRECT_MESSAGE && !msg.sourceTitle.isNullOrBlank()
+    msg.visibility == FfiAgentMessageVisibility.DIRECT_PROMPT_BUBBLE ||
+        (msg.visibility != FfiAgentMessageVisibility.HIDDEN &&
+            msg.kind == FfiAgentMessageKind.DIRECT_MESSAGE &&
+            !(msg.displaySourceTitle ?: msg.sourceTitle).isNullOrBlank())
 
 fun hasVisibleTurnBody(turn: FfiStageTurn): Boolean {
     if (turn.hasVisibleBody) return true
@@ -515,7 +518,9 @@ fun hasVisibleTurnBody(turn: FfiStageTurn): Boolean {
                 is FfiTurnLiveSegment.Wakeup -> !isHiddenWakeupLabel(seg.label)
                 is FfiTurnLiveSegment.AgentMessage -> {
                     val am = seg.item as? FfiTimelineItem.AgentMessage ?: return@any false
-                    am.kind != FfiAgentMessageKind.HEARTBEAT && !isAgentMessageDelegatedBubble(am)
+                    am.visibility != FfiAgentMessageVisibility.HIDDEN &&
+                        am.kind != FfiAgentMessageKind.HEARTBEAT &&
+                        !isAgentMessageDelegatedBubble(am)
                 }
                 else -> true
             }
@@ -877,7 +882,10 @@ fun projectTurnsToStageRows(
             )
         } else {
             val am = turn.agentMessage as? FfiTimelineItem.AgentMessage
-            if (am != null && am.kind != FfiAgentMessageKind.HEARTBEAT) {
+            if (am != null &&
+                am.visibility != FfiAgentMessageVisibility.HIDDEN &&
+                am.kind != FfiAgentMessageKind.HEARTBEAT
+            ) {
                 pushRow(
                     StageDisplayRow.AgentMessage(
                         stableKey = stableTimelineItemKey(am),
@@ -954,7 +962,7 @@ fun projectTurnsToStageRows(
                                 out = rawRows,
                                 items = seg.items,
                                 disclosureMode = StepDisclosureMode.ACTIVITY,
-                                foldHint = turn.foldHint,
+                                foldHint = seg.foldHint ?: if (segIdx == visibleSegs.lastIndex) turn.foldHint else null,
                                 isActive = active,
                                 autoOpenForError = !active && !seg.hasFollowingContent && failCount > 0,
                                 unrecoveredFailureCount = failCount,
@@ -994,7 +1002,10 @@ fun projectTurnsToStageRows(
 
                         is FfiTurnLiveSegment.AgentMessage -> {
                             val am = seg.item as? FfiTimelineItem.AgentMessage
-                            if (am != null && am.kind != FfiAgentMessageKind.HEARTBEAT) {
+                            if (am != null &&
+                                am.visibility != FfiAgentMessageVisibility.HIDDEN &&
+                                am.kind != FfiAgentMessageKind.HEARTBEAT
+                            ) {
                                 pushRow(
                                     StageDisplayRow.AgentMessage(
                                         stableKey = stableTimelineItemKey(am),

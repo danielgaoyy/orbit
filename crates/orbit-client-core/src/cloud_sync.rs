@@ -1261,7 +1261,7 @@ pub fn merge_cloud_vault_with_network(
 
     // 4. Merge User Preferences
     let mut preferences_to_apply = HashMap::new();
-    let mut preferences_updated_count = 0u32;
+    let mut updated_logical_prefs: HashSet<String> = HashSet::new();
     let mut all_pref_keys: HashSet<String> = HashSet::new();
     if let Some(r) = remote {
         all_pref_keys.extend(r.preferences.keys().cloned());
@@ -1275,8 +1275,11 @@ pub fn merge_cloud_vault_with_network(
             (Some(r), Some(l)) => {
                 if r.updated_at_ms > l.updated_at_ms {
                     if r.value != l.value {
+                        updated_logical_prefs.insert(
+                            orbit_protocol::ui_prefs::canonical_cloud_pref_metric_key(&key)
+                                .to_string(),
+                        );
                         preferences_to_apply.insert(key.clone(), r.clone());
-                        preferences_updated_count += 1;
                     }
                     r.clone()
                 } else if l.updated_at_ms > r.updated_at_ms {
@@ -1289,8 +1292,10 @@ pub fn merge_cloud_vault_with_network(
                 }
             }
             (Some(r), None) => {
+                updated_logical_prefs.insert(
+                    orbit_protocol::ui_prefs::canonical_cloud_pref_metric_key(&key).to_string(),
+                );
                 preferences_to_apply.insert(key.clone(), r.clone());
-                preferences_updated_count += 1;
                 r.clone()
             }
             (None, Some(l)) => {
@@ -1301,6 +1306,7 @@ pub fn merge_cloud_vault_with_network(
         };
         merged.preferences.insert(key, winner);
     }
+    let preferences_updated_count = updated_logical_prefs.len() as u32;
 
     // 5. Merge Account Fleet Network Fabric (`fleet_id`, `primary_relay_url` + union of known relays)
     let clean_fleet = |opt: Option<&str>| -> Option<String> {

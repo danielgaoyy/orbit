@@ -84,12 +84,19 @@ function extractItemSearchSlice(
         : null;
     case "agent_message": {
       if (isDirectAgentPromptBubble(item)) {
-        const cleaned = extractDirectAgentMessagePresentation(item.text, item).cleanText;
+        const cleaned =
+          item.clean_text != null
+            ? item.clean_text
+            : extractDirectAgentMessagePresentation(item.text, item).cleanText;
         return cleaned
           ? { seq: item.seq, role: "agent", text: cleaned, visibleInDom }
           : null;
       }
-      const combined = [item.source_title, item.event, item.text]
+      const combined = [
+        item.display_source_title ?? item.source_title,
+        item.display_event ?? item.event,
+        item.clean_text ?? item.text,
+      ]
         .filter((s): s is string => Boolean(s && s.trim()))
         .join(" ");
       return combined

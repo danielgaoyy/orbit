@@ -245,4 +245,6 @@
     <string name="auto_rule_deny">Deny</string>
     <string name="auto_rule_scope_project">Project</string>
     <string name="auto_rule_scope_host">Host</string>
+    <string name="stage_retry_recovered_one">Recovered after 1 retry</string>
+    <string name="stage_retry_recovered_many">Recovered after %1$d retries</string>
 </resources>

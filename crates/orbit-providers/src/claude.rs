@@ -921,6 +921,7 @@ async fn handle_claude_task_notification(
                         text: summary.to_string(),
                         streaming: false,
                     },
+                    dedupe_key: None,
                 })
                 .await;
         }
@@ -3769,6 +3770,7 @@ async fn run_claude_actor(
                                                             text: txt.to_string(),
                                                             streaming: false,
                                                         },
+                                                        dedupe_key: None,
                                                     })
                                                     .await;
                                             } else if btype == "tool_use" {
@@ -3784,6 +3786,7 @@ async fn run_claude_actor(
                                                             detail,
                                                             background_task: None,
                                                         },
+                                                        dedupe_key: None,
                                                     })
                                                     .await;
                                             }
@@ -6959,7 +6962,8 @@ mod tests {
             ev3,
             DriverEvent::ProviderSubagentTimeline {
                 subagent_id,
-                payload: TimelinePayload::AssistantMessage { text, .. }
+                payload: TimelinePayload::AssistantMessage { text, .. },
+                ..
             } if subagent_id == "sub_pre_restart_99" && text.contains("Review complete")
         ));
     }

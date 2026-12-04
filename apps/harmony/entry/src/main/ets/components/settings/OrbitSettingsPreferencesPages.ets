@@ -123,18 +123,12 @@ export struct OrbitSettingsGeneralPage {
     if (mode === 'steer') {
       return $r('app.string.settings_send_steer');
     }
-    if (mode === 'interrupt') {
-      return $r('app.string.settings_send_interrupt');
-    }
     return $r('app.string.settings_send_queue');
   }
 
   private sendBehaviorDesc(mode: string): Resource {
     if (mode === 'steer') {
       return $r('app.string.settings_send_steer_desc');
-    }
-    if (mode === 'interrupt') {
-      return $r('app.string.settings_send_interrupt_desc');
     }
     return $r('app.string.settings_send_queue_desc');
   }

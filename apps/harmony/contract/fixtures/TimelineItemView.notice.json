@@ -1,7 +1,15 @@
 {
   "item_type": "notice",
-  "level": "info",
-  "message": "Ready",
+  "level": "warning",
+  "message": "API error (attempt 2/5): transport error (Unavailable, HTTP 503): No capacity available",
+  "retry": {
+    "attempt": 2,
+    "detail": "transport error (Unavailable, HTTP 503): No capacity available",
+    "max_attempts": 5,
+    "merged_count": 1,
+    "recovered": false,
+    "summary": "HTTP 503 · No capacity available"
+  },
   "seq": 7,
   "timestamp_ms": 175,
   "turn_id": "turn-0"

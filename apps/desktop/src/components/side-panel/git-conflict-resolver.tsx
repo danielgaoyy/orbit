@@ -361,13 +361,15 @@ export const GitConflictResolver = memo(function GitConflictResolver({
   return (
     <div className="border-border bg-surface-raised/75 flex max-h-[52%] shrink-0 flex-col gap-2 overflow-y-auto border-b px-3 py-2.5">
       {/* Rebase / Conflict Header Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {inRebase ? (
-            <GitMerge className="size-[13.5px] shrink-0 text-amber-600 dark:text-amber-400" />
-          ) : (
-            <AlertTriangle className="size-[13.5px] shrink-0 text-amber-600 dark:text-amber-400" />
-          )}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-start gap-1.5">
+          <span className="flex h-[18px] shrink-0 items-center">
+            {inRebase ? (
+              <GitMerge className="size-[13.5px] shrink-0 text-amber-600 dark:text-amber-400" />
+            ) : (
+              <AlertTriangle className="size-[13.5px] shrink-0 text-amber-600 dark:text-amber-400" />
+            )}
+          </span>
           <div className="flex min-w-0 flex-col">
             <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium">
               <span className="text-foreground truncate">

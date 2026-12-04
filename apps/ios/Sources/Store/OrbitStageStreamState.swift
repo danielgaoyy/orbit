@@ -382,14 +382,14 @@ public final class OrbitStageStreamState: ObservableObject {
         func recordItem(_ item: FfiTimelineItem?) {
             guard let item else { return }
             switch item {
-            case let .userPrompt(seq, _, _, _, _, _),
+            case let .userPrompt(seq, _, _, _, _, _, _, _, _),
                  let .assistantThinking(seq, _, _, _, _),
                  let .assistantMessage(seq, _, _, _, _, _),
                  let .toolCall(seq, _, _, _, _, _, _, _, _),
-                 let .permissionRequest(seq, _, _, _, _, _, _, _),
+                 let .permissionRequest(seq, _, _, _, _, _, _, _, _, _, _),
                  let .questionRequest(seq, _, _, _, _),
-                 let .notice(seq, _, _, _),
-                 let .agentMessage(seq, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+                 let .notice(seq, _, _, _, _),
+                 let .agentMessage(seq, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
                 record(seq)
             }
         }
@@ -401,7 +401,7 @@ public final class OrbitStageStreamState: ObservableObject {
         if let firstComp = turn.compactions.first { record(firstComp.seq) }
         for seg in (turn.displaySegments ?? turn.liveSegments) {
             switch seg {
-            case let .stepGroup(_, firstSeq, items, _, _, _, _, _, _, _):
+            case let .stepGroup(_, firstSeq, items, _, _, _, _, _, _, _, _, _):
                 record(firstSeq)
                 recordItem(items.first)
             case let .assistantMessage(_, item),

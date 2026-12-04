@@ -291,9 +291,24 @@ struct SubagentsListSheet: View {
     private var native: [FfiProviderSubagentDescriptor] { store.visibleProviderSubagents }
 
     private var avatarAssignments: [String: OrbitSubagentAvatarAsset] {
-        OrbitSubagentAvatarRoster.assign(
+        var resolved = OrbitSubagentAvatarRoster.assign(
             seeds: managed.map(\.agentId) + native.map(\.subagentId)
         )
+        for entry in store.agentStage?.insights.subagents ?? [] {
+            guard let asset = OrbitSubagentAvatarRoster.asset(forSlug: entry.avatarSlug) else {
+                continue
+            }
+            if let childId = entry.childAgentId, !childId.isEmpty {
+                resolved[childId] = asset
+            }
+            if let nativeId = entry.providerSubagentId, !nativeId.isEmpty {
+                resolved[nativeId] = asset
+            }
+            if !entry.id.isEmpty {
+                resolved[entry.id] = asset
+            }
+        }
+        return resolved
     }
 
     private var parentInFlight: Bool {

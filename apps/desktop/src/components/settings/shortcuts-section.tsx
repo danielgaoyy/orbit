@@ -273,10 +273,12 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
                       </div>
 
                       {showReserved && reservedWarning && (
-                        <div className="border-border-subtle bg-signal-warning-bg text-signal-warning flex items-center justify-between gap-2 border-t px-4 py-2 text-[13px]">
-                          <span className="flex items-center gap-2">
-                            <AlertTriangle className="size-3.5 shrink-0" />
-                            <span>
+                        <div className="border-border-subtle bg-signal-warning-bg text-signal-warning flex items-start justify-between gap-2 border-t px-4 py-2 text-[13px] leading-[1.45]">
+                          <span className="flex min-w-0 items-start gap-2">
+                            <span className="flex h-[1lh] shrink-0 items-center">
+                              <AlertTriangle className="size-3.5 shrink-0" />
+                            </span>
+                            <span className="min-w-0 break-words">
                               {t("settings.shortcutsReservedError", {
                                 keys: formatChordForDisplay(reservedWarning.chord, isMac),
                               })}
@@ -286,10 +288,12 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
                       )}
 
                       {showConflict && pendingConflict && (
-                        <div className="border-border-subtle bg-signal-warning-bg text-signal-warning flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-[13px]">
-                          <span className="flex min-w-0 items-center gap-2">
-                            <AlertTriangle className="size-3.5 shrink-0" />
-                            <span className="truncate">
+                        <div className="border-border-subtle bg-signal-warning-bg text-signal-warning flex flex-wrap items-start justify-between gap-2 border-t px-4 py-2 text-[13px] leading-[1.45]">
+                          <span className="flex min-w-0 flex-1 items-start gap-2">
+                            <span className="flex h-[1lh] shrink-0 items-center">
+                              <AlertTriangle className="size-3.5 shrink-0" />
+                            </span>
+                            <span className="min-w-0 break-words">
                               {t("settings.shortcutsConflictNotice", {
                                 keys: formatChordForDisplay(pendingConflict.candidateChord, isMac),
                                 action: t(pendingConflict.conflict.labelKey),

@@ -7,12 +7,14 @@ import {
 import { orbitActions, subscribeOrbitTopics, useOrbitSelector } from "@/state/orbit-store";
 import { selectPersonalAgentRef } from "@/state/selectors/personal-agent-selectors";
 import {
+  PA_LAST_VISIT_STORAGE_KEY,
   type SinceLastVisitSummary,
   computeActivityTriggerSignature,
   computeSinceLastVisitSummary,
   createPersonalAgentActivityCoordinator,
   filterActivityForPersonalAgent,
   getHostActivityEpoch,
+  readStoredPaLastVisitMap,
 } from "./personal-agent-briefing-model";
 
 export { computeActivityTriggerSignature };
@@ -20,7 +22,6 @@ export { computeActivityTriggerSignature };
 const BRIEFING_THROTTLE_MS = 160;
 const ACTIVITY_THROTTLE_MS = 750;
 const ACTIVITY_FETCH_LIMIT = 50;
-const LAST_VISIT_STORAGE_KEY = "orbit.desktop.pa.last_visit_ms.v1";
 
 interface BriefingStoreSnapshot {
   briefing: PersonalAgentBriefingView | null;
@@ -329,24 +330,14 @@ function noopSubscribe(): () => void {
   return () => {};
 }
 
-function readStoredLastVisitMap(): Record<string, number> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(LAST_VISIT_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, number>) : {};
-  } catch {
-    return {};
-  }
-}
-
 function writeStoredLastVisit(scopeKey: string, tsMs: number): void {
   if (typeof window === "undefined" || !scopeKey) return;
   try {
-    const map = readStoredLastVisitMap();
-    map[scopeKey] = tsMs;
-    window.localStorage.setItem(LAST_VISIT_STORAGE_KEY, JSON.stringify(map));
+    const map = readStoredPaLastVisitMap();
+    const nextTs = Math.max(map[scopeKey] ?? 0, tsMs);
+    map[scopeKey] = nextTs;
+    window.localStorage.setItem(PA_LAST_VISIT_STORAGE_KEY, JSON.stringify(map));
+    void orbitIpc.updateUiPreferences({ pa_last_visit_ms: { [scopeKey]: nextTs } });
   } catch {
     // Ignore storage quota / privacy errors
   }
@@ -372,7 +363,7 @@ export function usePersonalAgentAwayBanner(
   });
 
   if (scopeKey !== previousVisitRef.current.scopeKey) {
-    const stored = scopeKey ? (readStoredLastVisitMap()[scopeKey] ?? null) : null;
+    const stored = scopeKey ? (readStoredPaLastVisitMap()[scopeKey] ?? null) : null;
     previousVisitRef.current = { scopeKey, tsMs: stored };
   }
 

@@ -1,11 +1,16 @@
+import { mergeSyncedDismissedGoalIds } from "@/components/composer/composer-goal-shelf-model";
+import { mergeSyncedPaLastVisitMs } from "@/components/personal-agent/personal-agent-briefing-model";
 import {
   type OrbitLocale,
   resolveLocale,
   setLocale as setI18nLocale,
 } from "@/lib/i18n";
 import {
+  type ClientUiPreferencesPatch,
   type CloudSyncStatusView,
   type ExternalEditorKind,
+  type ProviderKind,
+  type ReasoningEffort,
   type UiZoomState,
   orbitIpc,
 } from "@/lib/orbit-ipc";
@@ -65,9 +70,8 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     cloudDeviceFlowAbort = null;
   }
 
-  async function pushCloudPrefPatch(patch: Record<string, unknown>): Promise<void> {
-    if (getState().cloudSyncStatus?.state !== "ready") return;
-    await orbitIpc.cloudSyncUpdatePreferences(patch);
+  async function pushUiPrefPatch(patch: ClientUiPreferencesPatch): Promise<void> {
+    await orbitIpc.updateUiPreferences(patch);
   }
 
   return {
@@ -253,7 +257,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       const resolved = resolveLocale(locale);
       setI18nLocale(resolved);
       setState((s) => ({ ...s, locale: resolved }), true);
-      void pushCloudPrefPatch({ locale: resolved });
+      void pushUiPrefPatch({ locale: resolved });
     },
 
 
@@ -267,7 +271,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         }
       });
       setState((s) => ({ ...s, theme, resolvedTheme: resolved }), true);
-      void pushCloudPrefPatch({ theme });
+      void pushUiPrefPatch({ theme_mode: theme });
     },
 
 
@@ -327,14 +331,14 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
     setEnterToSend(enabled: boolean): void {
       setState((s) => ({ ...s, enterToSend: enabled }), true);
-      void pushCloudPrefPatch({ enterToSend: enabled });
+      void pushUiPrefPatch({ enter_to_send: enabled });
     },
 
 
     setActiveTurnSendBehavior(behavior: ActiveTurnSendBehavior): void {
       const normalized: ActiveTurnSendBehavior = behavior === "steer" ? "steer" : "queue";
       setState((s) => ({ ...s, activeTurnSendBehavior: normalized }), true);
-      void pushCloudPrefPatch({ activeTurnSendBehavior: normalized });
+      void pushUiPrefPatch({ active_turn_send_behavior: normalized });
     },
 
 
@@ -358,14 +362,14 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         nextBindings = next;
         return { ...s, customKeybindings: next };
       }, true);
-      void pushCloudPrefPatch({ customKeybindings: nextBindings });
+      void pushUiPrefPatch({ custom_keybindings: nextBindings });
     },
 
 
     setCustomKeybindings(next: Record<string, string>): void {
       const sanitized = sanitizeCustomKeybindings(next);
       setState((s) => ({ ...s, customKeybindings: sanitized }), true);
-      void pushCloudPrefPatch({ customKeybindings: sanitized });
+      void pushUiPrefPatch({ custom_keybindings: sanitized });
     },
 
 
@@ -381,13 +385,13 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         nextBindings = next;
         return { ...s, customKeybindings: next };
       }, true);
-      void pushCloudPrefPatch({ customKeybindings: nextBindings });
+      void pushUiPrefPatch({ custom_keybindings: nextBindings });
     },
 
 
     resetAllCustomKeybindings(): void {
       setState((s) => ({ ...s, customKeybindings: {} }), true);
-      void pushCloudPrefPatch({ customKeybindings: {} });
+      void pushUiPrefPatch({ custom_keybindings: {} });
     },
 
 
@@ -421,7 +425,32 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         }),
         true,
       );
-      void pushCloudPrefPatch(patch);
+      void pushUiPrefPatch({
+        ...(patch.notifyOnApproval !== undefined
+          ? { notify_on_approval: patch.notifyOnApproval }
+          : {}),
+        ...(patch.notifyOnTurnComplete !== undefined
+          ? { notify_on_turn_complete: patch.notifyOnTurnComplete }
+          : {}),
+        ...(patch.notifyOnAgentError !== undefined
+          ? { notify_on_agent_error: patch.notifyOnAgentError }
+          : {}),
+        ...(patch.notifyOnGoalFinished !== undefined
+          ? { notify_on_goal_finished: patch.notifyOnGoalFinished }
+          : {}),
+        ...(patch.notifySoundEnabled !== undefined
+          ? { notify_sound_enabled: patch.notifySoundEnabled }
+          : {}),
+        ...(patch.notifyQuietHoursEnabled !== undefined
+          ? { notify_quiet_hours_enabled: patch.notifyQuietHoursEnabled }
+          : {}),
+        ...(patch.notifyQuietStartHour !== undefined
+          ? { notify_quiet_start_hour: Math.min(23, Math.max(0, Math.round(patch.notifyQuietStartHour))) }
+          : {}),
+        ...(patch.notifyQuietEndHour !== undefined
+          ? { notify_quiet_end_hour: Math.min(23, Math.max(0, Math.round(patch.notifyQuietEndHour))) }
+          : {}),
+      });
     },
 
 
@@ -437,7 +466,14 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         }),
         true,
       );
-      void pushCloudPrefPatch(patch);
+      void pushUiPrefPatch({
+        ...(patch.worktreeBranchPrefix !== undefined
+          ? { worktree_branch_prefix: patch.worktreeBranchPrefix }
+          : {}),
+        ...(patch.coalesceExploration !== undefined
+          ? { coalesce_exploration: patch.coalesceExploration }
+          : {}),
+      });
     },
 
 
@@ -527,6 +563,131 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
     async hydrateSyncedPreferencesFromCore(): Promise<void> {
       try {
+        const ui = await orbitIpc.getUiPreferences();
+        if (ui && ui.updated_at_ms > 0) {
+          let nextLocale: OrbitLocale | null = null;
+          if (ui.locale === "en" || ui.locale === "zh-CN" || ui.locale === "ja") {
+            nextLocale = ui.locale;
+          }
+          if (nextLocale && nextLocale !== getState().locale) {
+            setI18nLocale(nextLocale);
+          }
+          const nextTheme: ThemeMode =
+            ui.theme_mode === "light" || ui.theme_mode === "dark" || ui.theme_mode === "system"
+              ? ui.theme_mode
+              : getState().theme;
+          if (nextTheme !== getState().theme) {
+            applyDocumentTheme(resolveTheme(nextTheme), nextTheme, (unlockedResolved) => {
+              if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
+                setState((s) =>
+                  s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
+                );
+              }
+            });
+          }
+
+          const prevSnap = getState();
+          const nextCollapsedProjects: Record<string, boolean> = {};
+          for (const id of ui.collapsed_project_ids) {
+            nextCollapsedProjects[id] = true;
+          }
+          const nextCollapsedWorkspaces: Record<string, boolean> = {};
+          for (const id of ui.collapsed_workspace_ids) {
+            nextCollapsedWorkspaces[id] = true;
+          }
+          const nextHiddenProjects: Record<string, boolean> = {};
+          for (const key of ui.hidden_project_keys) {
+            nextHiddenProjects[key] = true;
+          }
+          const nextDraftModels: Partial<Record<ProviderKind, string | null>> = {};
+          for (const key of Object.keys(prevSnap.draftModels) as ProviderKind[]) {
+            nextDraftModels[key] = null;
+          }
+          for (const [prov, modelId] of Object.entries(ui.default_model_by_provider)) {
+            nextDraftModels[prov as ProviderKind] = modelId;
+          }
+          const effectiveProvider = (ui.default_provider ?? prevSnap.draftProvider) as ProviderKind;
+          const syncedEffort = ui.default_effort_by_provider[effectiveProvider] as
+            | ReasoningEffort
+            | undefined;
+          const syncedFast = ui.default_fast_mode_by_provider[effectiveProvider];
+
+          const prevManualWithoutPinned: Record<string, string[]> = {};
+          for (const [scope, ids] of Object.entries(prevSnap.threadManualOrder)) {
+            if (scope !== "__pinned__") {
+              prevManualWithoutPinned[scope] = ids;
+            }
+          }
+          const sidebarChanged =
+            prevSnap.sidebarProjectSort !== ui.sidebar_sort_mode ||
+            prevSnap.sidebarThreadFilter !== ui.sidebar_filter_mode ||
+            JSON.stringify(prevSnap.collapsedProjectIds) !==
+              JSON.stringify(nextCollapsedProjects) ||
+            JSON.stringify(prevSnap.collapsedWorkspaceIds) !==
+              JSON.stringify(nextCollapsedWorkspaces) ||
+            JSON.stringify(prevSnap.hiddenProjectKeys) !== JSON.stringify(nextHiddenProjects) ||
+            JSON.stringify(prevManualWithoutPinned) !==
+              JSON.stringify(ui.thread_manual_order);
+
+          setState(
+            (s) => ({
+              ...s,
+              sidebarProjectSort: ui.sidebar_sort_mode,
+              sidebarThreadFilter: ui.sidebar_filter_mode,
+              collapsedProjectIds: nextCollapsedProjects,
+              collapsedWorkspaceIds: nextCollapsedWorkspaces,
+              hiddenProjectKeys: nextHiddenProjects,
+              threadManualOrder: {
+                ...(s.threadManualOrder.__pinned__
+                  ? { __pinned__: s.threadManualOrder.__pinned__ }
+                  : {}),
+                ...ui.thread_manual_order,
+              },
+              locale: nextLocale ?? s.locale,
+              theme: nextTheme,
+              resolvedTheme: resolveTheme(nextTheme),
+              enterToSend: ui.enter_to_send,
+              activeTurnSendBehavior:
+                ui.active_turn_send_behavior === "steer" ? "steer" : "queue",
+              notifyOnApproval: ui.notify_on_approval,
+              notifyOnTurnComplete: ui.notify_on_turn_complete,
+              notifyOnAgentError: ui.notify_on_agent_error,
+              notifyOnGoalFinished: ui.notify_on_goal_finished,
+              notifySoundEnabled: ui.notify_sound_enabled,
+              notifyQuietHoursEnabled: ui.notify_quiet_hours_enabled,
+              notifyQuietStartHour: ui.notify_quiet_start_hour,
+              notifyQuietEndHour: ui.notify_quiet_end_hour,
+              coalesceExploration: ui.coalesce_exploration,
+              worktreeBranchPrefix: ui.worktree_branch_prefix,
+              draftUseWorktree: ui.default_use_worktree,
+              draftMode:
+                ui.default_session_mode === "default" ||
+                ui.default_session_mode === "auto" ||
+                ui.default_session_mode === "accept_edits" ||
+                ui.default_session_mode === "full_access"
+                  ? ui.default_session_mode
+                  : s.draftMode,
+              draftProvider: effectiveProvider,
+              draftModels: nextDraftModels,
+              draftEffort: syncedEffort ?? s.draftEffort,
+              draftFastMode: syncedFast ?? s.draftFastMode,
+              customKeybindings: sanitizeCustomKeybindings(ui.custom_keybindings),
+            }),
+            true,
+          );
+          if (ui.dismissed_goal_ids.length > 0) {
+            mergeSyncedDismissedGoalIds(ui.dismissed_goal_ids);
+          }
+          if (Object.keys(ui.pa_last_visit_ms).length > 0) {
+            mergeSyncedPaLastVisitMs(ui.pa_last_visit_ms);
+          }
+          if (sidebarChanged) {
+            ctx.actions.refreshSidebarView();
+          }
+          return;
+        }
+
+        // Legacy fallback when talking to an older runtime without `get_ui_preferences`
         const prefs = await orbitIpc.cloudSyncGetPreferences();
         if (!prefs || Object.keys(prefs).length === 0) return;
         let nextLocale: OrbitLocale | null = null;
@@ -894,23 +1055,32 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       setState((s) => ({ ...s, cloudSyncBusy: true, cloudSyncError: null }));
       try {
         // Seed current local syncable prefs before first unlock so a brand-new vault captures them
-        await orbitIpc.cloudSyncUpdatePreferences({
-          locale: getState().locale,
-          theme: getState().theme,
-          enterToSend: getState().enterToSend,
-          activeTurnSendBehavior: getState().activeTurnSendBehavior,
-          notifyOnApproval: getState().notifyOnApproval,
-          notifyOnTurnComplete: getState().notifyOnTurnComplete,
-          notifyOnAgentError: getState().notifyOnAgentError,
-          notifyOnGoalFinished: getState().notifyOnGoalFinished,
-          notifySoundEnabled: getState().notifySoundEnabled,
-          notifyQuietHoursEnabled: getState().notifyQuietHoursEnabled,
-          notifyQuietStartHour: getState().notifyQuietStartHour,
-          notifyQuietEndHour: getState().notifyQuietEndHour,
-          coalesceExploration: getState().coalesceExploration,
-          worktreeBranchPrefix: getState().worktreeBranchPrefix,
-          draftUseWorktree: getState().draftUseWorktree,
-          draftMode: getState().draftMode,
+        const cur = getState();
+        await orbitIpc.seedUiPreferences({
+          sidebar_sort_mode: cur.sidebarProjectSort,
+          sidebar_filter_mode: cur.sidebarThreadFilter,
+          collapsed_project_ids: cur.collapsedProjectIds,
+          collapsed_workspace_ids: cur.collapsedWorkspaceIds,
+          hidden_project_keys: cur.hiddenProjectKeys,
+          locale: cur.locale,
+          theme_mode: cur.theme,
+          enter_to_send: cur.enterToSend,
+          active_turn_send_behavior: cur.activeTurnSendBehavior,
+          notify_on_approval: cur.notifyOnApproval,
+          notify_on_turn_complete: cur.notifyOnTurnComplete,
+          notify_on_agent_error: cur.notifyOnAgentError,
+          notify_on_goal_finished: cur.notifyOnGoalFinished,
+          notify_sound_enabled: cur.notifySoundEnabled,
+          notify_quiet_hours_enabled: cur.notifyQuietHoursEnabled,
+          notify_quiet_start_hour: cur.notifyQuietStartHour,
+          notify_quiet_end_hour: cur.notifyQuietEndHour,
+          coalesce_exploration: cur.coalesceExploration,
+          worktree_branch_prefix: cur.worktreeBranchPrefix,
+          default_use_worktree: cur.draftUseWorktree,
+          default_session_mode:
+            typeof cur.draftMode === "string" && cur.draftMode !== "plan"
+              ? cur.draftMode
+              : undefined,
         });
         const result = await orbitIpc.cloudSyncUnlockWithPassphrase(passphrase);
         const status = await orbitIpc.getCloudSyncStatus();

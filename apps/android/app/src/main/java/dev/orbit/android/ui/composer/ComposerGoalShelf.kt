@@ -59,7 +59,7 @@ import uniffi.orbit_ffi_uniffi.FfiGoalControlAction
 import uniffi.orbit_ffi_uniffi.FfiGoalRunRecord
 import uniffi.orbit_ffi_uniffi.FfiGoalStatus
 
-private const val GOAL_SUCCEEDED_AUTO_DISMISS_MS = 2_800L
+private const val GOAL_SUCCEEDED_AUTO_DISMISS_MS = 4_000L
 private const val GOAL_SUCCEEDED_FRESH_HANDOFF_MS = 10_000L
 private const val GOAL_DISMISSED_MAX_IDS = 64
 
@@ -242,6 +242,8 @@ fun ComposerGoalShelf(
     tailTurnKey: String,
     turnCount: Int,
     onControlGoal: (goalId: String, action: FfiGoalControlAction) -> Unit,
+    syncedDismissedGoalIds: List<String> = emptyList(),
+    onDismissGoal: (goalId: String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val cleanHost = hostId?.trim().orEmpty()
@@ -254,7 +256,15 @@ fun ComposerGoalShelf(
     val reducedMotion = rememberReducedMotion()
     val scopeKey = "$cleanHost::$cleanAgent"
 
-    var dismissedGoalIds by remember(cleanHost) { mutableStateOf<List<String>>(emptyList()) }
+    var dismissedGoalIds by remember(cleanHost) { mutableStateOf(syncedDismissedGoalIds) }
+    LaunchedEffect(cleanHost, syncedDismissedGoalIds) {
+        if (syncedDismissedGoalIds.isNotEmpty()) {
+            val merged = (dismissedGoalIds + syncedDismissedGoalIds).distinct().takeLast(GOAL_DISMISSED_MAX_IDS)
+            if (merged != dismissedGoalIds) {
+                dismissedGoalIds = merged
+            }
+        }
+    }
     var shelfState by remember(scopeKey) { mutableStateOf(GoalShelfState()) }
     var lastTail by remember(scopeKey) { mutableStateOf<GoalTailSnapshot?>(null) }
     var nowMs by remember(scopeKey) { mutableLongStateOf(System.currentTimeMillis()) }
@@ -287,6 +297,7 @@ fun ComposerGoalShelf(
             if (autoId !in dismissedGoalIds) {
                 dismissedGoalIds = (dismissedGoalIds + autoId).takeLast(GOAL_DISMISSED_MAX_IDS)
             }
+            onDismissGoal(autoId)
         }
     }
 
@@ -314,6 +325,7 @@ fun ComposerGoalShelf(
             if (autoId !in dismissedGoalIds) {
                 dismissedGoalIds = (dismissedGoalIds + autoId).takeLast(GOAL_DISMISSED_MAX_IDS)
             }
+            onDismissGoal(autoId)
         }
     }
 
@@ -486,6 +498,7 @@ fun ComposerGoalShelf(
                             if (gid !in dismissedGoalIds) {
                                 dismissedGoalIds = (dismissedGoalIds + gid).takeLast(GOAL_DISMISSED_MAX_IDS)
                             }
+                            onDismissGoal(gid)
                             shelfState = GoalShelfState()
                         }
                         .semantics {

@@ -823,12 +823,12 @@ export struct FleetSidebar {
             icon: $r('app.media.ic_lucide_arrow_down_a_z'),
             iconColor: this.store.palette.iconPrimary,
             label: $r('app.string.sidebar_sortName'),
-            selected: this.store.sidebarProjectSort === 'name'
+            selected: this.store.sidebarProjectSort === 'alphabetical' || this.store.sidebarProjectSort === 'name'
           });
         })
           .attributeModifier(orbitMenuCustomItem())
           .onClick(() => {
-            this.store.setSidebarProjectSort('name');
+            this.store.setSidebarProjectSort('alphabetical');
           })
 
         MenuItem(() => {

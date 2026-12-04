@@ -245,4 +245,6 @@
     <string name="auto_rule_deny">拒绝</string>
     <string name="auto_rule_scope_project">仅当前项目</string>
     <string name="auto_rule_scope_host">整台主机</string>
+    <string name="stage_retry_recovered_one">重试 1 次后恢复</string>
+    <string name="stage_retry_recovered_many">重试 %1$d 次后恢复</string>
 </resources>

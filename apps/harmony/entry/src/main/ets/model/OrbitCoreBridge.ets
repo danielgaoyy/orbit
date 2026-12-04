@@ -1266,6 +1266,18 @@ export class OrbitCoreBridge
     });
   }
 
+  public getPrimaryRouterSelectionJson(): string {
+    return this.traceJsonSync('getPrimaryRouterSelectionJson', (): string => {
+      return this.core.getPrimaryRouterSelectionJson();
+    });
+  }
+
+  public setPrimaryRouterSelectionJson(selectionJson?: string | null): string {
+    return this.traceJsonSync('setPrimaryRouterSelectionJson', (): string => {
+      return this.core.setPrimaryRouterSelectionJson(selectionJson ?? null);
+    });
+  }
+
   public async getFleetMeshSnapshotJson(): Promise<string> {
     return await this.traceJsonAsync('getFleetMeshSnapshotJson', async (): Promise<string> => {
       return await this.core.getFleetMeshSnapshotJson();
@@ -1788,6 +1800,30 @@ export class OrbitCoreBridge
   public async deleteCustomAcpAgentJson(hostId: string, agentId: string): Promise<string> {
     return await this.traceJsonAsync('deleteCustomAcpAgentJson', async (): Promise<string> => {
       return await this.core.deleteCustomAcpAgentJson(hostId, agentId);
+    });
+  }
+
+  public getUiPreferencesJson(): string {
+    return this.traceJsonSync('getUiPreferencesJson', (): string => {
+      return this.core.getUiPreferencesJson();
+    });
+  }
+
+  public updateUiPreferencesJson(patchJson: string): string {
+    return this.traceJsonSync('updateUiPreferencesJson', (): string => {
+      return this.core.updateUiPreferencesJson(patchJson);
+    });
+  }
+
+  public seedUiPreferencesJson(patchJson: string): string {
+    return this.traceJsonSync('seedUiPreferencesJson', (): string => {
+      return this.core.seedUiPreferencesJson(patchJson);
+    });
+  }
+
+  public reorderPinnedAgentsJson(orderedKeysJson: string): string {
+    return this.traceJsonSync('reorderPinnedAgentsJson', (): string => {
+      return this.core.reorderPinnedAgentsJson(orderedKeysJson);
     });
   }
 }

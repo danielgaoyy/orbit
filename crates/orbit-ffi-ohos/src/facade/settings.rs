@@ -386,4 +386,24 @@ impl OhosCoreFacade {
             .update_connected_host(&host_id, &registration_id, label, enabled);
         Ok(())
     }
+
+    pub fn get_primary_router_selection_json(&self) -> Result<String, String> {
+        serde_json::to_string(&self.inner.get_primary_router_selection()).map_err(|e| e.to_string())
+    }
+
+    pub fn set_primary_router_selection_json(
+        &self,
+        selection_json: Option<String>,
+    ) -> Result<String, String> {
+        let selection: Option<orbit_protocol::PrimaryRouterSelection> = match selection_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "null")
+        {
+            Some(raw) => Some(serde_json::from_str(raw).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let saved = self.inner.set_primary_router_selection(selection)?;
+        serde_json::to_string(&saved).map_err(|e| e.to_string())
+    }
 }

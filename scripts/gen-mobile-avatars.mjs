@@ -239,6 +239,11 @@ function buildAndroidKotlin(roster) {
   lines.push('    return hash');
   lines.push('}');
   lines.push('');
+  lines.push('fun orbitSubagentAvatarForSlug(slug: String?): OrbitSubagentAvatarAsset? {');
+  lines.push('    val clean = slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null');
+  lines.push('    return OrbitSubagentAvatarRoster.firstOrNull { it.id == clean }');
+  lines.push('}');
+  lines.push('');
   lines.push('fun orbitSubagentAvatarForSeed(seed: String): OrbitSubagentAvatarAsset {');
   lines.push('    val normalized = seed.trim().ifEmpty { "subagent" }');
   lines.push('    val idx = (fnv1aHash32(normalized) % OrbitSubagentAvatarRoster.size.toUInt()).toInt()');
@@ -364,6 +369,13 @@ function buildIosSwift(roster) {
   lines.push('            hash = hash &* 0x01000193');
   lines.push('        }');
   lines.push('        return hash');
+  lines.push('    }');
+  lines.push('');
+  lines.push('    public static func asset(forSlug slug: String?) -> OrbitSubagentAvatarAsset? {');
+  lines.push('        guard let clean = slug?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {');
+  lines.push('            return nil');
+  lines.push('        }');
+  lines.push('        return all.first { $0.id == clean }');
   lines.push('    }');
   lines.push('');
   lines.push('    public static func asset(forSeed seed: String) -> OrbitSubagentAvatarAsset {');

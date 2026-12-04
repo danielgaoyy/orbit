@@ -2749,4 +2749,10 @@ export const ja: MessageDictionary = {
   "sideQuestion.askAboutFile": "このファイルを /btw で質問",
   "sideQuestion.askAboutDiff": "この差分を /btw で質問",
   "sideQuestion.askAboutFailure": "このエラーを /btw で調査",
+  "stage.retryingApiError": "API エラー後に再試行中",
+  "stage.apiErrorTitle": "API リクエストエラー",
+  "stage.retryAttemptCount": "試行 {attempt}",
+  "stage.retryAttemptBounded": "試行 {attempt}/{max}",
+  "stage.apiRetryRecoveredOne": "1 回の API 再試行後に回復",
+  "stage.apiRetryRecoveredMany": "{count} 回の API 再試行後に回復",
 };

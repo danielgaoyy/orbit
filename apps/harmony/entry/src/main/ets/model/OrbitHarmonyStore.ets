@@ -21,6 +21,7 @@ import {
   WarmSideSessionRequestDto,
   CancelWorkflowRunRequestDto,
   ClientProjectDto,
+  ClientUiPreferencesDto,
   CloudSyncResultDto,
   CloudSyncStatusDto,
   ComposePromptRequestDto,
@@ -101,6 +102,7 @@ import {
   QueuedPromptDto,
   QueuedPromptItem,
   QuotedDiffSnippet,
+  PrimaryRouterSelectionDto,
   ReadWorkspaceFileRequestDto,
   RegisterPushDeviceRequestDto,
   RenameWorkspaceEntryRequestDto,
@@ -242,7 +244,7 @@ import {
   setStageResourceResolver
 } from './viewmodels/OrbitStageModels';
 import { OrbitStageRow, OrbitStageRowsDataSource } from './viewmodels/OrbitStageRows';
-import { OrbitFleetStore } from './stores/OrbitFleetStore';
+import { OrbitFleetStore, projectHiddenScopeKey } from './stores/OrbitFleetStore';
 import {
   OrbitBriefingAppliedCallback,
   OrbitPersonalAgentStore,
@@ -729,6 +731,10 @@ class OrbitStoreEventFlushAdapter implements OrbitEventFlushHandler {
     this.owner.handleSchedulerComposerDraftDirty(hostId, scopeKey);
   }
 
+  onUiPreferencesDirty(): void {
+    this.owner.handleSchedulerUiPreferencesDirty();
+  }
+
   onResync(): void {
     this.owner.handleSchedulerResync();
   }
@@ -951,6 +957,8 @@ export class OrbitHarmonyStore {
   };
   @Trace public scheduleRunsById: Record<string, ScheduleRunRecordDto[]> = {};
   @Trace public collapsedProjectIds: string[] = [];
+  @Trace public collapsedWorkspaceIds: string[] = [];
+  private applyingUiPreferences: boolean = false;
   @Trace public slashCommands: SlashCommandDto[] = [];
   private slashCommandsByScope: Map<string, SlashCommandDto[]> = new Map<string, SlashCommandDto[]>();
   private cachedFallbackCatalogs: ProviderModelCatalogDto[] = [];
@@ -1880,6 +1888,10 @@ export class OrbitHarmonyStore {
     this.handleFullResync();
   }
 
+  public handleSchedulerUiPreferencesDirty(): void {
+    this.hydrateUiPreferencesFromCore(true);
+  }
+
   public handleSchedulerComposerDraftDirty(hostId: string, scopeKey: string): void {
     const cleanHost = hostId.trim();
     const cleanScope = scopeKey.trim();
@@ -2474,6 +2486,8 @@ export class OrbitHarmonyStore {
     this.composerStore.bindBridge(this.bridge);
     this.composerStore.hydrate();
     this.loadDraftPrefsFromDisk();
+    this.seedLegacyUiPreferencesToCore();
+    this.hydrateUiPreferencesFromCore(false);
 
     if (migrateLegacyPrefs && !this.prefsStore.hasMigratedThreadPrefsV1()) {
       const legacyPinned = this.prefsStore.loadPinnedThreads(this.pinnedThreadsFilePath);
@@ -2525,6 +2539,7 @@ export class OrbitHarmonyStore {
     });
     this.reloadFleet();
     this.refreshSidebar();
+    this.hydratePrimaryRouterSelection(true);
     this.personalAgentStore.refreshBriefing(true);
     this.refreshCloudSyncStatus();
     this.bridge.connectAllHosts();
@@ -2601,6 +2616,217 @@ export class OrbitHarmonyStore {
     }
   }
 
+  private pushUiPreferencesPatch(patch: Record<string, Object>): void {
+    if (this.applyingUiPreferences || this.bridge === null) {
+      return;
+    }
+    try {
+      this.bridge.updateUiPreferencesJson(JSON.stringify(patch));
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'updateUiPreferencesJson failed', err as Object);
+    }
+  }
+
+  private wireLocaleFromHarmonyLanguage(lang: string): string | null {
+    if (lang === 'system') {
+      return 'system';
+    }
+    if (lang === 'zh_CN') {
+      return 'zh-CN';
+    }
+    if (lang === 'ja_JP') {
+      return 'ja';
+    }
+    if (lang === 'en') {
+      return 'en';
+    }
+    return null;
+  }
+
+  private harmonyLanguageFromWireLocale(wire: string): string | null {
+    const clean = wire.trim();
+    if (clean === 'system' || clean === '') {
+      return 'system';
+    }
+    if (clean === 'zh-CN' || clean === 'zh_CN' || clean === 'zh-Hans') {
+      return 'zh_CN';
+    }
+    if (clean === 'ja' || clean === 'ja_JP' || clean === 'ja-JP') {
+      return 'ja_JP';
+    }
+    if (clean === 'en') {
+      return 'en';
+    }
+    return null;
+  }
+
+  private seedLegacyUiPreferencesToCore(): void {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      const patch: Record<string, Object> = {};
+      let hasAny = false;
+      const loadedDraft = this.prefsStore.loadDraftPrefs(this.draftPrefsFilePath);
+      if (loadedDraft !== null) {
+        if (loadedDraft.sidebarProjectSort === 'name' || loadedDraft.sidebarProjectSort === 'alphabetical') {
+          patch['sidebar_sort_mode'] = 'alphabetical';
+          hasAny = true;
+        } else if (loadedDraft.sidebarProjectSort === 'manual' || loadedDraft.sidebarProjectSort === 'recent') {
+          patch['sidebar_sort_mode'] = loadedDraft.sidebarProjectSort;
+          hasAny = true;
+        }
+        if (loadedDraft.sidebarThreadFilter === 'all' || loadedDraft.sidebarThreadFilter === 'active_unread') {
+          patch['sidebar_filter_mode'] = loadedDraft.sidebarThreadFilter;
+          hasAny = true;
+        }
+        if (loadedDraft.permissionMode === 'worktree' || loadedDraft.permissionMode === 'local') {
+          patch['default_use_worktree'] = loadedDraft.permissionMode === 'worktree';
+          hasAny = true;
+        }
+      }
+      const savedSend = this.prefsStore.getSavedActiveTurnSendBehavior();
+      if (savedSend !== null) {
+        patch['active_turn_send_behavior'] = savedSend;
+        hasAny = true;
+      }
+      const savedTheme = this.prefsStore.getSavedThemeMode();
+      if (savedTheme === 'system' || savedTheme === 'light' || savedTheme === 'dark') {
+        patch['theme_mode'] = savedTheme;
+        hasAny = true;
+      }
+      const savedLang = this.prefsStore.getSavedAppLanguage();
+      if (savedLang !== null) {
+        const wireLocale = this.wireLocaleFromHarmonyLanguage(savedLang);
+        if (wireLocale !== null) {
+          patch['locale'] = wireLocale;
+          hasAny = true;
+        }
+      }
+      if (this.dismissedGoalIds.length > 0) {
+        patch['dismissed_goal_ids_add'] = this.dismissedGoalIds.slice();
+        hasAny = true;
+      }
+      if (hasAny) {
+        this.bridge.seedUiPreferencesJson(JSON.stringify(patch));
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'seedUiPreferencesJson failed', err as Object);
+    }
+  }
+
+  public hydrateUiPreferencesFromCore(refreshSidebarAfter: boolean = true): void {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      const raw = this.bridge.getUiPreferencesJson();
+      if (raw.length === 0) {
+        return;
+      }
+      const prefs = JSON.parse(raw) as ClientUiPreferencesDto;
+      if (typeof prefs.updated_at_ms !== 'number' || prefs.updated_at_ms <= 0) {
+        return;
+      }
+      this.applyingUiPreferences = true;
+      try {
+        let sidebarChanged = false;
+        let draftPrefsChanged = false;
+        const nextSort = prefs.sidebar_sort_mode === 'alphabetical' || prefs.sidebar_sort_mode === 'manual'
+          ? prefs.sidebar_sort_mode
+          : 'recent';
+        if (this.sidebarProjectSort !== nextSort) {
+          this.sidebarProjectSort = nextSort;
+          sidebarChanged = true;
+          draftPrefsChanged = true;
+        }
+        const nextFilter = prefs.sidebar_filter_mode === 'active_unread' ? 'active_unread' : 'all';
+        if (this.sidebarThreadFilter !== nextFilter) {
+          this.sidebarThreadFilter = nextFilter;
+          sidebarChanged = true;
+          draftPrefsChanged = true;
+        }
+        const nextCollapsedProjects = Array.isArray(prefs.collapsed_project_ids) ? prefs.collapsed_project_ids : [];
+        const nextCollapsedWorkspaces = Array.isArray(prefs.collapsed_workspace_ids) ? prefs.collapsed_workspace_ids : [];
+        const nextHiddenKeys = Array.isArray(prefs.hidden_project_keys) ? prefs.hidden_project_keys : [];
+        const treeChanged = this.fleetStore.applySyncedUiPrefsState(
+          nextCollapsedProjects,
+          nextCollapsedWorkspaces,
+          nextHiddenKeys
+        );
+        if (treeChanged) {
+          this.collapsedProjectIds = nextCollapsedProjects.slice();
+          this.collapsedWorkspaceIds = nextCollapsedWorkspaces.slice();
+          sidebarChanged = true;
+        }
+        const nextSend: ActiveTurnSendBehavior = prefs.active_turn_send_behavior === 'steer' ? 'steer' : 'queue';
+        if (this.activeTurnSendBehavior !== nextSend) {
+          this.activeTurnSendBehavior = nextSend;
+          this.prefsStore.setActiveTurnSendBehavior(nextSend);
+        }
+        if (typeof prefs.default_use_worktree === 'boolean' && this.draftUseWorktree !== prefs.default_use_worktree) {
+          this.draftUseWorktree = prefs.default_use_worktree;
+          draftPrefsChanged = true;
+        }
+        if (
+          typeof prefs.default_session_mode === 'string' &&
+          prefs.default_session_mode.length > 0 &&
+          prefs.default_session_mode !== 'plan' &&
+          (this.isNewSessionDraft || this.selectedAgentId.length === 0)
+        ) {
+          const normMode = normalizeModeSlug(prefs.default_session_mode);
+          if (this.composerMode !== normMode) {
+            this.composerMode = normMode;
+          }
+        }
+        if (prefs.theme_mode === 'system' || prefs.theme_mode === 'light' || prefs.theme_mode === 'dark') {
+          if (this.themeMode !== prefs.theme_mode) {
+            this.themeMode = prefs.theme_mode;
+            this.palette = resolveOrbitPalette(this.themeMode, this.systemIsDark);
+            this.prefsStore.setThemeMode(prefs.theme_mode);
+            orbitSetThemeModePreference(prefs.theme_mode);
+            orbitApplyAppColorMode();
+            orbitApplyWindowSystemBars(this.palette.isDark);
+          }
+        }
+        if (typeof prefs.locale === 'string') {
+          const mappedLang = this.harmonyLanguageFromWireLocale(prefs.locale);
+          if (mappedLang !== null && this.appLanguage !== mappedLang) {
+            this.appLanguage = mappedLang;
+            this.prefsStore.setAppLanguage(mappedLang);
+            applyNativeAppLanguage(mappedLang, this.appContext);
+          }
+        }
+        if (Array.isArray(prefs.dismissed_goal_ids) && prefs.dismissed_goal_ids.length > 0) {
+          let merged = this.dismissedGoalIds.slice();
+          let dismissedChanged = false;
+          for (let i = 0; i < prefs.dismissed_goal_ids.length; i += 1) {
+            const gid = prefs.dismissed_goal_ids[i].trim();
+            if (gid.length > 0 && merged.indexOf(gid) < 0) {
+              merged = addDismissedGoalId(merged, gid);
+              dismissedChanged = true;
+            }
+          }
+          if (dismissedChanged) {
+            this.dismissedGoalIds = merged;
+            this.prefsStore.saveDismissedGoalIds(merged);
+          }
+        }
+        if (draftPrefsChanged) {
+          this.saveDraftPrefsToDisk();
+        }
+        if (refreshSidebarAfter && sidebarChanged) {
+          this.refreshSidebar();
+        }
+        this.hydratePrimaryRouterSelection(false);
+      } finally {
+        this.applyingUiPreferences = false;
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'hydrateUiPreferencesFromCore failed', err as Object);
+    }
+  }
+
   public setThemeMode(mode: string): void {
     const normalized = orbitNormalizeThemeMode(mode);
     this.themeMode = normalized;
@@ -2609,6 +2835,9 @@ export class OrbitHarmonyStore {
     orbitSetThemeModePreference(normalized);
     orbitApplyAppColorMode();
     orbitApplyWindowSystemBars(this.palette.isDark);
+    const themePatch: Record<string, Object> = {};
+    themePatch['theme_mode'] = normalized;
+    this.pushUiPreferencesPatch(themePatch);
     this.triggerHaptic('selection');
   }
 
@@ -2617,13 +2846,22 @@ export class OrbitHarmonyStore {
     this.appLanguage = normalized;
     this.prefsStore.setAppLanguage(normalized);
     applyNativeAppLanguage(normalized, this.appContext);
+    const wireLocale = this.wireLocaleFromHarmonyLanguage(normalized);
+    if (wireLocale !== null) {
+      const localePatch: Record<string, Object> = {};
+      localePatch['locale'] = wireLocale;
+      this.pushUiPreferencesPatch(localePatch);
+    }
     this.triggerHaptic('selection');
   }
 
   public setActiveTurnSendBehavior(behavior: string): void {
-    const normalized = (behavior === 'steer' || behavior === 'interrupt') ? behavior : 'queue';
+    const normalized: ActiveTurnSendBehavior = behavior === 'steer' ? 'steer' : 'queue';
     this.activeTurnSendBehavior = normalized;
     this.prefsStore.setActiveTurnSendBehavior(normalized);
+    const patch: Record<string, Object> = {};
+    patch['active_turn_send_behavior'] = normalized;
+    this.pushUiPreferencesPatch(patch);
     this.triggerHaptic('selection');
   }
 
@@ -2635,6 +2873,9 @@ export class OrbitHarmonyStore {
     }
     try {
       this.bridge.setAccountDefaultMode(normalized, Date.now());
+      const modePatch: Record<string, Object> = {};
+      modePatch['default_session_mode'] = normalized;
+      this.pushUiPreferencesPatch(modePatch);
       return { ok: true, data: normalized, errorDetail: '' };
     } catch (err) {
       return {
@@ -2793,15 +3034,25 @@ export class OrbitHarmonyStore {
   }
 
   public setSidebarProjectSort(sort: string): void {
-    this.sidebarProjectSort = sort;
+    const normalized = (sort === 'name' || sort === 'alphabetical')
+      ? 'alphabetical'
+      : (sort === 'manual' ? 'manual' : 'recent');
+    this.sidebarProjectSort = normalized;
     this.saveDraftPrefsToDisk();
+    const patch: Record<string, Object> = {};
+    patch['sidebar_sort_mode'] = normalized;
+    this.pushUiPreferencesPatch(patch);
     this.refreshSidebar();
     this.triggerHapticPreset('selection');
   }
 
   public setSidebarThreadFilter(filter: string): void {
-    this.sidebarThreadFilter = filter;
+    const normalized = filter === 'active_unread' ? 'active_unread' : 'all';
+    this.sidebarThreadFilter = normalized;
     this.saveDraftPrefsToDisk();
+    const patch: Record<string, Object> = {};
+    patch['sidebar_filter_mode'] = normalized;
+    this.pushUiPreferencesPatch(patch);
     this.refreshSidebar();
     this.triggerHapticPreset('selection');
   }
@@ -2822,8 +3073,12 @@ export class OrbitHarmonyStore {
     }
     const loaded = this.prefsStore.loadDraftPrefs(this.draftPrefsFilePath);
     if (loaded !== null) {
-      if (loaded.sidebarProjectSort === 'recent' || loaded.sidebarProjectSort === 'alphabetical') {
-        this.sidebarProjectSort = loaded.sidebarProjectSort;
+      if (loaded.sidebarProjectSort === 'name' || loaded.sidebarProjectSort === 'alphabetical') {
+        this.sidebarProjectSort = 'alphabetical';
+      } else if (loaded.sidebarProjectSort === 'manual') {
+        this.sidebarProjectSort = 'manual';
+      } else if (loaded.sidebarProjectSort === 'recent') {
+        this.sidebarProjectSort = 'recent';
       }
       if (loaded.sidebarThreadFilter === 'all' || loaded.sidebarThreadFilter === 'active_unread') {
         this.sidebarThreadFilter = loaded.sidebarThreadFilter;
@@ -2888,6 +3143,9 @@ export class OrbitHarmonyStore {
   public setDraftUseWorktree(useWorktree: boolean): void {
     this.draftUseWorktree = useWorktree;
     this.saveDraftPrefsToDisk();
+    const patch: Record<string, Object> = {};
+    patch['default_use_worktree'] = useWorktree;
+    this.pushUiPreferencesPatch(patch);
     this.triggerHapticPreset('selection');
   }
 
@@ -2917,13 +3175,40 @@ export class OrbitHarmonyStore {
 
   public toggleProjectCollapsed(projectId: string): void {
     this.fleetStore.toggleProjectCollapsed(projectId);
-    if (this.fleetStore.isProjectCollapsed(projectId)) {
+    const nextCollapsed = this.fleetStore.isProjectCollapsed(projectId);
+    if (nextCollapsed) {
       if (this.collapsedProjectIds.indexOf(projectId) < 0) {
         this.collapsedProjectIds = this.collapsedProjectIds.concat([projectId]);
       }
     } else {
       this.collapsedProjectIds = this.collapsedProjectIds.filter((id: string) => id !== projectId);
     }
+    const collapseMap: Record<string, boolean> = {};
+    collapseMap[projectId] = nextCollapsed;
+    const patch: Record<string, Object> = {};
+    patch['collapsed_project_ids'] = collapseMap;
+    this.pushUiPreferencesPatch(patch);
+    this.triggerHapticPreset('selection');
+  }
+
+  public isWorkspaceCollapsed(workspaceId: string): boolean {
+    return this.fleetStore.isWorkspaceCollapsed(workspaceId);
+  }
+
+  public toggleWorkspaceCollapsed(workspaceId: string): void {
+    const nextCollapsed = this.fleetStore.toggleWorkspaceCollapsed(workspaceId);
+    if (nextCollapsed) {
+      if (this.collapsedWorkspaceIds.indexOf(workspaceId) < 0) {
+        this.collapsedWorkspaceIds = this.collapsedWorkspaceIds.concat([workspaceId]);
+      }
+    } else {
+      this.collapsedWorkspaceIds = this.collapsedWorkspaceIds.filter((id: string) => id !== workspaceId);
+    }
+    const collapseMap: Record<string, boolean> = {};
+    collapseMap[workspaceId] = nextCollapsed;
+    const patch: Record<string, Object> = {};
+    patch['collapsed_workspace_ids'] = collapseMap;
+    this.pushUiPreferencesPatch(patch);
     this.triggerHapticPreset('selection');
   }
 
@@ -5434,6 +5719,11 @@ export class OrbitHarmonyStore {
       const name = basenameOfPath(dirPath);
       this.bridge.upsertProjectJson(null, this.selectedHostId, name, JSON.stringify([dirPath]));
       this.fleetStore.unhideProjectPath(this.selectedHostId, dirPath);
+      const unhideMap: Record<string, boolean> = {};
+      unhideMap[projectHiddenScopeKey(this.selectedHostId, dirPath)] = false;
+      const unhidePatch: Record<string, Object> = {};
+      unhidePatch['hidden_project_keys'] = unhideMap;
+      this.pushUiPreferencesPatch(unhidePatch);
       this.reloadFleet();
       this.setActiveCwd(dirPath);
       const displayName = name.trim().length > 0 ? name.trim() : name;
@@ -5560,6 +5850,17 @@ export class OrbitHarmonyStore {
 
       this.fleetStore.clearCollapsedProject(project.id);
       this.fleetStore.hideProjectPaths(cleanHost, project.primary_cwd, dirs);
+      const hideMap: Record<string, boolean> = {};
+      hideMap[projectHiddenScopeKey(cleanHost, project.primary_cwd)] = true;
+      for (let i = 0; i < dirs.length; i += 1) {
+        hideMap[projectHiddenScopeKey(cleanHost, dirs[i])] = true;
+      }
+      const uncollapseMap: Record<string, boolean> = {};
+      uncollapseMap[project.id] = false;
+      const deletePatch: Record<string, Object> = {};
+      deletePatch['hidden_project_keys'] = hideMap;
+      deletePatch['collapsed_project_ids'] = uncollapseMap;
+      this.pushUiPreferencesPatch(deletePatch);
 
       const wasSelectedAgent =
         !this.isNewSessionDraft &&
@@ -11649,15 +11950,60 @@ export class OrbitHarmonyStore {
     return normalizePersonalRouterConfig(snap.config);
   }
 
+  private hydratePrimaryRouterSelection(migrateLocalIfUnset: boolean): void {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      const raw = this.bridge.getPrimaryRouterSelectionJson();
+      const parsed = JSON.parse(raw) as PrimaryRouterSelectionDto | null;
+      if (parsed !== null && typeof parsed.host_id === 'string' && parsed.host_id.trim().length > 0) {
+        const syncedHostId = parsed.host_id.trim();
+        this.primaryRouterHostId = syncedHostId;
+        this.prefsStore.setPrimaryRouterHostId(syncedHostId);
+      } else if (migrateLocalIfUnset && this.primaryRouterHostId.trim().length > 0) {
+        this.persistPrimaryRouterSelection(this.primaryRouterHostId.trim(), null);
+      } else if (!migrateLocalIfUnset && this.primaryRouterHostId.trim().length > 0) {
+        this.primaryRouterHostId = '';
+        this.prefsStore.setPrimaryRouterHostId('');
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'getPrimaryRouterSelectionJson failed', err as Object);
+    }
+  }
+
+  private persistPrimaryRouterSelection(hostId: string, agentId: string | null): void {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      const cleanHost = hostId.trim();
+      if (cleanHost.length === 0) {
+        this.bridge.setPrimaryRouterSelectionJson(null);
+      } else {
+        const payload: PrimaryRouterSelectionDto = {
+          host_id: cleanHost,
+          agent_id: agentId,
+          updated_at_ms: Date.now(),
+        };
+        this.bridge.setPrimaryRouterSelectionJson(JSON.stringify(payload));
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'setPrimaryRouterSelectionJson failed', err as Object);
+    }
+  }
+
   public async loadRouterStatusForHost(hostId: string): Promise<void> {
     if (this.bridge === null || hostId.length === 0) {
       return;
     }
     try {
       const json = await this.bridge.getRouterConfigJson(hostId);
-      this.activeRouterStatus = JSON.parse(json) as RouterStatusSnapshotDto;
+      const snap = JSON.parse(json) as RouterStatusSnapshotDto;
+      this.activeRouterStatus = snap;
       this.primaryRouterHostId = hostId;
       this.prefsStore.setPrimaryRouterHostId(hostId);
+      this.persistPrimaryRouterSelection(hostId, snap.config?.router_agent_id ?? null);
     } catch (err) {
       orbitLogWarn('OrbitStore', `getRouterConfigJson failed for ${hostId}`, err as Object);
     }
@@ -11679,9 +12025,11 @@ export class OrbitHarmonyStore {
         null,
         activate
       );
-      this.activeRouterStatus = JSON.parse(json) as RouterStatusSnapshotDto;
+      const snap = JSON.parse(json) as RouterStatusSnapshotDto;
+      this.activeRouterStatus = snap;
       this.primaryRouterHostId = hostId;
       this.prefsStore.setPrimaryRouterHostId(hostId);
+      this.persistPrimaryRouterSelection(hostId, snap.config?.router_agent_id ?? null);
       this.showLocalizedToast(
         $r('app.string.briefing_settingsSaved'),
         'Personal Agent settings saved',
@@ -16450,7 +16798,8 @@ export class OrbitHarmonyStore {
             parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
             parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
             depth: sub.depth,
-            lineage: sub.lineage
+            lineage: sub.lineage,
+            avatar_slug: sub.avatar_slug ?? null
           };
           result.push(enriched);
           continue;
@@ -16473,7 +16822,8 @@ export class OrbitHarmonyStore {
             parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
             parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
             depth: sub.depth,
-            lineage: sub.lineage
+            lineage: sub.lineage,
+            avatar_slug: sub.avatar_slug ?? null
           };
           result.push(settledMissing);
           continue;
@@ -16529,7 +16879,8 @@ export class OrbitHarmonyStore {
           host_id: candidateHostId,
           host_name: detail.host.display_name,
           parent_agent_id: ag.parent_agent_id,
-          parent_host_id: directParentHost
+          parent_host_id: directParentHost,
+          avatar_slug: null
         };
         if (this.isSubagentArchivedLocally(cleanRootHost, cleanRootAgent, entry)) {
           continue;
@@ -17488,7 +17839,6 @@ export class OrbitHarmonyStore {
       hasArmedTimers: agent !== null && agent.has_armed_timers === true,
       supportsServerQueue: this.selectedHostSupportsServerQueue(),
       wantsSteer: behavior === 'steer',
-      wantsInterrupt: behavior === 'interrupt',
       isVoice: effectiveVoice
     });
 
@@ -17582,7 +17932,7 @@ export class OrbitHarmonyStore {
       prompt: composed.wire_prompt,
       display_prompt: composed.display_prompt,
       badges_json: badgesJson,
-      behavior: mode === 'interrupt' ? 'interrupt' : 'steer',
+      behavior: 'steer',
       message_id: stableMsgId
     };
     // Await remote Ack/RpcError BEFORE unlinking temporary clipboard previews or showing success
@@ -17594,7 +17944,7 @@ export class OrbitHarmonyStore {
       if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
         this.reloadStage();
       }
-      this.showToast(mode === 'interrupt' ? 'Interrupted & sent prompt' : 'Steering active turn', false);
+      this.showToast('Steering active turn', false);
       this.triggerHapticPreset('success');
     }).catch((e: Object): void => {
       if (draftSnapshot !== null) {
@@ -18205,6 +18555,12 @@ export class OrbitHarmonyStore {
     const next = addDismissedGoalId(this.dismissedGoalIds, goalId);
     this.dismissedGoalIds = next;
     this.prefsStore.saveDismissedGoalIds(next);
+    const clean = goalId.trim();
+    if (clean.length > 0) {
+      const patch: Record<string, Object> = {};
+      patch['dismissed_goal_ids_add'] = [clean];
+      this.pushUiPreferencesPatch(patch);
+    }
   }
 
   private goalVersionKey(hostId: string, goalId: string): string {

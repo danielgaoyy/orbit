@@ -245,4 +245,6 @@
     <string name="auto_rule_deny">拒否</string>
     <string name="auto_rule_scope_project">プロジェクト</string>
     <string name="auto_rule_scope_host">ホスト全体</string>
+    <string name="stage_retry_recovered_one">1 回の再試行後に復旧しました</string>
+    <string name="stage_retry_recovered_many">%1$d 回の再試行後に復旧しました</string>
 </resources>

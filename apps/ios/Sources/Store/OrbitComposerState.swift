@@ -28,23 +28,44 @@ public enum OrbitComposerRightAction: Equatable, Sendable {
 }
 
 /// Active-turn prompt delivery behavior selected via short tap or 300ms long-press delivery menu.
+/// Aligned across all four Orbit clients to `queue | steer` only (abort uses the explicit Stop action).
 public enum OrbitComposerDeliveryBehavior: String, CaseIterable, Identifiable, Equatable, Sendable {
     case queue
     case steer
-    case interrupt
 
     public var id: String { rawValue }
+
+    /// Normalizes persisted/synced string values; legacy `"interrupt"` gracefully degrades to `.queue`.
+    public static func fromStorage(_ raw: String?) -> OrbitComposerDeliveryBehavior {
+        guard let raw else { return .queue }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "steer"
+            ? .steer
+            : .queue
+    }
 
     public var ffiBehavior: FfiActiveTurnBehavior {
         switch self {
         case .queue: return .queue
         case .steer: return .steer
-        case .interrupt: return .interrupt
+        }
+    }
+
+    public var ffiSendBehavior: FfiActiveTurnSendBehavior {
+        switch self {
+        case .queue: return .queue
+        case .steer: return .steer
+        }
+    }
+
+    public static func fromFfi(_ ffi: FfiActiveTurnSendBehavior) -> OrbitComposerDeliveryBehavior {
+        switch ffi {
+        case .queue: return .queue
+        case .steer: return .steer
         }
     }
 
     /// Forces `.queue` whenever the agent is blocked on a pending permission or clarifying question
-    /// so follow-ups never interrupt or bypass an approval gate.
+    /// so follow-ups never bypass an approval gate.
     public static func resolveEffective(
         requested: OrbitComposerDeliveryBehavior,
         isAwaitingDecision: Bool
@@ -203,7 +224,7 @@ public final class OrbitComposerState: ObservableObject {
             isSyncingDeliveryMode = true
             defer { isSyncingDeliveryMode = false }
             let mapped: OrbitComposerDeliveryBehavior = (busySubmitMode == .steer) ? .steer : .queue
-            if deliveryBehavior != mapped && deliveryBehavior != .interrupt {
+            if deliveryBehavior != mapped {
                 deliveryBehavior = mapped
             }
         }
@@ -218,8 +239,6 @@ public final class OrbitComposerState: ObservableObject {
                 if busySubmitMode != .queue { busySubmitMode = .queue }
             case .steer:
                 if busySubmitMode != .steer { busySubmitMode = .steer }
-            case .interrupt:
-                break
             }
         }
     }
@@ -264,8 +283,13 @@ public final class OrbitComposerState: ObservableObject {
     private func hydrateDefaultDeliveryBehaviorFromDefaults() {
         let raw = UserDefaults.standard.string(forKey: Self.defaultSendBehaviorDefaultsKey)
         lastObservedDefaultSendBehaviorRaw = raw
-        guard let raw, let saved = OrbitComposerDeliveryBehavior(rawValue: raw) else {
+        guard let raw else {
             return
+        }
+        let saved = OrbitComposerDeliveryBehavior.fromStorage(raw)
+        if saved.rawValue != raw {
+            UserDefaults.standard.set(saved.rawValue, forKey: Self.defaultSendBehaviorDefaultsKey)
+            lastObservedDefaultSendBehaviorRaw = saved.rawValue
         }
         isSyncingDeliveryMode = true
         defer { isSyncingDeliveryMode = false }
@@ -275,8 +299,6 @@ public final class OrbitComposerState: ObservableObject {
             busySubmitMode = .queue
         case .steer:
             busySubmitMode = .steer
-        case .interrupt:
-            break
         }
     }
 
@@ -284,7 +306,7 @@ public final class OrbitComposerState: ObservableObject {
         let raw = UserDefaults.standard.string(forKey: Self.defaultSendBehaviorDefaultsKey)
         guard raw != lastObservedDefaultSendBehaviorRaw else { return }
         lastObservedDefaultSendBehaviorRaw = raw
-        let next = raw.flatMap(OrbitComposerDeliveryBehavior.init(rawValue:)) ?? .queue
+        let next = OrbitComposerDeliveryBehavior.fromStorage(raw)
         if deliveryBehavior != next {
             deliveryBehavior = next
         }
@@ -307,6 +329,9 @@ public final class OrbitComposerState: ObservableObject {
             updated = Array(updated.suffix(64))
         }
         dismissedGoalIds = updated
+        sqliteStore?.updateUiPreferencesPatch(
+            FfiClientUiPreferencesPatch(dismissedGoalIdsAdd: [clean])
+        )
     }
 
     // MARK: - Scoped SQLite Draft Persistence (350ms Debounce + 30-Day TTL, H-24)
@@ -579,10 +604,10 @@ extension OrbitIosStore {
         )
     }
 
-    /// Dispatches the active composer draft with explicit `queue` / `steer` / `interrupt` behavior.
+    /// Dispatches the active composer draft with explicit `queue` / `steer` behavior.
     /// - Idle / new session / Personal Agent: uses `submitComposer()`.
     /// - Awaiting permission/question or `.queue`: safely enqueues via `enqueueComposerPrompt()`.
-    /// - Busy + `.steer` / `.interrupt`: composes through core and sends via `sendPromptWithBehavior(...)`
+    /// - Busy + `.steer`: composes through core and sends via `sendPromptWithBehavior(...)`
     ///   with immediate local SQLite draft clear and lossless rollback on RPC failure.
     public func submitComposerWithDeliveryBehavior(_ requested: OrbitComposerDeliveryBehavior) {
         guard !hasUploadingAttachments else {
@@ -615,7 +640,7 @@ extension OrbitIosStore {
             return
         }
 
-        // Active-turn `.steer` or `.interrupt` dispatch via Wave 0 `sendPromptWithBehavior`.
+        // Active-turn `.steer` dispatch via Wave 0 `sendPromptWithBehavior`.
         let draftText = composerText
         let draftDirective = slashDirective
         let draftQuotes = quotedDiffSnippets
@@ -730,10 +755,7 @@ extension OrbitIosStore {
                 if self.selectedHostId == hid && self.selectedAgentId == aid {
                     self.reloadAgentStage(hostId: hid, agentId: aid)
                 }
-                let toastText = effectiveBehavior == .interrupt
-                    ? OrbitL10n.tr("Interrupted & sent")
-                    : OrbitL10n.tr("Steered active turn")
-                self.showToast(toastText)
+                self.showToast(OrbitL10n.tr("Steered active turn"))
             case .stale:
                 break
             case let .failure(msg):

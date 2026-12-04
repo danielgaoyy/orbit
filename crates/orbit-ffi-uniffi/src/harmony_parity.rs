@@ -2265,6 +2265,7 @@ mod tests {
                 context_window_tokens: 200_000,
                 total_used_tokens: 50_000,
                 occupancy_percent: 25.0,
+                level: orbit_protocol::ContextOccupancyLevel::Normal,
                 segments: vec![orbit_protocol::ContextSegment {
                     category: "history".into(),
                     label: "History".into(),

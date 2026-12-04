@@ -9969,6 +9969,28 @@
         }
       }
     },
+    "Hold to choose Queue, Steer, or Stop": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to choose Queue, Steer, or Stop"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按选择排队、引导或仅停止生成"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しでキュー、ステア、または停止を選択"
+          }
+        }
+      }
+    },
     "Hold to choose Queue, Steer, Interrupt, or Stop": {
       "localizations": {
         "en": {
@@ -24749,6 +24771,72 @@
           "stringUnit": {
             "state": "translated",
             "value": "ピア"
+          }
+        }
+      }
+    },
+    "API error": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API error"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API 错误"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API エラー"
+          }
+        }
+      }
+    },
+    "Recovered after 1 retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recovered after 1 retry"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试 1 次后恢复"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 回の再試行後に復旧しました"
+          }
+        }
+      }
+    },
+    "Recovered after %d retries": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recovered after %d retries"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试 %d 次后恢复"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 回の再試行後に復旧しました"
           }
         }
       }

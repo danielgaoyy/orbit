@@ -4461,6 +4461,8 @@ fn check_mesh_token_forbidden_request_id(req: &WireMessage) -> Option<Uuid> {
         | WireMessage::UpsertHostProject { request_id, .. }
         | WireMessage::DeleteHostProject { request_id, .. }
         | WireMessage::SetHostProjectOrder { request_id, .. }
+        | WireMessage::MergeHostClientUiPrefs { request_id, .. }
+        | WireMessage::ReorderPinnedAgents { request_id, .. }
         | WireMessage::NotifyFleetVaultChanged { request_id, .. }
         | WireMessage::CreateTerminal { request_id, .. }
         | WireMessage::AttachTerminal { request_id, .. }
@@ -7352,6 +7354,23 @@ async fn handle_wire_rpc(
         {
             Ok(state) => Some(WireMessage::HostSyncStateSnapshot { request_id, state }),
             Err(e) => Some(rpc_err(request_id, "set_project_order_failed", e)),
+        },
+        WireMessage::MergeHostClientUiPrefs { request_id, prefs } => {
+            match runtime.orchestrator.merge_host_client_ui_prefs(prefs) {
+                Ok(state) => Some(WireMessage::HostSyncStateSnapshot { request_id, state }),
+                Err(e) => Some(rpc_err(request_id, "merge_ui_prefs_failed", e)),
+            }
+        }
+        WireMessage::ReorderPinnedAgents {
+            request_id,
+            ordered_agent_ids,
+            updated_at_ms,
+        } => match runtime
+            .orchestrator
+            .reorder_pinned_agents(ordered_agent_ids, updated_at_ms)
+        {
+            Ok(_) => Some(WireMessage::Ack { request_id }),
+            Err(e) => Some(rpc_err(request_id, "reorder_pinned_agents_failed", e)),
         },
         WireMessage::GetWorkspaceBoard {
             request_id,

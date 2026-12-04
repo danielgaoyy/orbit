@@ -38445,6 +38445,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );
@@ -43979,6 +43980,7 @@ mod tests {
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );
@@ -44178,6 +44180,7 @@ mod tests {
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );
@@ -44852,6 +44855,7 @@ mod tests {
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );
@@ -45106,6 +45110,7 @@ mod tests {
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );
@@ -45155,6 +45160,7 @@ mod tests {
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );
@@ -47643,6 +47649,7 @@ mod tests {
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );
@@ -47817,6 +47824,7 @@ mod tests {
             board_cas_supported: false,
             composer_draft_sync_supported: false,
             supports_rich_side_sessions: false,
+            supports_exact_create_mode: false,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -55414,6 +55422,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     composer_draft_sync_supported: false,
                     supports_rich_side_sessions: false,
+                    supports_exact_create_mode: false,
                 },
             },
         );

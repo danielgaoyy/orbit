@@ -729,6 +729,24 @@ impl ConnectedHostsManager {
             .flatten()
     }
 
+    /// Returns `true` iff the connected peer daemon in `mesh_id` explicitly advertised
+    /// `supports_exact_create_mode` during its `Welcome` handshake.
+    pub async fn peer_supports_exact_create_mode(
+        &self,
+        mesh_id: Option<&str>,
+        target_host_id: &str,
+    ) -> bool {
+        let Ok(eff_mesh) = self.resolve_effective_mesh_id(mesh_id) else {
+            return false;
+        };
+        let links = self.links.read().await;
+        links
+            .values()
+            .find(|l| l.mesh_id == eff_mesh && l.host_id.as_deref() == Some(target_host_id))
+            .and_then(|l| l.remote_info.as_ref())
+            .is_some_and(|info| info.supports_exact_create_mode)
+    }
+
     /// Legacy unscoped RPC helper (fails closed if multiple independent meshes exist).
     pub async fn send_rpc(
         &self,

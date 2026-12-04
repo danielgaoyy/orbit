@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
     ActiveTurnBehavior, AgentMessageKind, ArtifactKind, BestOfNCandidateSpec, BrowserActionRequest,
@@ -265,7 +266,7 @@ pub fn list_tool_definitions_for_caller(
                             "model": { "type": "string" },
                             "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                             "fast_mode": { "type": "boolean" },
-                            "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit to inherit; 'ask'=prompt." },
+                            "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit=inherit." },
                             "profile_id": { "type": "string" },
                             "worktree": { "type": "boolean" },
                             "branch": { "type": "string" },
@@ -1110,17 +1111,64 @@ async fn execute_tool_inner(
         }
         // ==================== AGENTS ====================
         "create_agent" | "dispatch_conversation" => Box::pin(async move {
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            let caller_ceiling = resolve_caller_authority_ceiling(
+                caller_agent_id,
+                caller.as_ref(),
+                account_default_mode.clone(),
+            )?;
             let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
             let creates_primary_conversation = caller_agent_id.is_none() || caller_is_router;
             let profile_id = opt_str(args, "profile_id").or_else(|| opt_str(args, "profile"));
-            let local_profile = if target_host.is_none() {
-                profile_id.as_deref().and_then(|pid| {
-                    rt.store
-                        .get_profile(pid)
-                        .ok()
-                        .flatten()
-                        .or_else(|| rt.store.get_profile_by_name(pid).ok().flatten())
-                })
+            let selected_profile = if let Some(ref remote_host_id) = target_host {
+                if let Some(pid) = profile_id.as_deref() {
+                    let req_id = Uuid::new_v4();
+                    let resp = send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        req_id,
+                        WireMessage::ListProfiles { request_id: req_id },
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to resolve profile `{pid}` on remote host `{remote_host_id}`"
+                        )
+                    })?;
+                    let profiles = match resp {
+                        WireMessage::ProfilesSnapshot { profiles, .. } => profiles,
+                        WireMessage::RpcError { message, .. } => {
+                            anyhow::bail!(
+                                "failed to resolve profile `{pid}` on remote host `{remote_host_id}`: {message}"
+                            );
+                        }
+                        other => {
+                            anyhow::bail!(
+                                "unexpected reply while resolving profile `{pid}` on remote host `{remote_host_id}`: {other:?}"
+                            );
+                        }
+                    };
+                    let found = profiles
+                        .into_iter()
+                        .find(|p| p.profile_id == pid || p.name == pid)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "profile `{pid}` not found on remote host `{remote_host_id}`"
+                            )
+                        })?;
+                    Some(found)
+                } else {
+                    None
+                }
+            } else if let Some(pid) = profile_id.as_deref() {
+                let found = match rt.store.get_profile(pid)? {
+                    Some(p) => Some(p),
+                    None => rt.store.get_profile_by_name(pid)?,
+                }
+                .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
+                Some(found)
             } else {
                 None
             };
@@ -1128,7 +1176,7 @@ async fn execute_tool_inner(
             let explicit_acp_agent_id = opt_str(args, "acp_agent_id");
             let (provider, inline_model) = if let Some(provider_raw) = explicit_provider {
                 parse_provider_and_model(&provider_raw)?
-            } else if let Some(ref prof) = local_profile {
+            } else if let Some(ref prof) = selected_profile {
                 (prof.provider, None)
             } else if caller_is_router
                 && caller
@@ -1149,25 +1197,40 @@ async fn execute_tool_inner(
                     "missing required string argument `provider` (or supply `profile_id`)"
                 );
             };
-            let resolved_acp_agent_id = explicit_acp_agent_id.or_else(|| {
-                (provider == ProviderKind::Acp)
-                    .then(|| caller.as_ref().and_then(|c| c.acp_agent_id.clone()))
-                    .flatten()
-            });
+            let resolved_acp_agent_id = explicit_acp_agent_id
+                .or_else(|| {
+                    (provider == ProviderKind::Acp)
+                        .then(|| {
+                            selected_profile
+                                .as_ref()
+                                .and_then(|p| p.acp_agent_id.clone())
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    (provider == ProviderKind::Acp)
+                        .then(|| caller.as_ref().and_then(|c| c.acp_agent_id.clone()))
+                        .flatten()
+                });
             let model = opt_str(args, "model")
                 .or(inline_model)
-                .or_else(|| local_profile.as_ref().and_then(|p| p.model.clone()));
+                .or_else(|| selected_profile.as_ref().and_then(|p| p.model.clone()));
             let effort = opt_str(args, "effort")
                 .and_then(|s| ReasoningEffort::from_slug(&s))
-                .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
+                .or_else(|| selected_profile.as_ref().and_then(|p| p.effort));
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
-            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
-            let mode = resolve_spawned_session_mode(
-                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
-                local_profile.as_ref().map(|p| p.mode.clone()),
+            let explicit_mode_req = parse_spawn_mode_arg(opt_str(args, "mode").as_deref());
+            let resolved_mode = resolve_spawned_session_mode(
+                explicit_mode_req.clone(),
+                selected_profile.as_ref().map(|p| p.mode.clone()),
                 caller.as_ref(),
                 account_default_mode,
             );
+            let mode = enforce_spawn_mode_authority(
+                &explicit_mode_req,
+                resolved_mode,
+                caller_ceiling.as_ref(),
+            )?;
             let initial_prompt = opt_str(args, "initial_prompt")
                 .or_else(|| opt_str(args, "prompt"))
                 .unwrap_or_default();
@@ -1244,7 +1307,31 @@ async fn execute_tool_inner(
                         "remote `create_agent` requires `workspace_id` or `cwd` on host `{remote_host_id}`"
                     );
                 }
+                // Pre-flight capability guard: older remote daemons ignore `orbit.mode_exact` and
+                // overwrite `SessionMode::Default` ("Ask") with a selected profile's mode. Check
+                // unconditionally for any exact Ask + profile create so a concurrent remote profile
+                // edit between `ListProfiles` and `CreateAgent` can never widen the session.
+                if matches!(mode, SessionMode::Default)
+                    && let Some(ref prof) = selected_profile
+                    && !rt
+                        .connected_hosts
+                        .peer_supports_exact_create_mode(target_mesh_id.as_deref(), remote_host_id)
+                        .await
+                {
+                    if let Some(ref idem) = idempotency_key {
+                        let _ = rt.store.delete_pending_receipt("create_agent", idem);
+                    }
+                    anyhow::bail!(
+                        "remote host `{remote_host_id}` does not support exact `default` (Ask) mode overrides with profile `{}` (profile mode `{:?}`); upgrade the remote host daemon or omit `profile_id`",
+                        prof.profile_id,
+                        prof.mode
+                    );
+                }
                 let mut remote_init_labels = HashMap::new();
+                remote_init_labels.insert(
+                    crate::manager::LABEL_MODE_EXACT.to_string(),
+                    "1".to_string(),
+                );
                 if let Some(ref sc) = caller_scope {
                     sc.write_labels(&mut remote_init_labels);
                 }
@@ -1277,7 +1364,7 @@ async fn execute_tool_inner(
                         model,
                         effort,
                         fast_mode,
-                        mode,
+                        mode: mode.clone(),
                         initial_prompt,
                         initial_display_prompt: None,
                         initial_badges: Vec::new(),
@@ -1324,6 +1411,48 @@ async fn execute_tool_inner(
                     }
                     _ => anyhow::bail!("unexpected remote reply to create_agent"),
                 };
+                // Defense-in-depth post-create verification: if a remote peer (or concurrent
+                // profile edit) widened the spawned mode beyond the requested mode, abort and
+                // delete the over-privileged remote agent immediately.
+                if !crate::workflows::session_mode_ceiling_allows(&mode, &remote_agent.mode) {
+                    let del_req_id = Uuid::new_v4();
+                    let del_res = send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        del_req_id,
+                        WireMessage::DeleteAgent {
+                            request_id: del_req_id,
+                            agent_id: remote_agent.agent_id.clone(),
+                        },
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                    let cleanup_status = match del_res {
+                        Ok(WireMessage::Ack { .. }) => "aborted and removed".to_string(),
+                        Ok(WireMessage::RpcError { message, .. }) => format!(
+                            "aborted, but automatic remote deletion failed ({message}); delete `{}` on `{remote_host_id}` manually",
+                            remote_agent.agent_id
+                        ),
+                        Ok(other) => format!(
+                            "aborted, but automatic remote deletion returned unexpected reply `{other:?}`; verify `{}` on `{remote_host_id}` is removed",
+                            remote_agent.agent_id
+                        ),
+                        Err(err) => format!(
+                            "aborted, but automatic remote deletion failed ({err}); delete `{}` on `{remote_host_id}` manually",
+                            remote_agent.agent_id
+                        ),
+                    };
+                    if let Some(ref idem) = idempotency_key {
+                        let _ = rt.store.delete_pending_receipt("create_agent", idem);
+                    }
+                    anyhow::bail!(
+                        "remote host `{remote_host_id}` created agent `{}` with wider mode `{:?}` than requested `{:?}`; {cleanup_status}",
+                        remote_agent.agent_id,
+                        remote_agent.mode,
+                        mode
+                    );
+                }
                 // Backwards-compatible fallback for older remote daemons that do not yet honor
                 // `CreateAgent.labels`: stamp routing labels immediately if missing.
                 if caller_is_router
@@ -1397,6 +1526,7 @@ async fn execute_tool_inner(
                             effort,
                             fast_mode,
                             mode,
+                            profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
                             initial_prompt,
                             initial_display_prompt: None,
                             initial_badges: Vec::new(),
@@ -1478,7 +1608,29 @@ async fn execute_tool_inner(
             let agent_id = str_arg(args, "agent_id")?;
             let prompt = str_arg(args, "prompt")?;
             let behavior = parse_turn_behavior(opt_str(args, "active_turn_behavior").as_deref());
-            let session_mode = opt_str(args, "session_mode").map(|s| parse_session_mode(&s));
+            let session_mode = match opt_str(args, "session_mode") {
+                Some(raw) => Some(parse_runtime_session_mode(&raw)?),
+                None => None,
+            };
+            if let Some(ref requested_mode) = session_mode {
+                if target_host.is_some() {
+                    anyhow::bail!(
+                        "remote_session_mode_unsupported: remote `send_agent_prompt` cannot atomically switch `session_mode`; call `orbit_agent(action=\"set_mode\", host_id=...)` first"
+                    );
+                }
+                let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+                authorize_mode_mutation(
+                    rt,
+                    caller_agent_id,
+                    caller.as_ref(),
+                    None,
+                    target_mesh_id.as_deref(),
+                    &agent_id,
+                    requested_mode,
+                    account_default_mode,
+                )
+                .await?;
+            }
             let notify_on_finish = args
                 .get("notify_on_finish")
                 .and_then(|v| v.as_bool())
@@ -1861,71 +2013,118 @@ async fn execute_tool_inner(
             let model = opt_str(args, "model");
             let effort = opt_str(args, "effort").and_then(|s| ReasoningEffort::from_slug(&s));
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
-            let mode = opt_str(args, "mode").map(|s| parse_session_mode(&s));
-            let labels: Option<HashMap<String, String>> = args
+            let mode = match opt_str(args, "mode") {
+                Some(raw) => Some(parse_runtime_session_mode(&raw)?),
+                None => None,
+            };
+            if let Some(ref requested_mode) = mode {
+                let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+                authorize_mode_mutation(
+                    rt,
+                    caller_agent_id,
+                    caller.as_ref(),
+                    target_host.as_deref(),
+                    target_mesh_id.as_deref(),
+                    &agent_id,
+                    requested_mode,
+                    account_default_mode,
+                )
+                .await?;
+            } else {
+                authorize_agent_ownership(
+                    rt,
+                    caller_agent_id,
+                    caller.as_ref(),
+                    target_host.as_deref(),
+                    target_mesh_id.as_deref(),
+                    &agent_id,
+                    "agent_update_forbidden",
+                )
+                .await?;
+            }
+            let mut labels: Option<HashMap<String, String>> = args
                 .get("labels")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
+            if let Some(ref mut map) = labels {
+                crate::manager::strip_server_owned_agent_labels(map);
+            }
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = send_scoped_peer_rpc(
+                let resp = send_scoped_peer_rpc(
                     rt,
                     target_mesh_id.as_deref(),
                     remote_host_id,
-                        req_id,
-                        WireMessage::UpdateAgent {
-                            request_id: req_id,
-                            agent_id: agent_id.clone(),
-                            title,
-                            model,
-                            effort,
-                            fast_mode,
-                            mode,
-                            labels,
-                            handle: opt_str(args, "handle"),
-                            task_summary: opt_str(args, "task_summary"),
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?;
-                return Ok(json!({ "ok": true, "agent_id": agent_id }));
-            }
-            let updated = rt
-                .orchestrator
-                .update_agent(
-                    &agent_id,
-                    title,
-                    model,
-                    effort,
-                    fast_mode,
-                    mode,
-                    labels,
-                    opt_str(args, "handle"),
-                    opt_str(args, "task_summary"),
+                    req_id,
+                    WireMessage::UpdateAgent {
+                        request_id: req_id,
+                        agent_id: agent_id.clone(),
+                        title,
+                        model,
+                        effort,
+                        fast_mode,
+                        mode,
+                        labels,
+                        handle: opt_str(args, "handle"),
+                        task_summary: opt_str(args, "task_summary"),
+                    },
+                    Duration::from_secs(15),
                 )
                 .await?;
+                if let WireMessage::RpcError { message, .. } = resp {
+                    anyhow::bail!("remote update_agent failed on `{remote_host_id}`: {message}");
+                }
+                return Ok(json!({ "ok": true, "agent_id": agent_id }));
+            }
+            let updated = Box::pin(rt.orchestrator.update_agent(
+                &agent_id,
+                title,
+                model,
+                effort,
+                fast_mode,
+                mode,
+                labels,
+                opt_str(args, "handle"),
+                opt_str(args, "task_summary"),
+            ))
+            .await?;
             Ok(json!({ "agent": updated }))
         }
 
         "set_agent_mode" => {
             let agent_id = str_arg(args, "agent_id")?;
-            let mode = parse_session_mode(&str_arg(args, "mode")?);
+            let mode = parse_runtime_session_mode(&str_arg(args, "mode")?)?;
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            authorize_mode_mutation(
+                rt,
+                caller_agent_id,
+                caller.as_ref(),
+                target_host.as_deref(),
+                target_mesh_id.as_deref(),
+                &agent_id,
+                &mode,
+                account_default_mode,
+            )
+            .await?;
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = send_scoped_peer_rpc(
+                let resp = send_scoped_peer_rpc(
                     rt,
                     target_mesh_id.as_deref(),
                     remote_host_id,
-                        req_id,
-                        WireMessage::SetSessionMode {
-                            request_id: req_id,
-                            agent_id: agent_id.clone(),
-                            mode,
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?;
+                    req_id,
+                    WireMessage::SetSessionMode {
+                        request_id: req_id,
+                        agent_id: agent_id.clone(),
+                        mode,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?;
+                if let WireMessage::RpcError { message, .. } = resp {
+                    anyhow::bail!("remote set_agent_mode failed on `{remote_host_id}`: {message}");
+                }
             } else {
-                rt.orchestrator.set_session_mode(&agent_id, mode).await?;
+                Box::pin(rt.orchestrator.set_session_mode(&agent_id, mode)).await?;
             }
             Ok(json!({ "ok": true, "agent_id": agent_id }))
         }
@@ -2505,19 +2704,71 @@ async fn execute_tool_inner(
             let name = str_arg(args, "name")?;
             let cron = str_arg(args, "cron")?;
             let prompt = str_arg(args, "prompt")?;
-            let provider_raw = opt_str(args, "provider").unwrap_or_else(|| "claude_code".into());
-            let (provider, inline_model) = parse_provider_and_model(&provider_raw)?;
-            let model = opt_str(args, "model").or(inline_model);
-            let effort = opt_str(args, "effort").and_then(|s| ReasoningEffort::from_slug(&s));
             let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
-            let mode = resolve_spawned_session_mode(
-                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
-                None,
-                caller
+            let caller_ceiling = resolve_caller_authority_ceiling(
+                caller_agent_id,
+                caller.as_ref(),
+                account_default_mode.clone(),
+            )?;
+            let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
+            let profile_id = opt_str(args, "profile_id").or_else(|| opt_str(args, "profile"));
+            let local_profile = if let Some(pid) = profile_id.as_deref() {
+                let found = match rt.store.get_profile(pid)? {
+                    Some(p) => Some(p),
+                    None => rt.store.get_profile_by_name(pid)?,
+                }
+                .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
+                Some(found)
+            } else {
+                None
+            };
+            let (provider, inline_model) = if let Some(provider_raw) = opt_str(args, "provider") {
+                parse_provider_and_model(&provider_raw)?
+            } else if let Some(ref prof) = local_profile {
+                (prof.provider, None)
+            } else if caller_is_router
+                && caller
                     .as_ref()
-                    .filter(|c| !matches!(c.mode, SessionMode::Plan)),
+                    .is_some_and(|c| c.provider == ProviderKind::Acp)
+            {
+                (
+                    pick_router_fallback_coding_provider(rt, target_mesh_id.as_deref(), None).await,
+                    None,
+                )
+            } else if let Some(ref c) = caller {
+                (c.provider, None)
+            } else {
+                (ProviderKind::ClaudeCode, None)
+            };
+            let resolved_acp_agent_id = opt_str(args, "acp_agent_id")
+                .or_else(|| {
+                    (provider == ProviderKind::Acp)
+                        .then(|| local_profile.as_ref().and_then(|p| p.acp_agent_id.clone()))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (provider == ProviderKind::Acp)
+                        .then(|| caller.as_ref().and_then(|c| c.acp_agent_id.clone()))
+                        .flatten()
+                });
+            let model = opt_str(args, "model")
+                .or(inline_model)
+                .or_else(|| local_profile.as_ref().and_then(|p| p.model.clone()));
+            let effort = opt_str(args, "effort")
+                .and_then(|s| ReasoningEffort::from_slug(&s))
+                .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
+            let explicit_mode_req = parse_spawn_mode_arg(opt_str(args, "mode").as_deref());
+            let resolved_mode = resolve_spawned_session_mode(
+                explicit_mode_req.clone(),
+                local_profile.as_ref().map(|p| p.mode.clone()),
+                caller.as_ref(),
                 account_default_mode,
             );
+            let mode = enforce_spawn_mode_authority(
+                &explicit_mode_req,
+                resolved_mode,
+                caller_ceiling.as_ref(),
+            )?;
             let cwd = opt_str(args, "cwd")
                 .or_else(|| caller.as_ref().map(|c| c.cwd.clone()))
                 .ok_or_else(|| anyhow::anyhow!("`cwd` is required"))?;
@@ -2532,15 +2783,16 @@ async fn execute_tool_inner(
                 cwd,
                 workspace_id: opt_str(args, "workspace_id"),
                 provider,
-                acp_agent_id: opt_str(args, "acp_agent_id"),
+                acp_agent_id: resolved_acp_agent_id,
                 model,
                 effort,
                 fast_mode: args
                     .get("fast_mode")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                    .unwrap_or_else(|| local_profile.as_ref().is_some_and(|p| p.fast_mode)),
                 mode,
-                profile_id: opt_str(args, "profile_id"),
+                mode_exact: true,
+                profile_id,
                 worktree: args
                     .get("worktree")
                     .and_then(|v| v.as_bool())
@@ -3020,6 +3272,7 @@ async fn execute_tool_inner_collab(
                         WireMessage::AgentsSnapshot { agents, .. } => {
                             is_remote_worker_spawned_by_caller(
                                 &agents,
+                                remote_host_id,
                                 &agent_id,
                                 cid,
                                 &rt.host_info.host_id,
@@ -3076,7 +3329,7 @@ async fn execute_tool_inner_collab(
                 }
             } else if let Some(cid) = caller_agent_id {
                 // Unconditionally verify local worker ownership for EVERY agent caller.
-                if !is_worker_spawned_by_caller(&rt.store, &agent_id, cid)? {
+                if !is_worker_spawned_by_caller(&rt.store, &rt.host_info.host_id, &agent_id, cid)? {
                     anyhow::bail!(
                         "caller `{cid}` can only resolve permissions for workers it routed or spawned; escalate unrelated session `{agent_id}` to the human"
                     );
@@ -3246,6 +3499,7 @@ async fn execute_tool_inner_collab(
                         WireMessage::AgentsSnapshot { agents, .. } => {
                             if !is_remote_worker_spawned_by_caller(
                                 &agents,
+                                remote_host_id,
                                 &agent_id,
                                 cid,
                                 &rt.host_info.host_id,
@@ -3276,7 +3530,12 @@ async fn execute_tool_inner_collab(
                             "only the Personal Agent may recommend permission decisions; caller `{cid}` is not the authorized Personal Agent"
                         );
                     }
-                    if !is_worker_spawned_by_caller(&rt.store, &agent_id, cid)? {
+                    if !is_worker_spawned_by_caller(
+                        &rt.store,
+                        &rt.host_info.host_id,
+                        &agent_id,
+                        cid,
+                    )? {
                         anyhow::bail!(
                             "Personal Router can only recommend permissions for workers it spawned (`parent_agent_id == router_id`); unrelated session `{agent_id}` is not owned by `{cid}`"
                         );
@@ -3655,13 +3914,16 @@ async fn execute_tool_inner_collab(
                 .ok_or_else(|| anyhow::anyhow!("workspace `{ws_id}` not found"))?;
             let handle = opt_str(args, "handle");
             let profile_id = opt_str(args, "profile_id").or_else(|| opt_str(args, "profile"));
-            let local_profile = profile_id.as_deref().and_then(|pid| {
-                rt.store
-                    .get_profile(pid)
-                    .ok()
-                    .flatten()
-                    .or_else(|| rt.store.get_profile_by_name(pid).ok().flatten())
-            });
+            let local_profile = if let Some(pid) = profile_id.as_deref() {
+                let found = match rt.store.get_profile(pid)? {
+                    Some(p) => Some(p),
+                    None => rt.store.get_profile_by_name(pid)?,
+                }
+                .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
+                Some(found)
+            } else {
+                None
+            };
             let explicit_provider = opt_str(args, "provider");
             let explicit_acp_agent_id = opt_str(args, "acp_agent_id");
             let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
@@ -3696,12 +3958,23 @@ async fn execute_tool_inner_collab(
                 .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
             let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
-            let mode = resolve_spawned_session_mode(
-                parse_spawn_mode_arg(opt_str(args, "mode").as_deref()),
+            let caller_ceiling = resolve_caller_authority_ceiling(
+                caller_agent_id,
+                caller.as_ref(),
+                account_default_mode.clone(),
+            )?;
+            let explicit_mode_req = parse_spawn_mode_arg(opt_str(args, "mode").as_deref());
+            let resolved_mode = resolve_spawned_session_mode(
+                explicit_mode_req.clone(),
                 local_profile.as_ref().map(|p| p.mode.clone()),
                 caller.as_ref(),
                 account_default_mode,
             );
+            let mode = enforce_spawn_mode_authority(
+                &explicit_mode_req,
+                resolved_mode,
+                caller_ceiling.as_ref(),
+            )?;
             let initial_prompt = opt_str(args, "initial_prompt")
                 .or_else(|| opt_str(args, "prompt"))
                 .unwrap_or_default();
@@ -3767,6 +4040,7 @@ async fn execute_tool_inner_collab(
                     effort,
                     fast_mode,
                     mode,
+                    profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
                     initial_prompt,
                     initial_display_prompt: None,
                     initial_badges: Vec::new(),
@@ -3842,6 +4116,84 @@ async fn execute_tool_inner_collab(
 
             let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
             let fork_as_subagent = caller_agent_id.is_some() && !caller_is_router;
+            if let Some(cid) = caller_agent_id {
+                let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+                let caller_ceiling = resolve_caller_authority_ceiling(
+                    Some(cid),
+                    caller.as_ref(),
+                    account_default_mode,
+                )?;
+                if let Some(ref remote_host_id) = target_host {
+                    let agents_req_id = Uuid::new_v4();
+                    let agents_resp = send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        agents_req_id,
+                        WireMessage::ListAgents {
+                            request_id: agents_req_id,
+                            workspace_id: None,
+                            parent_agent_id: None,
+                            include_background: true,
+                            include_archived: true,
+                        },
+                        Duration::from_secs(15),
+                    )
+                    .await?;
+                    let remote_agents = match agents_resp {
+                        WireMessage::AgentsSnapshot { agents, .. } => agents,
+                        WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
+                        _ => anyhow::bail!("unexpected remote reply while authorizing fork_agent"),
+                    };
+                    if !caller_is_router
+                        && !is_remote_worker_spawned_by_caller(
+                            &remote_agents,
+                            remote_host_id,
+                            &source_agent_id,
+                            cid,
+                            &rt.host_info.host_id,
+                        )
+                    {
+                        anyhow::bail!(
+                            "fork_forbidden: caller `{cid}` cannot fork unrelated remote agent `{source_agent_id}`"
+                        );
+                    }
+                    if let Some(src) = remote_agents.iter().find(|a| a.agent_id == source_agent_id)
+                        && let Some(ref ceiling) = caller_ceiling
+                        && !crate::workflows::session_mode_ceiling_allows(ceiling, &src.mode)
+                    {
+                        anyhow::bail!(
+                            "mode_escalation_denied: caller mode `{ceiling:?}` cannot fork source `{source_agent_id}` with wider mode `{:?}`",
+                            src.mode
+                        );
+                    }
+                } else {
+                    let src = rt.store.get_agent(&source_agent_id)?.ok_or_else(|| {
+                        anyhow::anyhow!("source agent `{source_agent_id}` not found")
+                    })?;
+                    if !caller_is_router
+                        && source_agent_id != cid
+                        && !is_worker_spawned_by_caller(
+                            &rt.store,
+                            &rt.host_info.host_id,
+                            &source_agent_id,
+                            cid,
+                        )?
+                    {
+                        anyhow::bail!(
+                            "fork_forbidden: caller `{cid}` can only fork itself or workers it spawned; cannot fork unrelated agent `{source_agent_id}`"
+                        );
+                    }
+                    if let Some(ref ceiling) = caller_ceiling
+                        && !crate::workflows::session_mode_ceiling_allows(ceiling, &src.mode)
+                    {
+                        anyhow::bail!(
+                            "mode_escalation_denied: caller mode `{ceiling:?}` cannot fork source `{source_agent_id}` with wider mode `{:?}`",
+                            src.mode
+                        );
+                    }
+                }
+            }
 
             let (agent, workspace) = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
@@ -6181,7 +6533,7 @@ fn parse_provider_and_model(raw: &str) -> anyhow::Result<(ProviderKind, Option<S
 
 /// Parsed `mode` parameter for agent/peer/schedule/workflow spawn tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SpawnModeRequest {
+pub enum SpawnModeRequest {
     /// Omitted or explicitly `"inherit"`.
     Inherit,
     /// Caller passed `"default"`, which LLMs frequently mistake for "inherit default"
@@ -6227,7 +6579,7 @@ pub(crate) fn parse_spawn_mode_arg(raw: Option<&str>) -> SpawnModeRequest {
 ///      falling back to its own non-`Plan` mode, then `SessionMode::AcceptEdits`.
 ///    - External callers without a caller session use account-wide `default_session_mode`
 ///      (excluding `Plan`), else `SessionMode::AcceptEdits`.
-pub(crate) fn resolve_spawned_session_mode(
+pub fn resolve_spawned_session_mode(
     explicit_mode: SpawnModeRequest,
     profile_mode: Option<SessionMode>,
     caller: Option<&orbit_protocol::AgentSummary>,
@@ -6269,15 +6621,188 @@ pub(crate) fn resolve_spawned_session_mode(
     baseline
 }
 
-fn parse_session_mode(raw: &str) -> SessionMode {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "default" | "ask" | "always_ask" | "always-ask" => SessionMode::Default,
-        "auto" | "guardian" => SessionMode::Auto,
-        "plan" => SessionMode::Plan,
-        "accept_edits" | "accept-edits" => SessionMode::AcceptEdits,
-        "full_access" | "full-access" | "bypass" => SessionMode::FullAccess,
-        other => SessionMode::Custom(other.to_string()),
+fn parse_runtime_session_mode(raw: &str) -> anyhow::Result<SessionMode> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("`mode` must be a non-empty permission mode string");
     }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "inherit" => anyhow::bail!(
+            "`mode: \"inherit\"` is only supported when spawning new sessions/schedules/workflows; omit `mode`/`session_mode` to preserve the target agent's existing mode"
+        ),
+        "default" | "ask" | "always_ask" | "always-ask" => Ok(SessionMode::Default),
+        "auto" | "guardian" => Ok(SessionMode::Auto),
+        "plan" => Ok(SessionMode::Plan),
+        "accept_edits" | "accept-edits" => Ok(SessionMode::AcceptEdits),
+        "full_access" | "full-access" | "bypass" => Ok(SessionMode::FullAccess),
+        other => Ok(SessionMode::Custom(other.to_string())),
+    }
+}
+
+/// Resolve the maximum `SessionMode` authority ceiling for an MCP tool caller.
+///
+/// - Human / external operator (`caller_agent_id == None`): `Ok(None)` (unrestricted).
+/// - Agent caller (`Some(cid)`) whose agent record cannot be found: fails closed with an error.
+/// - `PersonalRouter`: the higher privilege rank between the account-wide baseline
+///   (`account_default_mode` excluding transient `Plan`, defaulting to `AcceptEdits`) and the
+///   router's own non-`Plan` active `SessionMode`. Thus a fresh router running in default `Auto`
+///   can dispatch `AcceptEdits` coding conversations, while `FullAccess` still requires either
+///   an explicit `FullAccess` account default or switching the Personal Router itself to
+///   `FullAccess`.
+/// - Regular `Conversation` / `Subagent`: strictly the caller's own active `SessionMode`.
+pub fn resolve_caller_authority_ceiling(
+    caller_agent_id: Option<&str>,
+    caller: Option<&orbit_protocol::AgentSummary>,
+    account_default_mode: Option<SessionMode>,
+) -> anyhow::Result<Option<SessionMode>> {
+    let Some(cid) = caller_agent_id else {
+        return Ok(None);
+    };
+    let Some(c) = caller else {
+        anyhow::bail!(
+            "unknown_caller_agent: caller `{cid}` not found; refusing privileged mode operation"
+        );
+    };
+    if c.is_personal_router() {
+        let account_baseline = account_default_mode
+            .filter(|m| !matches!(m, SessionMode::Plan))
+            .unwrap_or(SessionMode::AcceptEdits);
+        let ceiling = if !matches!(c.mode, SessionMode::Plan)
+            && crate::workflows::session_mode_privilege_rank(&c.mode)
+                > crate::workflows::session_mode_privilege_rank(&account_baseline)
+        {
+            c.mode.clone()
+        } else {
+            account_baseline
+        };
+        Ok(Some(ceiling))
+    } else {
+        Ok(Some(c.mode.clone()))
+    }
+}
+
+/// Enforce the caller's authority ceiling when spawning a new agent, peer, or schedule.
+///
+/// - Explicit escalation requests (`Explicit(m)` exceeding ceiling) are rejected with a clear error.
+/// - Inherited/profile-derived modes exceeding ceiling (e.g., a `Plan` parent referencing a
+///   `FullAccess` profile without specifying `mode`) are clamped to `ceiling`.
+pub fn enforce_spawn_mode_authority(
+    explicit_req: &SpawnModeRequest,
+    resolved_mode: SessionMode,
+    caller_ceiling: Option<&SessionMode>,
+) -> anyhow::Result<SessionMode> {
+    let Some(ceiling) = caller_ceiling else {
+        return Ok(resolved_mode);
+    };
+    if crate::workflows::session_mode_ceiling_allows(ceiling, &resolved_mode) {
+        return Ok(resolved_mode);
+    }
+    if matches!(explicit_req, SpawnModeRequest::Explicit(_)) {
+        anyhow::bail!(
+            "mode_escalation_denied: caller ceiling `{ceiling:?}` cannot grant explicit mode `{resolved_mode:?}`"
+        );
+    }
+    Ok(ceiling.clone())
+}
+
+/// Verify that an agent caller owns `target_agent_id` (self, descendant worker, or Personal Router).
+#[allow(clippy::too_many_arguments)]
+async fn authorize_agent_ownership(
+    rt: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
+    caller: Option<&orbit_protocol::AgentSummary>,
+    target_host: Option<&str>,
+    target_mesh_id: Option<&str>,
+    target_agent_id: &str,
+    error_code: &str,
+) -> anyhow::Result<()> {
+    let Some(cid) = caller_agent_id else {
+        return Ok(());
+    };
+    if caller.is_none() {
+        anyhow::bail!("unknown_caller_agent: caller `{cid}` not found");
+    }
+    let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
+    if caller_is_router {
+        return Ok(());
+    }
+    if let Some(remote_host_id) = target_host {
+        let agents_req_id = Uuid::new_v4();
+        let agents_resp = send_scoped_peer_rpc(
+            rt,
+            target_mesh_id,
+            remote_host_id,
+            agents_req_id,
+            WireMessage::ListAgents {
+                request_id: agents_req_id,
+                workspace_id: None,
+                parent_agent_id: None,
+                include_background: true,
+                include_archived: true,
+            },
+            Duration::from_secs(15),
+        )
+        .await?;
+        let owns_remote = match agents_resp {
+            WireMessage::AgentsSnapshot { agents, .. } => is_remote_worker_spawned_by_caller(
+                &agents,
+                remote_host_id,
+                target_agent_id,
+                cid,
+                &rt.host_info.host_id,
+            ),
+            WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
+            _ => false,
+        };
+        if !owns_remote {
+            anyhow::bail!(
+                "{error_code}: caller `{cid}` can only modify workers it spawned; cannot modify unrelated remote agent `{target_agent_id}`"
+            );
+        }
+    } else if target_agent_id != cid
+        && !is_worker_spawned_by_caller(&rt.store, &rt.host_info.host_id, target_agent_id, cid)?
+    {
+        anyhow::bail!(
+            "{error_code}: caller `{cid}` can only modify itself or workers it spawned; cannot modify unrelated agent `{target_agent_id}`"
+        );
+    }
+    Ok(())
+}
+
+/// Authorize an MCP mode-changing operation (`set_agent_mode`, `update_agent(mode=...)`, or
+/// `send_agent_prompt(session_mode=...)`) against both caller ownership and privilege ceiling.
+#[allow(clippy::too_many_arguments)]
+async fn authorize_mode_mutation(
+    rt: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
+    caller: Option<&orbit_protocol::AgentSummary>,
+    target_host: Option<&str>,
+    target_mesh_id: Option<&str>,
+    target_agent_id: &str,
+    requested_mode: &SessionMode,
+    account_default_mode: Option<SessionMode>,
+) -> anyhow::Result<()> {
+    let Some(cid) = caller_agent_id else {
+        return Ok(());
+    };
+    let ceiling = resolve_caller_authority_ceiling(Some(cid), caller, account_default_mode)?;
+    if let Some(ref c_mode) = ceiling
+        && !crate::workflows::session_mode_ceiling_allows(c_mode, requested_mode)
+    {
+        anyhow::bail!(
+            "mode_escalation_denied: caller `{cid}` with ceiling `{c_mode:?}` cannot set agent `{target_agent_id}` to `{requested_mode:?}`"
+        );
+    }
+    authorize_agent_ownership(
+        rt,
+        Some(cid),
+        caller,
+        target_host,
+        target_mesh_id,
+        target_agent_id,
+        "mode_change_forbidden",
+    )
+    .await
 }
 
 fn parse_turn_behavior(raw: Option<&str>) -> ActiveTurnBehavior {
@@ -6652,7 +7177,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "model": { "type": "string" },
                         "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                         "fast_mode": { "type": "boolean" },
-                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit to inherit; 'ask'=prompt." },
+                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit=inherit." },
                         "profile_id": { "type": "string" },
                         "cwd": { "type": "string" },
                         "worktree": { "type": "boolean" },
@@ -6703,7 +7228,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "model": { "type": "string" },
                         "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                         "fast_mode": { "type": "boolean" },
-                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit to inherit; 'ask'=prompt." },
+                        "mode": { "type": "string", "enum": ["inherit", "plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit=inherit." },
                         "profile_id": { "type": "string" },
                         "workspace_id": { "type": "string" },
                         "cwd": { "type": "string" },
@@ -6733,8 +7258,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                     "properties": {
                         "agent_id": { "type": "string" },
                         "prompt": { "type": "string" },
-                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "Mid-turn delivery: `queue` waits; `steer` injects natively where supported (else queues); `interrupt` preempts." },
-                        "session_mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"] },
+                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "Mid-turn: `queue` waits, `steer` injects (or queues), `interrupt` preempts." },
+                        "session_mode": { "type": "string", "enum": ["plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit=keep." },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "host_id": { "type": "string" },
                         "mesh_id": { "type": "string" },
@@ -6771,7 +7296,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "model": { "type": "string" },
                         "effort": { "type": "string" },
                         "fast_mode": { "type": "boolean" },
-                        "mode": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit=keep." },
                         "include_archived": { "type": "boolean" },
                         "include_background": { "type": "boolean" },
                         "host_id": { "type": "string" },
@@ -7127,6 +7652,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
 
 fn is_worker_spawned_by_caller(
     store: &orbit_store::OrbitStore,
+    local_host_id: &str,
     target_agent_id: &str,
     caller_agent_id: &str,
 ) -> anyhow::Result<bool> {
@@ -7142,19 +7668,19 @@ fn is_worker_spawned_by_caller(
         let Some(agent) = store.get_agent(&current)? else {
             return Ok(false);
         };
-        if agent.routed_by_agent_id() == Some(caller_agent_id)
-            && agent.routed_by_host_id().is_none()
-        {
+        let eff_routed_host = agent.routed_by_host_id().unwrap_or(local_host_id);
+        if agent.routed_by_agent_id() == Some(caller_agent_id) && eff_routed_host == local_host_id {
             return Ok(true);
         }
         let Some(parent_id) = agent.parent_agent_id else {
             return Ok(false);
         };
+        let eff_parent_host = agent.parent_host_id.as_deref().unwrap_or(local_host_id);
+        if eff_parent_host != local_host_id {
+            return Ok(false);
+        }
         if parent_id == caller_agent_id {
             return Ok(true);
-        }
-        if agent.parent_host_id.is_some() {
-            return Ok(false);
         }
         current = parent_id;
     }
@@ -7163,6 +7689,7 @@ fn is_worker_spawned_by_caller(
 
 fn is_remote_worker_spawned_by_caller(
     remote_agents: &[orbit_protocol::AgentSummary],
+    remote_host_id: &str,
     target_agent_id: &str,
     caller_agent_id: &str,
     caller_host_id: &str,
@@ -7180,25 +7707,19 @@ fn is_remote_worker_spawned_by_caller(
         let Some(agent) = by_id.get(current) else {
             return false;
         };
-        if agent.routed_by_agent_id() == Some(caller_agent_id)
-            && agent
-                .routed_by_host_id()
-                .is_none_or(|rh| rh == caller_host_id)
+        let eff_routed_host = agent.routed_by_host_id().unwrap_or(remote_host_id);
+        if agent.routed_by_agent_id() == Some(caller_agent_id) && eff_routed_host == caller_host_id
         {
             return true;
         }
         let Some(parent_id) = agent.parent_agent_id.as_deref() else {
             return false;
         };
-        if parent_id == caller_agent_id
-            && agent
-                .parent_host_id
-                .as_deref()
-                .is_none_or(|ph| ph == caller_host_id)
-        {
+        let eff_parent_host = agent.parent_host_id.as_deref().unwrap_or(remote_host_id);
+        if parent_id == caller_agent_id && eff_parent_host == caller_host_id {
             return true;
         }
-        if agent.parent_host_id.is_some() {
+        if eff_parent_host != remote_host_id {
             return false;
         }
         current = parent_id;
@@ -9266,5 +9787,700 @@ mod tests {
         let _ = rt.orchestrator.kill_agent(reviewer_id).await;
         rt.browser.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn spawn_and_runtime_mode_schemas_match_their_parsers() {
+        assert!(parse_runtime_session_mode("inherit").is_err());
+        assert!(parse_runtime_session_mode("  ").is_err());
+        assert_eq!(
+            parse_runtime_session_mode("ask").expect("ask"),
+            SessionMode::Default
+        );
+        assert_eq!(
+            parse_runtime_session_mode("default").expect("legacy default"),
+            SessionMode::Default
+        );
+        assert_eq!(
+            parse_runtime_session_mode("plan").expect("plan"),
+            SessionMode::Plan
+        );
+        assert_eq!(
+            parse_runtime_session_mode("full_access").expect("full_access"),
+            SessionMode::FullAccess
+        );
+
+        let defs = pack_tool_definitions();
+        for spawn_tool in [
+            "create_agent",
+            "spawn_workspace_peer",
+            "orbit_schedule",
+            "orbit_workflow",
+        ] {
+            let def = defs
+                .iter()
+                .find(|d| d.def.name == spawn_tool)
+                .unwrap_or_else(|| panic!("missing tool {spawn_tool}"));
+            let mode_enum = def.def.input_schema["properties"]["mode"]["enum"]
+                .as_array()
+                .expect("spawn mode enum");
+            assert!(
+                mode_enum.iter().any(|v| v == "inherit"),
+                "{spawn_tool} must advertise `inherit`"
+            );
+            assert!(
+                mode_enum.iter().any(|v| v == "ask"),
+                "{spawn_tool} must advertise `ask`"
+            );
+        }
+
+        let send_def = defs
+            .iter()
+            .find(|d| d.def.name == "send_agent_prompt")
+            .expect("send_agent_prompt");
+        let send_enum = send_def.def.input_schema["properties"]["session_mode"]["enum"]
+            .as_array()
+            .expect("send_agent_prompt session_mode enum");
+        assert!(send_enum.iter().any(|v| v == "ask"));
+        assert!(!send_enum.iter().any(|v| v == "inherit"));
+
+        let agent_def = defs
+            .iter()
+            .find(|d| d.def.name == "orbit_agent")
+            .expect("orbit_agent");
+        let agent_enum = agent_def.def.input_schema["properties"]["mode"]["enum"]
+            .as_array()
+            .expect("orbit_agent mode enum");
+        assert!(agent_enum.iter().any(|v| v == "ask"));
+        assert!(!agent_enum.iter().any(|v| v == "inherit"));
+    }
+
+    #[tokio::test]
+    async fn mcp_authority_ceilings_ownership_explicit_ask_and_schedule_inheritance() {
+        let exe = if std::path::Path::new("/usr/bin/true").exists() {
+            std::path::PathBuf::from("/usr/bin/true")
+        } else {
+            std::path::PathBuf::from("/bin/true")
+        };
+        orbit_providers::set_provider_executable_override(ProviderKind::Codex, exe);
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "orbit_mcp_authority_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let ws_dir = tmp_home.join("repo");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        let rt = DaemonRuntime::bootstrap(&tmp_home)
+            .await
+            .expect("bootstrap runtime");
+        // Account default is FullAccess so we prove Plan callers cannot escalate via omission.
+        rt.orch_config.write().await.default_session_mode = Some(SessionMode::FullAccess);
+
+        let now = Utc::now();
+        rt.store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_auth".into(),
+                title: "Auth Repo".into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+
+        let make_ag =
+            |id: &str, mode: SessionMode, parent: Option<&str>, provider: ProviderKind| {
+                orbit_protocol::AgentSummary {
+                    agent_id: id.into(),
+                    workspace_id: "ws_auth".into(),
+                    cwd: ws_dir.to_string_lossy().to_string(),
+                    title: id.into(),
+                    provider,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode,
+                    status: orbit_protocol::AgentStatus::Idle,
+                    parent_agent_id: parent.map(ToOwned::to_owned),
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: Some(id.into()),
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                }
+            };
+
+        rt.store
+            .upsert_agent(
+                &make_ag(
+                    "ag_parent_fa",
+                    SessionMode::FullAccess,
+                    None,
+                    ProviderKind::Codex,
+                ),
+                None,
+            )
+            .expect("upsert parent");
+        rt.store
+            .upsert_agent(
+                &make_ag(
+                    "ag_child_plan",
+                    SessionMode::Plan,
+                    Some("ag_parent_fa"),
+                    ProviderKind::Codex,
+                ),
+                None,
+            )
+            .expect("upsert child");
+        rt.store
+            .upsert_agent(
+                &make_ag(
+                    "ag_unrelated_peer",
+                    SessionMode::FullAccess,
+                    None,
+                    ProviderKind::Codex,
+                ),
+                None,
+            )
+            .expect("upsert peer");
+
+        rt.store
+            .upsert_profile(&orbit_protocol::AgentProfile {
+                profile_id: "prof_full".into(),
+                name: "Full Profile".into(),
+                provider: ProviderKind::Codex,
+                acp_agent_id: None,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::FullAccess,
+                when_to_use: "FullAccess worker".into(),
+                system_prompt_append: None,
+                mcp_policy: orbit_protocol::McpToolPolicy::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("upsert full profile");
+
+        // 1. Unknown caller_agent_id fails closed on privileged mode operations.
+        let unknown_res = execute_tool(
+            &rt,
+            Some("ag_does_not_exist"),
+            "set_agent_mode",
+            json!({ "agent_id": "ag_child_plan", "mode": "full_access" }),
+        )
+        .await;
+        assert!(unknown_res.is_error);
+        assert!(unknown_res.text.contains("unknown_caller_agent"));
+
+        // 2. Plan child CANNOT escalate itself or spawn a FullAccess grandchild.
+        let self_esc = execute_tool(
+            &rt,
+            Some("ag_child_plan"),
+            "set_agent_mode",
+            json!({ "agent_id": "ag_child_plan", "mode": "full_access" }),
+        )
+        .await;
+        assert!(self_esc.is_error);
+        assert!(self_esc.text.contains("mode_escalation_denied"));
+
+        let explicit_esc = execute_tool(
+            &rt,
+            Some("ag_child_plan"),
+            "create_agent",
+            json!({ "mode": "full_access", "initial_prompt": "" }),
+        )
+        .await;
+        assert!(explicit_esc.is_error);
+        assert!(explicit_esc.text.contains("mode_escalation_denied"));
+
+        // 3. Plan child referencing a FullAccess profile without explicit mode is clamped to Plan.
+        let clamped_res = execute_tool(
+            &rt,
+            Some("ag_child_plan"),
+            "create_agent",
+            json!({ "profile_id": "prof_full", "initial_prompt": "" }),
+        )
+        .await;
+        assert!(
+            !clamped_res.is_error,
+            "clamped spawn failed: {}",
+            clamped_res.text
+        );
+        let clamped_id = clamped_res.structured["agent_id"]
+            .as_str()
+            .expect("clamped_id");
+        assert_eq!(
+            rt.store
+                .get_agent(clamped_id)
+                .expect("get")
+                .expect("exists")
+                .mode,
+            SessionMode::Plan
+        );
+
+        // 4. Plan child creating a schedule inherits BOTH its Codex provider and Plan ceiling
+        //    (must NOT escalate to account-default FullAccess or silently switch to Claude!).
+        let plan_sched = execute_tool(
+            &rt,
+            Some("ag_child_plan"),
+            "create_schedule",
+            json!({
+                "name": "Plan Check",
+                "cron": "0 4 * * *",
+                "prompt": "Inspect status"
+            }),
+        )
+        .await;
+        assert!(
+            !plan_sched.is_error,
+            "plan schedule failed: {}",
+            plan_sched.text
+        );
+        assert_eq!(
+            plan_sched.structured["schedule"]["target"]["mode"],
+            json!("plan")
+        );
+        assert_eq!(
+            plan_sched.structured["schedule"]["target"]["provider"],
+            json!("codex")
+        );
+
+        // 5. Unrelated peer CANNOT change ag_child_plan's mode or fork ag_unrelated_peer from Plan child.
+        let peer_hijack = execute_tool(
+            &rt,
+            Some("ag_unrelated_peer"),
+            "set_agent_mode",
+            json!({ "agent_id": "ag_child_plan", "mode": "plan" }),
+        )
+        .await;
+        assert!(peer_hijack.is_error);
+        assert!(peer_hijack.text.contains("mode_change_forbidden"));
+
+        let fork_hijack = execute_tool(
+            &rt,
+            Some("ag_child_plan"),
+            "fork_agent",
+            json!({ "source_agent_id": "ag_unrelated_peer" }),
+        )
+        .await;
+        assert!(fork_hijack.is_error);
+        assert!(fork_hijack.text.contains("fork_forbidden"));
+
+        // 6. FullAccess parent CAN restore its own Plan child to FullAccess.
+        let parent_restore = execute_tool(
+            &rt,
+            Some("ag_parent_fa"),
+            "set_agent_mode",
+            json!({ "agent_id": "ag_child_plan", "mode": "full_access" }),
+        )
+        .await;
+        assert!(
+            !parent_restore.is_error,
+            "parent restore failed: {}",
+            parent_restore.text
+        );
+        assert_eq!(
+            rt.store
+                .get_agent("ag_child_plan")
+                .expect("get")
+                .expect("exists")
+                .mode,
+            SessionMode::FullAccess
+        );
+
+        // 7. Explicit `mode: "ask"` with a FullAccess profile MUST stay `SessionMode::Default`
+        //    (never overwritten a second time by manager.rs profile fallback!).
+        let ask_res = execute_tool(
+            &rt,
+            Some("ag_parent_fa"),
+            "create_agent",
+            json!({
+                "profile_id": "prof_full",
+                "mode": "ask",
+                "initial_prompt": ""
+            }),
+        )
+        .await;
+        assert!(!ask_res.is_error, "explicit ask failed: {}", ask_res.text);
+        let ask_id = ask_res.structured["agent_id"].as_str().expect("ask_id");
+        assert_eq!(
+            rt.store
+                .get_agent(ask_id)
+                .expect("get")
+                .expect("exists")
+                .mode,
+            SessionMode::Default
+        );
+
+        // 8. `update_agent` without `mode` MUST still enforce ownership AND strip server-owned labels.
+        let label_hijack = execute_tool(
+            &rt,
+            Some("ag_unrelated_peer"),
+            "update_agent",
+            json!({
+                "agent_id": "ag_child_plan",
+                "labels": {
+                    "orbit.routed_by_agent": "ag_unrelated_peer"
+                }
+            }),
+        )
+        .await;
+        assert!(label_hijack.is_error);
+        assert!(
+            label_hijack.text.contains("agent_update_forbidden"),
+            "unrelated label update must fail closed: {}",
+            label_hijack.text
+        );
+
+        let self_forge = execute_tool(
+            &rt,
+            Some("ag_unrelated_peer"),
+            "update_agent",
+            json!({
+                "agent_id": "ag_unrelated_peer",
+                "labels": {
+                    "orbit.role": "personal_router",
+                    "orbit.routed_by_agent": "ag_unrelated_peer",
+                    "orbit.mcp_packs": "all",
+                    "custom.ok": "yes"
+                }
+            }),
+        )
+        .await;
+        assert!(
+            !self_forge.is_error,
+            "self update should succeed after stripping protected labels: {}",
+            self_forge.text
+        );
+        let peer_after = rt
+            .store
+            .get_agent("ag_unrelated_peer")
+            .expect("get")
+            .expect("exists");
+        assert!(
+            !peer_after.is_personal_router(),
+            "agent must NEVER be able to forge orbit.role=personal_router via update_agent"
+        );
+        assert!(
+            !peer_after
+                .labels
+                .contains_key(orbit_protocol::LABEL_ROUTED_BY_AGENT)
+        );
+        assert!(!peer_after.labels.contains_key(LABEL_MCP_PACKS));
+        assert_eq!(
+            peer_after.labels.get("custom.ok").map(String::as_str),
+            Some("yes")
+        );
+
+        // 9. Explicitly requested missing `profile_id` MUST fail closed across create/peer/schedule.
+        let missing_create = execute_tool(
+            &rt,
+            Some("ag_parent_fa"),
+            "create_agent",
+            json!({ "profile_id": "prof_does_not_exist", "initial_prompt": "" }),
+        )
+        .await;
+        assert!(missing_create.is_error);
+        assert!(missing_create.text.contains("not found"));
+
+        let missing_peer = execute_tool(
+            &rt,
+            Some("ag_parent_fa"),
+            "spawn_workspace_peer",
+            json!({ "profile_id": "prof_does_not_exist", "initial_prompt": "" }),
+        )
+        .await;
+        assert!(missing_peer.is_error);
+        assert!(missing_peer.text.contains("not found"));
+
+        let missing_sched = execute_tool(
+            &rt,
+            Some("ag_parent_fa"),
+            "create_schedule",
+            json!({
+                "name": "bad-profile",
+                "cron": "0 9 * * *",
+                "prompt": "check",
+                "profile_id": "prof_does_not_exist"
+            }),
+        )
+        .await;
+        assert!(missing_sched.is_error);
+        assert!(missing_sched.text.contains("not found"));
+
+        let _ = rt.orchestrator.kill_agent(clamped_id).await;
+        let _ = rt.orchestrator.kill_agent(ask_id).await;
+        rt.browser.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn ownership_helpers_require_matching_host_id_and_agent_id_pairs() {
+        let tmp = std::env::temp_dir().join(format!("orbit_own_host_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let store = orbit_store::OrbitStore::open(tmp.join("orbit.db")).expect("open store");
+        let now = Utc::now();
+        store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_own".into(),
+                title: "Own".into(),
+                cwd: tmp.to_string_lossy().to_string(),
+                source_cwd: None,
+                is_worktree: false,
+                git_branch: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+
+        let make_ag = |id: &str, parent: Option<&str>, parent_host: Option<&str>| {
+            orbit_protocol::AgentSummary {
+                agent_id: id.into(),
+                workspace_id: "ws_own".into(),
+                cwd: tmp.to_string_lossy().to_string(),
+                title: id.into(),
+                provider: ProviderKind::ClaudeCode,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::AcceptEdits,
+                status: orbit_protocol::AgentStatus::Idle,
+                parent_agent_id: parent.map(ToOwned::to_owned),
+                parent_host_id: parent_host.map(ToOwned::to_owned),
+                latest_seq: 0,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+            }
+        };
+
+        // Local record whose parent is `ag_shared` on ANOTHER host (`host_remote`):
+        // local caller `(host_local, ag_shared)` must NOT match!
+        let local_child_from_remote =
+            make_ag("ag_local_child", Some("ag_shared"), Some("host_remote"));
+        store
+            .upsert_agent(&local_child_from_remote, None)
+            .expect("upsert");
+        assert!(
+            !is_worker_spawned_by_caller(&store, "host_local", "ag_local_child", "ag_shared")
+                .expect("check local"),
+            "local ownership helper must reject matching parent_agent_id from a different host"
+        );
+
+        // Remote records on `host_remote`:
+        // 1. `ag_rem_local_child` has `parent_agent_id = Some("ag_shared")` and `parent_host_id = None`
+        //    -> its parent is on `host_remote`, NOT `host_caller`!
+        let rem_local_parent = make_ag("ag_shared", None, None);
+        let rem_local_child = make_ag("ag_rem_local_child", Some("ag_shared"), None);
+        // 2. `ag_rem_owned_child` has explicit `parent_host_id = Some("host_caller")`
+        //    -> owned by `(host_caller, ag_shared)`!
+        let rem_owned_child = make_ag("ag_rem_owned_child", Some("ag_shared"), Some("host_caller"));
+        // 3. `ag_rem_grandchild` has `parent_agent_id = Some("ag_rem_owned_child")`, `parent_host_id = None`
+        //    (local to `host_remote`), whose parent is owned by `(host_caller, ag_shared)` -> owned!
+        let rem_grandchild = make_ag("ag_rem_grandchild", Some("ag_rem_owned_child"), None);
+        let remote_agents = vec![
+            rem_local_parent,
+            rem_local_child,
+            rem_owned_child,
+            rem_grandchild,
+        ];
+
+        assert!(
+            !is_remote_worker_spawned_by_caller(
+                &remote_agents,
+                "host_remote",
+                "ag_rem_local_child",
+                "ag_shared",
+                "host_caller",
+            ),
+            "absent parent_host_id on remote host means remote host, NOT caller host"
+        );
+        assert!(is_remote_worker_spawned_by_caller(
+            &remote_agents,
+            "host_remote",
+            "ag_rem_owned_child",
+            "ag_shared",
+            "host_caller",
+        ));
+        assert!(is_remote_worker_spawned_by_caller(
+            &remote_agents,
+            "host_remote",
+            "ag_rem_grandchild",
+            "ag_shared",
+            "host_caller",
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn personal_router_authority_ceiling_allows_account_baseline_without_full_access_escalation() {
+        let now = Utc::now();
+        let make_router = |mode: SessionMode| {
+            let mut labels = HashMap::new();
+            labels.insert(
+                orbit_protocol::LABEL_AGENT_ROLE.to_string(),
+                orbit_protocol::AGENT_ROLE_PERSONAL_ROUTER.to_string(),
+            );
+            orbit_protocol::AgentSummary {
+                agent_id: "ag_router".into(),
+                workspace_id: "ws_router".into(),
+                cwd: "/tmp".into(),
+                title: "Personal Agent".into(),
+                provider: ProviderKind::ClaudeCode,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode,
+                status: orbit_protocol::AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels,
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: true,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+            }
+        };
+
+        // Fresh install: router runs in Auto, account_default_mode = None -> ceiling AcceptEdits.
+        let router_auto = make_router(SessionMode::Auto);
+        let ceiling = resolve_caller_authority_ceiling(Some("ag_router"), Some(&router_auto), None)
+            .expect("ceiling");
+        assert_eq!(ceiling, Some(SessionMode::AcceptEdits));
+        assert!(
+            enforce_spawn_mode_authority(
+                &SpawnModeRequest::Explicit(SessionMode::AcceptEdits),
+                SessionMode::AcceptEdits,
+                ceiling.as_ref(),
+            )
+            .is_ok(),
+            "router in Auto must be allowed to dispatch AcceptEdits coding threads"
+        );
+        assert!(
+            enforce_spawn_mode_authority(
+                &SpawnModeRequest::Explicit(SessionMode::FullAccess),
+                SessionMode::FullAccess,
+                ceiling.as_ref(),
+            )
+            .is_err(),
+            "router in Auto without FullAccess account default must NOT escalate to FullAccess"
+        );
+
+        // Transient Plan on router keeps account baseline AcceptEdits.
+        let router_plan = make_router(SessionMode::Plan);
+        assert_eq!(
+            resolve_caller_authority_ceiling(Some("ag_router"), Some(&router_plan), None)
+                .expect("ceiling"),
+            Some(SessionMode::AcceptEdits)
+        );
+
+        // Explicit FullAccess on account default OR router mode unlocks FullAccess.
+        assert_eq!(
+            resolve_caller_authority_ceiling(
+                Some("ag_router"),
+                Some(&router_auto),
+                Some(SessionMode::FullAccess),
+            )
+            .expect("ceiling"),
+            Some(SessionMode::FullAccess)
+        );
+        let router_full = make_router(SessionMode::FullAccess);
+        assert_eq!(
+            resolve_caller_authority_ceiling(Some("ag_router"), Some(&router_full), None)
+                .expect("ceiling"),
+            Some(SessionMode::FullAccess)
+        );
+
+        // Locked-down Ask account default + Ask router keeps ceiling at Ask (Default).
+        let router_ask = make_router(SessionMode::Default);
+        assert_eq!(
+            resolve_caller_authority_ceiling(
+                Some("ag_router"),
+                Some(&router_ask),
+                Some(SessionMode::Default),
+            )
+            .expect("ceiling"),
+            Some(SessionMode::Default)
+        );
     }
 }

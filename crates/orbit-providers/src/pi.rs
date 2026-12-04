@@ -2481,8 +2481,13 @@ async fn run_pi_actor_with_readiness(
                     DriverCommand::ResolvePlanApproval {
                         request_id,
                         action,
+                        target_mode,
+                        delivery_receipt,
                         ..
                     } => {
+                        if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
+                            mode = target_mode;
+                        }
                         if let Some(req) = pending_ext_reqs.remove(&request_id) {
                             let confirmed = matches!(
                                 action,
@@ -2495,8 +2500,14 @@ async fn run_pi_actor_with_readiness(
                             })
                             .to_string();
                             if shim.write_stdin_line(resp).await.is_err() {
+                                if let Some(r) = delivery_receipt {
+                                    r.confirm_err("Pi shim stdin closed while sending plan approval");
+                                }
                                 finalize_and_emit_unexpected_exit(&mut seg_state, &evt_tx).await;
                                 break;
+                            }
+                            if let Some(r) = delivery_receipt {
+                                r.confirm_ok();
                             }
                             emit_status_after_ext_resolve(
                                 &active_turn_id,
@@ -2504,6 +2515,8 @@ async fn run_pi_actor_with_readiness(
                                 &evt_tx,
                             )
                             .await;
+                        } else if let Some(r) = delivery_receipt {
+                            r.confirm_ok();
                         }
                     }
                     DriverCommand::AnswerQuestion { request_id, answers } => {

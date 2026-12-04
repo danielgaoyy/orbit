@@ -32,6 +32,7 @@ impl OhosCoreFacade {
                 effort: parse_effort_opt(payload.effort.as_deref()),
                 fast_mode: payload.fast_mode,
                 mode: parse_mode_str(&payload.mode),
+                mode_exact: true,
                 profile_id: None,
                 worktree: payload.worktree,
                 base_ref: payload.base_ref,

@@ -895,6 +895,7 @@ impl SideSessionManager {
                 effort: effective_effort,
                 fast_mode: None,
                 mode: default_mode,
+                profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
                 initial_prompt: handoff_prompt,
                 initial_display_prompt: None,
                 initial_badges: Vec::new(),

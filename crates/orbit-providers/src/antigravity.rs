@@ -138,9 +138,11 @@ struct SuspendedAgyLiveTurn {
 }
 
 struct PendingAgyPlanModeSwitch {
+    request_id: String,
     target_mode: SessionMode,
     previous_mode: SessionMode,
     deferred_perm: Option<(PendingPerm, Value)>,
+    delivery_receipt: Option<crate::driver::PermissionDeliveryReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,7 +662,9 @@ fn build_agy_mcp_servers_stdio(cfg: &SessionLaunchConfig) -> Value {
             "name": mcp.server_name,
             "command": mcp.stdio_command.to_string_lossy(),
             "args": mcp.stdio_args,
-            "env": []
+            "env": [
+                { "name": "ORBIT_MCP_TOKEN", "value": mcp.bearer_token }
+            ]
         }]),
         None => json!([]),
     }
@@ -1159,8 +1163,14 @@ async fn open_agy_session(
         }
     }
 
-    // Optional `session/set_mode` for `accept-edits` (ignore -32601 after persistence succeeds)
-    if matches!(mode, SessionMode::AcceptEdits) {
+    // Send `session/set_mode` for `accept-edits` or `plan`.
+    // For `Plan`, fail closed if the peer rejects or times out so we never report Plan ready
+    // while native mode is unconfirmed; for `AcceptEdits`, tolerate `-32601` unsupported.
+    if matches!(mode, SessionMode::AcceptEdits | SessionMode::Plan) {
+        let boot_mode_id = match mode {
+            SessionMode::Plan => "plan",
+            _ => "accept-edits",
+        };
         let rx = send_acp_control_req(
             shim,
             next_rpc_id,
@@ -1169,12 +1179,19 @@ async fn open_agy_session(
             "session/set_mode",
             json!({
                 "sessionId": session_id,
-                "modeId": "accept-edits"
+                "modeId": boot_mode_id
             }),
         )
         .await?;
-        let _ =
+        let boot_mode_res =
             wait_rpc_during_boot(shim, rpc_registry, pending_rpcs, rx, &cfg.shim_seq_tracker).await;
+        if matches!(mode, SessionMode::Plan)
+            && let Err(err) = boot_mode_res
+        {
+            return Err(format!(
+                "Antigravity rejected `session/set_mode(\"plan\")` during startup: {err}"
+            ));
+        }
     }
 
     // Reconcile `fast_mode` when ACP advertises a differing `configOptions` value (e.g. cold `session/load`)
@@ -4012,6 +4029,7 @@ async fn run_agy_actor_with_readiness(
                         edited_plan_markdown,
                         feedback: _,
                         target_mode,
+                        delivery_receipt,
                     } => {
                         let perm = pending_perms.remove(&request_id);
                         // Antigravity ACP permission responses do not carry inline edited plan
@@ -4033,56 +4051,62 @@ async fn run_agy_actor_with_readiness(
                         };
 
                         if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
-                            if !matches!(target_mode, SessionMode::FullAccess) {
-                                let mode_str = match target_mode {
-                                    SessionMode::AcceptEdits => "accept-edits",
-                                    SessionMode::Plan => "plan",
-                                    SessionMode::Auto => "default",
-                                    _ => "default",
-                                };
-                                let rpc_key = match send_runtime_agy_control_rpc(
-                                    &shim,
-                                    &mut next_rpc_id,
-                                    &mut rpc_registry,
-                                    "session/set_mode",
-                                    json!({
-                                        "sessionId": session_id,
-                                        "modeId": mode_str
-                                    }),
-                                )
-                                .await
-                                {
-                                    Ok(key) => key,
-                                    Err(err) => {
-                                        if let Some(p) = perm {
-                                            pending_perms.insert(request_id, p);
-                                        }
-                                        let _ = evt_tx
-                                            .send(DriverEvent::Notice {
-                                                level: "warning".into(),
-                                                message: format!(
-                                                    "Failed to send Antigravity plan-approval session/set_mode: {err}"
-                                                ),
-                                            })
-                                            .await;
-                                        continue;
+                            // Always exit native `plan` mode on Antigravity (mapping `FullAccess`
+                            // to `"default"` on the wire while applying `SessionMode::FullAccess`
+                            // locally for auto-approval) and wait for ack before releasing the gate.
+                            let mode_str = match target_mode {
+                                SessionMode::AcceptEdits => "accept-edits",
+                                SessionMode::Plan => "plan",
+                                SessionMode::Auto | SessionMode::FullAccess => "default",
+                                _ => "default",
+                            };
+                            let rpc_key = match send_runtime_agy_control_rpc(
+                                &shim,
+                                &mut next_rpc_id,
+                                &mut rpc_registry,
+                                "session/set_mode",
+                                json!({
+                                    "sessionId": session_id,
+                                    "modeId": mode_str
+                                }),
+                            )
+                            .await
+                            {
+                                Ok(key) => key,
+                                Err(err) => {
+                                    if let Some(p) = perm {
+                                        pending_perms.insert(request_id, p);
                                     }
-                                };
-                                let deferred_perm = perm.map(|p| {
-                                    let outcome = compute_outcome(&p);
-                                    (p, outcome)
-                                });
-                                pending_plan_mode_switches.insert(
-                                    rpc_key,
-                                    PendingAgyPlanModeSwitch {
-                                        target_mode,
-                                        previous_mode: mode.clone(),
-                                        deferred_perm,
-                                    },
-                                );
-                                continue;
-                            }
-                            mode = target_mode;
+                                    let msg = format!(
+                                        "Failed to send Antigravity plan-approval session/set_mode: {err}"
+                                    );
+                                    let _ = evt_tx
+                                        .send(DriverEvent::Notice {
+                                            level: "warning".into(),
+                                            message: msg.clone(),
+                                        })
+                                        .await;
+                                    if let Some(r) = delivery_receipt {
+                                        r.confirm_err(msg);
+                                    }
+                                    continue;
+                                }
+                            };
+                            let deferred_perm = perm.map(|p| {
+                                let outcome = compute_outcome(&p);
+                                (p, outcome)
+                            });
+                            pending_plan_mode_switches.insert(
+                                rpc_key,
+                                PendingAgyPlanModeSwitch {
+                                    request_id,
+                                    target_mode,
+                                    previous_mode: mode.clone(),
+                                    deferred_perm,
+                                    delivery_receipt,
+                                },
+                            );
+                            continue;
                         }
 
                         if let Some(p) = perm {
@@ -4095,7 +4119,15 @@ async fn run_agy_actor_with_readiness(
                                 }
                             })
                             .to_string();
-                            let _ = shim.write_stdin_line(resp).await;
+                            if shim.write_stdin_line(resp).await.is_err() {
+                                if let Some(r) = delivery_receipt {
+                                    r.confirm_err(
+                                        "Antigravity shim stdin closed while sending plan approval",
+                                    );
+                                }
+                            } else if let Some(r) = delivery_receipt {
+                                r.confirm_ok();
+                            }
                             emit_agy_post_gate_status(
                                 &pending_perms,
                                 &pending_elicits,
@@ -4107,6 +4139,8 @@ async fn run_agy_actor_with_readiness(
                                 &evt_tx,
                             )
                             .await;
+                        } else if let Some(r) = delivery_receipt {
+                            r.confirm_ok();
                         }
                     }
                     DriverCommand::AnswerQuestion { request_id, answers } => {
@@ -4938,35 +4972,20 @@ async fn run_agy_actor_with_readiness(
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("session/set_mode failed");
                                         mode = pending_switch.previous_mode;
+                                        if let Some((p, _)) = pending_switch.deferred_perm {
+                                            pending_perms.insert(pending_switch.request_id, p);
+                                        }
+                                        let full_err = format!(
+                                            "Failed to switch session mode before approving plan: {err_msg}"
+                                        );
                                         let _ = evt_tx
                                             .send(DriverEvent::Notice {
                                                 level: "error".into(),
-                                                message: format!(
-                                                    "Failed to switch session mode before approving plan: {err_msg}"
-                                                ),
+                                                message: full_err.clone(),
                                             })
                                             .await;
-                                        if let Some((p, _)) = pending_switch.deferred_perm {
-                                            let resp = json!({
-                                                "jsonrpc": "2.0",
-                                                "id": p.rpc_id,
-                                                "result": {
-                                                    "outcome": p.perm_options.deny_outcome()
-                                                }
-                                            })
-                                            .to_string();
-                                            let _ = shim.write_stdin_line(resp).await;
-                                            emit_agy_post_gate_status(
-                                                &pending_perms,
-                                                &pending_elicits,
-                                                &mut pending_gate_order,
-                                                &active_turn_id,
-                                                &autonomous_turn_id,
-                                                autonomous_wakeup_source.as_deref(),
-                                                &bg_tracker,
-                                                &evt_tx,
-                                            )
-                                            .await;
+                                        if let Some(r) = pending_switch.delivery_receipt {
+                                            r.confirm_err(full_err);
                                         }
                                     } else {
                                         mode = pending_switch.target_mode;
@@ -4977,7 +4996,20 @@ async fn run_agy_actor_with_readiness(
                                                 "result": { "outcome": outcome }
                                             })
                                             .to_string();
-                                            let _ = shim.write_stdin_line(resp).await;
+                                            if shim.write_stdin_line(resp).await.is_err() {
+                                                // Native `session/set_mode` already succeeded; drop
+                                                // receipt as indeterminate so daemon never rolls
+                                                // back to Plan or reopens the gate.
+                                                drop(pending_switch.delivery_receipt);
+                                                let _ = evt_tx
+                                                    .send(DriverEvent::Notice {
+                                                        level: "error".into(),
+                                                        message: "Antigravity applied the target mode, but shim stdin closed before plan approval response could be written".into(),
+                                                    })
+                                                    .await;
+                                            } else if let Some(r) = pending_switch.delivery_receipt {
+                                                r.confirm_ok();
+                                            }
                                             emit_agy_post_gate_status(
                                                 &pending_perms,
                                                 &pending_elicits,
@@ -4989,6 +5021,8 @@ async fn run_agy_actor_with_readiness(
                                                 &evt_tx,
                                             )
                                             .await;
+                                        } else if let Some(r) = pending_switch.delivery_receipt {
+                                            r.confirm_ok();
                                         }
                                     }
                                     continue;
@@ -8926,11 +8960,16 @@ async fn start_agy_runtime_settings(
     let mut local_only_mode: Option<SessionMode> = None;
 
     if let Some(md) = new_mode {
-        if !matches!(md, SessionMode::FullAccess) {
+        // When transitioning into `FullAccess` from native `Plan` or `AcceptEdits`, send
+        // `session/set_mode("default")` so Antigravity leaves native plan/edit-only mode while
+        // Orbit's local `AgySettingEffect::Mode(FullAccess)` enables automatic permission approval.
+        let needs_native_mode_rpc = !matches!(md, SessionMode::FullAccess)
+            || matches!(*mode, SessionMode::Plan | SessionMode::AcceptEdits);
+        if needs_native_mode_rpc {
             let mode_str = match md {
                 SessionMode::AcceptEdits => "accept-edits",
                 SessionMode::Plan => "plan",
-                SessionMode::Auto => "default",
+                SessionMode::Auto | SessionMode::FullAccess => "default",
                 _ => "default",
             };
             let tv = serde_json::to_string(&md).unwrap_or_else(|_| "\"default\"".to_string());

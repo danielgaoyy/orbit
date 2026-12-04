@@ -73,21 +73,33 @@ pub async fn run_mcp_stdio_bridge(
         base_url
     };
 
-    let token = std::env::var("ORBIT_MCP_TOKEN")
+    let token = match std::env::var("ORBIT_MCP_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
+    {
+        Some(env_tok) => env_tok,
+        None => {
+            // SECURITY: Agent-mode stdio bridges (`--caller-agent-id` / `$ORBIT_AGENT_ID`) MUST
+            // receive their daemon-issued per-agent bound credential via `$ORBIT_MCP_TOKEN` and
+            // fail closed if missing, rather than falling back to the operator master token on disk.
+            if let Some(ref cid) = effective_caller {
+                anyhow::bail!(
+                    "Agent-mode Orbit MCP bridge for `{cid}` requires bound $ORBIT_MCP_TOKEN (refusing to fall back to {})",
+                    home_dir.join("mcp-token").display()
+                );
+            }
             std::fs::read_to_string(home_dir.join("mcp-token"))
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-        })
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Orbit MCP token not found in $ORBIT_MCP_TOKEN or {}",
-                home_dir.join("mcp-token").display()
-            )
-        })?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Orbit MCP token not found in $ORBIT_MCP_TOKEN or {}",
+                        home_dir.join("mcp-token").display()
+                    )
+                })?
+        }
+    };
 
     let hook_origin_headers = build_hook_origin_headers(
         std::env::var(orbit_daemon::hooks::HOOK_RECURSION_ENV_KEY).ok(),

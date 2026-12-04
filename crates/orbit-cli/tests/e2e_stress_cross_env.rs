@@ -529,6 +529,9 @@ fn run_orbit_cli_json(
     args: &[&str],
 ) -> Value {
     let mut cmd = Command::new(orbit_bin);
+    cmd.env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env_remove("ORBIT_MCP_TOKEN");
     cmd.arg("--home").arg(orbit_home).arg("--json").args(args);
     cmd.env("HOME", sys_home)
         .env("ORBIT_HOME", orbit_home)

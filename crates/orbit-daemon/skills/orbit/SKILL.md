@@ -19,9 +19,12 @@ Use Orbit's built-in MCP tools (or the `orbit` CLI) to coordinate multiple AI co
 3. **Never busy-wait or sleep-poll:**
    - `create_agent` and `send_agent_prompt` are asynchronous and automatically register a durable finish notification (`notify_on_finish: true` by default).
    - After delegating, stop and let Orbit wake you up automatically when workers finish, fail, or hit a permission checkpoint.
-4. **Handle permission checkpoints cleanly:**
+4. **Inherit permission modes by default:**
+   - Omit `mode` (or pass `"inherit"`) on `create_agent`, `spawn_workspace_peer`, `orbit_schedule`, and `orbit_workflow` so child agents inherit your calling session's active permission mode (e.g., `full_access` propagates automatically; a subagent cannot escalate above its parent's mode).
+   - For read-only reviews or analysis under a `FullAccess` session, omit `mode` and state the no-edit scope in `initial_prompt` — reserve explicit `mode: "plan"` (or a `Plan` profile) for intentional interactive Plan mode.
+5. **Handle permission checkpoints cleanly:**
    - When a worker requires tool approval, Orbit sends you a `<permission-request>` notification with `agent_id`, `host_id`, and `request_id`.
-   - Review the requested tool/command: if safe and aligned with the delegated task, call `respond_to_permission`; if high-risk or ambiguous, escalate to the human user.
-5. **Keep long tasks moving with Heartbeats & Schedules:**
+   - Review the requested tool/command: if safe, non-`human_only`, and aligned with the delegated task, call `orbit_control(action="respond_permission", ...)`; if high-risk, `human_only`, or ambiguous, escalate to the human user.
+6. **Keep long tasks moving with Heartbeats & Schedules:**
    - Use `create_heartbeat` to periodically wake yourself (e.g., every `10m`) while monitoring builds/migrations, and call `delete_heartbeat` once done.
    - Use `create_schedule` for recurring fresh-agent jobs (daily triage, maintenance checks).

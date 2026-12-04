@@ -1221,6 +1221,7 @@ async fn scenario_08_cron_schedules_auto_archive_and_heartbeat_busy_skip() {
                 effort: None,
                 fast_mode: false,
                 mode: SessionMode::AcceptEdits,
+                mode_exact: true,
                 profile_id: None,
                 worktree: false,
                 base_ref: None,
@@ -1547,6 +1548,9 @@ async fn scenario_10_cli_orchestration_commands_mcp_stdio_bridge_and_policy_gati
 
     // 1. CLI `orbit profile create` with disabled tool `delete_agent`
     let prof_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env_remove("ORBIT_MCP_TOKEN")
         .args([
             "--home",
             &home.to_string_lossy(),
@@ -1575,6 +1579,9 @@ async fn scenario_10_cli_orchestration_commands_mcp_stdio_bridge_and_policy_gati
 
     // 2. CLI `orbit run --no-wait --json --profile prof_restricted`
     let run_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env_remove("ORBIT_MCP_TOKEN")
         .env("ORBIT_CLAUDE_BIN", &mock_bin)
         .args([
             "--home",
@@ -1606,6 +1613,9 @@ async fn scenario_10_cli_orchestration_commands_mcp_stdio_bridge_and_policy_gati
 
     // 3. CLI `orbit wait --json`
     let wait_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env_remove("ORBIT_MCP_TOKEN")
         .args([
             "--home",
             &home.to_string_lossy(),
@@ -1630,8 +1640,10 @@ async fn scenario_10_cli_orchestration_commands_mcp_stdio_bridge_and_policy_gati
             .contains("cli-hello")
     );
 
-    // 4. Test `orbit mcp` stdio bridge with caller using `prof_restricted` (`delete_agent` disabled!)
-    let mut mcp_child = tokio::process::Command::new(&orbit_bin)
+    // 4a. Agent-mode `orbit mcp --caller-agent-id <id>` MUST fail closed without bound `$ORBIT_MCP_TOKEN`.
+    let missing_tok_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
         .args([
             "--home",
             &home.to_string_lossy(),
@@ -1639,6 +1651,36 @@ async fn scenario_10_cli_orchestration_commands_mcp_stdio_bridge_and_policy_gati
             "--caller-agent-id",
             &agent_id,
         ])
+        .env_remove("ORBIT_MCP_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("spawn orbit mcp without token");
+    assert!(
+        !missing_tok_out.status.success(),
+        "agent-mode `orbit mcp` without ORBIT_MCP_TOKEN must fail closed"
+    );
+
+    // 4b. Test `orbit mcp` stdio bridge with bound per-agent token & `prof_restricted` (`delete_agent` disabled!)
+    let daemon_mcp_tok = std::fs::read_to_string(home.join("mcp-token"))
+        .expect("read daemon mcp-token")
+        .trim()
+        .to_string();
+    let bound_agent_tok = orbit_daemon::mcp::issue_agent_mcp_token(&daemon_mcp_tok, &agent_id);
+    let mut mcp_child = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .args([
+            "--home",
+            &home.to_string_lossy(),
+            "mcp",
+            "--caller-agent-id",
+            &agent_id,
+        ])
+        .env("ORBIT_MCP_TOKEN", &bound_agent_tok)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1702,6 +1744,9 @@ async fn scenario_10_cli_orchestration_commands_mcp_stdio_bridge_and_policy_gati
 
     // 5. CLI archive & unarchive roundtrip
     let arch = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env_remove("ORBIT_MCP_TOKEN")
         .args([
             "--home",
             &home.to_string_lossy(),
@@ -1726,6 +1771,9 @@ async fn scenario_10_cli_orchestration_commands_mcp_stdio_bridge_and_policy_gati
     );
 
     let unarch = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env_remove("ORBIT_MCP_TOKEN")
         .args([
             "--home",
             &home.to_string_lossy(),

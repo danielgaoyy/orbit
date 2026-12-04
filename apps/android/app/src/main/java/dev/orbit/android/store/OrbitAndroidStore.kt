@@ -6642,7 +6642,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         originalMarkdown: String,
         draftMarkdown: String,
         feedback: String,
-        buildMode: uniffi.orbit_ffi_uniffi.SessionMode = uniffi.orbit_ffi_uniffi.SessionMode.Default,
+        buildMode: uniffi.orbit_ffi_uniffi.SessionMode? = null,
     ) {
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return

@@ -535,18 +535,20 @@ pub(crate) async fn send_rpc(
 async fn resolve_default_cli_mode(
     client: &HostSessionHandle,
     explicit_mode: Option<CliMode>,
+    profile_mode: Option<SessionMode>,
     inherit_caller: bool,
-) -> SessionMode {
-    if let Some(m) = explicit_mode {
-        return SessionMode::from(m);
-    }
-    if inherit_caller
-        && let Some(caller_id) = std::env::var("ORBIT_AGENT_ID")
+) -> anyhow::Result<SessionMode> {
+    let caller_id = if inherit_caller {
+        std::env::var("ORBIT_AGENT_ID")
             .ok()
             .filter(|s| !s.trim().is_empty())
-    {
+    } else {
+        None
+    };
+
+    let caller = if let Some(ref cid) = caller_id {
         let req_id = Uuid::new_v4();
-        if let Ok(WireMessage::AgentsSnapshot { agents, .. }) = send_rpc(
+        let resp = send_rpc(
             client,
             req_id,
             WireMessage::ListAgents {
@@ -559,30 +561,65 @@ async fn resolve_default_cli_mode(
             5,
         )
         .await
-            && let Some(caller) = agents.into_iter().find(|a| a.agent_id == caller_id)
-            && !caller.is_personal_router()
-            && !matches!(caller.mode, SessionMode::Plan)
-        {
-            return caller.mode;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "failed to verify caller agent `{cid}` authority before resolving CLI mode: {e}"
+            )
+        })?;
+        match resp {
+            WireMessage::AgentsSnapshot { agents, .. } => {
+                let found = agents
+                    .into_iter()
+                    .find(|a| a.agent_id == *cid)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unknown_caller_agent: caller `{cid}` not found; refusing CLI mode resolution"
+                        )
+                    })?;
+                Some(found)
+            }
+            other => anyhow::bail!(
+                "unexpected reply while verifying caller agent `{cid}` authority: {other:?}"
+            ),
         }
-    }
-    let cfg_req_id = Uuid::new_v4();
-    if let Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) = send_rpc(
-        client,
-        cfg_req_id,
-        WireMessage::GetOrchestrationConfig {
-            request_id: cfg_req_id,
-        },
-        5,
-    )
-    .await
-        && let Some(default_mode) = config
-            .default_session_mode
-            .filter(|m| !matches!(m, SessionMode::Plan))
-    {
-        return default_mode;
-    }
-    SessionMode::AcceptEdits
+    } else {
+        None
+    };
+
+    let account_default = {
+        let cfg_req_id = Uuid::new_v4();
+        if let Ok(WireMessage::OrchestrationConfigSnapshot { config, .. }) = send_rpc(
+            client,
+            cfg_req_id,
+            WireMessage::GetOrchestrationConfig {
+                request_id: cfg_req_id,
+            },
+            5,
+        )
+        .await
+        {
+            config.default_session_mode
+        } else {
+            None
+        }
+    };
+
+    let explicit_req = match explicit_mode {
+        Some(m) => orbit_daemon::tools::SpawnModeRequest::Explicit(SessionMode::from(m)),
+        None => orbit_daemon::tools::SpawnModeRequest::Inherit,
+    };
+    let ceiling = orbit_daemon::tools::resolve_caller_authority_ceiling(
+        caller_id.as_deref(),
+        caller.as_ref(),
+        account_default.clone(),
+    )?;
+    let resolved = orbit_daemon::tools::resolve_spawned_session_mode(
+        explicit_req.clone(),
+        profile_mode,
+        caller.as_ref(),
+        account_default,
+    );
+    orbit_daemon::tools::enforce_spawn_mode_authority(&explicit_req, resolved, ceiling.as_ref())
 }
 
 fn print_out(json_mode: bool, value: &serde_json::Value, human: &str) {
@@ -1465,7 +1502,46 @@ pub async fn cmd_schedule(
             max_runs,
             mesh_id,
         } => {
-            let effective_mode = resolve_default_cli_mode(&client, mode, true).await;
+            let profile_mode = if let Some(ref pid) = profile {
+                let prof_req_id = Uuid::new_v4();
+                let resp = send_rpc(
+                    &client,
+                    prof_req_id,
+                    WireMessage::ListProfiles {
+                        request_id: prof_req_id,
+                    },
+                    5,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to resolve profile `{pid}`: {e}"))?;
+                match resp {
+                    WireMessage::ProfilesSnapshot { profiles, .. } => {
+                        let found = profiles
+                            .into_iter()
+                            .find(|p| p.profile_id == *pid || p.name == *pid)
+                            .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
+                        Some(found.mode)
+                    }
+                    other => {
+                        anyhow::bail!("unexpected reply while resolving profile `{pid}`: {other:?}")
+                    }
+                }
+            } else {
+                None
+            };
+            let effective_mode =
+                resolve_default_cli_mode(&client, mode, profile_mode, true).await?;
+            if matches!(effective_mode, SessionMode::Default)
+                && profile.is_some()
+                && !client
+                    .welcome_host
+                    .as_ref()
+                    .is_some_and(|h| h.supports_exact_create_mode)
+            {
+                anyhow::bail!(
+                    "connected daemon does not support exact `default` (Ask) mode overrides on scheduled agents with `--profile`; upgrade the daemon or omit `--profile`"
+                );
+            }
             let req_id = Uuid::new_v4();
             let target = ScheduleTarget::NewAgent(ScheduleNewAgentConfig {
                 cwd,
@@ -1477,6 +1553,7 @@ pub async fn cmd_schedule(
                 fast_mode: false,
                 profile_id: profile,
                 mode: effective_mode,
+                mode_exact: true,
                 worktree,
                 base_ref: None,
                 background: false,
@@ -1849,7 +1926,7 @@ pub async fn cmd_profile(
             disabled_tools,
             disable_mcp,
         } => {
-            let effective_mode = resolve_default_cli_mode(&client, mode, false).await;
+            let effective_mode = resolve_default_cli_mode(&client, mode, None, false).await?;
             let now = chrono::Utc::now();
             let profile = AgentProfile {
                 profile_id: id.unwrap_or_else(|| {

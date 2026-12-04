@@ -199,6 +199,7 @@
     <string name="export_html">HTML (.html)</string>
     <string name="recent_sessions">最近のセッション</string>
     <string name="plan_switch_mode">実行モード</string>
+    <string name="plan_mode_restore_previous">元のモードに戻す</string>
     <string name="mode_default">標準</string>
     <string name="mode_accept_edits">編集を許可</string>
     <string name="files_conflict">ホスト上でファイルが変更されました。開き直して最新版を確認してください。</string>

@@ -187,6 +187,44 @@ mod tests {
             std::fs::read_to_string(unmanaged_dir.join("SKILL.md")).expect("read custom");
         assert_eq!(custom_after, "MY CUSTOM ADVISOR");
 
+        // Simulate stale managed skill on disk -> re-sync upgrades managed file while preserving custom
+        let managed_orbit_md = tmp
+            .join(".claude")
+            .join("skills")
+            .join("orbit")
+            .join("SKILL.md");
+        std::fs::write(&managed_orbit_md, "STALE MANAGED CONTENT").expect("write stale");
+        let before_upgrade = inspect_orchestration_skills(&tmp);
+        assert!(
+            before_upgrade
+                .iter()
+                .find(|s| s.id == "orbit")
+                .expect("orbit")
+                .outdated
+        );
+        let upgraded = sync_orchestration_skills(&tmp, &["orbit".into(), "orbit-advisor".into()])
+            .expect("sync upgrade");
+        assert!(
+            !upgraded
+                .iter()
+                .find(|s| s.id == "orbit")
+                .expect("orbit")
+                .outdated
+        );
+        let upgraded_content = std::fs::read_to_string(&managed_orbit_md).expect("read upgraded");
+        assert_eq!(
+            upgraded_content,
+            BUNDLED_SKILLS
+                .iter()
+                .find(|s| s.id == "orbit")
+                .expect("orbit")
+                .content
+        );
+        assert_eq!(
+            std::fs::read_to_string(unmanaged_dir.join("SKILL.md")).expect("custom intact"),
+            "MY CUSTOM ADVISOR"
+        );
+
         // Uninstall all managed skills
         let cleared = sync_orchestration_skills(&tmp, &[]).expect("sync uninstall");
         assert!(
@@ -200,5 +238,46 @@ mod tests {
         assert!(unmanaged_dir.join("SKILL.md").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn review_skills_do_not_force_plan_and_inherit_mode() {
+        for skill_id in ["orbit-advisor", "orbit-committee"] {
+            let skill = BUNDLED_SKILLS
+                .iter()
+                .find(|s| s.id == skill_id)
+                .unwrap_or_else(|| panic!("missing bundled skill {skill_id}"));
+            assert!(
+                !skill.content.contains("with `mode: \"plan\"`"),
+                "bundled skill `{skill_id}` must not force `mode: \"plan\"` for read-only reviews"
+            );
+            assert!(
+                skill.content.contains("omitting `mode`"),
+                "bundled skill `{skill_id}` must instruct callers to omit `mode` to inherit parent permissions"
+            );
+        }
+        let handoff = BUNDLED_SKILLS
+            .iter()
+            .find(|s| s.id == "orbit-handoff")
+            .expect("orbit-handoff");
+        assert!(handoff.content.contains("omitting `mode`"));
+    }
+
+    #[test]
+    fn permission_response_examples_use_public_action() {
+        let orbit_skill = BUNDLED_SKILLS
+            .iter()
+            .find(|s| s.id == "orbit")
+            .expect("orbit skill");
+        assert!(
+            orbit_skill
+                .content
+                .contains("orbit_control(action=\"respond_permission\""),
+            "orbit skill must reference public `orbit_control(action=\"respond_permission\")` action"
+        );
+        assert!(
+            !orbit_skill.content.contains("call `respond_to_permission`"),
+            "orbit skill must not reference retired flat `respond_to_permission` tool name"
+        );
     }
 }

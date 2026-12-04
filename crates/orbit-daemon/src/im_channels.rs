@@ -1544,6 +1544,7 @@ impl ImChannelBridge {
                 effort: None,
                 fast_mode: None,
                 mode: channel.default_mode.clone(),
+                profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
                 initial_prompt: initial_prompt.to_string(),
                 initial_display_prompt: None,
                 initial_badges: Vec::new(),

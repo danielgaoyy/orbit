@@ -202,9 +202,11 @@ struct PendingAcpPerm {
 }
 
 struct PendingAcpPlanModeSwitch {
+    request_id: String,
     target_mode: SessionMode,
     previous_mode: SessionMode,
     deferred_perm: Option<(PendingAcpPerm, Value)>,
+    delivery_receipt: Option<crate::driver::PermissionDeliveryReceipt>,
 }
 
 #[derive(Default)]
@@ -264,7 +266,9 @@ fn build_acp_mcp_servers_stdio(cfg: &SessionLaunchConfig) -> Value {
             "name": mcp.server_name,
             "command": mcp.stdio_command.to_string_lossy(),
             "args": mcp.stdio_args,
-            "env": []
+            "env": [
+                { "name": "ORBIT_MCP_TOKEN", "value": mcp.bearer_token }
+            ]
         }]),
         None => json!([]),
     }
@@ -2510,6 +2514,7 @@ async fn run_acp_actor_with_readiness(
                         edited_plan_markdown,
                         feedback: _,
                         target_mode,
+                        delivery_receipt,
                     } => {
                         let perm = pending_perms.remove(&request_id);
                         if perm.is_some() {
@@ -2534,9 +2539,11 @@ async fn run_acp_actor_with_readiness(
                         };
 
                         if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
-                            if let Some(wire_mode) =
-                                resolve_wire_mode_id(&target_mode, &available_modes)
-                            {
+                            if let Some(wire_mode) = crate::resolve_acp_transition_wire_mode_id(
+                                &SessionMode::Plan,
+                                &target_mode,
+                                &available_modes,
+                            ) {
                                 let rpc_key = match send_runtime_acp_control_rpc(
                                     &shim,
                                     &mut next_rpc_id,
@@ -2555,14 +2562,18 @@ async fn run_acp_actor_with_readiness(
                                             pending_perms.insert(request_id.clone(), p);
                                             pending_perm_order.push_back(request_id);
                                         }
+                                        let msg = format!(
+                                            "Failed to send ACP plan-approval session/set_mode: {err}"
+                                        );
                                         let _ = evt_tx
                                             .send(DriverEvent::Notice {
                                                 level: "warning".into(),
-                                                message: format!(
-                                                    "Failed to send ACP plan-approval session/set_mode: {err}"
-                                                ),
+                                                message: msg.clone(),
                                             })
                                             .await;
+                                        if let Some(r) = delivery_receipt {
+                                            r.confirm_err(msg);
+                                        }
                                         continue;
                                     }
                                 };
@@ -2573,11 +2584,31 @@ async fn run_acp_actor_with_readiness(
                                 pending_plan_mode_switches.insert(
                                     rpc_key,
                                     PendingAcpPlanModeSwitch {
+                                        request_id,
                                         target_mode,
                                         previous_mode: mode.clone(),
                                         deferred_perm,
+                                        delivery_receipt,
                                     },
                                 );
+                                continue;
+                            } else if !available_modes.is_empty() {
+                                if let Some(p) = perm {
+                                    pending_perms.insert(request_id.clone(), p);
+                                    pending_perm_order.push_back(request_id);
+                                }
+                                let msg = format!(
+                                    "ACP peer does not advertise a compatible native mode to exit Plan into `{target_mode:?}`; keeping plan approval pending"
+                                );
+                                let _ = evt_tx
+                                    .send(DriverEvent::Notice {
+                                        level: "warning".into(),
+                                        message: msg.clone(),
+                                    })
+                                    .await;
+                                if let Some(r) = delivery_receipt {
+                                    r.confirm_err(msg);
+                                }
                                 continue;
                             }
                             mode = target_mode;
@@ -2594,9 +2625,15 @@ async fn run_acp_actor_with_readiness(
                             })
                             .to_string();
                             if shim.write_stdin_line(resp).await.is_err() {
+                                if let Some(r) = delivery_receipt {
+                                    r.confirm_err("ACP shim stdin closed while sending plan approval");
+                                }
                                 finalize_stream_segments(&mut seg_state, &evt_tx).await;
                                 let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
                                 break;
+                            }
+                            if let Some(r) = delivery_receipt {
+                                r.confirm_ok();
                             }
                             emit_post_permission_status(
                                 &pending_perms,
@@ -2605,6 +2642,8 @@ async fn run_acp_actor_with_readiness(
                                 &evt_tx,
                             )
                             .await;
+                        } else if let Some(r) = delivery_receipt {
+                            r.confirm_ok();
                         }
                     }
                     DriverCommand::AnswerQuestion { request_id, answers } => {
@@ -3363,37 +3402,22 @@ async fn run_acp_actor_with_readiness(
                                             .and_then(Value::as_str)
                                             .unwrap_or("session/set_mode failed");
                                         mode = pending_switch.previous_mode;
+                                        if let Some((p, _)) = pending_switch.deferred_perm {
+                                            pending_perms
+                                                .insert(pending_switch.request_id.clone(), p);
+                                            pending_perm_order.push_back(pending_switch.request_id);
+                                        }
+                                        let full_err = format!(
+                                            "Failed to switch session mode before approving plan: {err_msg}"
+                                        );
                                         let _ = evt_tx
                                             .send(DriverEvent::Notice {
                                                 level: "error".into(),
-                                                message: format!(
-                                                    "Failed to switch session mode before approving plan: {err_msg}"
-                                                ),
+                                                message: full_err.clone(),
                                             })
                                             .await;
-                                        if let Some((p, _)) = pending_switch.deferred_perm {
-                                            let reject_outcome = p.perm_options.deny_outcome();
-                                            let resp = json!({
-                                                "jsonrpc": "2.0",
-                                                "id": p.rpc_id,
-                                                "result": { "outcome": reject_outcome }
-                                            })
-                                            .to_string();
-                                            if shim.write_stdin_line(resp).await.is_err() {
-                                                finalize_stream_segments(&mut seg_state, &evt_tx)
-                                                    .await;
-                                                let _ = evt_tx
-                                                    .send(DriverEvent::Exited { code: None })
-                                                    .await;
-                                                break;
-                                            }
-                                            emit_post_permission_status(
-                                                &pending_perms,
-                                                &mut pending_perm_order,
-                                                &active_turn_id,
-                                                &evt_tx,
-                                            )
-                                            .await;
+                                        if let Some(r) = pending_switch.delivery_receipt {
+                                            r.confirm_err(full_err);
                                         }
                                     } else {
                                         mode = pending_switch.target_mode;
@@ -3405,12 +3429,19 @@ async fn run_acp_actor_with_readiness(
                                             })
                                             .to_string();
                                             if shim.write_stdin_line(resp).await.is_err() {
+                                                // Native `session/set_mode` already succeeded; drop
+                                                // receipt as indeterminate so daemon never rolls
+                                                // back to Plan or reopens the gate.
+                                                drop(pending_switch.delivery_receipt);
                                                 finalize_stream_segments(&mut seg_state, &evt_tx)
                                                     .await;
                                                 let _ = evt_tx
                                                     .send(DriverEvent::Exited { code: None })
                                                     .await;
                                                 break;
+                                            }
+                                            if let Some(r) = pending_switch.delivery_receipt {
+                                                r.confirm_ok();
                                             }
                                             emit_post_permission_status(
                                                 &pending_perms,
@@ -3419,6 +3450,8 @@ async fn run_acp_actor_with_readiness(
                                                 &evt_tx,
                                             )
                                             .await;
+                                        } else if let Some(r) = pending_switch.delivery_receipt {
+                                            r.confirm_ok();
                                         }
                                     }
                                     continue;
@@ -4430,7 +4463,9 @@ async fn start_generic_acp_runtime_settings(
     let mut local_only_mode: Option<SessionMode> = None;
 
     if let Some(md) = new_mode {
-        if let Some(wire_mode) = resolve_wire_mode_id(&md, available_modes) {
+        if let Some(wire_mode) =
+            crate::resolve_acp_transition_wire_mode_id(mode, &md, available_modes)
+        {
             let tv = serde_json::to_string(&md).unwrap_or_else(|_| "\"default\"".to_string());
             planned.push((
                 "session/set_mode",
@@ -4442,6 +4477,23 @@ async fn start_generic_acp_runtime_settings(
                 }),
                 GenericAcpSettingEffect::Mode(md),
             ));
+        } else if matches!(mode, SessionMode::Plan)
+            && !matches!(md, SessionMode::Plan)
+            && !available_modes.is_empty()
+        {
+            let err = format!(
+                "ACP peer does not advertise a compatible native mode to exit Plan into `{md:?}`"
+            );
+            let _ = evt_tx
+                .send(DriverEvent::Notice {
+                    level: "warning".into(),
+                    message: err.clone(),
+                })
+                .await;
+            if let Some(tx) = ack {
+                tx.send(crate::driver::ControlCommandOutcome::Rejected { error: err });
+            }
+            return;
         } else {
             local_only_mode = Some(md);
         }

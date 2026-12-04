@@ -199,6 +199,7 @@
     <string name="export_html">HTML (.html)</string>
     <string name="recent_sessions">Recent sessions</string>
     <string name="plan_switch_mode">Build mode</string>
+    <string name="plan_mode_restore_previous">Restore previous</string>
     <string name="mode_default">Default</string>
     <string name="mode_accept_edits">Accept edits</string>
     <string name="files_conflict">This file changed on the host. Reopen it to review the latest version.</string>

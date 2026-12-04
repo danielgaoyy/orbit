@@ -83,6 +83,20 @@ pub struct ClonedTimelineOutcome {
     pub effective_source_seq: Option<u64>,
 }
 
+/// Atomic outcome of [`OrbitStore::commit_plan_approval_atomic`], executed inside a single
+/// `IMMEDIATE` transaction keyed by `(agent_id, request_id)`.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum PlanApprovalCommitOutcome {
+    Committed {
+        pre_updated: Option<AgentSummary>,
+        resolved_event: TimelineEvent,
+        post_updated: Option<AgentSummary>,
+    },
+    AlreadyCommitted,
+    Conflict(String),
+}
+
 /// Extra host configuration metadata persisted alongside `StoredHostProfile`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredHostMeta {
@@ -2121,6 +2135,31 @@ impl OrbitStore {
             ag.queued_prompts = load_queued_prompts_for_agent(&conn, &ag.agent_id)?;
         }
         Ok(agent)
+    }
+
+    /// Atomically inspect an agent's authoritative persisted summary and all applicable
+    /// permission rules for its working directory while running `f` under the store's `conn`
+    /// serialization mutex — the exact lock held by EVERY mode commit (including provider
+    /// control-op settlement) and EVERY permission-rule mutation.
+    pub fn with_agent_and_permission_rules_locked<T, E, F>(
+        &self,
+        agent_id: &str,
+        f: F,
+    ) -> Result<Result<T, E>, StoreError>
+    where
+        F: FnOnce(Option<AgentSummary>, Vec<orbit_protocol::PermissionRuleRecord>) -> Result<T, E>,
+    {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
+        let agent = conn
+            .query_row(&sql, params![agent_id], map_agent_row)
+            .optional()?;
+        let rules = if let Some(ref ag) = agent {
+            permission_rules::list_permission_rules_on_conn(&conn, Some(&ag.cwd))?
+        } else {
+            Vec::new()
+        };
+        Ok(f(agent, rules))
     }
 
     pub fn enqueue_agent_prompt(
@@ -10078,6 +10117,157 @@ impl OrbitStore {
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         Ok(Self::collect_resolved_permission_ids_for_agent(&conn, agent_id).contains(request_id))
+    }
+
+    /// Atomically commit a provider-delivered plan approval in a single SQLite transaction keyed
+    /// by `(agent_id, request_id)`:
+    /// - If `(agent_id, request_id)` was ALREADY resolved with a different decision (e.g.
+    ///   `"cancelled"` on daemon restart vs `"approved"`), returns `Conflict(stored_decision)`
+    ///   without mutating `agents.mode_json` or appending events.
+    /// - If `(agent_id, request_id)` was ALREADY resolved with the SAME decision, cleans up any
+    ///   stale `pending_permission_requests` row and returns `AlreadyCommitted` WITHOUT
+    ///   overwriting `agents.mode_json` (preserving any later mode downgrade).
+    /// - Otherwise, atomically updates `agents.mode_json` (when `target_mode_if_approve` is
+    ///   `Some`), records `resolved_permission_requests` + `PermissionResolved` timeline event,
+    ///   deletes `pending_permission_requests`, and clears attention/status.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_plan_approval_atomic(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+        decision: &str,
+        target_mode_if_approve: Option<&SessionMode>,
+        clear_attention: bool,
+        set_idle: bool,
+    ) -> Result<PlanApprovalCommitOutcome, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // 1. Check any durable terminal decision inside the SAME transaction.
+        let mut existing_decision: Option<String> = tx
+            .query_row(
+                "SELECT decision FROM resolved_permission_requests
+                 WHERE agent_id = ?1 AND request_id = ?2
+                 LIMIT 1",
+                params![agent_id, request_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if existing_decision.is_none() {
+            let mut stmt = tx.prepare(
+                "SELECT payload_json FROM timeline_events
+                 WHERE agent_id = ?1 AND event_type = 'permission_resolved'
+                 ORDER BY seq DESC",
+            )?;
+            let rows = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))?;
+            for raw in rows.flatten() {
+                if let Ok(TimelinePayload::PermissionResolved {
+                    request_id: rid,
+                    decision: stored_dec,
+                    ..
+                }) = serde_json::from_str::<TimelinePayload>(&raw)
+                    && rid == request_id
+                {
+                    let trimmed = stored_dec.trim();
+                    if !trimmed.is_empty() {
+                        existing_decision = Some(trimmed.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(stored) = existing_decision {
+            if !stored.eq_ignore_ascii_case(decision) {
+                return Ok(PlanApprovalCommitOutcome::Conflict(stored));
+            }
+            tx.execute(
+                "DELETE FROM pending_permission_requests WHERE agent_id = ?1 AND request_id = ?2",
+                params![agent_id, request_id],
+            )?;
+            tx.commit()?;
+            return Ok(PlanApprovalCommitOutcome::AlreadyCommitted);
+        }
+
+        // 2. First-time commit: update mode (if approving), record durable resolution + timeline
+        //    event, remove pending row, and clear attention/status atomically.
+        let mut pre_updated = None;
+        if let Some(md) = target_mode_if_approve {
+            let mode_json = serde_json::to_string(md)?;
+            let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &["mode"])?;
+            tx.execute(
+                "UPDATE agents SET mode_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
+                params![mode_json, now, agent_id],
+            )?;
+            let ver = Self::allocate_next_field_version_tx(&tx)?;
+            Self::advance_agent_field_version_tx(&tx, agent_id, "mode", ver, &now, "")?;
+            let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
+            let mut ag = tx
+                .query_row(&sql, params![agent_id], map_agent_row)
+                .optional()?;
+            if let Some(ref mut a) = ag {
+                a.queued_prompts = load_queued_prompts_for_agent(&tx, &a.agent_id)?;
+            }
+            pre_updated = ag;
+        }
+
+        let now_str = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO resolved_permission_requests
+                (agent_id, request_id, shim_generation_id, source_shim_seq, turn_id,
+                 provider_rpc_id_json, decision, resolved_at)
+             VALUES (?1, ?2, '', 0, NULL, 'null', ?3, ?4)
+             ON CONFLICT(agent_id, request_id) DO NOTHING",
+            params![agent_id, request_id, decision, now_str],
+        )?;
+        let (resolved_event, _) = self.append_timeline_event_in_tx(
+            &tx,
+            agent_id,
+            1,
+            None,
+            TimelinePayload::PermissionResolved {
+                request_id: request_id.to_string(),
+                decision: decision.to_string(),
+            },
+        )?;
+        tx.execute(
+            "DELETE FROM pending_permission_requests WHERE agent_id = ?1 AND request_id = ?2",
+            params![agent_id, request_id],
+        )?;
+
+        let mut post_updated = None;
+        if clear_attention {
+            let state_str = serde_json::to_string(&orbit_protocol::AttentionState::None)?
+                .trim_matches('"')
+                .to_string();
+            tx.execute(
+                "UPDATE agents SET attention_state = ?1 WHERE agent_id = ?2",
+                params![state_str, agent_id],
+            )?;
+            if set_idle {
+                let status_json = serde_json::to_string(&AgentStatus::Idle)?;
+                tx.execute(
+                    "UPDATE agents SET status_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
+                    params![status_json, Utc::now().to_rfc3339(), agent_id],
+                )?;
+            }
+            let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
+            let mut ag = tx
+                .query_row(&sql, params![agent_id], map_agent_row)
+                .optional()?;
+            if let Some(ref mut a) = ag {
+                a.queued_prompts = load_queued_prompts_for_agent(&tx, &a.agent_id)?;
+            }
+            post_updated = ag;
+        }
+
+        tx.commit()?;
+        Ok(PlanApprovalCommitOutcome::Committed {
+            pre_updated,
+            resolved_event,
+            post_updated,
+        })
     }
 
     /// Returns the durable terminal decision recorded for `(agent_id, request_id)` in

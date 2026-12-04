@@ -2092,6 +2092,7 @@ async fn scoped_mesh_fail_closed_unscoped_rpcs_and_schedule_propagation() {
                     effort: None,
                     fast_mode: false,
                     mode: SessionMode::AcceptEdits,
+                    mode_exact: true,
                     profile_id: None,
                     worktree: false,
                     base_ref: None,

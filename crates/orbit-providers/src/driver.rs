@@ -7398,6 +7398,9 @@ pub enum DriverCommand {
         edited_plan_markdown: Option<String>,
         feedback: Option<String>,
         target_mode: SessionMode,
+        /// Optional wire-delivery receipt resolved strictly AFTER any required provider
+        /// `session/set_mode` acknowledgement and plan-gate response write succeed.
+        delivery_receipt: Option<PermissionDeliveryReceipt>,
     },
     AnswerQuestion {
         request_id: String,

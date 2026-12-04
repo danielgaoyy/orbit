@@ -16,5 +16,5 @@ Transfer the active task cleanly to another agent with complete context so it ca
    - **Relevant Files & Symbols**: concrete paths and line numbers already investigated.
    - **Progress & Decisions**: what is already done and key design choices made.
    - **Constraints & Pitfalls**: edge cases, invariants, or files not to touch.
-4. Launch the receiving agent with `create_agent` (passing the briefing as `initial_prompt`).
+4. Launch the receiving agent with `create_agent` (passing the briefing as `initial_prompt`, and **omitting `mode`** so it inherits the current session's permission mode unless the user explicitly requested a narrower restriction).
 5. Report the spawned agent ID, chosen provider/model/profile, and workspace path back to the user. Wait for Orbit's automatic finish notification if supervision is requested.

@@ -365,6 +365,7 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
         var expanded by rememberSaveable(plan.requestId) { mutableStateOf(false) }
         var edits by rememberSaveable(plan.requestId) { mutableStateOf(plan.planMarkdown) }
         var feedback by rememberSaveable(plan.requestId) { mutableStateOf("") }
+        var modeExplicitlySelected by remember(plan.requestId) { mutableStateOf(false) }
         var mode by remember(plan.requestId) {
             val saved = loadSavedDefaultPermissionMode(context)
             mutableStateOf<SessionMode>(
@@ -439,11 +440,15 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                         )
                         TextButton(
                             onClick = {
-                                mode = when (mode) {
-                                    SessionMode.Default -> SessionMode.Auto
-                                    SessionMode.Auto -> SessionMode.AcceptEdits
-                                    SessionMode.AcceptEdits -> SessionMode.FullAccess
-                                    else -> SessionMode.Default
+                                if (!modeExplicitlySelected) {
+                                    modeExplicitlySelected = true
+                                } else {
+                                    mode = when (mode) {
+                                        SessionMode.Default -> SessionMode.Auto
+                                        SessionMode.Auto -> SessionMode.AcceptEdits
+                                        SessionMode.AcceptEdits -> SessionMode.FullAccess
+                                        else -> SessionMode.Default
+                                    }
                                 }
                             }
                         ) {
@@ -453,10 +458,16 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                                 SessionMode.FullAccess -> FfiSessionMode.FullAccess
                                 else -> FfiSessionMode.Default
                             }
+                            val modeSummary =
+                                if (modeExplicitlySelected) {
+                                    OrbitFormatters.sessionModeLabel(modeFfi)
+                                } else {
+                                    stringResource(R.string.plan_mode_restore_previous)
+                                }
                             Text(
                                 stringResource(R.string.plan_switch_mode) +
                                     " · " +
-                                    OrbitFormatters.sessionModeLabel(modeFfi)
+                                    modeSummary
                             )
                         }
                         Row(
@@ -508,7 +519,7 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                                 plan.planMarkdown,
                                 edits,
                                 feedback,
-                                mode,
+                                if (modeExplicitlySelected) mode else null,
                             )
                             expanded = false
                         }

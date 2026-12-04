@@ -67,6 +67,11 @@ private fun fnv1aHash32(seed: String): UInt {
     return hash
 }
 
+fun orbitSubagentAvatarForSlug(slug: String?): OrbitSubagentAvatarAsset? {
+    val clean = slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return OrbitSubagentAvatarRoster.firstOrNull { it.id == clean }
+}
+
 fun orbitSubagentAvatarForSeed(seed: String): OrbitSubagentAvatarAsset {
     val normalized = seed.trim().ifEmpty { "subagent" }
     val idx = (fnv1aHash32(normalized) % OrbitSubagentAvatarRoster.size.toUInt()).toInt()

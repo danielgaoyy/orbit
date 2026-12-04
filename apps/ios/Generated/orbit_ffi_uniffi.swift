@@ -8652,16 +8652,18 @@ public struct FfiContextOccupancyBreakdown: Equatable, Hashable {
     public var contextWindowTokens: UInt64
     public var totalUsedTokens: UInt64
     public var occupancyPercent: Double
+    public var level: FfiContextOccupancyLevel
     public var segments: [FfiContextSegment]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, model: String, contextWindowTokens: UInt64, totalUsedTokens: UInt64, occupancyPercent: Double, segments: [FfiContextSegment]) {
+    public init(agentId: String, model: String, contextWindowTokens: UInt64, totalUsedTokens: UInt64, occupancyPercent: Double, level: FfiContextOccupancyLevel, segments: [FfiContextSegment]) {
         self.agentId = agentId
         self.model = model
         self.contextWindowTokens = contextWindowTokens
         self.totalUsedTokens = totalUsedTokens
         self.occupancyPercent = occupancyPercent
+        self.level = level
         self.segments = segments
     }
 
@@ -8686,6 +8688,7 @@ public struct FfiConverterTypeFfiContextOccupancyBreakdown: FfiConverterRustBuff
                 contextWindowTokens: FfiConverterUInt64.read(from: &buf), 
                 totalUsedTokens: FfiConverterUInt64.read(from: &buf), 
                 occupancyPercent: FfiConverterDouble.read(from: &buf), 
+                level: FfiConverterTypeFfiContextOccupancyLevel.read(from: &buf), 
                 segments: FfiConverterSequenceTypeFfiContextSegment.read(from: &buf)
         )
     }
@@ -8696,6 +8699,7 @@ public struct FfiConverterTypeFfiContextOccupancyBreakdown: FfiConverterRustBuff
         FfiConverterUInt64.write(value.contextWindowTokens, into: &buf)
         FfiConverterUInt64.write(value.totalUsedTokens, into: &buf)
         FfiConverterDouble.write(value.occupancyPercent, into: &buf)
+        FfiConverterTypeFfiContextOccupancyLevel.write(value.level, into: &buf)
         FfiConverterSequenceTypeFfiContextSegment.write(value.segments, into: &buf)
     }
 }
@@ -16044,10 +16048,11 @@ public struct FfiSessionSubagentEntry: Equatable, Hashable {
     public var parentHostId: String?
     public var depth: UInt32
     public var lineage: [FfiSubagentLineageStep]
+    public var avatarSlug: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, role: String, promptPreview: String, status: FfiToolStatus, childAgentId: String?, providerSubagentId: String?, lastSeq: UInt64, hostId: String? = nil, hostName: String? = nil, parentAgentId: String? = nil, parentHostId: String? = nil, depth: UInt32 = UInt32(0), lineage: [FfiSubagentLineageStep] = []) {
+    public init(id: String, role: String, promptPreview: String, status: FfiToolStatus, childAgentId: String?, providerSubagentId: String?, lastSeq: UInt64, hostId: String? = nil, hostName: String? = nil, parentAgentId: String? = nil, parentHostId: String? = nil, depth: UInt32 = UInt32(0), lineage: [FfiSubagentLineageStep] = [], avatarSlug: String? = nil) {
         self.id = id
         self.role = role
         self.promptPreview = promptPreview
@@ -16061,6 +16066,7 @@ public struct FfiSessionSubagentEntry: Equatable, Hashable {
         self.parentHostId = parentHostId
         self.depth = depth
         self.lineage = lineage
+        self.avatarSlug = avatarSlug
     }
 
     
@@ -16091,7 +16097,8 @@ public struct FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer {
                 parentAgentId: FfiConverterOptionString.read(from: &buf), 
                 parentHostId: FfiConverterOptionString.read(from: &buf), 
                 depth: FfiConverterUInt32.read(from: &buf), 
-                lineage: FfiConverterSequenceTypeFfiSubagentLineageStep.read(from: &buf)
+                lineage: FfiConverterSequenceTypeFfiSubagentLineageStep.read(from: &buf), 
+                avatarSlug: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -16109,6 +16116,7 @@ public struct FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.parentHostId, into: &buf)
         FfiConverterUInt32.write(value.depth, into: &buf)
         FfiConverterSequenceTypeFfiSubagentLineageStep.write(value.lineage, into: &buf)
+        FfiConverterOptionString.write(value.avatarSlug, into: &buf)
     }
 }
 
@@ -24705,6 +24713,79 @@ public func FfiConverterTypeFfiConnectionState_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeFfiConnectionState_lower(_ value: FfiConnectionState) -> RustBuffer {
     return FfiConverterTypeFfiConnectionState.lower(value)
+}
+
+
+
+
+public enum FfiContextOccupancyLevel: Equatable, Hashable {
+    
+    case normal
+    case warning
+    case critical
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiContextOccupancyLevel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiContextOccupancyLevel: FfiConverterRustBuffer {
+    typealias SwiftType = FfiContextOccupancyLevel
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiContextOccupancyLevel {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .normal
+        
+        case 2: return .warning
+        
+        case 3: return .critical
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiContextOccupancyLevel, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .normal:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .warning:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .critical:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiContextOccupancyLevel_lift(_ buf: RustBuffer) throws -> FfiContextOccupancyLevel {
+    return try FfiConverterTypeFfiContextOccupancyLevel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiContextOccupancyLevel_lower(_ value: FfiContextOccupancyLevel) -> RustBuffer {
+    return FfiConverterTypeFfiContextOccupancyLevel.lower(value)
 }
 
 

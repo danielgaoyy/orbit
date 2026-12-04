@@ -166,6 +166,58 @@ pub enum TurnLiveSegmentView {
 pub const LONG_STEP_LIST_THRESHOLD: u32 = 12;
 pub const RECENT_VISIBLE_STEP_COUNT: u32 = 8;
 
+/// Canonical stage stall & streaming tail silence thresholds shared across Desktop, iOS, Android, and HarmonyOS.
+pub const STAGE_STALL_SOFT_MS: i64 = 30_000;
+pub const STAGE_STALL_HARD_MS: i64 = 90_000;
+pub const STAGE_STREAMING_TAIL_SILENCE_MS: i64 = 10_000;
+
+/// Coarse stall classification for an active stage turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStallLevel {
+    #[default]
+    None,
+    /// Pending / queued without visible progress beyond `STAGE_STALL_SOFT_MS` (30s).
+    Soft,
+    /// Silent or non-progressing active turn beyond `STAGE_STALL_HARD_MS` (90s).
+    Hard,
+}
+
+/// Evaluates whether an active turn has stalled using unified `30s` / `90s` thresholds.
+pub fn compute_stage_stall_level(
+    has_active_item: bool,
+    is_network_offline: bool,
+    latest_activity_ms: Option<i64>,
+    latest_visible_progress_ms: Option<i64>,
+    now_ms: i64,
+) -> StageStallLevel {
+    if !has_active_item || is_network_offline {
+        return StageStallLevel::None;
+    }
+    let silent_ms = latest_activity_ms
+        .filter(|&ts| ts > 0)
+        .map(|ts| now_ms.saturating_sub(ts).max(0));
+    let no_progress_ms = latest_visible_progress_ms
+        .filter(|&ts| ts > 0)
+        .map(|ts| now_ms.saturating_sub(ts).max(0));
+    let activity_gap_ms = match (latest_activity_ms, latest_visible_progress_ms) {
+        (Some(act), Some(prog)) if act > 0 && prog > 0 => Some(act.saturating_sub(prog).max(0)),
+        _ => None,
+    };
+    if silent_ms.is_some_and(|ms| ms >= STAGE_STALL_HARD_MS)
+        || no_progress_ms.is_some_and(|ms| ms >= STAGE_STALL_HARD_MS)
+        || activity_gap_ms.is_some_and(|ms| ms >= STAGE_STALL_HARD_MS)
+    {
+        return StageStallLevel::Hard;
+    }
+    if silent_ms.is_some_and(|ms| ms >= STAGE_STALL_SOFT_MS)
+        || no_progress_ms.is_some_and(|ms| ms >= STAGE_STALL_SOFT_MS)
+    {
+        return StageStallLevel::Soft;
+    }
+    StageStallLevel::None
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMessageVisibility {
@@ -351,6 +403,8 @@ pub struct SessionSubagentEntryView {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lineage: Vec<SubagentLineageStepView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_slug: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +556,7 @@ impl SessionInsightsView {
             for entry in &mut self.subagents {
                 reconcile_unclaimed(entry);
             }
+            assign_subagent_entry_avatars(&mut self.subagents);
             return;
         }
 
@@ -574,6 +629,7 @@ impl SessionInsightsView {
                     parent_host_id: Some(desc.parent_host_id),
                     depth: desc.depth,
                     lineage: desc.lineage,
+                    avatar_slug: None,
                 });
             }
         }
@@ -595,7 +651,55 @@ impl SessionInsightsView {
         });
 
         ordered_managed.extend(leftover);
+        assign_subagent_entry_avatars(&mut ordered_managed);
         self.subagents = ordered_managed;
+    }
+}
+
+fn assign_subagent_entry_avatars(entries: &mut [SessionSubagentEntryView]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut id_counts: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+    for entry in entries.iter() {
+        *id_counts.entry(entry.id.as_str()).or_insert(0) += 1;
+    }
+    let mut used_keys: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    let mut keys: Vec<String> = Vec::with_capacity(entries.len());
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        let base_key = if id_counts.get(entry.id.as_str()).copied().unwrap_or(0) <= 1 {
+            entry.id.clone()
+        } else {
+            format!("{}::{}", entry.id, entry.last_seq)
+        };
+        let occ = used_keys.entry(base_key.clone()).or_insert(0);
+        let key = if *occ == 0 {
+            base_key
+        } else {
+            format!("{base_key}#{}", *occ)
+        };
+        *occ += 1;
+        let seed = entry
+            .child_agent_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                entry
+                    .provider_subagent_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(entry.id.as_str())
+            .to_string();
+        keys.push(key.clone());
+        pairs.push((key, seed));
+    }
+    let assigned = crate::subagents::assign_subagent_avatars(&pairs);
+    for (entry, key) in entries.iter_mut().zip(keys.iter()) {
+        if let Some(slug) = assigned.get(key) {
+            entry.avatar_slug = Some(slug.clone());
+        }
     }
 }
 
@@ -2796,15 +2900,35 @@ fn finalize_turn(
     }
 }
 
-fn is_hidden_wakeup_label(label: &str) -> bool {
+/// Returns true when a wakeup label represents a transient `Waiting for ...` state
+/// (matches `/^waiting for\b/i` across Desktop, iOS, Android, and HarmonyOS).
+pub fn is_waiting_wakeup_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.strip_prefix("waiting for").is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+/// Returns true when a wakeup segment should be hidden from the main conversation stream
+/// across all clients (EN/ZH/JA transient waiting and background-task resume dividers).
+pub fn is_hidden_wakeup_label(label: &str) -> bool {
     let trimmed = label.trim();
     if trimmed.is_empty() {
         return true;
     }
+    if is_waiting_wakeup_label(trimmed) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("waiting for ")
-        || lower == "waiting for"
-        || lower.starts_with("resumed from background task")
+    lower.starts_with("resumed from background task")
+        || trimmed.starts_with("已从后台任务恢复")
+        || trimmed.starts_with("バックグラウンドタスクから再開")
 }
 
 fn segment_contributes_visible_body(seg: &TurnLiveSegmentView) -> bool {
@@ -3000,19 +3124,39 @@ fn compute_step_group_fold_hint(items: &[TimelineItemView]) -> TurnFoldHintView 
 fn build_coalesced_display_segments(
     live_segments: &[TurnLiveSegmentView],
 ) -> Option<Vec<TurnLiveSegmentView>> {
-    let has_hidden_agent = live_segments.iter().any(|seg| {
-        matches!(
-            seg,
+    let mut needs_coalesce = false;
+    let mut prev_visible_wakeup: Option<String> = None;
+    for seg in live_segments {
+        match seg {
             TurnLiveSegmentView::AgentMessage {
-                item: TimelineItemView::AgentMessage {
-                    visibility: AgentMessageVisibility::Hidden,
-                    ..
-                },
+                item:
+                    TimelineItemView::AgentMessage {
+                        visibility: AgentMessageVisibility::Hidden,
+                        ..
+                    },
                 ..
+            } => {
+                needs_coalesce = true;
+                break;
             }
-        )
-    });
-    if !has_hidden_agent {
+            TurnLiveSegmentView::Wakeup { label, .. } => {
+                if is_hidden_wakeup_label(label) {
+                    needs_coalesce = true;
+                    break;
+                }
+                let norm = label.trim().to_lowercase();
+                if prev_visible_wakeup.as_deref() == Some(norm.as_str()) {
+                    needs_coalesce = true;
+                    break;
+                }
+                prev_visible_wakeup = Some(norm);
+            }
+            _ => {
+                prev_visible_wakeup = None;
+            }
+        }
+    }
+    if !needs_coalesce {
         return None;
     }
 
@@ -3032,11 +3176,25 @@ fn build_coalesced_display_segments(
         ) {
             continue;
         }
+        if let TurnLiveSegmentView::Wakeup { label, .. } = seg {
+            if is_hidden_wakeup_label(label) {
+                continue;
+            }
+            let norm = label.trim().to_lowercase();
+            if matches!(
+                coalesced.last(),
+                Some(TurnLiveSegmentView::Wakeup { label: prev, .. })
+                    if prev.trim().to_lowercase() == norm
+            ) {
+                continue;
+            }
+        }
         match seg {
             TurnLiveSegmentView::StepGroup {
                 items,
                 thought_duration_ms,
                 work_duration_ms,
+                started_at_ms,
                 latest_activity_ms,
                 has_following_content,
                 has_running_step,
@@ -3047,6 +3205,7 @@ fn build_coalesced_display_segments(
                     summary: prev_summary,
                     thought_duration_ms: prev_thought_ms,
                     work_duration_ms: prev_work_ms,
+                    started_at_ms: prev_started_at,
                     latest_activity_ms: prev_latest_activity,
                     has_following_content: prev_has_following,
                     has_running_step: prev_has_running,
@@ -3068,8 +3227,12 @@ fn build_coalesced_display_segments(
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
+                    if let Some(ts) = *started_at_ms {
+                        *prev_started_at = Some(prev_started_at.map_or(ts, |prev| prev.min(ts)));
+                    }
                     if let Some(ts) = *latest_activity_ms {
-                        *prev_latest_activity = Some(ts);
+                        *prev_latest_activity =
+                            Some(prev_latest_activity.map_or(ts, |prev| prev.max(ts)));
                     }
                     *prev_has_running = *prev_has_running || *has_running_step;
                     *prev_has_following = *has_following_content;
@@ -3179,6 +3342,9 @@ pub fn compute_turn_fold_hint(
                 item: TimelineItemView::AgentMessage { visibility, .. },
                 ..
             } if *visibility == AgentMessageVisibility::Hidden => {
+                continue;
+            }
+            TurnLiveSegmentView::Wakeup { label, .. } if is_hidden_wakeup_label(label) => {
                 continue;
             }
             TurnLiveSegmentView::StepGroup { items, summary, .. } => {
@@ -6476,6 +6642,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                                     parent_host_id: None,
                                     depth: 1,
                                     lineage: Vec::new(),
+                                    avatar_slug: None,
                                 },
                             );
                         }
@@ -6717,6 +6884,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                             parent_host_id: ag.parent_host_id.clone(),
                             depth: 1,
                             lineage: Vec::new(),
+                            avatar_slug: None,
                         },
                     );
                 }
@@ -6833,6 +7001,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                     parent_host_id: None,
                     depth: 1,
                     lineage: Vec::new(),
+                    avatar_slug: None,
                 },
             );
         }
@@ -6889,6 +7058,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
         let b_run = u8::from(b.status == ToolCallStatus::Running);
         b_run.cmp(&a_run).then_with(|| b.last_seq.cmp(&a.last_seq))
     });
+    assign_subagent_entry_avatars(&mut subagents);
 
     let mut pull_requests: Vec<SessionPullRequestView> = pr_map.into_values().collect();
     pull_requests.sort_by(|a, b| {
@@ -11280,5 +11450,170 @@ Log: file:///tmp/spoofed.log\n";
         ];
         let (turns_two, _, _, _) = process_timeline_for_stage(&two_bursts, Some("/repo"));
         assert_eq!(turns_two[0].notices.len(), 2);
+    }
+
+    #[test]
+    fn display_segments_suppress_hidden_wakeups_dedup_consecutive_and_rejoin_step_groups() {
+        let items = vec![
+            make_simple_prompt(1, "Run checks"),
+            make_read_tool_step(2),
+            TimelineItemView::Notice {
+                seq: 3,
+                turn_id: None,
+                level: "wakeup".into(),
+                message: "Waiting for background task".into(),
+                retry: None,
+                timestamp_ms: Some(1_100),
+            },
+            TimelineItemView::Notice {
+                seq: 4,
+                turn_id: None,
+                level: "wakeup".into(),
+                message: "Resumed from background task".into(),
+                retry: None,
+                timestamp_ms: Some(1_200),
+            },
+            make_read_tool_step(5),
+            TimelineItemView::Notice {
+                seq: 6,
+                turn_id: None,
+                level: "wakeup".into(),
+                message: "Waking up from schedule".into(),
+                retry: None,
+                timestamp_ms: Some(1_800),
+            },
+            TimelineItemView::Notice {
+                seq: 7,
+                turn_id: None,
+                level: "wakeup".into(),
+                message: "Waking up from schedule".into(),
+                retry: None,
+                timestamp_ms: Some(1_900),
+            },
+            TimelineItemView::AssistantMessage {
+                seq: 8,
+                turn_id: None,
+                item_id: "m1".into(),
+                text: "All green.".into(),
+                streaming: false,
+                blocks: Vec::new(),
+                timestamp_ms: Some(2_500),
+            },
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&items, Some("/repo"));
+        assert_eq!(turns.len(), 1);
+        let disp = turns[0]
+            .display_segments
+            .as_ref()
+            .expect("display_segments populated when hidden wakeups stripped");
+        assert_eq!(
+            disp.len(),
+            3,
+            "adjacent step groups rejoined across hidden wakeups and duplicate visible wakeups collapsed"
+        );
+        assert!(
+            matches!(&disp[0], TurnLiveSegmentView::StepGroup { items, .. } if items.len() == 2)
+        );
+        assert!(matches!(
+            &disp[1],
+            TurnLiveSegmentView::Wakeup { label, .. } if label == "Waking up from schedule"
+        ));
+        assert!(matches!(
+            &disp[2],
+            TurnLiveSegmentView::AssistantMessage { .. }
+        ));
+        // A turn with ONLY hidden wakeups between step groups becomes worked-only foldable.
+        let hidden_only_items = vec![
+            make_simple_prompt(10, "Hidden only"),
+            make_read_tool_step(11),
+            TimelineItemView::Notice {
+                seq: 12,
+                turn_id: None,
+                level: "wakeup".into(),
+                message: "Resumed from background task".into(),
+                retry: None,
+                timestamp_ms: Some(1_200),
+            },
+            make_read_tool_step(13),
+            TimelineItemView::AssistantMessage {
+                seq: 14,
+                turn_id: None,
+                item_id: "m2".into(),
+                text: "Done.".into(),
+                streaming: false,
+                blocks: Vec::new(),
+                timestamp_ms: Some(2_500),
+            },
+        ];
+        let (turns_hidden, _, _, _) = process_timeline_for_stage(&hidden_only_items, Some("/repo"));
+        assert!(
+            turns_hidden[0]
+                .fold_hint
+                .as_ref()
+                .is_some_and(|h| h.is_worked_only_foldable),
+            "fold_hint reflects hidden-wakeup removal"
+        );
+        assert!(is_hidden_wakeup_label("已从后台任务恢复 (build)"));
+        assert!(is_hidden_wakeup_label("バックグラウンドタスクから再開"));
+        assert!(is_waiting_wakeup_label("Waiting for: build"));
+        assert!(is_waiting_wakeup_label("Waiting for..."));
+        assert!(!is_waiting_wakeup_label("Waiting forever"));
+        assert!(!is_hidden_wakeup_label("Waking up from schedule"));
+
+        // Verify assign_subagent_entry_avatars is invariant under status reordering
+        // even when entries share colliding seeds.
+        let mk_entry = |id: &str| SessionSubagentEntryView {
+            id: id.into(),
+            role: "Worker".into(),
+            prompt_preview: String::new(),
+            status: ToolCallStatus::Running,
+            child_agent_id: Some("hello".into()),
+            provider_subagent_id: None,
+            last_seq: 1,
+            host_id: None,
+            host_name: None,
+            parent_agent_id: None,
+            parent_host_id: None,
+            depth: 1,
+            lineage: Vec::new(),
+            avatar_slug: None,
+        };
+        let mut order_ab = vec![mk_entry("call_a"), mk_entry("call_b")];
+        assign_subagent_entry_avatars(&mut order_ab);
+        let mut order_ba = vec![mk_entry("call_b"), mk_entry("call_a")];
+        assign_subagent_entry_avatars(&mut order_ba);
+        assert_eq!(order_ab[0].avatar_slug, order_ba[1].avatar_slug);
+        assert_eq!(order_ab[1].avatar_slug, order_ba[0].avatar_slug);
+        assert_ne!(order_ab[0].avatar_slug, order_ab[1].avatar_slug);
+    }
+
+    #[test]
+    fn stage_stall_level_uses_unified_30s_and_90s_thresholds() {
+        let now = 200_000;
+        assert_eq!(
+            compute_stage_stall_level(false, false, Some(now - 100_000), Some(now - 100_000), now),
+            StageStallLevel::None
+        );
+        assert_eq!(
+            compute_stage_stall_level(true, true, Some(now - 100_000), Some(now - 100_000), now),
+            StageStallLevel::None
+        );
+        assert_eq!(
+            compute_stage_stall_level(true, false, Some(now - 29_999), Some(now - 29_999), now),
+            StageStallLevel::None
+        );
+        assert_eq!(
+            compute_stage_stall_level(true, false, Some(now - 30_000), Some(now - 30_000), now),
+            StageStallLevel::Soft
+        );
+        assert_eq!(
+            compute_stage_stall_level(true, false, Some(now - 90_000), Some(now - 90_000), now),
+            StageStallLevel::Hard
+        );
+        // Active thinking pings keep latest_activity fresh while visible progress lags >= 90s.
+        assert_eq!(
+            compute_stage_stall_level(true, false, Some(now - 1_000), Some(now - 95_000), now),
+            StageStallLevel::Hard
+        );
     }
 }

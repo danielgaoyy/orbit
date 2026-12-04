@@ -2,9 +2,9 @@ import { GoalRunRecordDto } from '../../model/OrbitTypes';
 
 /**
  * Duration (ms) a freshly-completed goal stays visible in the composer shelf
- * before auto-collapsing (aligned with PR-3 spec §7.2: 2.8 s).
+ * before auto-collapsing (unified across all 4 clients with Rust `GOAL_SUCCEEDED_AUTO_DISMISS_MS`: 4.0 s).
  */
-export const GOAL_SUCCEEDED_AUTO_DISMISS_MS: number = 2800;
+export const GOAL_SUCCEEDED_AUTO_DISMISS_MS: number = 4000;
 
 /**
  * Maximum age (ms) for a goal that transitioned to `succeeded` before the shelf

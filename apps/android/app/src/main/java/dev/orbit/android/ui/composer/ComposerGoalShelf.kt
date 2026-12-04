@@ -59,7 +59,7 @@ import uniffi.orbit_ffi_uniffi.FfiGoalControlAction
 import uniffi.orbit_ffi_uniffi.FfiGoalRunRecord
 import uniffi.orbit_ffi_uniffi.FfiGoalStatus
 
-private const val GOAL_SUCCEEDED_AUTO_DISMISS_MS = 2_800L
+private const val GOAL_SUCCEEDED_AUTO_DISMISS_MS = 4_000L
 private const val GOAL_SUCCEEDED_FRESH_HANDOFF_MS = 10_000L
 private const val GOAL_DISMISSED_MAX_IDS = 64
 

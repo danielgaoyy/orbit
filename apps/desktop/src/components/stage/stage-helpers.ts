@@ -1042,9 +1042,12 @@ export function isWaitingWakeupLabel(label: string | undefined | null): boolean 
 export function isHiddenWakeupLabel(label: string | undefined | null): boolean {
   if (!label) return true;
   const trimmed = label.trim();
+  if (!trimmed) return true;
   return (
     /^waiting for\b/i.test(trimmed) ||
-    /^resumed from background task\b/i.test(trimmed)
+    /^resumed from background task\b/i.test(trimmed) ||
+    trimmed.startsWith("已从后台任务恢复") ||
+    trimmed.startsWith("バックグラウンドタスクから再開")
   );
 }
 

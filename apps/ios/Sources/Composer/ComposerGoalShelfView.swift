@@ -30,7 +30,7 @@ public struct OrbitGoalShelfState: Equatable {
 
 public enum OrbitGoalShelfModel {
     /// Duration (ms) a freshly-completed goal remains visible in the shelf before auto-collapsing.
-    public static let succeededAutoDismissMs: Int64 = 2_800
+    public static let succeededAutoDismissMs: Int64 = 4_000
     /// Maximum age (ms) for a recently succeeded goal to qualify for the fresh-completion banner.
     public static let succeededFreshHandoffMs: Int64 = 10_000
 

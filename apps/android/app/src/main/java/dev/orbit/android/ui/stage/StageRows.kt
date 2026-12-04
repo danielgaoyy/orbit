@@ -426,8 +426,7 @@ fun isHiddenWakeupLabel(label: String?): Boolean {
 }
 
 fun effectiveDisplaySegments(turn: FfiStageTurn): List<FfiTurnLiveSegment> {
-    val display = turn.displaySegments
-    return if (!display.isNullOrEmpty()) display else turn.liveSegments
+    return turn.displaySegments ?: turn.liveSegments
 }
 
 fun filterVisibleDisplaySegments(rawSegments: List<FfiTurnLiveSegment>): List<FfiTurnLiveSegment> {

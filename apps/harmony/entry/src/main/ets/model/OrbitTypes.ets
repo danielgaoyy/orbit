@@ -1042,12 +1042,15 @@ export interface ContextOccupancySegmentDto {
   percent: number;
 }
 
+export type ContextOccupancyLevelDto = 'normal' | 'warning' | 'critical';
+
 export interface ContextOccupancyBreakdownDto {
   agent_id: string;
   model: string;
   context_window_tokens: number;
   total_used_tokens: number;
   occupancy_percent: number;
+  level?: ContextOccupancyLevelDto;
   segments: ContextOccupancySegmentDto[];
 }
 
@@ -1247,6 +1250,7 @@ export interface SessionSubagentEntryDto {
   parent_host_id?: string | null;
   depth?: number;
   lineage?: SubagentLineageStepDto[];
+  avatar_slug?: string | null;
 }
 
 export function isSubagentSettledStatus(status: string): boolean {

@@ -60,10 +60,11 @@ import dev.orbit.android.ui.theme.OrbitTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
+import uniffi.orbit_ffi_uniffi.FfiContextOccupancyLevel
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private const val CONTEXT_OCCUPANCY_WARNING_THRESHOLD = 75.0
+private const val CONTEXT_OCCUPANCY_WARNING_THRESHOLD = 70.0
 private const val CONTEXT_OCCUPANCY_CRITICAL_THRESHOLD = 90.0
 private const val CONTEXT_OCCUPANCY_POLL_INTERVAL_MS = 20_000L
 
@@ -149,7 +150,11 @@ fun ContextOccupancyPill(
     val rawPercent = current.occupancyPercent.takeIf { it.isFinite() } ?: 0.0
     val roundedPercent = rawPercent.roundToInt().coerceIn(0, 100)
     val fraction = (rawPercent / 100.0).toFloat().coerceIn(0f, 1f)
-    val level = resolveContextOccupancyLevel(rawPercent)
+    val level = when (current.level) {
+        FfiContextOccupancyLevel.CRITICAL -> ContextOccupancyLevel.CRITICAL
+        FfiContextOccupancyLevel.WARNING -> ContextOccupancyLevel.WARNING
+        FfiContextOccupancyLevel.NORMAL -> ContextOccupancyLevel.NORMAL
+    }
 
     val toneColor = when (level) {
         ContextOccupancyLevel.CRITICAL -> colors.dangerRemoved

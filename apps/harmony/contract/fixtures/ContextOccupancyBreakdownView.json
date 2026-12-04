@@ -1,6 +1,7 @@
 {
   "agent_id": "ag_1",
   "context_window_tokens": 200000,
+  "level": "warning",
   "model": "claude-opus-5-5",
   "occupancy_percent": 70.0,
   "segments": [

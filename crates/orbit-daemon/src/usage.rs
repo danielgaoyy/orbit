@@ -1082,6 +1082,7 @@ pub fn build_context_occupancy_breakdown(
         context_window_tokens,
         total_used_tokens,
         occupancy_percent,
+        level: orbit_protocol::ContextOccupancyLevel::from_percent(occupancy_percent),
         segments,
     }
 }

@@ -447,6 +447,13 @@ public enum OrbitSubagentAvatarRoster {
         return hash
     }
 
+    public static func asset(forSlug slug: String?) -> OrbitSubagentAvatarAsset? {
+        guard let clean = slug?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+            return nil
+        }
+        return all.first { $0.id == clean }
+    }
+
     public static func asset(forSeed seed: String) -> OrbitSubagentAvatarAsset {
         let trimmed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = trimmed.isEmpty ? "subagent" : trimmed

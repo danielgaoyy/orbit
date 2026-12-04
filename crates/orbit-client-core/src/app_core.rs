@@ -27998,6 +27998,7 @@ impl OrbitAppCore {
                 context_window_tokens: 0,
                 total_used_tokens: 0,
                 occupancy_percent: 0.0,
+                level: orbit_protocol::ContextOccupancyLevel::Normal,
                 segments: Vec::new(),
             });
         }
@@ -28068,9 +28069,12 @@ impl OrbitAppCore {
             };
             let _ = res_tx.send(out);
         });
-        res_rx
+        let mut breakdown = res_rx
             .await
-            .map_err(|_| "context occupancy task cancelled".to_string())?
+            .map_err(|_| "context occupancy task cancelled".to_string())??;
+        breakdown.level =
+            orbit_protocol::ContextOccupancyLevel::from_percent(breakdown.occupancy_percent);
+        Ok(breakdown)
     }
 
     /// Queries the durable per-operation status of a runtime control command (`op_id = ctrl_...`)

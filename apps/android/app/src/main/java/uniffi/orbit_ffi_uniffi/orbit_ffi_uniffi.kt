@@ -12664,6 +12664,8 @@ data class FfiContextOccupancyBreakdown (
     , 
     var `occupancyPercent`: kotlin.Double
     , 
+    var `level`: FfiContextOccupancyLevel
+    , 
     var `segments`: List<FfiContextSegment>
     
 ){
@@ -12686,6 +12688,7 @@ public object FfiConverterTypeFfiContextOccupancyBreakdown: FfiConverterRustBuff
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterDouble.read(buf),
+            FfiConverterTypeFfiContextOccupancyLevel.read(buf),
             FfiConverterSequenceTypeFfiContextSegment.read(buf),
         )
     }
@@ -12696,6 +12699,7 @@ public object FfiConverterTypeFfiContextOccupancyBreakdown: FfiConverterRustBuff
             FfiConverterULong.allocationSize(value.`contextWindowTokens`) +
             FfiConverterULong.allocationSize(value.`totalUsedTokens`) +
             FfiConverterDouble.allocationSize(value.`occupancyPercent`) +
+            FfiConverterTypeFfiContextOccupancyLevel.allocationSize(value.`level`) +
             FfiConverterSequenceTypeFfiContextSegment.allocationSize(value.`segments`)
     )
 
@@ -12705,6 +12709,7 @@ public object FfiConverterTypeFfiContextOccupancyBreakdown: FfiConverterRustBuff
             FfiConverterULong.write(value.`contextWindowTokens`, buf)
             FfiConverterULong.write(value.`totalUsedTokens`, buf)
             FfiConverterDouble.write(value.`occupancyPercent`, buf)
+            FfiConverterTypeFfiContextOccupancyLevel.write(value.`level`, buf)
             FfiConverterSequenceTypeFfiContextSegment.write(value.`segments`, buf)
     }
 }
@@ -18959,6 +18964,8 @@ data class FfiSessionSubagentEntry (
     var `depth`: kotlin.UInt = 0u 
     , 
     var `lineage`: List<FfiSubagentLineageStep> = listOf() 
+    , 
+    var `avatarSlug`: kotlin.String? = null 
     
 ){
     
@@ -18988,6 +18995,7 @@ public object FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterSequenceTypeFfiSubagentLineageStep.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -19004,7 +19012,8 @@ public object FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.allocationSize(value.`parentAgentId`) +
             FfiConverterOptionalString.allocationSize(value.`parentHostId`) +
             FfiConverterUInt.allocationSize(value.`depth`) +
-            FfiConverterSequenceTypeFfiSubagentLineageStep.allocationSize(value.`lineage`)
+            FfiConverterSequenceTypeFfiSubagentLineageStep.allocationSize(value.`lineage`) +
+            FfiConverterOptionalString.allocationSize(value.`avatarSlug`)
     )
 
     override fun write(value: FfiSessionSubagentEntry, buf: ByteBuffer) {
@@ -19021,6 +19030,7 @@ public object FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.write(value.`parentHostId`, buf)
             FfiConverterUInt.write(value.`depth`, buf)
             FfiConverterSequenceTypeFfiSubagentLineageStep.write(value.`lineage`, buf)
+            FfiConverterOptionalString.write(value.`avatarSlug`, buf)
     }
 }
 
@@ -26240,6 +26250,41 @@ public object FfiConverterTypeFfiConnectionState: FfiConverterRustBuffer<FfiConn
     override fun allocationSize(value: FfiConnectionState) = 4UL
 
     override fun write(value: FfiConnectionState, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiContextOccupancyLevel {
+    
+    NORMAL,
+    WARNING,
+    CRITICAL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiContextOccupancyLevel: FfiConverterRustBuffer<FfiContextOccupancyLevel> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiContextOccupancyLevel.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiContextOccupancyLevel) = 4UL
+
+    override fun write(value: FfiContextOccupancyLevel, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }

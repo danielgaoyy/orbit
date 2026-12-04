@@ -198,7 +198,11 @@ export struct ContextOccupancyPill {
     if (this.occupancy === null) {
       return 'normal';
     }
-    // Strictly evaluate against RAW float percentage (69.9 -> normal, 89.5 -> warning).
+    const coreLevel = this.occupancy.level;
+    if (coreLevel === 'normal' || coreLevel === 'warning' || coreLevel === 'critical') {
+      return coreLevel;
+    }
+    // Fallback for older daemons: evaluate against RAW float percentage (69.9 -> normal, 89.5 -> warning).
     return resolveContextOccupancyLevel(this.occupancy.occupancy_percent);
   }
 

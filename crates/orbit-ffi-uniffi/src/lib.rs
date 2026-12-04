@@ -4075,6 +4075,8 @@ pub struct FfiSessionSubagentEntry {
     pub depth: u32,
     #[uniffi(default = [])]
     pub lineage: Vec<FfiSubagentLineageStep>,
+    #[uniffi(default = None)]
+    pub avatar_slug: Option<String>,
 }
 
 impl From<SessionSubagentEntryView> for FfiSessionSubagentEntry {
@@ -4093,6 +4095,7 @@ impl From<SessionSubagentEntryView> for FfiSessionSubagentEntry {
             parent_host_id: v.parent_host_id,
             depth: v.depth,
             lineage: v.lineage.into_iter().map(Into::into).collect(),
+            avatar_slug: v.avatar_slug,
         }
     }
 }
@@ -8566,6 +8569,23 @@ impl From<orbit_protocol::ContextSegment> for FfiContextSegment {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiContextOccupancyLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl From<orbit_protocol::ContextOccupancyLevel> for FfiContextOccupancyLevel {
+    fn from(v: orbit_protocol::ContextOccupancyLevel) -> Self {
+        match v {
+            orbit_protocol::ContextOccupancyLevel::Normal => Self::Normal,
+            orbit_protocol::ContextOccupancyLevel::Warning => Self::Warning,
+            orbit_protocol::ContextOccupancyLevel::Critical => Self::Critical,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiContextOccupancyBreakdown {
     pub agent_id: String,
@@ -8573,17 +8593,20 @@ pub struct FfiContextOccupancyBreakdown {
     pub context_window_tokens: u64,
     pub total_used_tokens: u64,
     pub occupancy_percent: f64,
+    pub level: FfiContextOccupancyLevel,
     pub segments: Vec<FfiContextSegment>,
 }
 
 impl From<orbit_protocol::ContextOccupancyBreakdown> for FfiContextOccupancyBreakdown {
     fn from(v: orbit_protocol::ContextOccupancyBreakdown) -> Self {
+        let level = orbit_protocol::ContextOccupancyLevel::from_percent(v.occupancy_percent);
         Self {
             agent_id: v.agent_id,
             model: v.model,
             context_window_tokens: v.context_window_tokens,
             total_used_tokens: v.total_used_tokens,
             occupancy_percent: v.occupancy_percent,
+            level: level.into(),
             segments: v.segments.into_iter().map(Into::into).collect(),
         }
     }

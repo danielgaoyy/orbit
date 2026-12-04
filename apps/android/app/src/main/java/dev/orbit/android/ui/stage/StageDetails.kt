@@ -47,6 +47,7 @@ import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitSubagentAvatarForSlug
 import kotlinx.coroutines.delay
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
@@ -197,7 +198,11 @@ internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                OrbitSubagentAvatar(seed = child.id, size = 18.dp)
+                OrbitSubagentAvatar(
+                    seed = child.id,
+                    size = 18.dp,
+                    assetOverride = orbitSubagentAvatarForSlug(child.avatarSlug),
+                )
                 Text(
                     text = child.role.ifBlank { child.id },
                     style = typography.metaMedium,

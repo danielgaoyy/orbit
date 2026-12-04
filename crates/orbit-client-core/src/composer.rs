@@ -52,6 +52,39 @@ impl SlashDirective {
     }
 }
 
+/// Canonical prompt dispatch resolution shared across Desktop, iOS, Android, and HarmonyOS.
+/// Active-turn send behavior is strictly `Queue | Steer` (legacy `"interrupt"` degrades to `Queue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDispatchMode {
+    /// Target agent is idle; send immediately as a fresh turn.
+    Direct,
+    /// Target agent is busy; append to the follow-up queue (or client-side fallback queue).
+    Queue,
+    /// Target agent is busy and supports live steering; steer the active turn.
+    Steer,
+}
+
+/// Resolves how a submitted prompt should be dispatched given current turn state, permission
+/// approval gate (Option-A invariant: never steer while awaiting human approval), and the user's
+/// synced `ActiveTurnSendBehavior` preference (`Queue | Steer`).
+pub fn resolve_prompt_dispatch_mode(
+    is_turn_busy: bool,
+    is_awaiting_permission: bool,
+    pref: orbit_protocol::ActiveTurnSendBehavior,
+) -> PromptDispatchMode {
+    if is_awaiting_permission {
+        return PromptDispatchMode::Queue;
+    }
+    if !is_turn_busy {
+        return PromptDispatchMode::Direct;
+    }
+    match pref {
+        orbit_protocol::ActiveTurnSendBehavior::Steer => PromptDispatchMode::Steer,
+        orbit_protocol::ActiveTurnSendBehavior::Queue => PromptDispatchMode::Queue,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FastModeSlashAction {
@@ -2976,5 +3009,39 @@ mod tests {
         assert!(!composed.wire_prompt.contains("127.0.0.1:8080"));
         // All three were explicitly inline-mentioned so no duplicate badges are emitted
         assert!(composed.badges.is_empty());
+    }
+
+    #[test]
+    fn resolve_prompt_dispatch_mode_aligns_queue_and_steer_and_degrades_legacy_interrupt() {
+        use orbit_protocol::ActiveTurnSendBehavior;
+        assert_eq!(
+            resolve_prompt_dispatch_mode(false, false, ActiveTurnSendBehavior::Steer),
+            PromptDispatchMode::Direct
+        );
+        assert_eq!(
+            resolve_prompt_dispatch_mode(true, false, ActiveTurnSendBehavior::Queue),
+            PromptDispatchMode::Queue
+        );
+        assert_eq!(
+            resolve_prompt_dispatch_mode(true, false, ActiveTurnSendBehavior::Steer),
+            PromptDispatchMode::Steer
+        );
+        assert_eq!(
+            resolve_prompt_dispatch_mode(
+                true,
+                false,
+                ActiveTurnSendBehavior::from_lossy_str("interrupt")
+            ),
+            PromptDispatchMode::Queue
+        );
+        // Option-A permission-gate invariant: awaiting approval ALWAYS queues even in Steer mode.
+        assert_eq!(
+            resolve_prompt_dispatch_mode(true, true, ActiveTurnSendBehavior::Steer),
+            PromptDispatchMode::Queue
+        );
+        assert_eq!(
+            resolve_prompt_dispatch_mode(false, true, ActiveTurnSendBehavior::Steer),
+            PromptDispatchMode::Queue
+        );
     }
 }

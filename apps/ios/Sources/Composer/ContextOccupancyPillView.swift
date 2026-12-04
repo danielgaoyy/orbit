@@ -7,8 +7,8 @@ public enum OrbitContextOccupancyLevel: Equatable, Sendable {
     case warning
     case critical
 
-    /// Warning (amber) at >= 75%, critical (danger red) at >= 90%, evaluated on raw float percent.
-    public static let warningThreshold: Double = 75.0
+    /// Warning (amber) at >= 70%, critical (danger red) at >= 90%, evaluated on raw float percent.
+    public static let warningThreshold: Double = 70.0
     public static let criticalThreshold: Double = 90.0
 
     public static func resolve(rawPercent: Double) -> OrbitContextOccupancyLevel {
@@ -136,7 +136,11 @@ struct ContextOccupancyPillView: View {
 
     private var level: OrbitContextOccupancyLevel {
         guard let occ = activeBreakdown else { return .normal }
-        return OrbitContextOccupancyLevel.resolve(rawPercent: occ.occupancyPercent)
+        switch occ.level {
+        case .critical: return .critical
+        case .warning: return .warning
+        case .normal: return .normal
+        }
     }
 
     private var toneForeground: Color {

@@ -66,6 +66,8 @@ export interface ResolvedSubagentItem {
   childWorktreeBranch?: string | null;
   /** Provider native subagent ID when read-only native subagent */
   providerSubagentId: string | null;
+  /** Rust-projected deterministic animal avatar slug (when provided by `SessionInsightsView`) */
+  avatarSlug?: string | null;
   /** Managed card creation time, or zero when unavailable. */
   createdAtMs: number;
   /** Start of the currently observed run, including a restart after settlement. */
@@ -618,6 +620,7 @@ export function resolveSessionSubagents(params: {
         parentAgentId: sa.parent_agent_id ?? agentId,
         parentHostId: sa.parent_host_id ?? hostId,
         lineage: sa.lineage && sa.lineage.length > 0 ? sa.lineage : undefined,
+        avatarSlug: sa.avatar_slug ?? null,
       });
       continue;
     }
@@ -656,6 +659,7 @@ export function resolveSessionSubagents(params: {
       parentAgentId: sa.parent_agent_id ?? agentId,
       parentHostId: sa.parent_host_id ?? hostId,
       lineage: sa.lineage && sa.lineage.length > 0 ? sa.lineage : undefined,
+      avatarSlug: sa.avatar_slug ?? null,
     });
   }
 
@@ -703,6 +707,7 @@ export function resolveSessionSubagents(params: {
       parentAgentId: entry.parentAgentId,
       parentHostId: entry.parentHostId,
       lineage: effectiveLineage,
+      avatarSlug: insight?.avatar_slug ?? null,
     });
   }
 

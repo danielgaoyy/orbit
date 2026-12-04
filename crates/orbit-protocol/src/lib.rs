@@ -6632,6 +6632,7 @@ mod tests {
                     context_window_tokens: 200_000,
                     total_used_tokens: 68_000,
                     occupancy_percent: 34.0,
+                    level: ContextOccupancyLevel::Normal,
                     segments: vec![
                         ContextSegment {
                             category: "instructions".into(),

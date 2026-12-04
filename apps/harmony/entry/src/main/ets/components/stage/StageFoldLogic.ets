@@ -2,16 +2,17 @@ import { TurnFoldHintDto } from '../../model/OrbitTypes';
 import {
   OrbitLiveSegmentModel,
   OrbitStageTurnModel,
-  OrbitTimelineItemModel
+  OrbitTimelineItemModel,
+  STAGE_STALL_THRESHOLD_MS
 } from '../../model/viewmodels/OrbitStageModels';
 import {
   isAgentBackgroundWaiting,
   isAgentForegroundRunning
 } from '../composer/ComposerDispatchLogic';
 
+export { STAGE_STALL_THRESHOLD_MS };
 export const STAGE_LONG_STEP_LIST_THRESHOLD: number = 12;
 export const STAGE_RECENT_VISIBLE_STEP_COUNT: number = 8;
-export const STAGE_STALL_THRESHOLD_MS: number = 120_000;
 
 export type AgentVisibilityKind = 'hidden' | 'direct_prompt_bubble' | 'inline_card';
 
@@ -152,7 +153,7 @@ export function isTurnStalled(
   if (!hasActiveItem || latestActivityMs === null || latestVisibleProgressMs === null) {
     return false;
   }
-  return (latestActivityMs - latestVisibleProgressMs) > STAGE_STALL_THRESHOLD_MS;
+  return (latestActivityMs - latestVisibleProgressMs) >= STAGE_STALL_THRESHOLD_MS;
 }
 
 /**
@@ -331,7 +332,9 @@ export function isHiddenWakeupLabel(label: string | null | undefined): boolean {
   }
   return (
     /^waiting for\b/i.test(trimmed) ||
-    /^resumed from background task\b/i.test(trimmed)
+    /^resumed from background task\b/i.test(trimmed) ||
+    trimmed.startsWith('已从后台任务恢复') ||
+    trimmed.startsWith('バックグラウンドタスクから再開')
   );
 }
 

@@ -53,6 +53,7 @@ pub(super) fn extra_contracts(host: &str) -> Result<Vec<(String, Value)>, Box<dy
         context_window_tokens: 200_000,
         total_used_tokens: 140_000,
         occupancy_percent: 70.0,
+        level: orbit_protocol::ContextOccupancyLevel::Warning,
         segments: vec![ContextSegment {
             category: "history".into(),
             label: "Conversation".into(),

@@ -499,7 +499,7 @@ enum OrbitStageRowBuilder {
             let visibleSegments = OrbitStageFoldLogic.filterVisibleSegments(rawSegments)
             let trailingLabel = computeTrailingActivityLabel(
                 turn: turn,
-                rawSegments: rawSegments,
+                rawSegments: turn.liveSegments,
                 isTurnActive: isTurnActive,
                 agentStatusLabel: agentStatusLabel,
                 hasLiveBackgroundTasks: hasLiveBackgroundTasks

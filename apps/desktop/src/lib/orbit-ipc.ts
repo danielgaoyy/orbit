@@ -3081,6 +3081,7 @@ export interface SessionSubagentEntryView {
   parent_host_id?: string | null;
   depth?: number;
   lineage?: SubagentLineageStepView[];
+  avatar_slug?: string | null;
 }
 
 export type RewindCheckpointKind = "git_tree" | "recorded_diffs" | "none";
@@ -3563,12 +3564,15 @@ export interface ContextSegment {
   percent: number;
 }
 
+export type ContextOccupancyLevel = "normal" | "warning" | "critical";
+
 export interface ContextOccupancyBreakdown {
   agent_id: string;
   model: string;
   context_window_tokens: number;
   total_used_tokens: number;
   occupancy_percent: number;
+  level?: ContextOccupancyLevel;
   segments: ContextSegment[];
 }
 

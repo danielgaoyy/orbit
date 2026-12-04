@@ -16775,7 +16775,8 @@ export class OrbitHarmonyStore {
             parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
             parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
             depth: sub.depth,
-            lineage: sub.lineage
+            lineage: sub.lineage,
+            avatar_slug: sub.avatar_slug ?? null
           };
           result.push(enriched);
           continue;
@@ -16798,7 +16799,8 @@ export class OrbitHarmonyStore {
             parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
             parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
             depth: sub.depth,
-            lineage: sub.lineage
+            lineage: sub.lineage,
+            avatar_slug: sub.avatar_slug ?? null
           };
           result.push(settledMissing);
           continue;
@@ -16854,7 +16856,8 @@ export class OrbitHarmonyStore {
           host_id: candidateHostId,
           host_name: detail.host.display_name,
           parent_agent_id: ag.parent_agent_id,
-          parent_host_id: directParentHost
+          parent_host_id: directParentHost,
+          avatar_slug: null
         };
         if (this.isSubagentArchivedLocally(cleanRootHost, cleanRootAgent, entry)) {
           continue;

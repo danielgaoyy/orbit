@@ -19,6 +19,9 @@ import {
   TurnLiveSegmentDto
 } from '../OrbitTypes';
 
+/** Unified hard stall threshold (ms) matching Rust `stage::STAGE_STALL_HARD_MS` and Desktop. */
+export const STAGE_STALL_THRESHOLD_MS: number = 90_000;
+
 function fnv1aUpdate(hash: number, str: string): number {
   let h = hash >>> 0;
   for (let i = 0; i < str.length; i++) {
@@ -1297,7 +1300,7 @@ export class OrbitLiveSegmentModel {
       isGroupActive &&
       latestAct > 0 &&
       turnLatestVisibleProgressMs > 0 &&
-      (latestAct - turnLatestVisibleProgressMs) > 120_000;
+      (latestAct - turnLatestVisibleProgressMs) >= STAGE_STALL_THRESHOLD_MS;
     let trailingFailureStart: number | null = null;
     if (this.foldHint !== null) {
       trailingFailureStart =

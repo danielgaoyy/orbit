@@ -130,6 +130,7 @@ import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.ProvideOrbitLongPressConfiguration
 import dev.orbit.android.ui.theme.assignOrbitSubagentAvatars
+import dev.orbit.android.ui.theme.orbitSubagentAvatarForSlug
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import dev.orbit.android.ui.theme.rememberReducedMotionEnabled
 import kotlinx.coroutines.delay
@@ -1420,7 +1421,7 @@ private fun ShellSubagentsModalSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val subagents = ui.agentStage?.insights?.subagents.orEmpty()
     val avatars = remember(subagents) {
-        assignOrbitSubagentAvatars(subagents.map { it.childAgentId ?: it.id })
+        assignOrbitSubagentAvatars(subagents.map { it.childAgentId ?: it.providerSubagentId ?: it.id })
     }
 
     ModalBottomSheet(
@@ -1478,7 +1479,7 @@ private fun ShellSubagentsModalSheet(
                     contentPadding = PaddingValues(bottom = OrbitSpacing.lg),
                 ) {
                     itemsIndexed(subagents, key = { idx, sub -> "sub:${sub.id}:$idx" }) { _, sub ->
-                        val seed = sub.childAgentId ?: sub.id
+                        val seed = sub.childAgentId ?: sub.providerSubagentId ?: sub.id
                         val dotColor = when (sub.status) {
                             FfiToolStatus.RUNNING -> colors.directAdded
                             FfiToolStatus.FAILED, FfiToolStatus.DENIED -> colors.dangerRemoved
@@ -1497,7 +1498,7 @@ private fun ShellSubagentsModalSheet(
                                 OrbitSubagentAvatar(
                                     seed = seed,
                                     size = 28.dp,
-                                    assetOverride = avatars[seed],
+                                    assetOverride = orbitSubagentAvatarForSlug(sub.avatarSlug) ?: avatars[seed],
                                     statusDotColor = dotColor,
                                 )
                                 Column(

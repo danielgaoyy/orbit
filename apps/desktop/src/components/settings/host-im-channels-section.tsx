@@ -887,6 +887,7 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
   const hostDetail = useOrbitSelector((s) => s.hostDetails[hostId] ?? null);
   const fleetProjects = useOrbitSelector((s) => s.fleet.projects);
   const imState = useOrbitSelector((s) => s.imChannelsByHost[hostId]);
+  const draftMode = useOrbitSelector((s) => s.draftMode);
 
   const channels = imState?.channels ?? EMPTY_CHANNELS;
   const bindings = imState?.bindings ?? EMPTY_BINDINGS;
@@ -969,7 +970,7 @@ export const HostImChannelsSection = memo(function HostImChannelsSection({
       allowedUserIds: [],
       defaultWorkspaceCwd: workspaceOptions[0] ?? "",
       defaultProvider: "claude_code",
-      defaultMode: "default",
+      defaultMode: draftMode && draftMode !== "plan" ? draftMode : "default",
       forwardApprovals: true,
       routeToPersonalRouter: false,
       mirrorPolicy: "milestones_and_approvals",

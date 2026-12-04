@@ -656,7 +656,11 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       if (hydratedHostId) {
         void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
       }
-      void orbitIpc.setAccountDefaultMode(getState().draftMode, 0);
+      const snapForDefaultMode = getState();
+      void orbitIpc.setAccountDefaultMode(
+        snapForDefaultMode.draftMode,
+        snapForDefaultMode.draftModeUpdatedAtMs,
+      );
       await subscribePromise;
     },
 
@@ -684,7 +688,11 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       if (hydratedHostId) {
         void ctx.actions.hydrateSyncedComposerDraftsForHost(hydratedHostId);
       }
-      void orbitIpc.setAccountDefaultMode(getState().draftMode, 0);
+      const retrySnapForDefaultMode = getState();
+      void orbitIpc.setAccountDefaultMode(
+        retrySnapForDefaultMode.draftMode,
+        retrySnapForDefaultMode.draftModeUpdatedAtMs,
+      );
       await subscribePromise;
     },
 

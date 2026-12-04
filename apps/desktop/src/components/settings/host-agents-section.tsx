@@ -41,6 +41,14 @@ function ProfileEditor({
   close: () => void;
 }) {
   const { t } = useI18n();
+  const draftMode = useOrbitSelector((s) => s.draftMode);
+  const initialMode =
+    draftMode === "default" ||
+    draftMode === "auto" ||
+    draftMode === "accept_edits" ||
+    draftMode === "full_access"
+      ? draftMode
+      : "accept_edits";
   const [draft, setDraft] = useState<AgentProfile>(
     () =>
       profile ?? {
@@ -50,7 +58,7 @@ function ProfileEditor({
         model: null,
         effort: null,
         fast_mode: false,
-        mode: "accept_edits",
+        mode: initialMode,
         when_to_use: "",
         system_prompt_append: null,
         mcp_policy: { enabled: true, disabled_tools: [] },

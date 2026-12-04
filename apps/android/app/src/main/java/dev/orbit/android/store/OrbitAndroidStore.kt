@@ -25,6 +25,7 @@ import dev.orbit.android.ui.sheets.KEY_ACTIVE_TURN_SEND_BEHAVIOR
 import dev.orbit.android.ui.sheets.ORBIT_SETTINGS_PREFS_NAME
 import dev.orbit.android.ui.sheets.hasSavedDefaultPermissionMode
 import dev.orbit.android.ui.sheets.loadSavedDefaultPermissionMode
+import dev.orbit.android.ui.sheets.loadSavedDefaultPermissionModeUpdatedAtMs
 import dev.orbit.android.ui.sheets.loadSavedSendBehaviorSlug
 import dev.orbit.android.ui.sheets.normalizeSendBehaviorSlug
 import dev.orbit.android.ui.sheets.saveDefaultPermissionMode
@@ -924,6 +925,11 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     registerPushToken(OrbitFirebaseMessagingBridge.PLATFORM_ANDROID_FCM, fcmToken)
                 }
                 coreReady.complete(instance)
+                val initialDefaultMode = loadSavedDefaultPermissionMode(application)
+                val initialDefaultModeTs = loadSavedDefaultPermissionModeUpdatedAtMs(application)
+                if (initialDefaultMode != FfiSessionMode.Plan) {
+                    runCatching { instance.setAccountDefaultMode(initialDefaultMode, initialDefaultModeTs) }
+                }
                 instance.connectAllHosts()
                 _state.value.selectedHostId?.let { reloadHostDetailInternal(it) }
             } catch (t: Throwable) {
@@ -3085,7 +3091,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
      */
     fun setAccountDefaultPermissionMode(mode: FfiSessionMode) {
         val normalized = OrbitFormatters.normalizeSessionMode(mode)
-        saveDefaultPermissionMode(getApplication(), normalized)
+        val updatedAtMs = saveDefaultPermissionMode(getApplication(), normalized)
         _state.update { prev ->
             if (prev.isNewSessionMode || prev.selectedAgentId == null) {
                 prev.copy(composer = prev.composer.copy(mode = normalized))
@@ -3102,7 +3108,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val activeCore = core ?: coreReady.await()
-                activeCore?.setAccountDefaultMode(normalized, System.currentTimeMillis())
+                activeCore?.setAccountDefaultMode(normalized, updatedAtMs)
                 activeCore?.updateUiPreferences(
                     FfiClientUiPreferencesPatch(defaultSessionMode = modeSlug),
                 )
@@ -3120,7 +3126,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         _state.update { it.copy(composer = it.composer.copy(mode = normalized)) }
         if (prev.isNewSessionMode || prev.selectedAgentId == null) {
             val updated = _state.value
-            saveDefaultPermissionMode(getApplication(), normalized)
+            val updatedAtMs = saveDefaultPermissionMode(getApplication(), normalized)
             val modeSlug = when (normalized) {
                 FfiSessionMode.Auto -> "auto"
                 FfiSessionMode.AcceptEdits -> "accept_edits"
@@ -3128,7 +3134,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 else -> "default"
             }
             viewModelScope.launch(Dispatchers.IO) {
-                runCatching { core?.setAccountDefaultMode(normalized, System.currentTimeMillis()) }
+                runCatching { core?.setAccountDefaultMode(normalized, updatedAtMs) }
                 runCatching {
                     core?.updateUiPreferences(
                         FfiClientUiPreferencesPatch(defaultSessionMode = modeSlug),
@@ -4935,6 +4941,11 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val hostId = cur.selectedHostId ?: return
         val wsCwd = cur.hostDetail?.workspaces?.firstOrNull { it.workspaceId == workspaceId }?.cwd
             ?: cur.activeCwd
+        val inheritedPeerMode = if (cur.composer.mode == FfiSessionMode.Plan) {
+            loadSavedDefaultPermissionMode(getApplication())
+        } else {
+            cur.composer.mode
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
@@ -4949,7 +4960,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         model = cur.composer.model,
                         effort = cur.composer.effort,
                         fastMode = cur.composer.fastMode,
-                        mode = cur.composer.mode,
+                        mode = inheritedPeerMode,
                         initialPrompt = prompt,
                         worktreeBranch = if (worktree) "auto" else null,
                         handle = handle.trim().ifEmpty { null },

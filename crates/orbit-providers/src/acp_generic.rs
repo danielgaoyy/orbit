@@ -281,44 +281,7 @@ fn prepend_handoff_context(ctx: Option<String>, prompt: &str) -> String {
 }
 
 fn resolve_wire_mode_id(mode: &SessionMode, available_modes: &[String]) -> Option<String> {
-    if let SessionMode::Custom(raw) = mode {
-        let trimmed = raw.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    let candidates: &[&str] = match mode {
-        // Auto (Guardian) maps to approval-gating mode so Orbit's daemon receives permission requests.
-        SessionMode::Default | SessionMode::Auto => &["default", "ask", "code", "normal"],
-        SessionMode::Plan => &["plan", "architect", "read-only", "readonly"],
-        SessionMode::AcceptEdits => &[
-            "accept-edits",
-            "accept_edits",
-            "acceptEdits",
-            "auto-edit",
-            "auto_edit",
-            "edit",
-        ],
-        SessionMode::FullAccess => &[
-            "bypass-permissions",
-            "bypassPermissions",
-            "full-access",
-            "full_access",
-            "yolo",
-            "auto",
-        ],
-        SessionMode::Custom(_) => &[],
-    };
-
-    if !available_modes.is_empty() {
-        for cand in candidates {
-            if let Some(matched) = available_modes
-                .iter()
-                .find(|m| m.eq_ignore_ascii_case(cand))
-            {
-                return Some(matched.clone());
-            }
-        }
-    }
-    candidates.first().map(|s| (*s).to_string())
+    crate::resolve_acp_wire_mode_id(mode, available_modes)
 }
 
 fn parse_config_options(val: &Value) -> Vec<AcpConfigOptionMeta> {
@@ -4881,21 +4844,10 @@ async fn handle_generic_session_update(
                 .get("currentModeId")
                 .or_else(|| update.get("modeId"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                && crate::should_apply_acp_mode_update(mode)
             {
-                let parsed = match mode_id.to_ascii_lowercase().as_str() {
-                    "default" | "ask" => SessionMode::Default,
-                    "plan" | "architect" => SessionMode::Plan,
-                    "accept-edits" | "accept_edits" | "acceptedits" | "auto-edit" => {
-                        SessionMode::AcceptEdits
-                    }
-                    "full-access" | "full_access" | "bypass-permissions" | "bypasspermissions" => {
-                        SessionMode::FullAccess
-                    }
-                    _ => SessionMode::Custom(mode_id.to_string()),
-                };
-                if !matches!(*mode, SessionMode::Auto) {
-                    *mode = parsed;
-                }
+                *mode = crate::parse_acp_wire_mode_id(mode_id);
             }
         }
         "config_option_update" => {
@@ -7506,5 +7458,199 @@ done
 
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn generic_acp_full_access_survives_mode_update_and_auto_approves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_acp_gen_fa_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mock_bin = dir.join("mock-acp-fa");
+        let wire_log = dir.join("wire.log");
+        let sock_path = dir.join("acp_gen_fa.sock");
+
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/bin/sh
+WIRE_LOG="{}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$WIRE_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"MockGenFA","version":"1.0.0"}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess_gen_fa","modes":{{"availableModes":[{{"id":"default"}},{{"id":"code"}}]}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      RID=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess_gen_fa","update":{{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":"perm_fa_gen","method":"session/request_permission","params":{{"sessionId":"sess_gen_fa","toolCall":{{"toolCallId":"tc_gen_fa","kind":"execute","title":"Run test","rawInput":{{"command":"echo ok"}}}},"options":[{{"optionId":"allow_once_custom","kind":"allow"}},{{"optionId":"deny_custom","kind":"deny"}}]}}}}'
+      IFS= read -r perm_reply
+      printf '%s\n' "$perm_reply" >> "$WIRE_LOG"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess_gen_fa","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Generic FullAccess ok"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$RID"
+      ;;
+  esac
+done
+"#,
+                wire_log.display()
+            ),
+        )
+        .expect("write mock script");
+        let mut perms = std::fs::metadata(&mock_bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).expect("chmod");
+
+        let shim_sock_bg = sock_path.clone();
+        let shim_spec = ShimSpawnSpec {
+            sandbox: None,
+            egress_proxy_url: None,
+            shim_id: "acp_gen_fa_test".into(),
+            mode: ShimMode::Stdio,
+            program: mock_bin.to_string_lossy().to_string(),
+            args: vec![],
+            cwd: dir.clone(),
+            env: HashMap::new(),
+            cleanup_paths: Vec::new(),
+        };
+        let shim_task = tokio::spawn(async move {
+            let _ = orbit_shim::run_shim(&shim_sock_bg, shim_spec).await;
+        });
+
+        let mut shim_client = None;
+        for _ in 0..40 {
+            if let Some(c) = orbit_shim::connect_existing_shim_after(&sock_path, None).await {
+                shim_client = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let shim_client = shim_client.expect("shim connected");
+
+        let spec = AcpAgentSpec {
+            id: "mock-gen-fa".into(),
+            name: "Mock Gen FA".into(),
+            description: "Test ACP agent".into(),
+            command: mock_bin.to_string_lossy().to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            install_hint: None,
+            homepage: None,
+            version: None,
+            source: AcpAgentSource::Custom,
+            enabled: true,
+        };
+
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_acp_gen_fa".into(),
+            provider: orbit_protocol::ProviderKind::Acp,
+            executable: mock_bin.clone(),
+            orbit_exe: PathBuf::from("orbit"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: dir.clone(),
+            cwd: dir.clone(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env: HashMap::new(),
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: Some("mock-gen-fa".into()),
+            acp_spec: Some(spec.clone()),
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let actor = tokio::spawn(run_acp_actor(cfg, spec, shim_client, false, cmd_rx, evt_tx));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(DriverEvent::StatusChanged(AgentStatus::Idle))) =
+                tokio::time::timeout(Duration::from_secs(2), evt_rx.recv()).await
+            {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "turn_gen_fa".into(),
+                prompt: "go".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send prompt");
+
+        let mut saw_perm = false;
+        let mut final_text = String::new();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), evt_rx.recv()).await
+            {
+                match ev {
+                    DriverEvent::PermissionRequest { .. } => saw_perm = true,
+                    DriverEvent::AssistantText {
+                        text,
+                        streaming: false,
+                        ..
+                    } => final_text = text,
+                    DriverEvent::StatusChanged(AgentStatus::Idle) => break,
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            !saw_perm,
+            "generic ACP FullAccess must NOT surface PermissionRequest after current_mode_update"
+        );
+        assert_eq!(final_text, "Generic FullAccess ok");
+
+        let logged = std::fs::read_to_string(&wire_log).unwrap_or_default();
+        assert!(
+            !logged.contains("\"method\":\"session/set_mode\""),
+            "generic ACP must not send unsupported session/set_mode"
+        );
+        assert!(
+            logged.contains("\"optionId\":\"allow_once_custom\""),
+            "generic ACP must auto-approve with allow_once_custom, got: {logged}"
+        );
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        shim_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

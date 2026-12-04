@@ -61,6 +61,7 @@ export function buildPlanApprovalSubmitPayload(
   action: PlanApprovalAction,
   originalMarkdown: string,
   draft: Pick<PlanReviewDraft, "markdown" | "feedback">,
+  targetMode: SessionMode | null = null,
 ): PlanApprovalSubmitPayload {
   if (action === "dismiss") {
     return {
@@ -76,7 +77,10 @@ export function buildPlanApprovalSubmitPayload(
     action,
     editedPlanMarkdown: modified ? draft.markdown : null,
     feedback: trimmedFeedback.length > 0 ? trimmedFeedback : null,
-    targetMode: action === "approve_and_build" ? "default" : null,
+    // Leave `targetMode` null by default on `approve_and_build` so the daemon
+    // restores the session's pre-plan mode (or account `default_session_mode`)
+    // instead of downgrading Full Access sessions to Always Ask (`"default"`).
+    targetMode: action === "approve_and_build" ? targetMode : null,
   };
 }
 

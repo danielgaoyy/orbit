@@ -638,6 +638,9 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       },
       opts?: { fromRemote?: boolean; syncLiveDraft?: boolean },
     ): void {
+      const modeChanged =
+        !opts?.fromRemote && patch.mode !== undefined && patch.mode !== "plan";
+      const modeUpdatedAtMs = modeChanged ? Date.now() : 0;
       setState(
         (s) => {
           const nextProvider = patch.provider ?? s.draftProvider;
@@ -654,6 +657,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             draftEffort: patch.effort ?? s.draftEffort,
             draftFastMode: patch.fastMode ?? s.draftFastMode,
             draftMode: patch.mode ?? s.draftMode,
+            draftModeUpdatedAtMs: modeChanged ? modeUpdatedAtMs : s.draftModeUpdatedAtMs,
             draftProfileId:
               patch.profileId !== undefined
                 ? patch.profileId
@@ -697,9 +701,8 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           true,
         );
       }
-      if (patch.mode !== undefined && patch.mode !== "plan") {
-        const nowMs = Date.now();
-        void orbitIpc.setAccountDefaultMode(patch.mode, nowMs);
+      if (modeChanged && patch.mode !== undefined) {
+        void orbitIpc.setAccountDefaultMode(patch.mode, modeUpdatedAtMs);
       }
       const uiPatch: import("@/lib/orbit-ipc").ClientUiPreferencesPatch = {};
       if (patch.provider !== undefined) uiPatch.default_provider = patch.provider;

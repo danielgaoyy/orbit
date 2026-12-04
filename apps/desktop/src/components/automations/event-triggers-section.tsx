@@ -249,6 +249,14 @@ export const EventTriggersSection = memo(function EventTriggersSection({
   defaultProvider,
 }: EventTriggersSectionProps) {
   const entry = useOrbitSelector((s) => (hostId ? s.eventTriggersByHost[hostId] : undefined));
+  const draftMode = useOrbitSelector((s) => s.draftMode);
+  const defaultSimpleMode: SimpleSessionMode =
+    draftMode === "default" ||
+    draftMode === "auto" ||
+    draftMode === "accept_edits" ||
+    draftMode === "full_access"
+      ? draftMode
+      : "accept_edits";
   const triggers = entry?.triggers ?? [];
   const recentDeliveries = entry?.recentDeliveries ?? [];
   const baseWebhookUrl = entry?.baseWebhookUrl || "http://127.0.0.1:6868";
@@ -282,7 +290,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
   const [targetCwd, setTargetCwd] = useState("");
   const [targetProvider, setTargetProvider] = useState<ProviderKind>(defaultProvider);
   const [targetModel, setTargetModel] = useState("");
-  const [targetMode, setTargetMode] = useState<SimpleSessionMode>("accept_edits");
+  const [targetMode, setTargetMode] = useState<SimpleSessionMode>(defaultSimpleMode);
   const [promptTemplate, setPromptTemplate] = useState(DEFAULT_PROMPT_TEMPLATES.github);
 
   // GitHub PR Polling Fallback state
@@ -360,7 +368,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
     setTargetCwd(hostProjects[0]?.path ?? (defaultCwd !== "~" ? defaultCwd : ""));
     setTargetProvider(defaultProvider);
     setTargetModel("");
-    setTargetMode("accept_edits");
+    setTargetMode(defaultSimpleMode);
     setPromptTemplate(DEFAULT_PROMPT_TEMPLATES.github);
     setPollEnabled(false);
     setPollRepo("");
@@ -371,7 +379,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
     setGithubToken("");
     setKeepExistingToken(false);
     setDialogOpen(true);
-  }, [activeAgents, defaultCwd, defaultProvider, hostProjects]);
+  }, [activeAgents, defaultCwd, defaultProvider, defaultSimpleMode, hostProjects]);
 
   const openEditDialog = useCallback(
     (trigger: EventTriggerRecord) => {
@@ -388,7 +396,7 @@ export const EventTriggersSection = memo(function EventTriggersSection({
         setTargetCwd(hostProjects[0]?.path ?? "");
         setTargetProvider(defaultProvider);
         setTargetModel("");
-        setTargetMode("accept_edits");
+        setTargetMode(defaultSimpleMode);
       } else {
         setTargetKind("spawn_workspace_agent");
         setTargetAgentId(activeAgents[0]?.agent_id ?? "");

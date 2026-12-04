@@ -2062,6 +2062,7 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
 
 internal const val ORBIT_SETTINGS_PREFS_NAME = "orbit_android_prefs"
 internal const val KEY_DEFAULT_PERMISSION_MODE = "default_permission_mode_v1"
+internal const val KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS = "default_permission_mode_updated_at_ms_v1"
 internal const val KEY_ACTIVE_TURN_SEND_BEHAVIOR = "active_turn_send_behavior_v1"
 
 private val orbitDefaultPermissionModeState = MutableStateFlow<FfiSessionMode?>(null)
@@ -2096,7 +2097,27 @@ internal fun loadSavedDefaultPermissionMode(context: Context): FfiSessionMode {
     }
 }
 
-internal fun saveDefaultPermissionMode(context: Context, mode: FfiSessionMode) {
+internal fun loadSavedDefaultPermissionModeUpdatedAtMs(context: Context): Long {
+    val prefs = context.getSharedPreferences(ORBIT_SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+    val stored = prefs.getLong(KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS, 0L)
+    if (stored > 0L) {
+        return stored
+    }
+    // One-time migration: users who previously picked a non-default permission mode (e.g. Full Access)
+    // before timestamps were persisted need a real LWW timestamp so hosts adopt it on startup.
+    if (prefs.contains(KEY_DEFAULT_PERMISSION_MODE) && loadSavedDefaultPermissionMode(context) != FfiSessionMode.AcceptEdits) {
+        val nowMs = System.currentTimeMillis()
+        prefs.edit().putLong(KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS, nowMs).apply()
+        return nowMs
+    }
+    return 0L
+}
+
+internal fun saveDefaultPermissionMode(
+    context: Context,
+    mode: FfiSessionMode,
+    updatedAtMs: Long = System.currentTimeMillis(),
+): Long {
     val normalized = OrbitFormatters.normalizeSessionMode(mode)
     val slug = when (normalized) {
         FfiSessionMode.Auto -> "auto"
@@ -2104,11 +2125,15 @@ internal fun saveDefaultPermissionMode(context: Context, mode: FfiSessionMode) {
         FfiSessionMode.FullAccess -> "full_access"
         else -> "default"
     }
-    context.getSharedPreferences(ORBIT_SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+    val editor = context.getSharedPreferences(ORBIT_SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putString(KEY_DEFAULT_PERMISSION_MODE, slug)
-        .apply()
+    if (updatedAtMs > 0L) {
+        editor.putLong(KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS, updatedAtMs)
+    }
+    editor.apply()
     orbitDefaultPermissionModeState.value = normalized
+    return updatedAtMs
 }
 
 internal fun loadSavedSendBehaviorSlug(context: Context): String {

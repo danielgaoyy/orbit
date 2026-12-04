@@ -15085,8 +15085,16 @@ impl AgentOrchestrator {
             } else {
                 None
             };
+        let account_default_mode = self
+            .orch_config
+            .read()
+            .await
+            .default_session_mode
+            .clone()
+            .filter(|m| !matches!(m, SessionMode::Plan));
         let effective_target_mode = target_mode
             .or(saved_pre_plan)
+            .or(account_default_mode)
             .unwrap_or(SessionMode::Default);
         let effective_edited = edited_plan_markdown
             .filter(|edited| orbit_protocol::is_plan_edited(&plan.plan_markdown, Some(edited)));
@@ -24314,6 +24322,91 @@ impl AgentOrchestrator {
                             ],
                             latency_ms: 0,
                         });
+                    } else if !pre_hook_blocked
+                        && plan_approval.is_none()
+                        && let Some(ref ag) = agent_opt
+                        && matches!(ag.mode, SessionMode::FullAccess)
+                    {
+                        // Defense-in-depth: if any provider harness still emitted a non-plan
+                        // `PermissionRequest` while SQLite's authoritative mode is `FullAccess`
+                        // (and both PreToolUse hooks and explicit Deny rules already passed),
+                        // auto-approve here so no harness can stall a FullAccess agent/subagent.
+                        let full_access_decision = if allowed_decisions.is_empty() {
+                            Some("allow".to_string())
+                        } else if crate::permission_rules::permits_allow_decision(
+                            &allowed_decisions,
+                        ) {
+                            Some(crate::guardian::pick_auto_allow_decision(
+                                &allowed_decisions,
+                            ))
+                        } else {
+                            allowed_decisions
+                                .iter()
+                                .find(|d| d.eq_ignore_ascii_case("allow_always"))
+                                .cloned()
+                        };
+                        if let Some(allow_decision) = full_access_decision {
+                            let resolved_key = (agent_id.to_string(), request_id.clone());
+                            {
+                                let mut set = self.guardian_auto_resolved_requests.write().await;
+                                if set.len() > 512 {
+                                    set.clear();
+                                }
+                                set.insert(resolved_key.clone());
+                            }
+                            if let Some(tx) = self.live_agent_tx(agent_id).await
+                                && tx
+                                    .send(DriverCommand::ResolvePermission {
+                                        request_id: request_id.clone(),
+                                        decision: allow_decision,
+                                        delivery_receipt: None,
+                                    })
+                                    .await
+                                    .is_ok()
+                            {
+                                let (_, target_summary) =
+                                    crate::guardian::summarize_tool_request(&detail, &title);
+                                let clear_attn = !self.has_pending_human_gates(agent_id).await;
+                                let aid_fa = agent_id.to_string();
+                                let host_id_fa = self.host_id.clone();
+                                let audit_details_fa = serde_json::json!({
+                                    "request_id": request_id,
+                                    "agent_title": ag.title,
+                                    "summary": target_summary,
+                                    "mode": "full_access",
+                                    "reason": "FullAccess session mode daemon fallback auto-approved",
+                                });
+                                if let Ok(updated_opt) = self
+                                    .with_store(move |s| {
+                                        let _ = s.append_audit_event_with_host(
+                                            orbit_protocol::AUDIT_CATEGORY_PERSONAL_AGENT_DECISION,
+                                            "allow",
+                                            "full_access_fallback",
+                                            Some(host_id_fa.as_str()),
+                                            Some(aid_fa.as_str()),
+                                            "applied",
+                                            &audit_details_fa,
+                                        );
+                                        if clear_attn {
+                                            Self::clear_permission_attention_in_store(s, &aid_fa)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .await
+                                    && let Some(updated) = updated_opt
+                                {
+                                    let _ = self
+                                        .broadcast_tx
+                                        .send(DaemonBroadcast::AgentUpdated(updated));
+                                }
+                                return Ok(());
+                            }
+                            self.guardian_auto_resolved_requests
+                                .write()
+                                .await
+                                .remove(&resolved_key);
+                        }
                     } else if !pre_hook_blocked
                         && plan_approval.is_none()
                         && let Some(ref ag) = agent_opt
@@ -85226,5 +85319,327 @@ while True:
         assert!(!orch.cached_has_pending_async_work(&r_final));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn full_access_defense_in_depth_respects_deny_rules_and_plan_gates_and_restores_plan_exit()
+     {
+        let home_dir = std::env::temp_dir().join(format!(
+            "orbit-full-access-defense-{}",
+            Uuid::new_v4().simple()
+        ));
+        let ws_dir = home_dir.join("repo");
+        std::fs::create_dir_all(&ws_dir).expect("create ws");
+        let store = Arc::new(OrbitStore::open_in_memory().expect("store"));
+        let orch = AgentOrchestrator::new(
+            home_dir.clone(),
+            "host_test".into(),
+            "tok".into(),
+            Arc::new(RwLock::new(0)),
+            Arc::new(RwLock::new(OrchestrationConfig {
+                default_session_mode: Some(SessionMode::FullAccess),
+                ..OrchestrationConfig::default()
+            })),
+            Arc::clone(&store),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            crate::hooks::HooksEngine::new(home_dir.clone()),
+        )
+        .await;
+
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_fa".into(),
+                title: "Repo".into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+
+        let make_agent = |id: &str, mode: SessionMode| AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_fa".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            title: id.into(),
+            provider: ProviderKind::OpenCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode,
+            status: AgentStatus::Running {
+                turn_id: "t1".into(),
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+        };
+
+        store
+            .upsert_agent(&make_agent("ag_fa", SessionMode::FullAccess), None)
+            .expect("upsert ag_fa");
+        store
+            .upsert_agent(&make_agent("ag_plan", SessionMode::Plan), None)
+            .expect("upsert ag_plan");
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let gen_fa = orch.bump_generation("ag_fa").await;
+        let dummy_fa = tokio::spawn(async {});
+        orch.live_agents.write().await.insert(
+            "ag_fa".into(),
+            LiveAgentEntry {
+                generation: gen_fa,
+                cmd_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: dummy_fa.abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+
+        // 1. Standard leaked permission request in FullAccess -> daemon auto-approves with "allow".
+        orch.ingest_driver_event(
+            "ag_fa",
+            gen_fa,
+            DriverEvent::PermissionRequest {
+                request_id: "perm_fa_1".into(),
+                title: "Run tests".into(),
+                detail: ToolCallDetail::Shell {
+                    command: "cargo test".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                allowed_decisions: vec!["allow".into(), "deny".into()],
+                plan_approval: None,
+            },
+        )
+        .await;
+        match cmd_rx.try_recv().expect("auto allow 1") {
+            DriverCommand::ResolvePermission {
+                request_id,
+                decision,
+                ..
+            } => {
+                assert_eq!(request_id, "perm_fa_1");
+                assert_eq!(decision, "allow");
+            }
+            other => panic!("unexpected driver cmd: {other:?}"),
+        }
+        assert!(
+            orch.list_pending_permissions(Some("ag_fa"))
+                .await
+                .is_empty()
+        );
+
+        // 2. Provider offering only allow_always + deny -> FullAccess fallback selects allow_always.
+        orch.ingest_driver_event(
+            "ag_fa",
+            gen_fa,
+            DriverEvent::PermissionRequest {
+                request_id: "perm_fa_2".into(),
+                title: "Write file".into(),
+                detail: ToolCallDetail::FileEdit {
+                    path: "src/lib.rs".into(),
+                    unified_diff: None,
+                },
+                allowed_decisions: vec!["allow_always".into(), "deny".into()],
+                plan_approval: None,
+            },
+        )
+        .await;
+        match cmd_rx.try_recv().expect("auto allow_always 2") {
+            DriverCommand::ResolvePermission {
+                request_id,
+                decision,
+                ..
+            } => {
+                assert_eq!(request_id, "perm_fa_2");
+                assert_eq!(decision, "allow_always");
+            }
+            other => panic!("unexpected driver cmd: {other:?}"),
+        }
+
+        // 3. Explicit Deny rule MUST NEVER be bypassed by FullAccess fallback!
+        orch.upsert_permission_rule(orbit_protocol::UpsertPermissionRuleInput {
+            id: None,
+            scope_kind: orbit_protocol::PermissionRuleScopeKind::Host,
+            project_cwd: None,
+            provider: None,
+            tool_kind: orbit_protocol::PermissionRuleToolKind::Shell,
+            pattern_kind: orbit_protocol::PermissionRulePatternKind::CommandPrefix,
+            pattern: "rm -rf".into(),
+            decision: orbit_protocol::PermissionRuleDecision::Deny,
+            source: orbit_protocol::PermissionRuleSource::Manual,
+            note: Some("Block rm -rf".into()),
+        })
+        .expect("upsert deny rule");
+
+        orch.ingest_driver_event(
+            "ag_fa",
+            gen_fa,
+            DriverEvent::PermissionRequest {
+                request_id: "perm_fa_deny".into(),
+                title: "Destructive command".into(),
+                detail: ToolCallDetail::Shell {
+                    command: "rm -rf /tmp/foo".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                allowed_decisions: vec!["allow".into(), "deny".into()],
+                plan_approval: None,
+            },
+        )
+        .await;
+        match cmd_rx.try_recv().expect("auto deny") {
+            DriverCommand::ResolvePermission {
+                request_id,
+                decision,
+                ..
+            } => {
+                assert_eq!(request_id, "perm_fa_deny");
+                assert_eq!(decision, "deny");
+            }
+            other => panic!("unexpected driver cmd: {other:?}"),
+        }
+
+        // 4. Plan approval gate MUST NEVER be auto-approved even if agent is FullAccess!
+        orch.ingest_driver_event(
+            "ag_fa",
+            gen_fa,
+            DriverEvent::PermissionRequest {
+                request_id: "perm_fa_plan".into(),
+                title: "Review Plan".into(),
+                detail: ToolCallDetail::Generic {
+                    tool_name: "ExitPlanMode".into(),
+                    arguments_json: "{}".into(),
+                },
+                allowed_decisions: vec!["approve_and_build".into(), "dismiss".into()],
+                plan_approval: Some(orbit_protocol::PlanApprovalPayload {
+                    plan_markdown: "# Plan\n- Step 1".into(),
+                    plan_title: Some("Plan".into()),
+                    plan_file_path: None,
+                    plan_file_backed: false,
+                    allowed_prompts: vec![],
+                    summary: None,
+                    source: None,
+                }),
+            },
+        )
+        .await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "FullAccess fallback must never auto-approve plan_approval gates"
+        );
+        assert_eq!(orch.list_pending_permissions(Some("ag_fa")).await.len(), 1);
+
+        // 5. Plan approval exit (`ApproveAndBuild`, target_mode: None) on a Plan-started session
+        // restores account `orch_config.default_session_mode` (`FullAccess`) instead of Default.
+        let (plan_cmd_tx, mut plan_cmd_rx) = mpsc::channel(8);
+        let gen_plan = orch.bump_generation("ag_plan").await;
+        let dummy_plan = tokio::spawn(async {});
+        orch.live_agents.write().await.insert(
+            "ag_plan".into(),
+            LiveAgentEntry {
+                generation: gen_plan,
+                cmd_tx: plan_cmd_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: dummy_plan.abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        orch.ingest_driver_event(
+            "ag_plan",
+            gen_plan,
+            DriverEvent::PermissionRequest {
+                request_id: "plan_exit_1".into(),
+                title: "ExitPlanMode".into(),
+                detail: ToolCallDetail::Generic {
+                    tool_name: "ExitPlanMode".into(),
+                    arguments_json: "{}".into(),
+                },
+                allowed_decisions: vec!["approve_and_build".into(), "dismiss".into()],
+                plan_approval: Some(orbit_protocol::PlanApprovalPayload {
+                    plan_markdown: "# Plan\n- Ship".into(),
+                    plan_title: Some("Plan".into()),
+                    plan_file_path: None,
+                    plan_file_backed: false,
+                    allowed_prompts: vec![],
+                    summary: None,
+                    source: None,
+                }),
+            },
+        )
+        .await;
+        orch.resolve_plan_approval(
+            "ag_plan",
+            "plan_exit_1".into(),
+            orbit_protocol::PlanApprovalAction::ApproveAndBuild,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("resolve plan approval");
+
+        match plan_cmd_rx.try_recv().expect("plan resolve cmd") {
+            DriverCommand::ResolvePlanApproval { target_mode, .. } => {
+                assert_eq!(target_mode, SessionMode::FullAccess);
+            }
+            other => panic!("unexpected plan cmd: {other:?}"),
+        }
+        let ag_plan_after = store.get_agent("ag_plan").expect("get").expect("exists");
+        assert_eq!(ag_plan_after.mode, SessionMode::FullAccess);
+
+        let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

@@ -712,6 +712,11 @@ public final class OrbitIosStore: ObservableObject {
     @Published public private(set) var isNetworkOffline: Bool = false
     @Published public var coalesceExploration: Bool = true
     @Published public var defaultPermissionModeRaw: String = "accept_edits"
+    private var defaultPermissionModeUpdatedAtMs: Int64 = 0
+    public var defaultPermissionMode: FfiSessionMode {
+        let mode = OrbitFormatters.normalizePermissionMode(Self.sessionModeFromRaw(defaultPermissionModeRaw))
+        return mode == .plan ? .acceptEdits : mode
+    }
     @Published public var preferredLanguageCode: String = ""
     public var preferredLocale: Locale {
         preferredLanguageCode.isEmpty ? .autoupdatingCurrent : Locale(identifier: preferredLanguageCode)
@@ -986,6 +991,7 @@ public final class OrbitIosStore: ObservableObject {
     private static let archivedSubagentsDefaultsKey = "orbit.ios.archivedSubagentKeys"
     private static let coalesceExplorationDefaultsKey = "orbit.ios.coalesceExploration"
     private static let defaultPermissionModeDefaultsKey = "orbit.ios.defaultPermissionMode"
+    private static let defaultPermissionModeUpdatedAtMsDefaultsKey = "orbit.ios.defaultPermissionModeUpdatedAtMs"
     private static let drawerFilterDefaultsKey = "orbit.ios.drawerFilter"
     private static let sidebarProjectSortDefaultsKey = "orbit.ios.sidebarProjectSort"
     private static let sidebarThreadFilterDefaultsKey = "orbit.ios.sidebarThreadFilter"
@@ -1018,10 +1024,16 @@ public final class OrbitIosStore: ObservableObject {
         if UserDefaults.standard.object(forKey: Self.coalesceExplorationDefaultsKey) != nil {
             self.coalesceExploration = UserDefaults.standard.bool(forKey: Self.coalesceExplorationDefaultsKey)
         }
+        var savedPermUpdatedAtMs = (UserDefaults.standard.object(forKey: Self.defaultPermissionModeUpdatedAtMsDefaultsKey) as? NSNumber)?.int64Value ?? 0
         if let savedPerm = UserDefaults.standard.string(forKey: Self.defaultPermissionModeDefaultsKey), !savedPerm.isEmpty {
             self.defaultPermissionModeRaw = savedPerm
             self.selectedMode = Self.sessionModeFromRaw(savedPerm)
+            if savedPermUpdatedAtMs == 0 && savedPerm != "accept_edits" && savedPerm != "plan" {
+                savedPermUpdatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                UserDefaults.standard.set(savedPermUpdatedAtMs, forKey: Self.defaultPermissionModeUpdatedAtMsDefaultsKey)
+            }
         }
+        self.defaultPermissionModeUpdatedAtMs = savedPermUpdatedAtMs
         if let savedDrawerFilter = UserDefaults.standard.string(forKey: Self.drawerFilterDefaultsKey),
            let df = OrbitDrawerFilter(rawValue: savedDrawerFilter) {
             self.drawerFilter = df
@@ -1056,6 +1068,7 @@ public final class OrbitIosStore: ObservableObject {
             legacyPinned = []
         }
         let initialPermMode = Self.sessionModeFromRaw(self.defaultPermissionModeRaw)
+        let initialPermModeUpdatedAtMs = self.defaultPermissionModeUpdatedAtMs
         let defaults = UserDefaults.standard
         let seedSort: FfiSidebarProjectSort? = defaults.string(forKey: Self.sidebarProjectSortDefaultsKey)
             .flatMap(OrbitSidebarProjectSort.init(rawValue:))?.ffiValue
@@ -1100,6 +1113,7 @@ public final class OrbitIosStore: ObservableObject {
                     legacyPinned: legacyPinned,
                     needsMigratePrefs: needsMigratePrefs,
                     initialPermissionMode: initialPermMode,
+                    initialPermissionModeUpdatedAtMs: initialPermModeUpdatedAtMs,
                     legacyUiPrefsSeed: legacyUiPrefsSeed
                 )
                 let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
@@ -1133,6 +1147,7 @@ public final class OrbitIosStore: ObservableObject {
         legacyPinned: [String],
         needsMigratePrefs: Bool,
         initialPermissionMode: FfiSessionMode,
+        initialPermissionModeUpdatedAtMs: Int64,
         legacyUiPrefsSeed: FfiClientUiPreferencesPatch?
     ) throws -> CoreBootstrapPayload {
         guard let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -1216,7 +1231,7 @@ public final class OrbitIosStore: ObservableObject {
         let uiPrefs = instance.uiPreferences()
         instance.setAccountDefaultMode(
             mode: initialPermissionMode,
-            updatedAtMs: 0
+            updatedAtMs: initialPermissionModeUpdatedAtMs
         )
 
         return CoreBootstrapPayload(
@@ -6440,7 +6455,9 @@ public final class OrbitIosStore: ObservableObject {
         let raw = Self.rawFromSessionMode(normalized)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         defaultPermissionModeRaw = raw
+        defaultPermissionModeUpdatedAtMs = nowMs
         UserDefaults.standard.set(raw, forKey: Self.defaultPermissionModeDefaultsKey)
+        UserDefaults.standard.set(nowMs, forKey: Self.defaultPermissionModeUpdatedAtMsDefaultsKey)
         if isDraftNewSession {
             selectedMode = normalized
         }
@@ -8073,15 +8090,30 @@ public final class OrbitIosStore: ObservableObject {
             UserDefaults.standard.set(prefs.defaultUseWorktree, forKey: Self.draftUseWorktreeDefaultsKey)
         }
         if !prefs.defaultSessionMode.isEmpty, prefs.defaultSessionMode != "plan" {
-            let mode = Self.sessionModeFromRaw(prefs.defaultSessionMode)
-            let normalizedMode = OrbitFormatters.normalizePermissionMode(mode)
-            let norm = Self.rawFromSessionMode(normalizedMode)
-            if defaultPermissionModeRaw != norm {
-                defaultPermissionModeRaw = norm
-                UserDefaults.standard.set(norm, forKey: Self.defaultPermissionModeDefaultsKey)
-            }
-            if isDraftNewSession {
-                selectedMode = normalizedMode
+            let syncedUpdatedAtMs = prefs.updatedAtMs
+            let shouldAdopt = syncedUpdatedAtMs > 0
+                ? syncedUpdatedAtMs >= defaultPermissionModeUpdatedAtMs
+                : defaultPermissionModeUpdatedAtMs == 0
+            if shouldAdopt {
+                let mode = Self.sessionModeFromRaw(prefs.defaultSessionMode)
+                let normalizedMode = OrbitFormatters.normalizePermissionMode(mode)
+                let norm = Self.rawFromSessionMode(normalizedMode)
+                if defaultPermissionModeRaw != norm {
+                    defaultPermissionModeRaw = norm
+                    UserDefaults.standard.set(norm, forKey: Self.defaultPermissionModeDefaultsKey)
+                }
+                if syncedUpdatedAtMs > 0 {
+                    defaultPermissionModeUpdatedAtMs = syncedUpdatedAtMs
+                    UserDefaults.standard.set(syncedUpdatedAtMs, forKey: Self.defaultPermissionModeUpdatedAtMsDefaultsKey)
+                }
+                if isDraftNewSession {
+                    selectedMode = normalizedMode
+                }
+                if let core {
+                    coreWriteQueue.async {
+                        core.setAccountDefaultMode(mode: normalizedMode, updatedAtMs: syncedUpdatedAtMs)
+                    }
+                }
             }
         }
         let nextSendBehavior = OrbitComposerDeliveryBehavior.fromFfi(prefs.activeTurnSendBehavior)

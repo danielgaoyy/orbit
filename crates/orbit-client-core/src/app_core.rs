@@ -19856,6 +19856,7 @@ impl OrbitAppCore {
         if matches!(mode, SessionMode::Plan) {
             return;
         }
+        let mut should_broadcast = true;
         if let Ok(mut guard) = self.account_default_mode.write() {
             let should_store = match guard.as_ref() {
                 None => true,
@@ -19863,7 +19864,12 @@ impl OrbitAppCore {
             };
             if should_store {
                 *guard = Some((mode.clone(), updated_at_ms));
+            } else {
+                should_broadcast = false;
             }
+        }
+        if !should_broadcast {
+            return;
         }
         let host_ids: Vec<String> = self
             .hosts

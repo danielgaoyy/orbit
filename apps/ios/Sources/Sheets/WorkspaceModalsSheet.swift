@@ -35,7 +35,10 @@ struct SpawnPeerSheet: View {
 
     private var inheritedPeerMode: FfiSessionMode {
         let base = OrbitFormatters.normalizePermissionMode(store.activeAgent?.mode ?? store.selectedMode)
-        return base == .plan ? .acceptEdits : base
+        if base != .plan {
+            return base
+        }
+        return store.defaultPermissionMode
     }
 
     var body: some View {

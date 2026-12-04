@@ -391,6 +391,14 @@ export function AutomationsView() {
   const gitReposCache = useOrbitSelector((s) => s.gitReposCache);
   const sidebarView = useOrbitSelector((s) => s.sidebarView);
   const draftProvider = useOrbitSelector((s) => s.draftProvider);
+  const draftMode = useOrbitSelector((s) => s.draftMode);
+  const defaultSimpleMode: SimpleSessionMode =
+    draftMode === "default" ||
+    draftMode === "auto" ||
+    draftMode === "accept_edits" ||
+    draftMode === "full_access"
+      ? draftMode
+      : "accept_edits";
 
   const [filterTab, setFilterTab] = useState<FilterTab>("all");
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -405,7 +413,7 @@ export function AutomationsView() {
   const [targetProjectPath, setTargetProjectPath] = useState("");
   const [provider, setProvider] = useState<ProviderKind>(draftProvider);
   const [profileId, setProfileId] = useState<string>("__none__");
-  const [mode, setMode] = useState<SimpleSessionMode>("accept_edits");
+  const [mode, setMode] = useState<SimpleSessionMode>(defaultSimpleMode);
   const [worktree, setWorktree] = useState(true);
   const [worktreeRepoPath, setWorktreeRepoPath] = useState<string>("");
   const [archiveOnFinish, setArchiveOnFinish] = useState(true);
@@ -741,14 +749,14 @@ export function AutomationsView() {
       );
       setProvider(draftProvider);
       setProfileId("__none__");
-      setMode("accept_edits");
+      setMode(defaultSimpleMode);
       setWorktree(true);
       setWorktreeRepoPath("");
       setArchiveOnFinish(true);
       setAdvancedOpen(false);
       setDialogOpen(true);
     },
-    [selectedCwd, hostProjects, draftProvider],
+    [selectedCwd, hostProjects, draftProvider, defaultSimpleMode],
   );
 
   const openEditDialog = useCallback((sched: ScheduleSpec) => {

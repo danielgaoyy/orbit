@@ -34,16 +34,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
+import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.PlanApprovalSpec
 import dev.orbit.android.store.isAsyncWorkRunning
 import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.store.isSessionInFlight
+import dev.orbit.android.ui.sheets.loadSavedDefaultPermissionMode
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
@@ -55,6 +58,7 @@ import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
 import uniffi.orbit_ffi_uniffi.FfiProviderSubagentEvent
+import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.PlanApprovalAction
@@ -357,10 +361,21 @@ internal fun AgentMessageBody(
 @Composable
 internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
     key(plan.requestId) {
+        val context = LocalContext.current
         var expanded by rememberSaveable(plan.requestId) { mutableStateOf(false) }
         var edits by rememberSaveable(plan.requestId) { mutableStateOf(plan.planMarkdown) }
         var feedback by rememberSaveable(plan.requestId) { mutableStateOf("") }
-        var mode by remember(plan.requestId) { mutableStateOf<SessionMode>(SessionMode.Default) }
+        var mode by remember(plan.requestId) {
+            val saved = loadSavedDefaultPermissionMode(context)
+            mutableStateOf<SessionMode>(
+                when (saved) {
+                    FfiSessionMode.Auto -> SessionMode.Auto
+                    FfiSessionMode.AcceptEdits -> SessionMode.AcceptEdits
+                    FfiSessionMode.FullAccess -> SessionMode.FullAccess
+                    else -> SessionMode.Default
+                }
+            )
+        }
         var editing by rememberSaveable(plan.requestId) { mutableStateOf(false) }
         val isEdited = remember(plan.planMarkdown, edits) {
             plan.planMarkdown.replace("\r\n", "\n").trim() != edits.replace("\r\n", "\n").trim()
@@ -424,18 +439,24 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                         )
                         TextButton(
                             onClick = {
-                                mode =
-                                    if (mode == SessionMode.Default) SessionMode.AcceptEdits
-                                    else SessionMode.Default
+                                mode = when (mode) {
+                                    SessionMode.Default -> SessionMode.Auto
+                                    SessionMode.Auto -> SessionMode.AcceptEdits
+                                    SessionMode.AcceptEdits -> SessionMode.FullAccess
+                                    else -> SessionMode.Default
+                                }
                             }
                         ) {
+                            val modeFfi = when (mode) {
+                                SessionMode.Auto -> FfiSessionMode.Auto
+                                SessionMode.AcceptEdits -> FfiSessionMode.AcceptEdits
+                                SessionMode.FullAccess -> FfiSessionMode.FullAccess
+                                else -> FfiSessionMode.Default
+                            }
                             Text(
                                 stringResource(R.string.plan_switch_mode) +
                                     " · " +
-                                    stringResource(
-                                        if (mode == SessionMode.Default) R.string.mode_default
-                                        else R.string.mode_accept_edits
-                                    )
+                                    OrbitFormatters.sessionModeLabel(modeFfi)
                             )
                         }
                         Row(

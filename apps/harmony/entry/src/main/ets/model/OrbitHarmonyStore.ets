@@ -1028,6 +1028,8 @@ export class OrbitHarmonyStore {
   @Trace public composerModel: string = '';
   @Trace public composerEffort: string = '';
   @Trace public composerMode: string = 'accept_edits';
+  @Trace public defaultPermissionMode: string = 'accept_edits';
+  private defaultPermissionModeUpdatedAtMs: number = 0;
   @Trace public composerBadges: PromptBadgeDto[] = [];
   @Trace public stagedAttachments: ComposerAttachmentItem[] = [];
   @Trace public inlineMentions: InlineMentionRegistration[] = [];
@@ -2542,6 +2544,16 @@ export class OrbitHarmonyStore {
     this.hydratePrimaryRouterSelection(true);
     this.personalAgentStore.refreshBriefing(true);
     this.refreshCloudSyncStatus();
+    if (this.defaultPermissionMode !== 'plan') {
+      try {
+        this.bridge.setAccountDefaultMode(
+          this.defaultPermissionMode,
+          this.defaultPermissionModeUpdatedAtMs
+        );
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'Failed to sync default permission mode on bootstrap', err as Object);
+      }
+    }
     this.bridge.connectAllHosts();
     if (this.pushToken.length > 0) {
       this.syncPushTokenToAllHosts(false);
@@ -2867,12 +2879,21 @@ export class OrbitHarmonyStore {
 
   public setAccountDefaultPermissionMode(mode: string): OrbitScopedActionOutcome<string> {
     const normalized = normalizeModeSlug(mode);
-    this.composerMode = normalized;
+    if (normalized === 'plan') {
+      return { ok: false, data: null, errorDetail: 'Plan mode cannot be the default permission mode' };
+    }
+    const nowMs = Date.now();
+    this.defaultPermissionMode = normalized;
+    this.defaultPermissionModeUpdatedAtMs = nowMs;
+    this.prefsStore.saveDefaultPermissionMode(normalized, nowMs);
+    if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+      this.composerMode = normalized;
+    }
     if (this.bridge === null) {
       return { ok: false, data: null, errorDetail: 'Native core unavailable' };
     }
     try {
-      this.bridge.setAccountDefaultMode(normalized, Date.now());
+      this.bridge.setAccountDefaultMode(normalized, nowMs);
       const modePatch: Record<string, Object> = {};
       modePatch['default_session_mode'] = normalized;
       this.pushUiPreferencesPatch(modePatch);
@@ -2884,6 +2905,29 @@ export class OrbitHarmonyStore {
         errorDetail: (err as Error).message || 'Failed to update default permission mode'
       };
     }
+  }
+
+  private hydrateDefaultPermissionModeFromPrefs(): void {
+    const savedMode = this.prefsStore.getDefaultPermissionMode();
+    let savedTs = this.prefsStore.getDefaultPermissionModeUpdatedAtMs();
+    if (savedMode.length > 0 && savedMode !== 'plan') {
+      if (savedTs === 0 && savedMode !== 'accept_edits') {
+        savedTs = Date.now();
+        this.prefsStore.saveDefaultPermissionMode(savedMode, savedTs);
+      }
+      this.defaultPermissionMode = savedMode;
+      this.defaultPermissionModeUpdatedAtMs = savedTs;
+      if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+        this.composerMode = savedMode;
+      }
+    }
+  }
+
+  private resolveInheritedNonPlanMode(): string {
+    if (this.composerMode !== 'plan' && this.composerMode.trim().length > 0) {
+      return normalizeModeSlug(this.composerMode);
+    }
+    return normalizeModeSlug(this.defaultPermissionMode);
   }
 
   public setSystemDark(isDark: boolean): void {
@@ -3101,6 +3145,7 @@ export class OrbitHarmonyStore {
         });
       }
     }
+    this.hydrateDefaultPermissionModeFromPrefs();
     this.applyPersistedHostDefaultsToDraft(this.selectedHostId);
     this.hostDefaultPrefsRevision += 1;
   }
@@ -4924,6 +4969,7 @@ export class OrbitHarmonyStore {
       this.sidePanelStore.switchScope(this.selectedHostId, null);
     }
     this.activeSessionUsage = null;
+    this.composerMode = this.defaultPermissionMode;
     this.applyPersistedHostDefaultsToDraft(this.selectedHostId);
     this.syncDefaultModelAndEffort(this.composerProvider);
     this.hydrateSyncedDraftForScope(this.selectedHostId, '');
@@ -6732,13 +6778,17 @@ export class OrbitHarmonyStore {
   public setSessionMode(mode: string): void {
     const normalized = mode === 'plan' || mode.length === 0 ? 'default' : mode;
     this.composerMode = normalized;
-    if (this.bridge !== null) {
-      if (this.selectedHostId.length > 0 && this.selectedAgentId.length > 0 && !this.isNewSessionDraft) {
-        this.bridge.setSessionMode(this.selectedHostId, this.selectedAgentId, normalized);
-      } else {
-        this.bridge.setAccountDefaultMode(normalized, Date.now());
+    if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+      const nowMs = Date.now();
+      this.defaultPermissionMode = normalized;
+      this.defaultPermissionModeUpdatedAtMs = nowMs;
+      this.prefsStore.saveDefaultPermissionMode(normalized, nowMs);
+      if (this.bridge !== null) {
+        this.bridge.setAccountDefaultMode(normalized, nowMs);
         this.publishLiveComposerDraft(this.composerText, true);
       }
+    } else if (this.bridge !== null && this.selectedHostId.length > 0 && this.selectedAgentId.length > 0) {
+      this.bridge.setSessionMode(this.selectedHostId, this.selectedAgentId, normalized);
     }
     this.triggerHapticPreset('selection');
   }
@@ -9873,7 +9923,7 @@ export class OrbitHarmonyStore {
       provider: provider.length > 0 ? provider : this.composerProvider,
       model: null,
       effort: null,
-      mode: normalizeModeSlug(this.composerMode),
+      mode: this.resolveInheritedNonPlanMode(),
       initial_prompt: cleanPrompt,
       handle: cleanHandle.length > 0 ? cleanHandle : null
     };
@@ -10035,7 +10085,7 @@ export class OrbitHarmonyStore {
       provider: provider.length > 0 ? provider : this.composerProvider,
       model: this.composerModel.trim().length > 0 ? this.composerModel.trim() : null,
       effort: this.composerEffort.trim().length > 0 ? this.composerEffort.trim() : null,
-      mode: normalizeModeSlug(this.composerMode),
+      mode: this.resolveInheritedNonPlanMode(),
       worktree: useWorktree,
       archive_on_finish: true,
       max_runs: null
@@ -11068,7 +11118,7 @@ export class OrbitHarmonyStore {
     action: string,
     editedPlanMarkdown: string | null,
     feedback: string | null,
-    targetMode: string
+    targetMode: string | null
   ): Promise<boolean> {
     const originHostId = this.selectedHostId;
     const originAgentId = this.selectedAgentId;
@@ -12363,7 +12413,7 @@ export class OrbitHarmonyStore {
         cwd: this.activeCwd,
         steps: [step],
         default_provider: this.composerProvider,
-        default_mode: this.composerMode,
+        default_mode: this.resolveInheritedNonPlanMode(),
         max_concurrency: 2
       };
       await this.bridge.startWorkflowJson(JSON.stringify(req));
@@ -15670,7 +15720,7 @@ export class OrbitHarmonyStore {
       provider: resolvedProvider,
       model: null,
       effort: null,
-      mode: normalizeModeSlug(this.composerMode),
+      mode: this.resolveInheritedNonPlanMode(),
       initial_prompt: cleanPrompt,
       handle: cleanHandle.length > 0 ? cleanHandle : null
     };
@@ -17259,7 +17309,7 @@ export class OrbitHarmonyStore {
       provider: modelSnap[0],
       model: modelSnap[1],
       effort: null,
-      mode: normalizeModeSlug(this.composerMode),
+      mode: this.resolveInheritedNonPlanMode(),
       worktree: useWorktree,
       archive_on_finish: true,
       max_runs: null
@@ -17575,7 +17625,7 @@ export class OrbitHarmonyStore {
         cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~',
         steps: [step],
         default_provider: modelSnap[0],
-        default_mode: normalizeModeSlug(this.composerMode),
+        default_mode: this.resolveInheritedNonPlanMode(),
         max_concurrency: 2
       };
       await this.bridge.startWorkflowJson(JSON.stringify(req));

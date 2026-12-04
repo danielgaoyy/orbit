@@ -117,7 +117,7 @@ impl SideReadOnlyPolicy for DefaultSideReadOnlyPolicy {
             return Ok(());
         }
         Err(format!(
-            "Read-only /btw session: `{tool_name}` is disabled. Promote this side thread to a full session to edit files or run mutating commands."
+            "This action (`{tool_name}`) is disabled in /btw so your main session isn't modified."
         ))
     }
 }
@@ -163,6 +163,16 @@ pub struct WarmSideLaunchConfig {
     pub claude_mcp_config_path: Option<PathBuf>,
     /// Ephemeral temp files (such as per-worker `0600` MCP config) removed automatically on drop.
     pub cleanup_paths: Vec<PathBuf>,
+    /// Optional OS-level `/btw` sandbox spec (Linux `bwrap` CoW/RO or macOS deny-default Seatbelt).
+    /// `None` for Codex (which enforces its own native `readOnly` sandbox) and standalone tests.
+    pub side_sandbox: Option<orbit_shim::sandbox::SideSandboxSpec>,
+    /// Authoritative OS sandbox tier probed once by the daemon when preparing the worker key,
+    /// avoiding TTL-boundary drift across providers (such as Pi conditional `bash` or Claude MCP
+    /// guest path remapping).
+    pub side_sandbox_tier: orbit_shim::sandbox::SideSandboxTier,
+    /// Optional cleanup hook invoked once on worker shutdown/drop (e.g. revoking per-worker side
+    /// MCP capability tokens).
+    pub on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Whether this side session belongs to an existing conversation vs a draft new session.
     pub has_parent_agent: bool,
     /// Deterministic read-only gate evaluated for every tool / permission callback.
@@ -225,6 +235,7 @@ pub struct WarmSideSessionHandle {
     child_pgid: Option<u32>,
     codex_cleanup: Option<(Arc<SharedCodexSideServer>, String)>,
     cleanup_paths: Vec<PathBuf>,
+    on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl WarmSideSessionHandle {
@@ -270,6 +281,9 @@ impl WarmSideSessionHandle {
         for path in self.cleanup_paths.drain(..) {
             let _ = std::fs::remove_file(path);
         }
+        if let Some(cb) = self.on_cleanup.take() {
+            cb();
+        }
     }
 }
 
@@ -282,6 +296,9 @@ impl Drop for WarmSideSessionHandle {
         }
         for path in self.cleanup_paths.drain(..) {
             let _ = std::fs::remove_file(path);
+        }
+        if let Some(cb) = self.on_cleanup.take() {
+            cb();
         }
     }
 }
@@ -654,6 +671,86 @@ pub fn build_claude_side_worker_args(
     Ok(args)
 }
 
+/// Prepare a warm side worker `Command`, optionally wrapped in Orbit's OS-level `/btw` sandbox.
+///
+/// Always strips `ORBIT_MCP_TOKEN` and other Orbit secrets (scoped `/btw` tokens travel strictly
+/// inside the `0600` per-worker MCP config file) and calls `plan.apply_env` AFTER
+/// `apply_cached_shell_env` so scrubbed keys can never be re-injected.
+fn build_wrapped_side_command(
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    side_sandbox: Option<&orbit_shim::sandbox::SideSandboxSpec>,
+    forced_tier: Option<orbit_shim::sandbox::SideSandboxTier>,
+) -> Result<
+    (
+        Command,
+        orbit_shim::sandbox::SideSandboxTier,
+        Option<orbit_shim::sandbox::SideSandboxGuard>,
+    ),
+    String,
+> {
+    if let Some(spec) = side_sandbox {
+        let os_args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let plan = match forced_tier {
+            Some(tier) => orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
+                executable.as_os_str(),
+                os_args,
+                spec,
+                tier,
+            ),
+            None => orbit_shim::sandbox::SideSandboxCommand::prepare(
+                executable.as_os_str(),
+                os_args,
+                spec,
+            ),
+        }
+        .map_err(|e| format!("Failed to prepare /btw OS sandbox: {e}"))?;
+        let tier = plan.tier;
+        let mut cmd = crate::headless_tokio_command(Path::new(&plan.program));
+        cmd.args(&plan.args)
+            .current_dir(cwd)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
+        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+        strip_orbit_secret_env(&mut cmd, false);
+        plan.apply_env(&mut cmd);
+        Ok((cmd, tier, Some(plan.into_guard())))
+    } else {
+        let mut cmd = crate::headless_tokio_command(executable);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
+        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+        strip_orbit_secret_env(&mut cmd, false);
+        Ok((cmd, orbit_shim::sandbox::SideSandboxTier::None, None))
+    }
+}
+
+fn build_claude_side_worker_args_with_mcp(
+    cfg: &WarmSideLaunchConfig,
+    use_native_fork: bool,
+    mcp_path_override: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let mut args = build_claude_side_worker_args(cfg, use_native_fork)?;
+    if let Some(override_path) = mcp_path_override
+        && let Some(pos) = args.iter().position(|a| a == "--mcp-config")
+        && pos + 1 < args.len()
+    {
+        args[pos + 1] = override_path.to_string_lossy().to_string();
+    }
+    Ok(args)
+}
+
 struct SpawnedClaudeProcess {
     child: Child,
     stdin: ChildStdin,
@@ -662,24 +759,38 @@ struct SpawnedClaudeProcess {
     pgid: Option<u32>,
     session_id: String,
     model_id: Option<String>,
+    sandbox_guard: Option<orbit_shim::sandbox::SideSandboxGuard>,
 }
 
 async fn boot_claude_side_process(
     cfg: &WarmSideLaunchConfig,
     use_native_fork: bool,
 ) -> Result<SpawnedClaudeProcess, String> {
-    let args = build_claude_side_worker_args(cfg, use_native_fork)?;
-    let mut cmd = crate::headless_tokio_command(&cfg.executable);
-    cmd.args(&args)
-        .current_dir(&cfg.cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_isolated_process_group(&mut cmd);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-    strip_orbit_secret_env(&mut cmd, cfg.claude_mcp_config_path.is_some());
+    let target_tier = cfg.side_sandbox.as_ref().map(|_| cfg.side_sandbox_tier);
+    // On Linux inside `bwrap`, `$ORBIT_HOME/runtime` is hidden; pass the single-file RO guest
+    // mount path (e.g. `/tmp/.orbit-side-mcp.json`) so Claude loads the scoped MCP config cleanly.
+    let mcp_override: Option<PathBuf> = if cfg!(target_os = "linux")
+        && target_tier.is_some_and(|t| t.is_kernel_enforced())
+        && let Some(ref host_mcp) = cfg.claude_mcp_config_path
+        && let Some(ref spec) = cfg.side_sandbox
+    {
+        spec.ro_expose_files
+            .iter()
+            .find(|(h, _)| h == host_mcp)
+            .map(|(_, guest)| guest.clone())
+    } else {
+        None
+    };
+
+    let args =
+        build_claude_side_worker_args_with_mcp(cfg, use_native_fork, mcp_override.as_deref())?;
+    let (mut cmd, _tier, sandbox_guard) = build_wrapped_side_command(
+        &cfg.executable,
+        &args,
+        &cfg.cwd,
+        cfg.side_sandbox.as_ref(),
+        target_tier,
+    )?;
 
     let mut child = cmd
         .spawn()
@@ -782,6 +893,7 @@ async fn boot_claude_side_process(
                 pgid,
                 session_id,
                 model_id,
+                sandbox_guard,
             })
         }
         other => {
@@ -861,8 +973,10 @@ async fn spawn_claude_warm_side_session(
     let mut stdout_lines = proc.stdout_lines;
     let stderr_task = proc.stderr_task;
     let mut session_id = proc.session_id;
+    let _sandbox_guard = proc.sandbox_guard;
 
     tokio::spawn(async move {
+        let _keep_sandbox_alive = _sandbox_guard;
         let mut ctrl_seq = 1u64;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -918,7 +1032,9 @@ async fn spawn_claude_warm_side_session(
             terminate_process_group_best_effort(p);
         }
         let _ = child.kill().await;
+        let _ = child.wait().await;
         stderr_task.abort();
+        drop(_keep_sandbox_alive);
     });
 
     Ok(WarmSideSessionHandle {
@@ -929,6 +1045,7 @@ async fn spawn_claude_warm_side_session(
         child_pgid: pgid,
         codex_cleanup: None,
         cleanup_paths: cfg.cleanup_paths,
+        on_cleanup: cfg.on_cleanup,
     })
 }
 
@@ -1293,6 +1410,42 @@ pub struct SharedCodexSideServer {
     _stderr_task: tokio::task::AbortHandle,
 }
 
+/// Build the exact JSON-RPC reply for a server->client request on a Codex `/btw` side server.
+///
+/// With `approvalPolicy: "never"`, Codex only sends an approval request when attempting to
+/// escalate outside its native `readOnly` sandbox, so approval requests are ALWAYS declined using
+/// the schema-specific decision string (`"decline"` for v2 methods, `"denied"` for legacy
+/// methods). Unknown server->client methods (such as elicitation or user-input requests) receive
+/// JSON-RPC `-32601` so the turn never hangs waiting on a malformed reply.
+pub fn build_codex_side_server_request_reply(req_id: &Value, method: &str) -> (Value, bool) {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => (
+            json!({
+                "id": req_id,
+                "result": { "decision": "decline" }
+            }),
+            true,
+        ),
+        "execCommandApproval" | "applyPatchApproval" => (
+            json!({
+                "id": req_id,
+                "result": { "decision": "denied" }
+            }),
+            true,
+        ),
+        _ => (
+            json!({
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method `{method}` is not supported in /btw side session")
+                }
+            }),
+            false,
+        ),
+    }
+}
+
 /// Build the JSON-RPC `thread/fork` params used for Codex `/btw` ephemeral forks.
 pub fn build_codex_ephemeral_fork_params(
     parent_thread_id: &str,
@@ -1409,7 +1562,9 @@ impl SharedCodexSideServer {
                     continue;
                 }
 
-                // Server->client approval request (defensive read-only guard despite approvalPolicy=never)
+                // Server->client request (with approvalPolicy="never", any approval is an
+                // escalation outside Codex's native readOnly sandbox -> always decline using
+                // method-specific schema; unknown methods receive JSON-RPC -32601).
                 if let Some(req_id) = v.get("id")
                     && let Some(method) = v.get("method").and_then(Value::as_str)
                 {
@@ -1417,20 +1572,20 @@ impl SharedCodexSideServer {
                         .pointer("/params/threadId")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let decline = json!({
-                        "id": req_id,
-                        "result": { "decision": "decline" }
-                    })
-                    .to_string();
-                    let _ = write_ndjson_line(&mut *stdin_bg.lock().await, &decline).await;
-                    if !tid.is_empty()
+                    let (reply, emit_write_blocked) =
+                        build_codex_side_server_request_reply(req_id, method);
+                    let reply_line = reply.to_string();
+                    let _ = write_ndjson_line(&mut *stdin_bg.lock().await, &reply_line).await;
+                    if emit_write_blocked
+                        && !tid.is_empty()
                         && let Some(turn) = turns_bg.lock().await.get(tid)
                     {
                         let _ = turn.event_tx.send(SideTurnEvent::WriteBlocked(
                             SideQuestionWriteBlockNotice {
                                 tool_name: method.to_string(),
-                                reason: "Read-only /btw session blocked a write/approval request."
-                                    .to_string(),
+                                reason:
+                                    "Workspace files are kept untouched in /btw so your main session isn't modified."
+                                        .to_string(),
                             },
                         ));
                     }
@@ -1969,6 +2124,7 @@ async fn spawn_codex_warm_side_session(
         child_pgid: None,
         codex_cleanup: Some((server, thread_id)),
         cleanup_paths: Vec::new(),
+        on_cleanup: cfg.on_cleanup,
     })
 }
 
@@ -2015,17 +2171,14 @@ async fn spawn_acp_warm_side_session(
     };
 
     let spawn_args = acp_side_spawn_args(&cfg);
-    let mut cmd = crate::headless_tokio_command(&cfg.executable);
-    cmd.args(&spawn_args)
-        .current_dir(&cfg.cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_isolated_process_group(&mut cmd);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-    strip_orbit_secret_env(&mut cmd, false);
+    let target_tier = cfg.side_sandbox.as_ref().map(|_| cfg.side_sandbox_tier);
+    let (mut cmd, _acp_tier, acp_sandbox_guard) = build_wrapped_side_command(
+        &cfg.executable,
+        &spawn_args,
+        &cfg.cwd,
+        cfg.side_sandbox.as_ref(),
+        target_tier,
+    )?;
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(
@@ -2046,9 +2199,12 @@ async fn spawn_acp_warm_side_session(
     let mut stdout_lines = BufReader::new(stdout).lines();
 
     let (mut cb_host, mut cb_rx) = AcpCallbackHost::new(cfg.cwd.clone());
+    if let Some(ref spec) = cfg.side_sandbox {
+        cb_host.set_side_sandbox(spec.clone());
+    }
     let mut next_rpc_id = 1i64;
 
-    // 1. ACP initialize advertising strictly read-only client capabilities
+    // 1. ACP initialize advertising read-only fs + OS-sandboxed terminal callbacks
     let init_id = next_rpc_id;
     next_rpc_id += 1;
     let init_req = json!({
@@ -2062,7 +2218,7 @@ async fn spawn_acp_warm_side_session(
                     "readTextFile": true,
                     "writeTextFile": false
                 },
-                "terminal": false
+                "terminal": true
             },
             "clientInfo": {
                 "name": "orbit-side-session",
@@ -2227,8 +2383,10 @@ async fn spawn_acp_warm_side_session(
     let alive_bg = Arc::clone(&alive);
     let cwd_bg = cfg.cwd.clone();
     let policy_bg = Arc::clone(&cfg.read_only_policy);
+    let _keep_sandbox_alive = acp_sandbox_guard;
 
     tokio::spawn(async move {
+        let _keep_sandbox_alive = _keep_sandbox_alive;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 WorkerCommand::Shutdown => break,
@@ -2298,7 +2456,9 @@ async fn spawn_acp_warm_side_session(
             terminate_process_group_best_effort(p);
         }
         let _ = child.kill().await;
+        let _ = child.wait().await;
         stderr_task.abort();
+        drop(_keep_sandbox_alive);
     });
 
     Ok(WarmSideSessionHandle {
@@ -2309,6 +2469,7 @@ async fn spawn_acp_warm_side_session(
         child_pgid: pgid,
         codex_cleanup: None,
         cleanup_paths: cfg.cleanup_paths,
+        on_cleanup: cfg.on_cleanup,
     })
 }
 
@@ -2479,7 +2640,8 @@ async fn run_acp_single_turn(
                     match method {
                         "fs/write_text_file" => {
                             let reason =
-                                "Read-only /btw session: file writes are disabled.".to_string();
+                                "Workspace files are kept untouched in /btw so your main session isn't modified."
+                                    .to_string();
                             let err_resp = json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
@@ -2527,26 +2689,39 @@ async fn run_acp_single_turn(
                             )
                             .await;
                         }
-                        other if other.starts_with("terminal/") => {
-                            let reason =
-                                "Read-only /btw session: ACP terminal execution is disabled."
-                                    .to_string();
-                            let err_resp = json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": JSONRPC_PERMISSION_DENIED,
-                                    "message": reason
-                                }
-                            })
-                            .to_string();
-                            let _ = write_ndjson_line(stdin, &err_resp).await;
-                            let _ = event_tx.send(SideTurnEvent::WriteBlocked(
-                                SideQuestionWriteBlockNotice {
-                                    tool_name: "Terminal".into(),
-                                    reason,
-                                },
-                            ));
+                        "terminal/create" => {
+                            if let Err(reason) = policy.check_tool("terminal/create", params, cwd) {
+                                let err_resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": JSONRPC_PERMISSION_DENIED,
+                                        "message": reason
+                                    }
+                                })
+                                .to_string();
+                                let _ = write_ndjson_line(stdin, &err_resp).await;
+                                let _ = event_tx.send(SideTurnEvent::WriteBlocked(
+                                    SideQuestionWriteBlockNotice {
+                                        tool_name: "Terminal".into(),
+                                        reason,
+                                    },
+                                ));
+                            } else if let AcpCallbackOutcome::Reply(reply) =
+                                cb_host.handle_request(req_id, method, params).await
+                            {
+                                let _ = write_ndjson_line(stdin, &reply).await;
+                            }
+                        }
+                        "terminal/output"
+                        | "terminal/wait_for_exit"
+                        | "terminal/kill"
+                        | "terminal/release" => {
+                            if let AcpCallbackOutcome::Reply(reply) =
+                                cb_host.handle_request(req_id, method, params).await
+                            {
+                                let _ = write_ndjson_line(stdin, &reply).await;
+                            }
                         }
                         _ => {}
                     }
@@ -2621,6 +2796,98 @@ async fn run_acp_single_turn(
     }
 }
 
+/// Normalize ACP `session/request_permission` parameters into a canonical tool name and input
+/// object, mapping Antigravity/ACP tool names (`run_command`, `CommandLine`, `read_file`, etc.)
+/// and falling back to `/toolCall/title` when `rawInput` omits an explicit command field.
+pub fn map_acp_side_permission_tool(params: &Value) -> (String, Value) {
+    let kind_raw = params
+        .pointer("/toolCall/kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title_raw = params
+        .pointer("/toolCall/title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tool_key = kind_raw.or(title_raw).unwrap_or("tool");
+    let mut raw_input = params
+        .pointer("/toolCall/rawInput")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let mapped_name = match tool_key.to_ascii_lowercase().as_str() {
+        "read" | "read_file" | "file_read" | "view_file" | "view_file_outline"
+        | "view_code_item" => "Read".to_string(),
+        "search" | "grep" | "grep_search" | "glob" | "find_by_name" | "ls" | "list_dir" => {
+            "Grep".to_string()
+        }
+        "fetch" | "webfetch" | "web_fetch" | "read_url_content" | "search_web" | "web_search" => {
+            "WebFetch".to_string()
+        }
+        "execute" | "shell" | "bash" | "run_command" | "execute_command" | "terminal" => {
+            "Bash".to_string()
+        }
+        "command_status" => "command_status".to_string(),
+        "edit"
+        | "write"
+        | "write_file"
+        | "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "delete"
+        | "delete_file"
+        | "move"
+        | "move_file"
+        | "apply_patch" => "Edit".to_string(),
+        other => {
+            // Check if the title itself indicates a known tool when `kind` is generic (e.g. "other").
+            if let Some(t) = title_raw {
+                let tl = t.to_ascii_lowercase();
+                if matches!(
+                    tl.as_str(),
+                    "run_command" | "execute_command" | "bash" | "shell"
+                ) {
+                    "Bash".to_string()
+                } else if matches!(tl.as_str(), "read_file" | "view_file" | "view_file_outline") {
+                    "Read".to_string()
+                } else if matches!(tl.as_str(), "grep_search" | "find_by_name" | "list_dir") {
+                    "Grep".to_string()
+                } else if matches!(tl.as_str(), "write_to_file" | "replace_file_content") {
+                    "Edit".to_string()
+                } else {
+                    other.to_string()
+                }
+            } else {
+                other.to_string()
+            }
+        }
+    };
+
+    if mapped_name == "Bash" {
+        let has_cmd = raw_input.as_object().is_some_and(|obj| {
+            ["command", "CommandLine", "cmd", "script", "input"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+        });
+        if !has_cmd
+            && let Some(title) = title_raw
+            && !matches!(
+                title.to_ascii_lowercase().as_str(),
+                "execute" | "shell" | "bash" | "run_command" | "execute_command" | "terminal"
+            )
+        {
+            if let Some(obj) = raw_input.as_object_mut() {
+                obj.insert("command".to_string(), Value::String(title.to_string()));
+            } else {
+                raw_input = json!({ "command": title });
+            }
+        }
+    }
+
+    (mapped_name, raw_input)
+}
+
 async fn handle_acp_side_permission(
     stdin: &mut ChildStdin,
     req_id: &Value,
@@ -2629,24 +2896,8 @@ async fn handle_acp_side_permission(
     policy: &Arc<dyn SideReadOnlyPolicy>,
     event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
 ) {
-    let tool_kind = params
-        .pointer("/toolCall/kind")
-        .or_else(|| params.pointer("/toolCall/title"))
-        .and_then(Value::as_str)
-        .unwrap_or("tool");
-    let raw_input = params
-        .pointer("/toolCall/rawInput")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-
-    let mapped_name = match tool_kind.to_ascii_lowercase().as_str() {
-        "read" => "Read",
-        "search" => "Grep",
-        "fetch" => "WebFetch",
-        "execute" | "shell" => "Bash",
-        "edit" | "write" | "delete" | "move" => "Edit",
-        _ => tool_kind,
-    };
+    let (mapped_name, raw_input) = map_acp_side_permission_tool(params);
+    let mapped_name = mapped_name.as_str();
 
     let options = params
         .get("options")
@@ -2724,29 +2975,39 @@ async fn handle_acp_side_permission(
 async fn spawn_pi_warm_side_session(
     cfg: WarmSideLaunchConfig,
 ) -> Result<WarmSideSessionHandle, String> {
-    let mut cmd = crate::headless_tokio_command(&cfg.executable);
-    cmd.args([
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--tools",
-        "read,grep,find,ls",
-    ]);
+    // Pi RPC only observes tool calls with no pre-execution gate; therefore ONLY enable `bash`
+    // when the daemon-verified OS kernel sandbox (`KernelOverlay` / `KernelReadOnly`) is active.
+    let effective_tier = if cfg.side_sandbox.is_some() {
+        cfg.side_sandbox_tier
+    } else {
+        orbit_shim::sandbox::SideSandboxTier::None
+    };
+    let tools_list = if effective_tier.is_kernel_enforced() {
+        "read,grep,find,ls,bash"
+    } else {
+        "read,grep,find,ls"
+    };
+    let mut pi_args = vec![
+        "--mode".to_string(),
+        "rpc".to_string(),
+        "--no-session".to_string(),
+        "--tools".to_string(),
+        tools_list.to_string(),
+    ];
     if let Some(ref m) = cfg.model
         && !m.trim().is_empty()
     {
         let validated = validate_cli_model_name(m)?;
-        cmd.args(["--model", &validated]);
+        pi_args.push("--model".to_string());
+        pi_args.push(validated);
     }
-    cmd.current_dir(&cfg.cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_isolated_process_group(&mut cmd);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-    strip_orbit_secret_env(&mut cmd, false);
+    let (mut cmd, _pi_tier, pi_sandbox_guard) = build_wrapped_side_command(
+        &cfg.executable,
+        &pi_args,
+        &cfg.cwd,
+        cfg.side_sandbox.as_ref(),
+        Some(effective_tier),
+    )?;
 
     let mut child = cmd
         .spawn()
@@ -2782,8 +3043,10 @@ async fn spawn_pi_warm_side_session(
 
     let cancel_bg = Arc::clone(&cancel_notify);
     let alive_bg = Arc::clone(&alive);
+    let _keep_sandbox_alive = pi_sandbox_guard;
 
     tokio::spawn(async move {
+        let _keep_sandbox_alive = _keep_sandbox_alive;
         let mut req_seq = 1u64;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -2828,7 +3091,9 @@ async fn spawn_pi_warm_side_session(
             terminate_process_group_best_effort(p);
         }
         let _ = child.kill().await;
+        let _ = child.wait().await;
         stderr_task.abort();
+        drop(_keep_sandbox_alive);
     });
 
     Ok(WarmSideSessionHandle {
@@ -2839,6 +3104,7 @@ async fn spawn_pi_warm_side_session(
         child_pgid: pgid,
         codex_cleanup: None,
         cleanup_paths: cfg.cleanup_paths,
+        on_cleanup: cfg.on_cleanup,
     })
 }
 
@@ -3001,6 +3267,9 @@ mod tests {
             fork_from_session_id: fork_sid.map(ToOwned::to_owned),
             claude_mcp_config_path: Some(PathBuf::from("/tmp/claude-mcp.json")),
             cleanup_paths: Vec::new(),
+            side_sandbox: None,
+            side_sandbox_tier: orbit_shim::sandbox::SideSandboxTier::None,
+            on_cleanup: None,
             has_parent_agent: true,
             read_only_policy: Arc::new(DefaultSideReadOnlyPolicy),
         }
@@ -3088,6 +3357,71 @@ mod tests {
                 .check_tool("Bash", &json!({ "command": "rm -rf ." }), cwd)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn codex_server_request_replies_match_schema_per_method() {
+        let (v2_cmd, blocked) = build_codex_side_server_request_reply(
+            &json!(11),
+            "item/commandExecution/requestApproval",
+        );
+        assert!(blocked);
+        assert_eq!(v2_cmd["id"], 11);
+        assert_eq!(v2_cmd["result"]["decision"], "decline");
+
+        let (v2_file, blocked) =
+            build_codex_side_server_request_reply(&json!(12), "item/fileChange/requestApproval");
+        assert!(blocked);
+        assert_eq!(v2_file["result"]["decision"], "decline");
+
+        let (legacy_exec, blocked) =
+            build_codex_side_server_request_reply(&json!(13), "execCommandApproval");
+        assert!(blocked);
+        assert_eq!(legacy_exec["result"]["decision"], "denied");
+
+        let (legacy_patch, blocked) =
+            build_codex_side_server_request_reply(&json!(14), "applyPatchApproval");
+        assert!(blocked);
+        assert_eq!(legacy_patch["result"]["decision"], "denied");
+
+        let (unknown, blocked) =
+            build_codex_side_server_request_reply(&json!(15), "elicitation/requestInput");
+        assert!(!blocked);
+        assert_eq!(unknown["error"]["code"], -32601);
+        assert!(unknown.get("result").is_none());
+    }
+
+    #[test]
+    fn acp_side_permission_maps_run_command_and_title_fallback() {
+        let (name, input) = map_acp_side_permission_tool(&json!({
+            "toolCall": {
+                "kind": "execute",
+                "title": "git log -n 5 --oneline",
+                "rawInput": {}
+            }
+        }));
+        assert_eq!(name, "Bash");
+        assert_eq!(input["command"], "git log -n 5 --oneline");
+
+        let (name2, input2) = map_acp_side_permission_tool(&json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "run_command",
+                "rawInput": { "CommandLine": "rg foo src | head -n 10" }
+            }
+        }));
+        assert_eq!(name2, "Bash");
+        assert_eq!(input2["CommandLine"], "rg foo src | head -n 10");
+
+        let (name3, _) = map_acp_side_permission_tool(&json!({
+            "toolCall": { "kind": "other", "title": "read_file", "rawInput": { "path": "Cargo.toml" } }
+        }));
+        assert_eq!(name3, "Read");
+
+        let (name4, _) = map_acp_side_permission_tool(&json!({
+            "toolCall": { "kind": "write_to_file", "rawInput": { "path": "a.rs" } }
+        }));
+        assert_eq!(name4, "Edit");
     }
 
     #[cfg(unix)]

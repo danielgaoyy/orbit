@@ -393,8 +393,9 @@ pub fn build_warm_side_turn_prompt(
              You are answering a side question (/btw) alongside the user's main coding session.\n\
              - Answer directly, accurately, and concisely in Markdown.\n\
              - If the conversation context already has the answer, reply immediately without calling tools.\n\
-             - When needed, you may use read-only inspection tools (reading files, searching code, read-only git commands, web lookup) to verify facts.\n\
-             - NEVER edit files, write files, or run mutating commands — this side session is strictly read-only.\n\
+             - When needed, inspect files, search code, or run read/analysis scripts and tests freely to verify facts.\n\
+             - Any filesystem writes inside this side session are isolated and discarded when the side session ends, so the user's workspace stays untouched — never claim you edited or saved changes to the repository, and propose diffs or next steps in your reply instead.\n\
+             - Do not ask the user to promote this thread to a full session unless they explicitly ask you to modify code.\n\
              </orbit_side_question_mode>\n",
         );
 

@@ -254,7 +254,7 @@ fun SideQuestionSheet(
                                     color = colors.fgPrimary,
                                 )
                                 Text(
-                                    text = "Read-only side thread with full session context. Does not pollute or block your main agent run.",
+                                    text = "Side thread with full session context. Inspects code and runs checks without polluting or blocking your main agent run.",
                                     style = typography.subhead,
                                     color = colors.fgSecondary,
                                 )

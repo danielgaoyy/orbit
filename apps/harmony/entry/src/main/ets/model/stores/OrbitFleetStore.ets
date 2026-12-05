@@ -355,10 +355,37 @@ export function buildOrbitSidebarRows(
   return rows;
 }
 
+function sidebarRowListsEqual(prev: OrbitSidebarRow[], next: OrbitSidebarRow[]): boolean {
+  if (prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.key !== b.key ||
+      a.kind !== b.kind ||
+      a.section !== b.section ||
+      a.conv !== b.conv ||
+      a.project !== b.project ||
+      a.showWorkspaceHint !== b.showWorkspaceHint ||
+      a.indentLeft !== b.indentLeft ||
+      a.hiddenCount !== b.hiddenCount ||
+      a.isMoreExpanded !== b.isMoreExpanded ||
+      a.isProjectCollapsed !== b.isProjectCollapsed ||
+      a.topGapVp !== b.topGapVp
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Multi-host Fleet & Sidebar domain store.
  * Strictly obeys the state collection rule:
- * - Rendered collections use `@Trace T[]` arrays (`hosts`, `projects`, `sidebarRows`).
+ * - Rendered collections use `@Trace T[]` arrays (`hosts`, `projects`, `sidebarAttentionRows`,
+ *   `sidebarPinnedRows`, `sidebarProjectListRows`).
  * - O(1) lookup indices use non-`@Trace` plain `Map` / `Set` instances synchronized whenever arrays mutate.
  */
 @ObservedV2
@@ -370,19 +397,19 @@ export class OrbitFleetStore {
   @Trace public selectedHostId: string = '';
   @Trace public currentHostDetail: HostDetailDto | null = null;
   @Trace public sidebarView: FleetSidebarDto | null = null;
-  @Trace public sidebarRows: OrbitSidebarRow[] = [];
+  public sidebarRows: OrbitSidebarRow[] = [];
   @Trace public sidebarAttentionRows: OrbitSidebarRow[] = [];
   @Trace public sidebarPinnedRows: OrbitSidebarRow[] = [];
   @Trace public sidebarProjectListRows: OrbitSidebarRow[] = [];
   @Trace public sidebarProjectSort: string = 'recent';
   @Trace public sidebarThreadFilter: string = 'all';
   @Trace public sidebarSearchQuery: string = '';
-  @Trace public dirtyConversationKeys: string[] = [];
   @Trace public hostDetailRevision: number = 0;
 
   // Non-@Trace O(1) lookup indices synchronized alongside rendered arrays.
   private readonly hostById: Map<string, HostCardDto> = new Map<string, HostCardDto>();
   private readonly hostDetailById: Map<string, HostDetailDto> = new Map<string, HostDetailDto>();
+  private readonly lastHostDetailRawJsonById: Map<string, string> = new Map<string, string>();
   private readonly hostGenById: Map<string, number> = new Map<string, number>();
   private readonly hostDetailRevisionByHost: Map<string, number> = new Map<string, number>();
   private readonly inFlightHostDetailGenById: Map<string, number> = new Map<string, number>();
@@ -395,6 +422,9 @@ export class OrbitFleetStore {
   private readonly expandedMoreProjectIds: Set<string> = new Set<string>();
   private readonly hiddenProjectKeys: Set<string> = new Set<string>();
   private personalAgentKey: string = '';
+  private lastFleetOverviewRawJson: string | null = null;
+  private lastFleetOverviewSnap: FleetOverviewDto | null = null;
+  private lastSidebarRawJson: string | null = null;
 
   private bridge: OrbitFleetBridge | null = null;
   private fleetGen: number = 0;
@@ -465,6 +495,7 @@ export class OrbitFleetStore {
     this.removedHostIds.delete(clean);
     this.inFlightHostDetailGenById.delete(clean);
     this.inFlightHostDetailPromiseById.delete(clean);
+    this.lastHostDetailRawJsonById.delete(clean);
     if (detail !== null) {
       this.hostDetailById.set(clean, detail);
     } else {
@@ -597,6 +628,10 @@ export class OrbitFleetStore {
 
   public bindBridge(bridge: OrbitFleetBridge | null): void {
     this.bridge = bridge;
+    this.lastFleetOverviewRawJson = null;
+    this.lastFleetOverviewSnap = null;
+    this.lastSidebarRawJson = null;
+    this.lastHostDetailRawJsonById.clear();
   }
 
   public setPersonalAgentKey(hostId: string, agentId: string): void {
@@ -640,7 +675,6 @@ export class OrbitFleetStore {
       this.collapsedWorkspaceIds.add(workspaceId);
       nextCollapsed = true;
     }
-    this.rebuildSidebarRows();
     return nextCollapsed;
   }
 
@@ -649,7 +683,7 @@ export class OrbitFleetStore {
     collapsedWorkspaceIds: string[],
     hiddenProjectKeys: string[]
   ): boolean {
-    let changed = false;
+    let projChanged = false;
     const nextProjSet: Set<string> = new Set<string>();
     for (let i = 0; i < collapsedProjectIds.length; i += 1) {
       const id = collapsedProjectIds[i];
@@ -658,15 +692,15 @@ export class OrbitFleetStore {
       }
     }
     if (nextProjSet.size !== this.collapsedProjectIds.size) {
-      changed = true;
+      projChanged = true;
     } else {
       nextProjSet.forEach((id: string): void => {
         if (!this.collapsedProjectIds.has(id)) {
-          changed = true;
+          projChanged = true;
         }
       });
     }
-    if (changed) {
+    if (projChanged) {
       this.collapsedProjectIds.clear();
       nextProjSet.forEach((id: string): void => {
         this.collapsedProjectIds.add(id);
@@ -695,7 +729,6 @@ export class OrbitFleetStore {
       nextWsSet.forEach((id: string): void => {
         this.collapsedWorkspaceIds.add(id);
       });
-      changed = true;
     }
 
     let hiddenChanged = false;
@@ -720,13 +753,12 @@ export class OrbitFleetStore {
       nextHiddenSet.forEach((k: string): void => {
         this.hiddenProjectKeys.add(k);
       });
-      changed = true;
     }
 
-    if (changed) {
+    if (projChanged || hiddenChanged) {
       this.rebuildSidebarRows();
     }
-    return changed;
+    return projChanged || wsChanged || hiddenChanged;
   }
 
   public isProjectMoreExpanded(projectId: string): boolean {
@@ -751,6 +783,7 @@ export class OrbitFleetStore {
   }
 
   public applySidebarView(next: FleetSidebarDto | null): void {
+    this.lastSidebarRawJson = null;
     this.sidebarView = next;
     this.rebuildSidebarRows();
   }
@@ -759,15 +792,26 @@ export class OrbitFleetStore {
     if (hostId.trim().length === 0) {
       return;
     }
+    let changed = false;
     if (primaryCwd.trim().length > 0) {
-      this.hiddenProjectKeys.add(projectHiddenScopeKey(hostId, primaryCwd));
+      const primaryKey = projectHiddenScopeKey(hostId, primaryCwd);
+      if (!this.hiddenProjectKeys.has(primaryKey)) {
+        this.hiddenProjectKeys.add(primaryKey);
+        changed = true;
+      }
     }
     for (let i = 0; i < directories.length; i += 1) {
       if (directories[i].trim().length > 0) {
-        this.hiddenProjectKeys.add(projectHiddenScopeKey(hostId, directories[i]));
+        const dirKey = projectHiddenScopeKey(hostId, directories[i]);
+        if (!this.hiddenProjectKeys.has(dirKey)) {
+          this.hiddenProjectKeys.add(dirKey);
+          changed = true;
+        }
       }
     }
-    this.rebuildSidebarRows();
+    if (changed) {
+      this.rebuildSidebarRows();
+    }
   }
 
   public unhideProjectPath(hostId: string, cwd: string): void {
@@ -813,9 +857,15 @@ export class OrbitFleetStore {
         projRows.push(row);
       }
     }
-    this.sidebarAttentionRows = attnRows;
-    this.sidebarPinnedRows = pinRows;
-    this.sidebarProjectListRows = projRows;
+    if (!sidebarRowListsEqual(this.sidebarAttentionRows, attnRows)) {
+      this.sidebarAttentionRows = attnRows;
+    }
+    if (!sidebarRowListsEqual(this.sidebarPinnedRows, pinRows)) {
+      this.sidebarPinnedRows = pinRows;
+    }
+    if (!sidebarRowListsEqual(this.sidebarProjectListRows, projRows)) {
+      this.sidebarProjectListRows = projRows;
+    }
   }
 
   public getHostById(hostId: string): HostCardDto | null {
@@ -849,25 +899,16 @@ export class OrbitFleetStore {
       return;
     }
     this.dirtyConversationIndex.set(key, true);
-    this.dirtyConversationKeys.push(key);
   }
 
   public clearConversationDirty(hostId: string, agentId: string): void {
     const key = `${hostId}::${agentId}`;
-    if (!this.dirtyConversationIndex.has(key)) {
-      return;
-    }
     this.dirtyConversationIndex.delete(key);
-    const next: string[] = [];
-    for (let i = 0; i < this.dirtyConversationKeys.length; i += 1) {
-      if (this.dirtyConversationKeys[i] !== key) {
-        next.push(this.dirtyConversationKeys[i]);
-      }
-    }
-    this.dirtyConversationKeys = next;
   }
 
   public applyFleetOverview(snap: FleetOverviewDto): void {
+    this.lastFleetOverviewRawJson = null;
+    this.lastFleetOverviewSnap = snap;
     this.hostById.clear();
     for (let i = 0; i < snap.hosts.length; i += 1) {
       this.hostById.set(snap.hosts[i].host_id, snap.hosts[i]);
@@ -908,6 +949,8 @@ export class OrbitFleetStore {
       pending_approval_count: 0,
       is_local: true
     };
+    this.lastFleetOverviewRawJson = null;
+    this.lastFleetOverviewSnap = null;
     this.hostById.set(hostId, synthetic);
     const nextHosts: HostCardDto[] = [];
     for (let i = 0; i < this.hosts.length; i += 1) {
@@ -923,8 +966,13 @@ export class OrbitFleetStore {
     }
     this.fleetGen += 1;
     try {
-      const snap = JSON.parse(this.bridge.fleetOverviewJson()) as FleetOverviewDto;
+      const raw = this.bridge.fleetOverviewJson();
+      if (this.lastFleetOverviewRawJson === raw && this.lastFleetOverviewSnap !== null) {
+        return this.lastFleetOverviewSnap;
+      }
+      const snap = JSON.parse(raw) as FleetOverviewDto;
       this.applyFleetOverview(snap);
+      this.lastFleetOverviewRawJson = raw;
       return snap;
     } catch (err) {
       orbitLogWarn('OrbitFleetStore', 'fleetOverviewJson failed', err as Object);
@@ -943,8 +991,12 @@ export class OrbitFleetStore {
       if (reqGen !== this.fleetGen) {
         return null;
       }
+      if (this.lastFleetOverviewRawJson === raw && this.lastFleetOverviewSnap !== null) {
+        return this.lastFleetOverviewSnap;
+      }
       const snap = JSON.parse(raw) as FleetOverviewDto;
       this.applyFleetOverview(snap);
+      this.lastFleetOverviewRawJson = raw;
       return snap;
     } catch (err) {
       orbitLogWarn('OrbitFleetStore', 'fleetOverviewJsonAsync failed', err as Object);
@@ -959,7 +1011,6 @@ export class OrbitFleetStore {
       this.selectedHostId = hostId;
       const cached = this.hostDetailById.get(hostId);
       this.currentHostDetail = cached !== undefined ? cached : null;
-      this.rebuildSidebarRows();
     }
     return changed;
   }
@@ -971,11 +1022,14 @@ export class OrbitFleetStore {
     this.removedHostIds.delete(hostId);
     this.bumpHostDetailGeneration(hostId);
     try {
-      const detail = JSON.parse(this.bridge.hostDetailJson(hostId)) as HostDetailDto | null;
+      const raw = this.bridge.hostDetailJson(hostId);
+      const detail = JSON.parse(raw) as HostDetailDto | null;
       if (detail !== null) {
         this.hostDetailById.set(hostId, detail);
+        this.lastHostDetailRawJsonById.set(hostId, raw);
       } else {
         this.hostDetailById.delete(hostId);
+        this.lastHostDetailRawJsonById.delete(hostId);
       }
       if (hostId === this.selectedHostId) {
         this.currentHostDetail = detail;
@@ -1009,6 +1063,21 @@ export class OrbitFleetStore {
         if (reqPerHostGen !== this.hostGenById.get(hostId)) {
           return null;
         }
+        const prevRaw = this.lastHostDetailRawJsonById.get(hostId);
+        if (prevRaw !== undefined && prevRaw === raw) {
+          const cached = this.hostDetailById.get(hostId);
+          if (cached !== undefined) {
+            if (
+              isSelected &&
+              hostId === this.selectedHostId &&
+              reqSelectedGen === this.hostGen &&
+              this.currentHostDetail !== cached
+            ) {
+              this.currentHostDetail = cached;
+            }
+            return cached;
+          }
+        }
         const detail = JSON.parse(raw) as HostDetailDto | null;
         if (detail !== null) {
           const prev = this.hostDetailById.get(hostId);
@@ -1016,8 +1085,10 @@ export class OrbitFleetStore {
             return null;
           }
           this.hostDetailById.set(hostId, detail);
+          this.lastHostDetailRawJsonById.set(hostId, raw);
         } else {
           this.hostDetailById.delete(hostId);
+          this.lastHostDetailRawJsonById.delete(hostId);
         }
         if (isSelected && hostId === this.selectedHostId && reqSelectedGen === this.hostGen) {
           this.currentHostDetail = detail;
@@ -1066,10 +1137,13 @@ export class OrbitFleetStore {
     this.sidebarGen += 1;
     try {
       const req = this.buildSidebarRequest(activeAgentId, activeCwd);
-      const parsed = JSON.parse(
-        this.bridge.fleetSidebarByRequestJson(JSON.stringify(req))
-      ) as FleetSidebarDto;
+      const raw = this.bridge.fleetSidebarByRequestJson(JSON.stringify(req));
+      if (this.lastSidebarRawJson === raw && this.sidebarView !== null) {
+        return this.sidebarView;
+      }
+      const parsed = JSON.parse(raw) as FleetSidebarDto;
       this.applySidebarView(parsed);
+      this.lastSidebarRawJson = raw;
       return parsed;
     } catch (err) {
       orbitLogWarn('OrbitFleetStore', 'fleetSidebarByRequestJson failed', err as Object);
@@ -1092,8 +1166,12 @@ export class OrbitFleetStore {
       if (reqGen !== this.sidebarGen) {
         return null;
       }
+      if (this.lastSidebarRawJson === raw && this.sidebarView !== null) {
+        return this.sidebarView;
+      }
       const parsed = JSON.parse(raw) as FleetSidebarDto;
       this.applySidebarView(parsed);
+      this.lastSidebarRawJson = raw;
       return parsed;
     } catch (err) {
       orbitLogWarn('OrbitFleetStore', 'fleetSidebarByRequestJsonAsync failed', err as Object);
@@ -1123,7 +1201,22 @@ export class OrbitFleetStore {
     this.inFlightHostDetailGenById.delete(clean);
     this.inFlightHostDetailPromiseById.delete(clean);
     this.hostDetailById.delete(clean);
+    this.lastHostDetailRawJsonById.delete(clean);
     this.hostById.delete(clean);
+    this.lastFleetOverviewRawJson = null;
+    this.lastFleetOverviewSnap = null;
+    if (this.dirtyConversationIndex.size > 0) {
+      const dirtyPrefix = `${clean}::`;
+      const staleDirtyKeys: string[] = [];
+      this.dirtyConversationIndex.forEach((_flag: boolean, key: string): void => {
+        if (key.startsWith(dirtyPrefix)) {
+          staleDirtyKeys.push(key);
+        }
+      });
+      for (let i = 0; i < staleDirtyKeys.length; i += 1) {
+        this.dirtyConversationIndex.delete(staleDirtyKeys[i]);
+      }
+    }
     if (this.selectedHostId === clean) {
       this.hostGen += 1;
       this.currentHostDetail = null;

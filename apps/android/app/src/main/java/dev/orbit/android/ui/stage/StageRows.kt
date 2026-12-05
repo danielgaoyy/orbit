@@ -7,6 +7,8 @@ import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.store.isSessionInFlight
 import dev.orbit.android.ui.theme.OrbitSpacing
+import java.lang.ref.WeakReference
+import java.util.Locale
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
@@ -80,19 +82,18 @@ data class StepFoldSlice(
  * `turn.key` (`turn-init-*`) — so boundary merges during older-history pagination preserve
  * row identity, scroll anchor, and step fold state without recreating visible composables.
  */
+@Immutable
 sealed interface StageDisplayRow {
     val stableKey: String
     val contentType: StageRowContentType
     val topSpacingDp: Dp
     val isTurnActive: Boolean
-    val isLastTurn: Boolean
 
     @Immutable
     data class Prompt(
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val prompt: FfiTimelineItem.UserPrompt,
         val anchorSeq: ULong,
         val showRewindAction: Boolean,
@@ -105,7 +106,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val disclosureMode: StepDisclosureMode,
         val items: List<FfiTimelineItem>,
         val foldHint: FfiTurnFoldHint?,
@@ -127,7 +127,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val item: FfiTimelineItem.AssistantThinking,
         val isActive: Boolean,
         val thoughtDurationMs: Long,
@@ -141,7 +140,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val item: FfiTimelineItem.ToolCall,
         val autoExpandForError: Boolean,
     ) : StageDisplayRow {
@@ -153,7 +151,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val block: FfiRichBlock?,
         val fallbackText: String,
         val blockVersion: Int,
@@ -165,7 +162,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val kind: FfiDiagramKind,
         val block: FfiRichBlock.CodeBlock,
     ) : StageDisplayRow {
@@ -177,7 +173,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val message: FfiTimelineItem.AgentMessage,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.AGENT_MESSAGE
@@ -188,7 +183,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val diffs: List<FfiTurnFileDiffSummary>,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.CHANGES_BAR
@@ -199,7 +193,7 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
+        val isLastTurn: Boolean,
         val replyText: String,
         val completedAtMs: Long,
         val forkUpToSeq: ULong?,
@@ -212,7 +206,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val label: String,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.WAKEUP
@@ -223,7 +216,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val label: String,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.COMPACTION
@@ -234,7 +226,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val notice: FfiTimelineItem.Notice,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.NOTICE
@@ -245,7 +236,6 @@ sealed interface StageDisplayRow {
         override val stableKey: String,
         override val topSpacingDp: Dp,
         override val isTurnActive: Boolean,
-        override val isLastTurn: Boolean,
         val label: String,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.WORKING
@@ -633,7 +623,109 @@ fun resolveActiveTurnKey(
     return if (lastTurn.hasActiveItem || lastStreaming) lastTurn.key else null
 }
 
-internal fun computeBlockVersionHash(block: FfiRichBlock): Int = block.hashCode()
+private const val LEGACY_DIAGRAM_CACHE_MAX_ENTRIES = 128
+private const val LEGACY_DIAGRAM_CACHE_MAX_CODE_CHARS = 131_072
+private const val SETTLED_TURN_CACHE_MAX_ENTRIES = 256
+
+private data class LegacyDiagramCacheKey(
+    val language: String,
+    val rawCode: String,
+)
+
+private val legacyDiagramCacheLock = Any()
+private val legacyDiagramCache = LinkedHashMap<LegacyDiagramCacheKey, FfiDiagramKind?>(64, 0.75f, true)
+
+private fun <K, V> trimLruCacheIfNeeded(cache: LinkedHashMap<K, V>, maxEntries: Int) {
+    if (cache.size <= maxEntries) return
+    val iter = cache.entries.iterator()
+    while (cache.size > maxEntries && iter.hasNext()) {
+        iter.next()
+        iter.remove()
+    }
+}
+
+/**
+ * Resolves the diagram kind of a fenced [FfiRichBlock.CodeBlock] without per-tick JNA crossings:
+ * trusts Rust Core's precomputed `diagramKind` / `contentHash` first, maps canonical diagram
+ * fence languages directly, and memoizes legacy `xml`/`html` blocks lacking `contentHash`.
+ */
+internal fun resolveStageCodeBlockDiagramKind(block: FfiRichBlock.CodeBlock): FfiDiagramKind? {
+    when (block.diagramKind?.trim()?.lowercase(Locale.ROOT)) {
+        "mermaid" -> return FfiDiagramKind.MERMAID
+        "svg" -> return FfiDiagramKind.SVG
+        "graphviz", "dot" -> return FfiDiagramKind.GRAPHVIZ
+    }
+    if (block.contentHash.isNotEmpty()) return null
+    val lang = block.language.trim().lowercase(Locale.ROOT)
+    return when (lang) {
+        "mermaid", "mmd" -> FfiDiagramKind.MERMAID
+        "svg" -> FfiDiagramKind.SVG
+        "dot", "graphviz" -> FfiDiagramKind.GRAPHVIZ
+        "xml", "html" -> {
+            val raw = block.rawCode
+            if (raw.length > LEGACY_DIAGRAM_CACHE_MAX_CODE_CHARS) {
+                detectDiagramKind(block.language, raw)
+            } else {
+                val key = LegacyDiagramCacheKey(lang, raw)
+                synchronized(legacyDiagramCacheLock) {
+                    if (legacyDiagramCache.containsKey(key)) {
+                        return legacyDiagramCache[key]
+                    }
+                }
+                val detected = detectDiagramKind(block.language, raw)
+                synchronized(legacyDiagramCacheLock) {
+                    legacyDiagramCache[key] = detected
+                    trimLruCacheIfNeeded(legacyDiagramCache, LEGACY_DIAGRAM_CACHE_MAX_ENTRIES)
+                }
+                detected
+            }
+        }
+        else -> null
+    }
+}
+
+private class SettledTurnIdentityKey(
+    turn: FfiStageTurn,
+    val isFirstTurn: Boolean,
+    val isLastTurn: Boolean,
+    val isAgentBusy: Boolean,
+) {
+    val ref: WeakReference<FfiStageTurn> = WeakReference(turn)
+    private val cachedHash: Int = run {
+        var h = System.identityHashCode(turn)
+        h = 31 * h + if (isFirstTurn) 1 else 0
+        h = 31 * h + if (isLastTurn) 1 else 0
+        h = 31 * h + if (isAgentBusy) 1 else 0
+        h
+    }
+
+    override fun hashCode(): Int = cachedHash
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SettledTurnIdentityKey) return false
+        if (cachedHash != other.cachedHash ||
+            isFirstTurn != other.isFirstTurn ||
+            isLastTurn != other.isLastTurn ||
+            isAgentBusy != other.isAgentBusy
+        ) {
+            return false
+        }
+        val selfTurn = ref.get() ?: return false
+        return selfTurn === other.ref.get()
+    }
+}
+
+private val settledTurnCacheLock = Any()
+private val settledTurnCache = LinkedHashMap<SettledTurnIdentityKey, List<StageDisplayRow>>(64, 0.75f, true)
+
+internal fun computeBlockVersionHash(block: FfiRichBlock): Int = when (block) {
+    is FfiRichBlock.CodeBlock ->
+        if (block.contentHash.isNotEmpty()) block.contentHash.hashCode() else block.hashCode()
+    is FfiRichBlock.MathBlock ->
+        if (block.contentHash.isNotEmpty()) block.contentHash.hashCode() else block.hashCode()
+    else -> block.hashCode()
+}
 
 private fun classifyMarkdownContentType(block: FfiRichBlock): StageRowContentType = when (block) {
     is FfiRichBlock.CodeBlock -> StageRowContentType.MARKDOWN_CODE
@@ -707,7 +799,6 @@ private fun appendAssistantMessageRows(
     item: FfiTimelineItem.AssistantMessage,
     firstRowTopGap: Dp,
     isTurnActive: Boolean,
-    isLastTurn: Boolean,
 ) {
     val itemKey = stableTimelineItemKey(item)
     val blocks = item.blocks
@@ -715,14 +806,13 @@ private fun appendAssistantMessageRows(
         blocks.forEachIndexed { bIdx, blk ->
             val topGap = if (bIdx == 0) firstRowTopGap else resolveInterBlockGapDp(blocks, bIdx)
             if (blk is FfiRichBlock.CodeBlock) {
-                val diagKind = detectDiagramKind(blk.language, blk.rawCode)
+                val diagKind = resolveStageCodeBlockDiagramKind(blk)
                 if (diagKind != null) {
                     out.add(
                         StageDisplayRow.Diagram(
                             stableKey = "diag:$itemKey:b$bIdx:${diagKind.name}",
                             topSpacingDp = topGap,
                             isTurnActive = isTurnActive,
-                            isLastTurn = isLastTurn,
                             kind = diagKind,
                             block = blk,
                         )
@@ -735,7 +825,6 @@ private fun appendAssistantMessageRows(
                     stableKey = "$itemKey:b$bIdx:${blockKindKeyTag(blk)}",
                     topSpacingDp = topGap,
                     isTurnActive = isTurnActive,
-                    isLastTurn = isLastTurn,
                     block = blk,
                     fallbackText = "",
                     blockVersion = computeBlockVersionHash(blk),
@@ -752,7 +841,6 @@ private fun appendAssistantMessageRows(
                 stableKey = "$itemKey:fallback",
                 topSpacingDp = firstRowTopGap,
                 isTurnActive = isTurnActive,
-                isLastTurn = isLastTurn,
                 block = null,
                 fallbackText = item.text,
                 blockVersion = item.text.hashCode(),
@@ -778,7 +866,6 @@ private fun appendStepOrThinkingRow(
     startedAtMs: Long,
     topGap: Dp,
     isTurnActive: Boolean,
-    isLastTurn: Boolean,
 ) {
     if (items.isEmpty()) return
     // Single-thought fast path: 1-tap direct expand with zero redundant outer container (`H-17`).
@@ -789,7 +876,6 @@ private fun appendStepOrThinkingRow(
                 stableKey = stableTimelineItemKey(think),
                 topSpacingDp = topGap,
                 isTurnActive = isTurnActive,
-                isLastTurn = isLastTurn,
                 item = think,
                 isActive = isActive,
                 thoughtDurationMs = thoughtDurationMs,
@@ -805,7 +891,6 @@ private fun appendStepOrThinkingRow(
             stableKey = "stepgrp:$anchor:$modeTag",
             topSpacingDp = topGap,
             isTurnActive = isTurnActive,
-            isLastTurn = isLastTurn,
             disclosureMode = disclosureMode,
             items = items,
             foldHint = foldHint,
@@ -822,6 +907,352 @@ private fun appendStepOrThinkingRow(
     )
 }
 
+private fun appendSingleTurnRows(
+    out: MutableList<StageDisplayRow>,
+    turn: FfiStageTurn,
+    isFirstTurn: Boolean,
+    isLastTurn: Boolean,
+    isTurnActive: Boolean,
+    isAgentBusy: Boolean,
+) {
+    val turnStartGap = if (isFirstTurn) OrbitSpacing.sm else OrbitSpacing.xl
+
+    var hasEmittedInTurn = false
+    var justEmittedPrompt = false
+    val turnRowsStart = out.size
+
+    fun nextTopGap(): Dp = when {
+        !hasEmittedInTurn -> turnStartGap
+        justEmittedPrompt -> OrbitSpacing.md
+        else -> OrbitSpacing.sm
+    }
+
+    fun pushRow(row: StageDisplayRow, isPrompt: Boolean = false) {
+        out.add(row)
+        hasEmittedInTurn = true
+        justEmittedPrompt = isPrompt
+    }
+
+    val userPrompt = turn.userPrompt as? FfiTimelineItem.UserPrompt
+    val isCompactionOnly = turn.isCompactionCommand ||
+        (userPrompt != null && isBareCompactionPrompt(userPrompt))
+
+    // 1. Opener: UserPrompt, Compaction-only marker, or AgentMessage
+    if (isCompactionOnly) {
+        pushRow(
+            StageDisplayRow.Compaction(
+                stableKey = "comp-turn:${userPrompt?.seq ?: turn.anchorSeq}",
+                topSpacingDp = nextTopGap(),
+                isTurnActive = isTurnActive,
+                label = "",
+            )
+        )
+    } else if (userPrompt != null) {
+        pushRow(
+            StageDisplayRow.Prompt(
+                stableKey = stableTimelineItemKey(userPrompt),
+                topSpacingDp = nextTopGap(),
+                isTurnActive = isTurnActive,
+                prompt = userPrompt,
+                anchorSeq = if (userPrompt.seq > 0uL) userPrompt.seq else turn.anchorSeq,
+                showRewindAction = !isAgentBusy && (userPrompt.seq > 0uL || turn.anchorSeq > 0uL),
+            ),
+            isPrompt = true,
+        )
+    } else {
+        val am = turn.agentMessage as? FfiTimelineItem.AgentMessage
+        if (am != null &&
+            am.visibility != FfiAgentMessageVisibility.HIDDEN &&
+            am.kind != FfiAgentMessageKind.HEARTBEAT
+        ) {
+            pushRow(
+                StageDisplayRow.AgentMessage(
+                    stableKey = stableTimelineItemKey(am),
+                    topSpacingDp = nextTopGap(),
+                    isTurnActive = isTurnActive,
+                    message = am,
+                ),
+                isPrompt = isAgentMessageDelegatedBubble(am),
+            )
+        }
+    }
+
+    val effectiveWorkMs = resolveEffectiveWorkDurationMs(turn)
+    val rawSegments = effectiveDisplaySegments(turn)
+
+    // 2. Turn Body: displaySegments (authoritative) or legacy fallback
+    if (rawSegments.isNotEmpty() || isTurnActive) {
+        val workedFoldable = isTurnWorkedOnlyFoldableSettled(turn, isTurnActive)
+        val combinedWorked = if (workedFoldable) resolveCombinedWorkedSteps(turn) else emptyList()
+        val workedReply = if (workedFoldable) resolveWorkedFinalReply(turn) else null
+
+        if (workedFoldable && combinedWorked.isNotEmpty() && workedReply != null) {
+            val failCount = countTrailingUnrecoveredFailures(combinedWorked)
+            val beforeSteps = out.size
+            appendStepOrThinkingRow(
+                out = out,
+                items = combinedWorked,
+                disclosureMode = StepDisclosureMode.WORKED,
+                foldHint = turn.foldHint,
+                isActive = false,
+                autoOpenForError = turn.hasUnrecoveredError && failCount > 0,
+                unrecoveredFailureCount = failCount,
+                workSummaryLabel = turn.workSummaryLabel,
+                workSummaryLiveLabel = turn.workSummaryLiveLabel,
+                workSummaryIncludesFailure = turn.workSummaryIncludesFailure,
+                workDurationMs = effectiveWorkMs,
+                thoughtDurationMs = turn.thoughtDurationMs ?: 0L,
+                startedAtMs = turn.startedAtMs ?: 0L,
+                topGap = nextTopGap(),
+                isTurnActive = isTurnActive,
+            )
+            if (out.size > beforeSteps) {
+                hasEmittedInTurn = true
+                justEmittedPrompt = false
+            }
+
+            val beforeReply = out.size
+            appendAssistantMessageRows(
+                out = out,
+                item = workedReply,
+                firstRowTopGap = nextTopGap(),
+                isTurnActive = isTurnActive,
+            )
+            if (out.size > beforeReply) {
+                hasEmittedInTurn = true
+                justEmittedPrompt = false
+            }
+        } else {
+            val visibleSegs = filterVisibleDisplaySegments(rawSegments)
+            visibleSegs.forEachIndexed { segIdx, seg ->
+                when (seg) {
+                    is FfiTurnLiveSegment.StepGroup -> {
+                        val active = isSegmentGroupActive(visibleSegs, seg, segIdx, isTurnActive)
+                        val failCount = if (seg.summary.counts.unrecoveredFailureCount > 0u) {
+                            seg.summary.counts.unrecoveredFailureCount.toInt()
+                        } else {
+                            countTrailingUnrecoveredFailures(seg.items)
+                        }
+                        val beforeSteps = out.size
+                        appendStepOrThinkingRow(
+                            out = out,
+                            items = seg.items,
+                            disclosureMode = StepDisclosureMode.ACTIVITY,
+                            foldHint = seg.foldHint ?: if (segIdx == visibleSegs.lastIndex) turn.foldHint else null,
+                            isActive = active,
+                            autoOpenForError = !active && !seg.hasFollowingContent && failCount > 0,
+                            unrecoveredFailureCount = failCount,
+                            workSummaryLabel = seg.summary.label.ifBlank { turn.workSummaryLabel },
+                            workSummaryLiveLabel = seg.summary.liveLabel.ifBlank { turn.workSummaryLiveLabel },
+                            workSummaryIncludesFailure = seg.summary.labelIncludesFailure || turn.workSummaryIncludesFailure,
+                            workDurationMs = seg.workDurationMs?.takeIf { it > 0L } ?: effectiveWorkMs,
+                            thoughtDurationMs = seg.thoughtDurationMs ?: turn.thoughtDurationMs ?: 0L,
+                            startedAtMs = seg.startedAtMs ?: turn.startedAtMs ?: 0L,
+                            topGap = nextTopGap(),
+                            isTurnActive = isTurnActive,
+                        )
+                        if (out.size > beforeSteps) {
+                            hasEmittedInTurn = true
+                            justEmittedPrompt = false
+                        }
+                    }
+
+                    is FfiTurnLiveSegment.AssistantMessage -> {
+                        val msg = seg.item as? FfiTimelineItem.AssistantMessage
+                        if (msg != null) {
+                            val beforeReply = out.size
+                            appendAssistantMessageRows(
+                                out = out,
+                                item = msg,
+                                firstRowTopGap = nextTopGap(),
+                                isTurnActive = isTurnActive,
+                            )
+                            if (out.size > beforeReply) {
+                                hasEmittedInTurn = true
+                                justEmittedPrompt = false
+                            }
+                        }
+                    }
+
+                    is FfiTurnLiveSegment.AgentMessage -> {
+                        val am = seg.item as? FfiTimelineItem.AgentMessage
+                        if (am != null &&
+                            am.visibility != FfiAgentMessageVisibility.HIDDEN &&
+                            am.kind != FfiAgentMessageKind.HEARTBEAT
+                        ) {
+                            pushRow(
+                                StageDisplayRow.AgentMessage(
+                                    stableKey = stableTimelineItemKey(am),
+                                    topSpacingDp = nextTopGap(),
+                                    isTurnActive = isTurnActive,
+                                    message = am,
+                                ),
+                                isPrompt = isAgentMessageDelegatedBubble(am),
+                            )
+                        }
+                    }
+
+                    is FfiTurnLiveSegment.Notice -> {
+                        val notice = seg.item as? FfiTimelineItem.Notice
+                        if (notice != null) {
+                            pushRow(
+                                StageDisplayRow.Notice(
+                                    stableKey = stableTimelineItemKey(notice),
+                                    topSpacingDp = nextTopGap(),
+                                    isTurnActive = isTurnActive,
+                                    notice = notice,
+                                )
+                            )
+                        }
+                    }
+
+                    is FfiTurnLiveSegment.Compaction -> {
+                        pushRow(
+                            StageDisplayRow.Compaction(
+                                stableKey = "comp:${seg.key}",
+                                topSpacingDp = nextTopGap(),
+                                isTurnActive = isTurnActive,
+                                label = seg.label,
+                            )
+                        )
+                    }
+
+                    is FfiTurnLiveSegment.Wakeup -> {
+                        pushRow(
+                            StageDisplayRow.Wakeup(
+                                stableKey = "wakeup:${seg.key}",
+                                topSpacingDp = nextTopGap(),
+                                isTurnActive = isTurnActive,
+                                label = seg.label,
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (visibleSegs.isEmpty() && isTurnActive) {
+                val anchor = if (out.size > turnRowsStart) {
+                    out.last().stableKey
+                } else {
+                    "seq-${turn.anchorSeq}"
+                }
+                pushRow(
+                    StageDisplayRow.Working(
+                        stableKey = "working:$anchor",
+                        topSpacingDp = nextTopGap(),
+                        isTurnActive = true,
+                        label = turn.workSummaryLiveLabel,
+                    )
+                )
+            }
+        }
+    } else {
+        // Legacy fallback body when displaySegments & liveSegments are absent
+        if (turn.foldedSteps.isNotEmpty()) {
+            val failCount = countTrailingUnrecoveredFailures(turn.foldedSteps)
+            val beforeSteps = out.size
+            appendStepOrThinkingRow(
+                out = out,
+                items = turn.foldedSteps,
+                disclosureMode = if (isTurnWorkedOnlyFoldableSettled(turn, false)) {
+                    StepDisclosureMode.WORKED
+                } else {
+                    StepDisclosureMode.ACTIVITY
+                },
+                foldHint = turn.foldHint,
+                isActive = false,
+                autoOpenForError = turn.hasUnrecoveredError && failCount > 0,
+                unrecoveredFailureCount = failCount,
+                workSummaryLabel = turn.workSummaryLabel,
+                workSummaryLiveLabel = turn.workSummaryLiveLabel,
+                workSummaryIncludesFailure = turn.workSummaryIncludesFailure,
+                workDurationMs = effectiveWorkMs,
+                thoughtDurationMs = turn.thoughtDurationMs ?: 0L,
+                startedAtMs = turn.startedAtMs ?: 0L,
+                topGap = nextTopGap(),
+                isTurnActive = isTurnActive,
+            )
+            if (out.size > beforeSteps) {
+                hasEmittedInTurn = true
+                justEmittedPrompt = false
+            }
+        }
+
+        turn.compactions.forEach { comp ->
+            pushRow(
+                StageDisplayRow.Compaction(
+                    stableKey = "comp:seq-${comp.seq}:${comp.label.hashCode()}",
+                    topSpacingDp = nextTopGap(),
+                    isTurnActive = isTurnActive,
+                    label = comp.label,
+                )
+            )
+        }
+
+        (turn.terminalReply as? FfiTimelineItem.AssistantMessage)?.let { reply ->
+            val beforeReply = out.size
+            appendAssistantMessageRows(
+                out = out,
+                item = reply,
+                firstRowTopGap = nextTopGap(),
+                isTurnActive = isTurnActive,
+            )
+            if (out.size > beforeReply) {
+                hasEmittedInTurn = true
+                justEmittedPrompt = false
+            }
+        }
+
+        turn.notices.filterIsInstance<FfiTimelineItem.Notice>().forEach { notice ->
+            pushRow(
+                StageDisplayRow.Notice(
+                    stableKey = stableTimelineItemKey(notice),
+                    topSpacingDp = nextTopGap(),
+                    isTurnActive = isTurnActive,
+                    notice = notice,
+                )
+            )
+        }
+    }
+
+    // 3. Settled Turn Changes Bar & Restrained Turn Footer anchored to last content row
+    val lastContentKey = if (out.size > turnRowsStart) {
+        out.last().stableKey
+    } else {
+        "anchor-${turn.anchorSeq}"
+    }
+
+    if (!isTurnActive && turn.turnDiffs.isNotEmpty()) {
+        pushRow(
+            StageDisplayRow.ChangesBar(
+                stableKey = "changes:$lastContentKey",
+                topSpacingDp = nextTopGap(),
+                isTurnActive = false,
+                diffs = turn.turnDiffs,
+            )
+        )
+    }
+
+    if (!isTurnActive && !isCompactionOnly && hasVisibleTurnBody(turn)) {
+        val replyText = resolveTurnFooterReplyText(turn)
+        val completedAtMs = turn.completedAtMs ?: 0L
+        val forkUpToSeq = resolveTurnForkUpToSeq(turn)
+        if (replyText.isNotEmpty() || completedAtMs > 0L) {
+            pushRow(
+                StageDisplayRow.TurnFooter(
+                    stableKey = "footer:$lastContentKey",
+                    topSpacingDp = OrbitSpacing.xs,
+                    isTurnActive = false,
+                    isLastTurn = isLastTurn,
+                    replyText = replyText,
+                    completedAtMs = completedAtMs,
+                    forkUpToSeq = forkUpToSeq,
+                )
+            )
+        }
+    }
+}
+
 /**
  * Projects an ordered list of `FfiStageTurn`s into fine-grained virtualizable `StageDisplayRow`s
  * with globally stable keys, explicit `contentType` tags, and exact typographic spacing (`H-09`).
@@ -835,374 +1266,57 @@ fun projectTurnsToStageRows(
     val rawRows = ArrayList<StageDisplayRow>(turns.size * 4)
 
     turns.forEachIndexed { turnIdx, turn ->
+        val isFirstTurn = turnIdx == 0
         val isLastTurn = turnIdx == turns.lastIndex
         val isTurnActive = activeTurnKey != null && turn.key == activeTurnKey
-        val turnStartGap = if (turnIdx == 0) OrbitSpacing.sm else OrbitSpacing.xl
-
-        var hasEmittedInTurn = false
-        var justEmittedPrompt = false
-        val turnRowsStart = rawRows.size
-
-        fun nextTopGap(): Dp = when {
-            !hasEmittedInTurn -> turnStartGap
-            justEmittedPrompt -> OrbitSpacing.md
-            else -> OrbitSpacing.sm
-        }
-
-        fun pushRow(row: StageDisplayRow, isPrompt: Boolean = false) {
-            rawRows.add(row)
-            hasEmittedInTurn = true
-            justEmittedPrompt = isPrompt
-        }
-
-        val userPrompt = turn.userPrompt as? FfiTimelineItem.UserPrompt
-        val isCompactionOnly = turn.isCompactionCommand ||
-            (userPrompt != null && isBareCompactionPrompt(userPrompt))
-
-        // 1. Opener: UserPrompt, Compaction-only marker, or AgentMessage
-        if (isCompactionOnly) {
-            pushRow(
-                StageDisplayRow.Compaction(
-                    stableKey = "comp-turn:${userPrompt?.seq ?: turn.anchorSeq}",
-                    topSpacingDp = nextTopGap(),
-                    isTurnActive = isTurnActive,
-                    isLastTurn = isLastTurn,
-                    label = "",
-                )
+        if (!isTurnActive) {
+            val cacheKey = SettledTurnIdentityKey(
+                turn = turn,
+                isFirstTurn = isFirstTurn,
+                isLastTurn = isLastTurn,
+                isAgentBusy = isAgentBusy,
             )
-        } else if (userPrompt != null) {
-            pushRow(
-                StageDisplayRow.Prompt(
-                    stableKey = stableTimelineItemKey(userPrompt),
-                    topSpacingDp = nextTopGap(),
-                    isTurnActive = isTurnActive,
-                    isLastTurn = isLastTurn,
-                    prompt = userPrompt,
-                    anchorSeq = if (userPrompt.seq > 0uL) userPrompt.seq else turn.anchorSeq,
-                    showRewindAction = !isAgentBusy && (userPrompt.seq > 0uL || turn.anchorSeq > 0uL),
-                ),
-                isPrompt = true,
+            val cached = synchronized(settledTurnCacheLock) { settledTurnCache[cacheKey] }
+            if (cached != null) {
+                rawRows.addAll(cached)
+                return@forEachIndexed
+            }
+            val projected = ArrayList<StageDisplayRow>(6)
+            appendSingleTurnRows(
+                out = projected,
+                turn = turn,
+                isFirstTurn = isFirstTurn,
+                isLastTurn = isLastTurn,
+                isTurnActive = false,
+                isAgentBusy = isAgentBusy,
             )
+            synchronized(settledTurnCacheLock) {
+                settledTurnCache[cacheKey] = projected
+                trimLruCacheIfNeeded(settledTurnCache, SETTLED_TURN_CACHE_MAX_ENTRIES)
+            }
+            rawRows.addAll(projected)
         } else {
-            val am = turn.agentMessage as? FfiTimelineItem.AgentMessage
-            if (am != null &&
-                am.visibility != FfiAgentMessageVisibility.HIDDEN &&
-                am.kind != FfiAgentMessageKind.HEARTBEAT
-            ) {
-                pushRow(
-                    StageDisplayRow.AgentMessage(
-                        stableKey = stableTimelineItemKey(am),
-                        topSpacingDp = nextTopGap(),
-                        isTurnActive = isTurnActive,
-                        isLastTurn = isLastTurn,
-                        message = am,
-                    ),
-                    isPrompt = isAgentMessageDelegatedBubble(am),
-                )
-            }
-        }
-
-        val effectiveWorkMs = resolveEffectiveWorkDurationMs(turn)
-        val rawSegments = effectiveDisplaySegments(turn)
-
-        // 2. Turn Body: displaySegments (authoritative) or legacy fallback
-        if (rawSegments.isNotEmpty() || isTurnActive) {
-            val workedFoldable = isTurnWorkedOnlyFoldableSettled(turn, isTurnActive)
-            val combinedWorked = if (workedFoldable) resolveCombinedWorkedSteps(turn) else emptyList()
-            val workedReply = if (workedFoldable) resolveWorkedFinalReply(turn) else null
-
-            if (workedFoldable && combinedWorked.isNotEmpty() && workedReply != null) {
-                val failCount = countTrailingUnrecoveredFailures(combinedWorked)
-                val beforeSteps = rawRows.size
-                appendStepOrThinkingRow(
-                    out = rawRows,
-                    items = combinedWorked,
-                    disclosureMode = StepDisclosureMode.WORKED,
-                    foldHint = turn.foldHint,
-                    isActive = false,
-                    autoOpenForError = turn.hasUnrecoveredError && failCount > 0,
-                    unrecoveredFailureCount = failCount,
-                    workSummaryLabel = turn.workSummaryLabel,
-                    workSummaryLiveLabel = turn.workSummaryLiveLabel,
-                    workSummaryIncludesFailure = turn.workSummaryIncludesFailure,
-                    workDurationMs = effectiveWorkMs,
-                    thoughtDurationMs = turn.thoughtDurationMs ?: 0L,
-                    startedAtMs = turn.startedAtMs ?: 0L,
-                    topGap = nextTopGap(),
-                    isTurnActive = isTurnActive,
-                    isLastTurn = isLastTurn,
-                )
-                if (rawRows.size > beforeSteps) {
-                    hasEmittedInTurn = true
-                    justEmittedPrompt = false
-                }
-
-                val beforeReply = rawRows.size
-                appendAssistantMessageRows(
-                    out = rawRows,
-                    item = workedReply,
-                    firstRowTopGap = nextTopGap(),
-                    isTurnActive = isTurnActive,
-                    isLastTurn = isLastTurn,
-                )
-                if (rawRows.size > beforeReply) {
-                    hasEmittedInTurn = true
-                    justEmittedPrompt = false
-                }
-            } else {
-                val visibleSegs = filterVisibleDisplaySegments(rawSegments)
-                visibleSegs.forEachIndexed { segIdx, seg ->
-                    when (seg) {
-                        is FfiTurnLiveSegment.StepGroup -> {
-                            val active = isSegmentGroupActive(visibleSegs, seg, segIdx, isTurnActive)
-                            val failCount = if (seg.summary.counts.unrecoveredFailureCount > 0u) {
-                                seg.summary.counts.unrecoveredFailureCount.toInt()
-                            } else {
-                                countTrailingUnrecoveredFailures(seg.items)
-                            }
-                            val beforeSteps = rawRows.size
-                            appendStepOrThinkingRow(
-                                out = rawRows,
-                                items = seg.items,
-                                disclosureMode = StepDisclosureMode.ACTIVITY,
-                                foldHint = seg.foldHint ?: if (segIdx == visibleSegs.lastIndex) turn.foldHint else null,
-                                isActive = active,
-                                autoOpenForError = !active && !seg.hasFollowingContent && failCount > 0,
-                                unrecoveredFailureCount = failCount,
-                                workSummaryLabel = seg.summary.label.ifBlank { turn.workSummaryLabel },
-                                workSummaryLiveLabel = seg.summary.liveLabel.ifBlank { turn.workSummaryLiveLabel },
-                                workSummaryIncludesFailure = seg.summary.labelIncludesFailure || turn.workSummaryIncludesFailure,
-                                workDurationMs = seg.workDurationMs?.takeIf { it > 0L } ?: effectiveWorkMs,
-                                thoughtDurationMs = seg.thoughtDurationMs ?: turn.thoughtDurationMs ?: 0L,
-                                startedAtMs = seg.startedAtMs ?: turn.startedAtMs ?: 0L,
-                                topGap = nextTopGap(),
-                                isTurnActive = isTurnActive,
-                                isLastTurn = isLastTurn,
-                            )
-                            if (rawRows.size > beforeSteps) {
-                                hasEmittedInTurn = true
-                                justEmittedPrompt = false
-                            }
-                        }
-
-                        is FfiTurnLiveSegment.AssistantMessage -> {
-                            val msg = seg.item as? FfiTimelineItem.AssistantMessage
-                            if (msg != null) {
-                                val beforeReply = rawRows.size
-                                appendAssistantMessageRows(
-                                    out = rawRows,
-                                    item = msg,
-                                    firstRowTopGap = nextTopGap(),
-                                    isTurnActive = isTurnActive,
-                                    isLastTurn = isLastTurn,
-                                )
-                                if (rawRows.size > beforeReply) {
-                                    hasEmittedInTurn = true
-                                    justEmittedPrompt = false
-                                }
-                            }
-                        }
-
-                        is FfiTurnLiveSegment.AgentMessage -> {
-                            val am = seg.item as? FfiTimelineItem.AgentMessage
-                            if (am != null &&
-                                am.visibility != FfiAgentMessageVisibility.HIDDEN &&
-                                am.kind != FfiAgentMessageKind.HEARTBEAT
-                            ) {
-                                pushRow(
-                                    StageDisplayRow.AgentMessage(
-                                        stableKey = stableTimelineItemKey(am),
-                                        topSpacingDp = nextTopGap(),
-                                        isTurnActive = isTurnActive,
-                                        isLastTurn = isLastTurn,
-                                        message = am,
-                                    ),
-                                    isPrompt = isAgentMessageDelegatedBubble(am),
-                                )
-                            }
-                        }
-
-                        is FfiTurnLiveSegment.Notice -> {
-                            val notice = seg.item as? FfiTimelineItem.Notice
-                            if (notice != null) {
-                                pushRow(
-                                    StageDisplayRow.Notice(
-                                        stableKey = stableTimelineItemKey(notice),
-                                        topSpacingDp = nextTopGap(),
-                                        isTurnActive = isTurnActive,
-                                        isLastTurn = isLastTurn,
-                                        notice = notice,
-                                    )
-                                )
-                            }
-                        }
-
-                        is FfiTurnLiveSegment.Compaction -> {
-                            pushRow(
-                                StageDisplayRow.Compaction(
-                                    stableKey = "comp:${seg.key}",
-                                    topSpacingDp = nextTopGap(),
-                                    isTurnActive = isTurnActive,
-                                    isLastTurn = isLastTurn,
-                                    label = seg.label,
-                                )
-                            )
-                        }
-
-                        is FfiTurnLiveSegment.Wakeup -> {
-                            pushRow(
-                                StageDisplayRow.Wakeup(
-                                    stableKey = "wakeup:${seg.key}",
-                                    topSpacingDp = nextTopGap(),
-                                    isTurnActive = isTurnActive,
-                                    isLastTurn = isLastTurn,
-                                    label = seg.label,
-                                )
-                            )
-                        }
-                    }
-                }
-
-                if (visibleSegs.isEmpty() && isTurnActive) {
-                    val anchor = if (rawRows.size > turnRowsStart) {
-                        rawRows.last().stableKey
-                    } else {
-                        "seq-${turn.anchorSeq}"
-                    }
-                    pushRow(
-                        StageDisplayRow.Working(
-                            stableKey = "working:$anchor",
-                            topSpacingDp = nextTopGap(),
-                            isTurnActive = true,
-                            isLastTurn = isLastTurn,
-                            label = turn.workSummaryLiveLabel,
-                        )
-                    )
-                }
-            }
-        } else {
-            // Legacy fallback body when displaySegments & liveSegments are absent
-            if (turn.foldedSteps.isNotEmpty()) {
-                val failCount = countTrailingUnrecoveredFailures(turn.foldedSteps)
-                val beforeSteps = rawRows.size
-                appendStepOrThinkingRow(
-                    out = rawRows,
-                    items = turn.foldedSteps,
-                    disclosureMode = if (isTurnWorkedOnlyFoldableSettled(turn, false)) {
-                        StepDisclosureMode.WORKED
-                    } else {
-                        StepDisclosureMode.ACTIVITY
-                    },
-                    foldHint = turn.foldHint,
-                    isActive = false,
-                    autoOpenForError = turn.hasUnrecoveredError && failCount > 0,
-                    unrecoveredFailureCount = failCount,
-                    workSummaryLabel = turn.workSummaryLabel,
-                    workSummaryLiveLabel = turn.workSummaryLiveLabel,
-                    workSummaryIncludesFailure = turn.workSummaryIncludesFailure,
-                    workDurationMs = effectiveWorkMs,
-                    thoughtDurationMs = turn.thoughtDurationMs ?: 0L,
-                    startedAtMs = turn.startedAtMs ?: 0L,
-                    topGap = nextTopGap(),
-                    isTurnActive = isTurnActive,
-                    isLastTurn = isLastTurn,
-                )
-                if (rawRows.size > beforeSteps) {
-                    hasEmittedInTurn = true
-                    justEmittedPrompt = false
-                }
-            }
-
-            turn.compactions.forEach { comp ->
-                pushRow(
-                    StageDisplayRow.Compaction(
-                        stableKey = "comp:seq-${comp.seq}:${comp.label.hashCode()}",
-                        topSpacingDp = nextTopGap(),
-                        isTurnActive = isTurnActive,
-                        isLastTurn = isLastTurn,
-                        label = comp.label,
-                    )
-                )
-            }
-
-            (turn.terminalReply as? FfiTimelineItem.AssistantMessage)?.let { reply ->
-                val beforeReply = rawRows.size
-                appendAssistantMessageRows(
-                    out = rawRows,
-                    item = reply,
-                    firstRowTopGap = nextTopGap(),
-                    isTurnActive = isTurnActive,
-                    isLastTurn = isLastTurn,
-                )
-                if (rawRows.size > beforeReply) {
-                    hasEmittedInTurn = true
-                    justEmittedPrompt = false
-                }
-            }
-
-            turn.notices.filterIsInstance<FfiTimelineItem.Notice>().forEach { notice ->
-                pushRow(
-                    StageDisplayRow.Notice(
-                        stableKey = stableTimelineItemKey(notice),
-                        topSpacingDp = nextTopGap(),
-                        isTurnActive = isTurnActive,
-                        isLastTurn = isLastTurn,
-                        notice = notice,
-                    )
-                )
-            }
-        }
-
-        // 3. Settled Turn Changes Bar & Restrained Turn Footer anchored to last content row
-        val lastContentKey = if (rawRows.size > turnRowsStart) {
-            rawRows.last().stableKey
-        } else {
-            "anchor-${turn.anchorSeq}"
-        }
-
-        if (!isTurnActive && turn.turnDiffs.isNotEmpty()) {
-            pushRow(
-                StageDisplayRow.ChangesBar(
-                    stableKey = "changes:$lastContentKey",
-                    topSpacingDp = nextTopGap(),
-                    isTurnActive = false,
-                    isLastTurn = isLastTurn,
-                    diffs = turn.turnDiffs,
-                )
+            appendSingleTurnRows(
+                out = rawRows,
+                turn = turn,
+                isFirstTurn = isFirstTurn,
+                isLastTurn = isLastTurn,
+                isTurnActive = true,
+                isAgentBusy = isAgentBusy,
             )
-        }
-
-        if (!isTurnActive && !isCompactionOnly && hasVisibleTurnBody(turn)) {
-            val replyText = resolveTurnFooterReplyText(turn)
-            val completedAtMs = turn.completedAtMs ?: 0L
-            val forkUpToSeq = resolveTurnForkUpToSeq(turn)
-            if (replyText.isNotEmpty() || completedAtMs > 0L) {
-                pushRow(
-                    StageDisplayRow.TurnFooter(
-                        stableKey = "footer:$lastContentKey",
-                        topSpacingDp = OrbitSpacing.xs,
-                        isTurnActive = false,
-                        isLastTurn = isLastTurn,
-                        replyText = replyText,
-                        completedAtMs = completedAtMs,
-                        forkUpToSeq = forkUpToSeq,
-                    )
-                )
-            }
         }
     }
 
-    // Final safety deduplication pass: LazyColumn crashes on duplicate keys if any backend edge
-    // case ever produces colliding IDs.
+    // Final safety deduplication pass (in-place to avoid copying on the common zero-duplicate path):
+    // LazyColumn crashes on duplicate keys if any backend edge case ever produces colliding IDs.
     val seen = HashMap<String, Int>(rawRows.size)
-    return rawRows.map { row ->
+    for (i in rawRows.indices) {
+        val row = rawRows[i]
         val count = seen[row.stableKey] ?: 0
         seen[row.stableKey] = count + 1
-        if (count == 0) {
-            row
-        } else {
+        if (count > 0) {
             val uniqueKey = "${row.stableKey}#$count"
-            when (row) {
+            rawRows[i] = when (row) {
                 is StageDisplayRow.Prompt -> row.copy(stableKey = uniqueKey)
                 is StageDisplayRow.StepGroup -> row.copy(stableKey = uniqueKey)
                 is StageDisplayRow.Thinking -> row.copy(stableKey = uniqueKey)
@@ -1219,6 +1333,7 @@ fun projectTurnsToStageRows(
             }
         }
     }
+    return rawRows
 }
 
 /**

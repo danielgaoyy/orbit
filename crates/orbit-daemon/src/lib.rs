@@ -1255,6 +1255,7 @@ impl DaemonRuntime {
         Ok(PairingOffer {
             host_id: self.host_info.host_id.clone(),
             hostname: self.host_info.hostname.clone(),
+            label: None,
             daemon_pubkey_b64: self.keypair.public_key_b64.clone(),
             direct_endpoints,
             relay_url,

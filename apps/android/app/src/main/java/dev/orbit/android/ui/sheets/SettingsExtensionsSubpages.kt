@@ -1,29 +1,29 @@
 package dev.orbit.android.ui.sheets
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,6 +40,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
@@ -95,9 +98,17 @@ internal fun SettingsMcpSubpage(
     val haptics = rememberOrbitHaptics()
     val coroutineScope = rememberCoroutineScope()
 
-    val hostCwds = remember(liveUi, hostId) { collectHostScopedCwds(liveUi, hostId) }
+    val hostCwds = remember(
+        liveUi?.selectedHostId,
+        liveUi?.activeCwd,
+        liveUi?.projects,
+        liveUi?.hostDetail,
+        hostId,
+    ) {
+        collectHostScopedCwds(liveUi, hostId)
+    }
     var includeProject by remember(hostId, rootEpoch) { mutableStateOf(hostCwds.isNotEmpty()) }
-    var selectedCwd by remember(hostId, rootEpoch, hostCwds) {
+    var selectedCwd by remember(hostId, rootEpoch) {
         mutableStateOf(hostCwds.firstOrNull().orEmpty())
     }
     LaunchedEffect(hostCwds) {
@@ -243,6 +254,7 @@ internal fun SettingsMcpSubpage(
                                     busy = togglingId == server.id,
                                     onToggle = { nextEnabled ->
                                         if (togglingId != null) return@McpServerRow
+                                        val targetCwd = effectiveCwd
                                         haptics.perform(OrbitHapticTier.SELECTION)
                                         togglingId = server.id
                                         coroutineScope.launch {
@@ -252,12 +264,15 @@ internal fun SettingsMcpSubpage(
                                                         hostId = hostId,
                                                         serverId = server.id,
                                                         enabled = nextEnabled,
-                                                        cwd = effectiveCwd,
+                                                        cwd = targetCwd,
                                                     )
                                                 ) {
                                                     is OrbitScopedOutcome.Success -> {
-                                                        servers = res.value
-                                                        errorMsg = null
+                                                        if (effectiveCwd == targetCwd) {
+                                                            requestSeq += 1
+                                                            servers = res.value
+                                                            errorMsg = null
+                                                        }
                                                     }
 
                                                     is OrbitScopedOutcome.Failure -> {
@@ -267,7 +282,9 @@ internal fun SettingsMcpSubpage(
                                                     OrbitScopedOutcome.Stale -> Unit
                                                 }
                                             } finally {
-                                                togglingId = null
+                                                if (togglingId == server.id) {
+                                                    togglingId = null
+                                                }
                                             }
                                         }
                                     },
@@ -302,6 +319,13 @@ private fun McpServerRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = OrbitSpacing.touchTarget)
+            .toggleable(
+                value = server.enabled,
+                enabled = server.editable && !busy,
+                role = Role.Switch,
+                onValueChange = onToggle,
+            )
             .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
@@ -333,7 +357,7 @@ private fun McpServerRow(
                 Text(
                     text = transportSummary,
                     style = typography.code,
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -379,11 +403,8 @@ private fun McpServerRow(
             Switch(
                 checked = server.enabled,
                 enabled = server.editable,
-                onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(
-                    checkedTrackColor = colors.primary,
-                    checkedThumbColor = colors.onPrimary,
-                ),
+                onCheckedChange = null,
+                colors = orbitSettingsSwitchColors(colors),
             )
         }
     }
@@ -413,9 +434,17 @@ internal fun SettingsSkillsSubpage(
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
 
-    val hostCwds = remember(liveUi, hostId) { collectHostScopedCwds(liveUi, hostId) }
+    val hostCwds = remember(
+        liveUi?.selectedHostId,
+        liveUi?.activeCwd,
+        liveUi?.projects,
+        liveUi?.hostDetail,
+        hostId,
+    ) {
+        collectHostScopedCwds(liveUi, hostId)
+    }
     var includeProject by remember(hostId, rootEpoch) { mutableStateOf(hostCwds.isNotEmpty()) }
-    var selectedCwd by remember(hostId, rootEpoch, hostCwds) {
+    var selectedCwd by remember(hostId, rootEpoch) {
         mutableStateOf(hostCwds.firstOrNull().orEmpty())
     }
     LaunchedEffect(hostCwds) {
@@ -572,6 +601,7 @@ internal fun SettingsSkillsSubpage(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SkillRecordRow(skill: FfiManagedSkillRecord) {
     val colors = OrbitTheme.colors
@@ -587,10 +617,12 @@ private fun SkillRecordRow(skill: FfiManagedSkillRecord) {
             else -> ""
         }
     }
+    val hasBadges = skill.approxTokens > 0u || skill.hasScripts || skill.hasReferences
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = OrbitSpacing.touchTarget)
             .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -602,7 +634,7 @@ private fun SkillRecordRow(skill: FfiManagedSkillRecord) {
             Text(
                 text = skill.name,
                 style = typography.subheadSemiBold,
-                color = if (skill.enabled) colors.fgPrimary else colors.fgMuted,
+                color = if (skill.enabled) colors.fgPrimary else colors.fgTertiary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -615,7 +647,7 @@ private fun SkillRecordRow(skill: FfiManagedSkillRecord) {
             if (!skill.enabled) {
                 OrbitSettingsBadgePill(
                     label = stringResource(R.string.w2_settings_state_off),
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                     backgroundColor = colors.subtleFill,
                 )
             }
@@ -641,28 +673,30 @@ private fun SkillRecordRow(skill: FfiManagedSkillRecord) {
             )
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (skill.approxTokens > 0u) {
-                OrbitSettingsBadgePill(
-                    label = stringResource(R.string.w2_settings_skills_tokens, skill.approxTokens.toInt()),
-                    color = colors.fgMuted,
-                    backgroundColor = colors.subtleFill,
-                )
-            }
-            if (skill.hasScripts) {
-                OrbitSettingsBadgePill(
-                    label = stringResource(R.string.w2_settings_skills_scripts),
-                    color = colors.directAdded,
-                )
-            }
-            if (skill.hasReferences) {
-                OrbitSettingsBadgePill(
-                    label = stringResource(R.string.w2_settings_skills_refs),
-                    color = colors.relay,
-                )
+        if (hasBadges) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (skill.approxTokens > 0u) {
+                    OrbitSettingsBadgePill(
+                        label = stringResource(R.string.w2_settings_skills_tokens, skill.approxTokens.toInt()),
+                        color = colors.fgTertiary,
+                        backgroundColor = colors.subtleFill,
+                    )
+                }
+                if (skill.hasScripts) {
+                    OrbitSettingsBadgePill(
+                        label = stringResource(R.string.w2_settings_skills_scripts),
+                        color = colors.directAdded,
+                    )
+                }
+                if (skill.hasReferences) {
+                    OrbitSettingsBadgePill(
+                        label = stringResource(R.string.w2_settings_skills_refs),
+                        color = colors.relay,
+                    )
+                }
             }
         }
     }
@@ -697,8 +731,16 @@ internal fun SettingsMemorySubpage(
     val haptics = rememberOrbitHaptics()
     val coroutineScope = rememberCoroutineScope()
 
-    val hostCwds = remember(liveUi, hostId) { collectHostScopedCwds(liveUi, hostId) }
-    var selectedCwd by remember(hostId, rootEpoch, hostCwds) {
+    val hostCwds = remember(
+        liveUi?.selectedHostId,
+        liveUi?.activeCwd,
+        liveUi?.projects,
+        liveUi?.hostDetail,
+        hostId,
+    ) {
+        collectHostScopedCwds(liveUi, hostId)
+    }
+    var selectedCwd by remember(hostId, rootEpoch) {
         mutableStateOf(hostCwds.firstOrNull().orEmpty())
     }
     LaunchedEffect(hostCwds) {
@@ -784,7 +826,8 @@ internal fun SettingsMemorySubpage(
                 TextButton(
                     onClick = {
                         pendingDelete = null
-                        if (store == null || selectedCwd.isBlank()) return@TextButton
+                        val targetCwd = selectedCwd
+                        if (store == null || targetCwd.isBlank()) return@TextButton
                         haptics.perform(OrbitHapticTier.WARNING)
                         busyMemoryId = target.id
                         coroutineScope.launch {
@@ -792,12 +835,15 @@ internal fun SettingsMemorySubpage(
                                 when (
                                     val res = store.deleteProjectMemory(
                                         hostId = hostId,
-                                        cwd = selectedCwd,
+                                        cwd = targetCwd,
                                         memoryId = target.id,
                                     )
                                 ) {
                                     is OrbitScopedOutcome.Success -> {
-                                        memories = memories.filterNot { it.id == target.id }
+                                        if (selectedCwd == targetCwd) {
+                                            requestSeq += 1
+                                            memories = memories.filterNot { it.id == target.id }
+                                        }
                                         onShowToast(context.getString(R.string.w2_settings_memory_deleted_toast))
                                     }
 
@@ -808,7 +854,9 @@ internal fun SettingsMemorySubpage(
                                     OrbitScopedOutcome.Stale -> Unit
                                 }
                             } finally {
-                                busyMemoryId = null
+                                if (busyMemoryId == target.id) {
+                                    busyMemoryId = null
+                                }
                             }
                         }
                     },
@@ -877,6 +925,7 @@ internal fun SettingsMemorySubpage(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .selectableGroup()
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                         ) {
@@ -900,6 +949,7 @@ internal fun SettingsMemorySubpage(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .selectableGroup()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     ) {
@@ -948,6 +998,7 @@ internal fun SettingsMemorySubpage(
                                     busy = busyMemoryId == item.id,
                                     onConfirm = {
                                         if (busyMemoryId != null) return@ProjectMemoryRow
+                                        val targetCwd = selectedCwd
                                         haptics.perform(OrbitHapticTier.ACTION)
                                         busyMemoryId = item.id
                                         coroutineScope.launch {
@@ -955,16 +1006,20 @@ internal fun SettingsMemorySubpage(
                                                 when (
                                                     val res = store.confirmProjectMemory(
                                                         hostId = hostId,
-                                                        cwd = selectedCwd,
+                                                        cwd = targetCwd,
                                                         memoryId = item.id,
                                                     )
                                                 ) {
                                                     is OrbitScopedOutcome.Success -> {
                                                         val updated = res.value
-                                                        memories = if (statusFilter != null && statusFilter != updated.status) {
-                                                            memories.filterNot { it.id == updated.id }
-                                                        } else {
-                                                            memories.map { if (it.id == updated.id) updated else it }
+                                                        if (selectedCwd == targetCwd) {
+                                                            requestSeq += 1
+                                                            val activeFilter = statusFilter
+                                                            memories = if (activeFilter != null && activeFilter != updated.status) {
+                                                                memories.filterNot { it.id == updated.id }
+                                                            } else {
+                                                                memories.map { if (it.id == updated.id) updated else it }
+                                                            }
                                                         }
                                                         onShowToast(context.getString(R.string.w2_settings_memory_confirmed_toast))
                                                     }
@@ -976,7 +1031,9 @@ internal fun SettingsMemorySubpage(
                                                     OrbitScopedOutcome.Stale -> Unit
                                                 }
                                             } finally {
-                                                busyMemoryId = null
+                                                if (busyMemoryId == item.id) {
+                                                    busyMemoryId = null
+                                                }
                                             }
                                         }
                                     },
@@ -995,6 +1052,7 @@ internal fun SettingsMemorySubpage(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProjectMemoryRow(
     item: FfiProjectMemoryItem,
@@ -1051,21 +1109,26 @@ private fun ProjectMemoryRow(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         ) {
-            OrbitSettingsBadgePill(
-                label = memoryCategoryLabel(item.category),
-                color = colors.fgSecondary,
-                backgroundColor = colors.subtleFill,
-            )
-            item.tags.take(2).forEach { tag ->
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 OrbitSettingsBadgePill(
-                    label = "#$tag",
-                    color = colors.fgMuted,
+                    label = memoryCategoryLabel(item.category),
+                    color = colors.fgSecondary,
                     backgroundColor = colors.subtleFill,
                 )
+                item.tags.take(2).forEach { tag ->
+                    OrbitSettingsBadgePill(
+                        label = "#$tag",
+                        color = colors.fgTertiary,
+                        backgroundColor = colors.subtleFill,
+                    )
+                }
             }
-            Spacer(modifier = Modifier.weight(1f))
             if (busy) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
@@ -1073,44 +1136,47 @@ private fun ProjectMemoryRow(
                     color = colors.primary,
                 )
             } else {
-                if (item.status != FfiMemoryStatus.CONFIRMED) {
-                    Row(
-                        modifier = Modifier
-                            .heightIn(min = 30.dp)
-                            .clip(CircleShape)
-                            .background(colors.directAdded.copy(alpha = 0.14f), CircleShape)
-                            .clickable(onClick = onConfirm)
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.Check,
-                            contentDescription = null,
-                            tint = colors.directAdded,
-                            size = 13.dp,
-                        )
-                        Text(
-                            text = stringResource(R.string.w2_settings_action_confirm),
-                            style = typography.metaSemiBold,
-                            color = colors.directAdded,
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(colors.dangerRemoved.copy(alpha = 0.10f), CircleShape)
-                        .clickable(onClick = onRequestDelete),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                 ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.Trash2,
-                        contentDescription = stringResource(R.string.w2_settings_action_delete),
-                        tint = colors.dangerRemoved,
-                        size = 14.dp,
-                    )
+                    if (item.status != FfiMemoryStatus.CONFIRMED) {
+                        OrbitCompactActionPill(
+                            onClick = onConfirm,
+                            containerColor = colors.successBg,
+                            minVisualHeight = 32.dp,
+                            horizontalPadding = 10.dp,
+                            verticalPadding = 6.dp,
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.Check,
+                                contentDescription = null,
+                                tint = colors.directAdded,
+                                size = 13.dp,
+                            )
+                            Text(
+                                text = stringResource(R.string.w2_settings_action_confirm),
+                                style = typography.metaSemiBold,
+                                color = colors.directAdded,
+                            )
+                        }
+                    }
+                    IconButton(onClick = onRequestDelete) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(colors.dangerBg, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.Trash2,
+                                contentDescription = stringResource(R.string.w2_settings_action_delete),
+                                tint = colors.dangerRemoved,
+                                size = 14.dp,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1243,9 +1309,54 @@ internal fun SettingsPluginsSubpage(
                             plugins.forEachIndexed { idx, plugin ->
                                 if (idx > 0) OrbitSettingsCardDivider()
                                 val manifest = plugin.manifest
+                                val togglePlugin: (Boolean) -> Unit = { nextEnabled ->
+                                    if (busyPluginId == null) {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        busyPluginId = manifest.id
+                                        coroutineScope.launch {
+                                            try {
+                                                when (
+                                                    val res = store.setPluginEnabled(
+                                                        hostId = hostId,
+                                                        pluginId = manifest.id,
+                                                        enabled = nextEnabled,
+                                                    )
+                                                ) {
+                                                    is OrbitScopedOutcome.Success -> {
+                                                        requestSeq += 1
+                                                        plugins = plugins.map { entry ->
+                                                            if (entry.manifest.id == manifest.id) {
+                                                                entry.copy(enabled = nextEnabled)
+                                                            } else {
+                                                                entry
+                                                            }
+                                                        }
+                                                    }
+
+                                                    is OrbitScopedOutcome.Failure -> {
+                                                        onShowToast(res.message)
+                                                    }
+
+                                                    OrbitScopedOutcome.Stale -> Unit
+                                                }
+                                            } finally {
+                                                if (busyPluginId == manifest.id) {
+                                                    busyPluginId = null
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = OrbitSpacing.touchTarget)
+                                        .toggleable(
+                                            value = plugin.enabled,
+                                            enabled = busyPluginId == null,
+                                            role = Role.Switch,
+                                            onValueChange = togglePlugin,
+                                        )
                                         .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
@@ -1288,8 +1399,9 @@ internal fun SettingsPluginsSubpage(
                                                 manifest.capabilities.hookEvents.size,
                                             ),
                                             style = typography.code,
-                                            color = colors.fgMuted,
+                                            color = colors.fgTertiary,
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
 
@@ -1303,43 +1415,8 @@ internal fun SettingsPluginsSubpage(
                                         Switch(
                                             checked = plugin.enabled,
                                             enabled = busyPluginId == null,
-                                            onCheckedChange = { nextEnabled ->
-                                                haptics.perform(OrbitHapticTier.SELECTION)
-                                                busyPluginId = manifest.id
-                                                coroutineScope.launch {
-                                                    try {
-                                                        when (
-                                                            val res = store.setPluginEnabled(
-                                                                hostId = hostId,
-                                                                pluginId = manifest.id,
-                                                                enabled = nextEnabled,
-                                                            )
-                                                        ) {
-                                                            is OrbitScopedOutcome.Success -> {
-                                                                plugins = plugins.map { entry ->
-                                                                    if (entry.manifest.id == manifest.id) {
-                                                                        entry.copy(enabled = nextEnabled)
-                                                                    } else {
-                                                                        entry
-                                                                    }
-                                                                }
-                                                            }
-
-                                                            is OrbitScopedOutcome.Failure -> {
-                                                                onShowToast(res.message)
-                                                            }
-
-                                                            OrbitScopedOutcome.Stale -> Unit
-                                                        }
-                                                    } finally {
-                                                        busyPluginId = null
-                                                    }
-                                                }
-                                            },
-                                            colors = SwitchDefaults.colors(
-                                                checkedTrackColor = colors.primary,
-                                                checkedThumbColor = colors.onPrimary,
-                                            ),
+                                            onCheckedChange = null,
+                                            colors = orbitSettingsSwitchColors(colors),
                                         )
                                     }
                                 }
@@ -1504,7 +1581,7 @@ internal fun SettingsSandboxSubpage(
                                     R.string.w2_settings_state_off
                                 },
                             ),
-                            valueColor = if (activePolicy.allowNetwork) colors.directAdded else colors.fgMuted,
+                            valueColor = if (activePolicy.allowNetwork) colors.directAdded else colors.fgTertiary,
                         )
                     }
                 }
@@ -1557,7 +1634,10 @@ private fun SandboxStringListSection(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     Column {
-        OrbitGroupedSectionHeader(title = title)
+        OrbitGroupedSectionHeader(
+            title = title,
+            modifier = Modifier.semantics { heading() },
+        )
         OrbitGroupedInsetCard {
             entries.forEachIndexed { idx, entry ->
                 if (idx > 0) OrbitSettingsCardDivider()
@@ -1586,10 +1666,11 @@ private fun ExtensionScopeChipsRow(
     selectedCwd: String,
     onSelectCwd: (String) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .selectableGroup()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         ) {
@@ -1608,6 +1689,7 @@ private fun ExtensionScopeChipsRow(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .selectableGroup()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             ) {
@@ -1631,19 +1713,15 @@ private fun ExtensionFilterPill(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    Box(
-        modifier = Modifier
-            .heightIn(min = 32.dp)
-            .clip(CircleShape)
-            .background(if (selected) colors.primary else colors.elevated, CircleShape)
-            .border(
-                width = OrbitSpacing.hairline,
-                color = if (selected) Color.Transparent else colors.hairline,
-                shape = CircleShape,
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
+    OrbitCompactActionPill(
+        onClick = onClick,
+        selected = selected,
+        role = Role.RadioButton,
+        containerColor = if (selected) colors.primary else colors.elevated,
+        borderColor = if (selected) Color.Transparent else colors.hairline,
+        minVisualHeight = 32.dp,
+        horizontalPadding = 12.dp,
+        verticalPadding = 6.dp,
     ) {
         Text(
             text = label,

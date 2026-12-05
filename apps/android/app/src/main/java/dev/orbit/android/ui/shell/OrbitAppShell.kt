@@ -5,8 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -24,27 +23,34 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -62,28 +68,45 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
 import dev.orbit.android.notifications.PendingDeepLinkConfirmation
@@ -100,7 +123,9 @@ import dev.orbit.android.store.runScopedCoreRpc
 import dev.orbit.android.store.unarchiveWorkspace
 import dev.orbit.android.store.updateAgentFull
 import dev.orbit.android.ui.composer.ContextMentionSheet
+import dev.orbit.android.ui.composer.ContextOccupancyDetailSheet
 import dev.orbit.android.ui.composer.ModelSelectorSheet
+import dev.orbit.android.ui.composer.OrbitContextOccupancyMenuRow
 import dev.orbit.android.ui.sheets.ArchivedSessionEntry
 import dev.orbit.android.ui.sheets.ArchivedSessionsSheet
 import dev.orbit.android.ui.sheets.AutomationsSheet
@@ -136,15 +161,21 @@ import dev.orbit.android.ui.stage.SubagentInspectorTarget
 import dev.orbit.android.ui.stage.openExternalLink
 import dev.orbit.android.ui.stage.openStageLink
 import dev.orbit.android.ui.stage.resolveSessionSubagents
+import dev.orbit.android.ui.theme.LocalOrbitDrawerGestureLock
+import dev.orbit.android.ui.theme.OrbitChromeTokens
+import dev.orbit.android.ui.theme.OrbitColors
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
+import dev.orbit.android.ui.theme.OrbitDrawerGestureLockState
+import dev.orbit.android.ui.theme.OrbitFloatingHeaderIconButton
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
+import dev.orbit.android.ui.theme.OrbitHeaderFeatherVeil
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitMenuActionRow
 import dev.orbit.android.ui.theme.OrbitMenuDivider
-import dev.orbit.android.ui.theme.OrbitMenuScrollContainer
 import dev.orbit.android.ui.theme.OrbitMenuSectionHeader
+import dev.orbit.android.ui.theme.OrbitMenuTelemetryHeader
 import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitSubagentAvatar
@@ -158,7 +189,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.orbit_ffi_uniffi.FfiConditionalTimerState
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
+import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
+import uniffi.orbit_ffi_uniffi.FfiContextOccupancyLevel
 import uniffi.orbit_ffi_uniffi.FfiGoalStatus
+import uniffi.orbit_ffi_uniffi.FfiHostCard
+import uniffi.orbit_ffi_uniffi.FfiSessionBackgroundTaskStatus
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceScriptStatus
 
@@ -167,6 +202,11 @@ private const val MIN_PERMANENT_DRAWER_WIDTH_DP = 240f
 private const val MAX_PERMANENT_DRAWER_WIDTH_DP = 360f
 private val INLINE_DIFF_PANE_WIDTH = 360.dp
 private val WIDE_BRIEFING_RAIL_WIDTH = 304.dp
+private val MIN_THREE_PANE_STAGE_WIDTH = 360.dp
+private val DRAWER_SASH_TOUCH_WIDTH = 32.dp
+private val COMPACT_DRAWER_MAX_WIDTH = 320.dp
+private val COMPACT_DRAWER_MIN_WIDTH = 240.dp
+private val COMPACT_DRAWER_SCRIM_MARGIN = 56.dp
 private val TWO_PANE_BREAKPOINT = 700.dp
 private val THREE_PANE_BREAKPOINT = 1024.dp
 private val SIDE_BY_SIDE_DIFF_STAGE_THRESHOLD = 780.dp
@@ -177,6 +217,7 @@ private enum class ActiveModalSheet {
     TERMINAL,
     MODEL_SELECTOR,
     CONTEXT_MENTION,
+    CONTEXT_OCCUPANCY,
     PAIR_QR,
     DIRECTORY_BROWSER,
     SETTINGS,
@@ -210,11 +251,15 @@ fun OrbitAppShell(
     val typography = OrbitTheme.typography
     val context = LocalContext.current
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val layoutDirection = LocalLayoutDirection.current
     val scope = rememberCoroutineScope()
     val haptics = rememberOrbitHaptics()
     val reducedMotion = rememberReducedMotionEnabled()
     val screenState = rememberSaveableStateHolder()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val drawerGestureLock = remember { OrbitDrawerGestureLockState() }
 
     // Serialized single-modal queue (`H-36`): never overlap two modals and guard late onDismiss with presentationId.
     var activeSheet by rememberSaveable { mutableStateOf(ActiveModalSheet.NONE) }
@@ -231,8 +276,7 @@ fun OrbitAppShell(
     var directoryBrowserHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var settingsInitialDestination by remember { mutableStateOf<SettingsDestination?>(null) }
     var inspectedSubagentTarget by remember { mutableStateOf<SubagentInspectorTarget?>(null) }
-    // Isolated scroll state read ONLY inside `OrbitScrollReactiveTopDivider` leaf (0 shell recompositions at 120fps).
-    val topBarScrolledState = remember { mutableStateOf(false) }
+    var topBarHeightPx by remember { mutableIntStateOf(0) }
 
     fun presentModal(target: ActiveModalSheet) {
         if (activeSheet == ActiveModalSheet.FULL_DIFF && target != ActiveModalSheet.FULL_DIFF) {
@@ -247,6 +291,7 @@ fun OrbitAppShell(
             return
         }
         if (activeSheet == ActiveModalSheet.NONE) {
+            pendingSheet = null
             presentationCounter += 1L
             activePresentationId = presentationCounter
             activeSheet = target
@@ -263,9 +308,12 @@ fun OrbitAppShell(
         presentModal(ActiveModalSheet.SUBAGENT_INSPECTOR)
     }
 
-    fun dismissModal(presentationId: Long) {
+    fun dismissModal(
+        presentationId: Long,
+        closeDiffInspector: Boolean = true,
+    ) {
         if (presentationId == activePresentationId) {
-            if (activeSheet == ActiveModalSheet.FULL_DIFF) {
+            if (activeSheet == ActiveModalSheet.FULL_DIFF && closeDiffInspector) {
                 store.closeDiffInspector()
             }
             if (activeSheet == ActiveModalSheet.SETTINGS) {
@@ -391,12 +439,123 @@ fun OrbitAppShell(
     val wsArchivedToast = stringResource(R.string.wave1_shell_sidebar_ws_archived_toast)
     val wsRestoredToast = stringResource(R.string.wave1_shell_sidebar_ws_restored_toast)
 
+    val compactHostLabels = remember(ui.hosts) {
+        ui.hosts.associate { host -> host.hostId to formatCompactHostCardLabel(host, ui.hosts) }
+    }
+
+    // On-demand context occupancy telemetry state (ZERO polling timers; Parity-6).
+    var isRefreshingContextOccupancy by remember { mutableStateOf(false) }
+    var contextOccupancyRefreshNonce by remember { mutableIntStateOf(0) }
+    var compactingContextScope by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    fun triggerContextOccupancyRefresh(force: Boolean) {
+        val cur = store.state.value
+        val active = cur.activeAgent?.takeIf { !cur.isNewSessionMode && !it.isPersonalRouter } ?: return
+        val hasMatchingCached = cur.contextOccupancy?.let {
+            it.agentId == active.agentId && it.contextWindowTokens > 0uL
+        } == true
+        if (force || !hasMatchingCached) {
+            isRefreshingContextOccupancy = true
+            contextOccupancyRefreshNonce += 1
+        }
+        store.refreshContextOccupancy(force = force)
+    }
+
+    fun runCompactContext(
+        hostId: String,
+        agentId: String,
+        closeSheetOnSuccess: Boolean,
+    ) {
+        val targetScope = hostId to agentId
+        if (compactingContextScope == targetScope) return
+        compactingContextScope = targetScope
+        scope.launch {
+            val outcome = try {
+                store.compactAgentContextScoped(
+                    hostId = hostId,
+                    agentId = agentId,
+                )
+            } finally {
+                if (compactingContextScope == targetScope) {
+                    compactingContextScope = null
+                }
+            }
+            when (outcome) {
+                is OrbitScopedOutcome.Success -> {
+                    haptics.perform(OrbitHapticTier.SUCCESS)
+                    store.showToast(compactedToast)
+                    if (closeSheetOnSuccess && activeSheet == ActiveModalSheet.CONTEXT_OCCUPANCY) {
+                        presentModal(ActiveModalSheet.NONE)
+                    }
+                    delay(800L)
+                    val latest = store.state.value
+                    if (
+                        latest.selectedHostId == hostId &&
+                        latest.selectedAgentId == agentId &&
+                        !latest.isNewSessionMode &&
+                        latest.activeAgent?.isPersonalRouter != true
+                    ) {
+                        store.refreshContextOccupancy(force = true)
+                    }
+                }
+                is OrbitScopedOutcome.Failure -> {
+                    haptics.perform(OrbitHapticTier.WARNING)
+                    store.showToast(outcome.message.ifBlank { compactFailedToast })
+                }
+                OrbitScopedOutcome.Stale -> {
+                    if (closeSheetOnSuccess && activeSheet == ActiveModalSheet.CONTEXT_OCCUPANCY) {
+                        presentModal(ActiveModalSheet.NONE)
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(ui.contextOccupancy, ui.selectedHostId, ui.selectedAgentId, ui.isNewSessionMode) {
+        isRefreshingContextOccupancy = false
+    }
+    LaunchedEffect(contextOccupancyRefreshNonce) {
+        if (contextOccupancyRefreshNonce > 0 && isRefreshingContextOccupancy) {
+            delay(1_500L)
+            isRefreshingContextOccupancy = false
+        }
+    }
+    LaunchedEffect(ui.selectedHostId, ui.selectedAgentId, ui.isNewSessionMode, ui.activeAgent?.isPersonalRouter) {
+        if (activeSheet == ActiveModalSheet.CONTEXT_OCCUPANCY) {
+            val validTarget = !ui.isNewSessionMode &&
+                ui.selectedHostId != null &&
+                ui.activeAgent != null &&
+                ui.activeAgent?.isPersonalRouter != true
+            if (!validTarget) {
+                activeSheet = ActiveModalSheet.NONE
+            }
+        }
+    }
+
+    // Dismiss active IME keyboard when modal sheets open (`A06-09`).
+    LaunchedEffect(activeSheet) {
+        if (activeSheet != ActiveModalSheet.NONE) {
+            focusManager.clearFocus(force = false)
+            keyboardController?.hide()
+        }
+    }
+    var lastDrawerTargetValue by remember { mutableStateOf(drawerState.targetValue) }
+    LaunchedEffect(drawerState.targetValue) {
+        val next = drawerState.targetValue
+        if (next != lastDrawerTargetValue) {
+            lastDrawerTargetValue = next
+            focusManager.clearFocus(force = false)
+            keyboardController?.hide()
+        }
+    }
+
     // Provide unified 300ms long-press threshold across the entire shell root (`H-32`).
     ProvideOrbitLongPressConfiguration(OrbitMotion.LONG_PRESS_DURATION_MS) {
         CompositionLocalProvider(
             LocalDiagramRenderer provides diagramRenderer,
             LocalExternalLinkOpener provides externalLinkOpener,
             LocalStageLinkHandler provides rootStageLinkHandler,
+            LocalOrbitDrawerGestureLock provides drawerGestureLock,
         ) {
             BoxWithConstraints(
                 modifier = modifier
@@ -408,17 +567,72 @@ fun OrbitAppShell(
             val tabletop = posture as? OrbitFoldablePosture.TabletopSplit
             val hasPermanentDrawer = book != null || maxWidth >= TWO_PANE_BREAKPOINT
             val isWideScreen = book == null && maxWidth >= THREE_PANE_BREAKPOINT
-            val clampedDrawerWidth = permanentDrawerWidthDp
+            val rawClampedDrawerWidthDp = permanentDrawerWidthDp
                 .coerceIn(MIN_PERMANENT_DRAWER_WIDTH_DP, MAX_PERMANENT_DRAWER_WIDTH_DP)
-                .dp
-            val effectiveDrawerWidth = book?.masterWidthDp ?: if (hasPermanentDrawer && !ui.isPermanentDrawerCollapsed) {
-                if (isWideScreen) clampedDrawerWidth else DEFAULT_PERMANENT_DRAWER_WIDTH
+            val baseDrawerWidth = book?.masterWidthDp ?: if (hasPermanentDrawer && !ui.isPermanentDrawerCollapsed) {
+                if (isWideScreen) rawClampedDrawerWidthDp.dp else DEFAULT_PERMANENT_DRAWER_WIDTH
             } else {
                 0.dp
             }
-            val supportsThreePane = book == null && (maxWidth >= THREE_PANE_BREAKPOINT ||
-                (maxWidth - effectiveDrawerWidth) >= SIDE_BY_SIDE_DIFF_STAGE_THRESHOLD)
+            val supportsThreePane = book == null && (
+                (maxWidth >= THREE_PANE_BREAKPOINT &&
+                    (maxWidth - MIN_PERMANENT_DRAWER_WIDTH_DP.dp - INLINE_DIFF_PANE_WIDTH) >= MIN_THREE_PANE_STAGE_WIDTH) ||
+                    (maxWidth - baseDrawerWidth) >= SIDE_BY_SIDE_DIFF_STAGE_THRESHOLD
+                )
             val isInlineDiffVisible = supportsThreePane && ui.isDiffInspectorOpen
+
+            // Persistent 304.dp Personal Agent Briefing Rail on wide screens (`>= 1024.dp`),
+            // automatically yielding whenever a right side panel opens (`H-07`).
+            val isBriefingRailVisible = isWideScreen &&
+                ui.hosts.isNotEmpty() &&
+                !ui.showGlobalOverview &&
+                showWideBriefingRail &&
+                !isInlineDiffVisible
+
+            val activeTrailingPaneWidth = when {
+                isInlineDiffVisible -> INLINE_DIFF_PANE_WIDTH
+                isBriefingRailVisible -> WIDE_BRIEFING_RAIL_WIDTH
+                else -> 0.dp
+            }
+            val maxAllowedDrawerWidthDp = if (isWideScreen && activeTrailingPaneWidth > 0.dp) {
+                (maxWidth - activeTrailingPaneWidth - MIN_THREE_PANE_STAGE_WIDTH).value
+                    .coerceIn(MIN_PERMANENT_DRAWER_WIDTH_DP, MAX_PERMANENT_DRAWER_WIDTH_DP)
+            } else {
+                MAX_PERMANENT_DRAWER_WIDTH_DP
+            }
+            // Keep expanded width stable during collapse so `shrinkHorizontally` clips smoothly instead of snapping to 0.dp.
+            val expandedDrawerWidth = book?.masterWidthDp ?: if (isWideScreen) {
+                rawClampedDrawerWidthDp.coerceAtMost(maxAllowedDrawerWidthDp).dp
+            } else {
+                DEFAULT_PERMANENT_DRAWER_WIDTH
+            }
+            val effectiveDrawerWidth = if (hasPermanentDrawer && (book != null || !ui.isPermanentDrawerCollapsed)) {
+                expandedDrawerWidth
+            } else {
+                0.dp
+            }
+            val measuredTopBarHeightDp = if (topBarHeightPx > 0) {
+                maxOf(OrbitChromeTokens.TopBarTotalHeight, with(density) { topBarHeightPx.toDp() })
+            } else {
+                OrbitChromeTokens.TopBarTotalHeight
+            }
+            val topSafeInsets = WindowInsets.statusBars
+                .union(WindowInsets.displayCutout)
+                .only(WindowInsetsSides.Top)
+            val isFullScreenOverlayActive = activeSheet == ActiveModalSheet.SETTINGS ||
+                activeSheet == ActiveModalSheet.AUTOMATIONS
+            var isDraggingSash by remember { mutableStateOf(false) }
+
+            // Defensively clear horizontal-scroll gesture locks across drawer/sheet/session transitions.
+            LaunchedEffect(
+                drawerState.isOpen,
+                activeSheet,
+                hasPermanentDrawer,
+                ui.selectedHostId,
+                ui.selectedAgentId,
+            ) {
+                drawerGestureLock.clearAllLocks()
+            }
 
             // Route compact GitDiff requests through the serialized `activeSheet` modal router (`H-36`)
             // so `GitDiffBottomSheet` NEVER overlaps another active modal sheet.
@@ -432,17 +646,9 @@ fun OrbitAppShell(
                 }
             }
 
-            // Persistent 304.dp Personal Agent Briefing Rail on wide screens (`>= 1024.dp`),
-            // automatically yielding whenever a right side panel opens (`H-07`).
-            val isBriefingRailVisible = isWideScreen &&
-                ui.hosts.isNotEmpty() &&
-                !ui.showGlobalOverview &&
-                showWideBriefingRail &&
-                !isInlineDiffVisible
-
             LaunchedEffect(hasPermanentDrawer) {
                 if (hasPermanentDrawer && drawerState.isOpen) {
-                    drawerState.close()
+                    drawerState.snapTo(DrawerValue.Closed)
                 }
             }
 
@@ -453,11 +659,15 @@ fun OrbitAppShell(
                 }
             }
             var drawerClosingGuard by remember { mutableStateOf(false) }
-            LaunchedEffect(isDrawerClosingNow) {
-                if (isDrawerClosingNow) {
+            LaunchedEffect(isDrawerClosingNow, hasPermanentDrawer, reducedMotion) {
+                if (hasPermanentDrawer) {
+                    drawerClosingGuard = false
+                } else if (isDrawerClosingNow) {
                     drawerClosingGuard = true
                 } else if (drawerClosingGuard) {
-                    delay(80)
+                    if (!reducedMotion) {
+                        delay(48)
+                    }
                     drawerClosingGuard = false
                 }
             }
@@ -559,22 +769,20 @@ fun OrbitAppShell(
                 }
             }
 
-            // Predictive Back / BackHandler closes active sheets, diff inspector, or compact drawer smoothly
+            // Predictive Back: let `ModalDrawerSheet(drawerState)` handle compact drawer back gestures natively.
             val shouldInterceptBack = activeSheet != ActiveModalSheet.NONE ||
                 ui.isDiffInspectorOpen ||
-                (!hasPermanentDrawer && drawerState.isOpen) ||
-                (!ui.showGlobalOverview && book == null)
+                (!ui.showGlobalOverview && book == null && (hasPermanentDrawer || !drawerState.isOpen))
 
             BackHandler(enabled = shouldInterceptBack) {
                 when {
                     activeSheet != ActiveModalSheet.NONE -> {
-                        if (activeSheet == ActiveModalSheet.FULL_DIFF) {
+                        if (activeSheet == ActiveModalSheet.FULL_DIFF && !supportsThreePane) {
                             store.closeDiffInspector()
                         }
                         presentModal(ActiveModalSheet.NONE)
                     }
                     ui.isDiffInspectorOpen -> store.closeDiffInspector()
-                    !hasPermanentDrawer && drawerState.isOpen -> scope.launch { drawerState.close() }
                     else -> store.openGlobalOverview()
                 }
             }
@@ -585,10 +793,11 @@ fun OrbitAppShell(
 
             val openPersonalAgentHandler: () -> Unit = {
                 val routerHost = ui.routerHosts.firstOrNull { it.activeRouterAgentId != null && it.online }
+                val routerAgentId = routerHost?.activeRouterAgentId
                 val paAgent = ui.hostDetail?.agents?.firstOrNull { it.isPersonalRouter }
                 when {
-                    routerHost != null && routerHost.activeRouterAgentId != null -> {
-                        store.markAgentReadOnCore(routerHost.hostId, routerHost.activeRouterAgentId!!)
+                    routerHost != null && routerAgentId != null -> {
+                        store.markAgentReadOnCore(routerHost.hostId, routerAgentId)
                     }
                     paAgent != null && ui.selectedHostId != null -> {
                         store.markAgentReadOnCore(ui.selectedHostId, paAgent.agentId)
@@ -708,7 +917,7 @@ fun OrbitAppShell(
                                 )
                             }
                             val matchedWsId = group.workspaceIds.firstOrNull()
-                                ?: ui.detailForHost(group.hostId)?.workspaces?.firstOrNull {
+                                ?: store.state.value.detailForHost(group.hostId)?.workspaces?.firstOrNull {
                                     OrbitFormatters.pathsEquivalent(it.cwd, group.primaryCwd)
                                 }?.workspaceId
                             if (matchedWsId != null && group.workspaceIds.size == 1) {
@@ -778,7 +987,7 @@ fun OrbitAppShell(
                         // so removing a pinned project never leaves its workspaces orphaned.
                         val matchingWorkspaceIds = buildList {
                             addAll(group.workspaceIds)
-                            ui.detailForHost(group.hostId)
+                            store.state.value.detailForHost(group.hostId)
                                 ?.workspaces
                                 ?.filter { ws ->
                                     ws.archivedAtRfc3339.isNullOrBlank() &&
@@ -832,16 +1041,73 @@ fun OrbitAppShell(
                 if (book == null && ui.showGlobalOverview) {
                     Box(colModifier.fillMaxHeight()) { overview() }
                 } else {
-                    Column(modifier = colModifier.fillMaxHeight()) {
-                        val copiedTranscriptToast = stringResource(R.string.header_copied_transcript)
-                        val detachedSubagentToast = stringResource(R.string.header_subagent_detached)
+                    val copiedTranscriptToast = stringResource(R.string.header_copied_transcript)
+                    val detachedSubagentToast = stringResource(R.string.header_subagent_detached)
+                    // Parity-1 & Parity-3: Full-height stage scrolls beneath floating M3 header & feather veil,
+                    // sharing exact status-bar + display-cutout top inset with `FleetDrawerContent`.
+                    Box(
+                        modifier = colModifier
+                            .fillMaxHeight()
+                            .windowInsetsPadding(topSafeInsets),
+                    ) {
+                        key(ui.selectedHostId, ui.selectedAgentId) {
+                            StreamStageScreen(
+                                tabletop = tabletop,
+                                inlineTerminalOpen = tabletop != null && activeSheet == ActiveModalSheet.TERMINAL,
+                                isForegroundModalActive = activeSheet != ActiveModalSheet.NONE ||
+                                    showForkDialog ||
+                                    renameAgentId != null,
+                                topBarClearanceDp = measuredTopBarHeightDp,
+                                ui = ui,
+                                store = store,
+                                onOpenContextPicker = { presentModal(ActiveModalSheet.CONTEXT_MENTION) },
+                                onOpenModelSelector = { presentModal(ActiveModalSheet.MODEL_SELECTOR) },
+                                onOpenDiffForFile = openDiffHandler,
+                                onOpenPairSheet = { presentModal(ActiveModalSheet.PAIR_QR) },
+                                onOpenTerminal = { presentModal(ActiveModalSheet.TERMINAL) },
+                                onOpenSettings = {
+                                    settingsInitialDestination = null
+                                    presentModal(ActiveModalSheet.SETTINGS)
+                                },
+                                onOpenSideQuestion = { presentModal(ActiveModalSheet.SIDE_QUESTION) },
+                                onOpenAutomations = { presentModal(ActiveModalSheet.AUTOMATIONS) },
+                                onOpenWorkspaceBoard = { presentModal(ActiveModalSheet.WORKSPACE_BOARD) },
+                                onOpenArchived = {
+                                    store.refreshAllHostsCachedDetails()
+                                    presentModal(ActiveModalSheet.ARCHIVED_SESSIONS)
+                                },
+                                onOpenForkDialog = { showForkDialog = true },
+                                onExportTranscript = { presentModal(ActiveModalSheet.EXPORT) },
+                                onOpenWorkspaceFile = { path, startLine, endLine ->
+                                    pendingFileLinkPath = path
+                                    pendingFileLinkStartLine = startLine
+                                    pendingFileLinkEndLine = endLine
+                                    fileLinkOpenNonce += 1
+                                    presentModal(ActiveModalSheet.FILES)
+                                },
+                                onInspectSubagent = ::openSubagentInspector,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        OrbitHeaderFeatherVeil(
+                            height = measuredTopBarHeightDp + 14.dp,
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
                         OrbitStageTopBar(
                             ui = ui,
+                            compactHostLabels = compactHostLabels,
                             isWideViewport = hasPermanentDrawer,
                             isBookDualPane = book != null,
                             isWideScreen = isWideScreen,
                             isInlineDiffOpen = isInlineDiffVisible,
                             isBriefingRailVisible = isBriefingRailVisible,
+                            isRefreshingContextOccupancy = isRefreshingContextOccupancy,
+                            compactingContextScope = compactingContextScope,
+                            onRefreshContextOccupancy = { triggerContextOccupancyRefresh(force = false) },
+                            onOpenContextOccupancy = {
+                                triggerContextOccupancyRefresh(force = false)
+                                presentModal(ActiveModalSheet.CONTEXT_OCCUPANCY)
+                            },
                             onTriggerOverviewOrBriefing = { isPersonalAgent ->
                                 if (isPersonalAgent) {
                                     if (isWideScreen) {
@@ -871,7 +1137,11 @@ fun OrbitAppShell(
                                 fileLinkOpenNonce += 1
                                 presentModal(ActiveModalSheet.FILES)
                             },
-                            onOpenDrawer = { scope.launch { drawerState.open() } },
+                            onOpenDrawer = {
+                                focusManager.clearFocus(force = false)
+                                keyboardController?.hide()
+                                scope.launch { drawerState.open() }
+                            },
                             onTogglePermanentDrawer = {
                                 if (book != null) store.openGlobalOverview()
                                 else store.togglePermanentDrawerCollapsed()
@@ -898,25 +1168,12 @@ fun OrbitAppShell(
                             onOpenSubagents = { presentModal(ActiveModalSheet.SUBAGENTS) },
                             onOpenWorktreeHandoff = { presentModal(ActiveModalSheet.WORKTREE_HANDOFF) },
                             onOpenDevScripts = { presentModal(ActiveModalSheet.DEV_SCRIPTS) },
-                            onCompactContext = { agentId ->
-                                scope.launch {
-                                    when (
-                                        val outcome = store.compactAgentContextScoped(
-                                            hostId = ui.selectedHostId,
-                                            agentId = agentId,
-                                        )
-                                    ) {
-                                        is OrbitScopedOutcome.Success -> {
-                                            haptics.perform(OrbitHapticTier.SUCCESS)
-                                            store.showToast(compactedToast)
-                                        }
-                                        is OrbitScopedOutcome.Failure -> {
-                                            haptics.perform(OrbitHapticTier.WARNING)
-                                            store.showToast(outcome.message.ifBlank { compactFailedToast })
-                                        }
-                                        OrbitScopedOutcome.Stale -> Unit
-                                    }
-                                }
+                            onCompactContext = { hostId, agentId ->
+                                runCompactContext(
+                                    hostId = hostId,
+                                    agentId = agentId,
+                                    closeSheetOnSuccess = false,
+                                )
                             },
                             onOpenForkDialog = { showForkDialog = true },
                             onOpenSearch = { presentModal(ActiveModalSheet.SEARCH) },
@@ -943,8 +1200,8 @@ fun OrbitAppShell(
                             onTogglePin = { hostId, agentId -> store.togglePinThread(hostId, agentId) },
                             onCopyTranscript = { store.copyActiveTranscriptToClipboard(copiedTranscriptToast) },
                             onExportTranscript = { presentModal(ActiveModalSheet.EXPORT) },
-                            onArchiveSession = { agentId, parentHost, parentAgent ->
-                                store.archiveAgent(agentId)
+                            onArchiveSession = { hostId, agentId, parentHost, parentAgent ->
+                                store.archiveAgent(agentId = agentId, hostId = hostId)
                                 if (!parentHost.isNullOrBlank() && !parentAgent.isNullOrBlank()) {
                                     store.selectHostAndAgent(parentHost, parentAgent)
                                 }
@@ -953,185 +1210,208 @@ fun OrbitAppShell(
                                 settingsInitialDestination = null
                                 presentModal(ActiveModalSheet.SETTINGS)
                             },
-                        )
-                        val allowsScrollDivider = ui.hosts.isNotEmpty() && !ui.isNewSessionMode && ui.activeAgent != null
-                        OrbitScrollReactiveTopDivider(
-                            allowsDivider = allowsScrollDivider,
-                            isScrolledProvider = { topBarScrolledState.value },
-                            reducedMotion = reducedMotion,
-                        )
-                        key(ui.selectedHostId, ui.selectedAgentId) {
-                            StreamStageScreen(
-                                tabletop = tabletop,
-                                inlineTerminalOpen = tabletop != null && activeSheet == ActiveModalSheet.TERMINAL,
-                                isForegroundModalActive = activeSheet != ActiveModalSheet.NONE ||
-                                    showForkDialog ||
-                                    renameAgentId != null,
-                                ui = ui,
-                                store = store,
-                                onOpenContextPicker = { presentModal(ActiveModalSheet.CONTEXT_MENTION) },
-                                onOpenModelSelector = { presentModal(ActiveModalSheet.MODEL_SELECTOR) },
-                                onOpenDiffForFile = openDiffHandler,
-                                onOpenPairSheet = { presentModal(ActiveModalSheet.PAIR_QR) },
-                                onOpenTerminal = { presentModal(ActiveModalSheet.TERMINAL) },
-                                onOpenSettings = {
-                                    settingsInitialDestination = null
-                                    presentModal(ActiveModalSheet.SETTINGS)
-                                },
-                                onOpenSideQuestion = { presentModal(ActiveModalSheet.SIDE_QUESTION) },
-                                onOpenAutomations = { presentModal(ActiveModalSheet.AUTOMATIONS) },
-                                onOpenWorkspaceBoard = { presentModal(ActiveModalSheet.WORKSPACE_BOARD) },
-                                onOpenArchived = {
-                                    store.refreshAllHostsCachedDetails()
-                                    presentModal(ActiveModalSheet.ARCHIVED_SESSIONS)
-                                },
-                                onOpenForkDialog = { showForkDialog = true },
-                                onExportTranscript = { presentModal(ActiveModalSheet.EXPORT) },
-                                onOpenWorkspaceFile = { path, startLine, endLine ->
-                                    pendingFileLinkPath = path
-                                    pendingFileLinkStartLine = startLine
-                                    pendingFileLinkEndLine = endLine
-                                    fileLinkOpenNonce += 1
-                                    presentModal(ActiveModalSheet.FILES)
-                                },
-                                onInspectSubagent = ::openSubagentInspector,
-                                onScrolledFromTopChanged = { scrolled ->
-                                    if (topBarScrolledState.value != scrolled) {
-                                        topBarScrolledState.value = scrolled
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .onSizeChanged { size ->
+                                    if (size.height > 0 && size.height != topBarHeightPx) {
+                                        topBarHeightPx = size.height
                                     }
                                 },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+                        )
                     }
                 }
             }
 
-            if (hasPermanentDrawer) {
-                Row(modifier = Modifier.fillMaxSize()) {
-                    AnimatedVisibility(
-                        visible = book != null || !ui.isPermanentDrawerCollapsed,
-                        enter = expandHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
-                            fadeIn(OrbitMotion.uiSpec(reducedMotion)),
-                        exit = shrinkHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
-                            fadeOut(OrbitMotion.exitSpec(reducedMotion)),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .width(effectiveDrawerWidth)
-                                .fillMaxHeight()
-                                .background(colors.drawer),
-                        ) {
-                            Box(modifier = Modifier.weight(1f)) {
-                                if (book != null && ui.showGlobalOverview) overview() else drawerBody()
-                            }
-                            if (isWideScreen) {
-                                // Draggable sidebar width sash (240..360.dp) matching Desktop/Harmony (`H-07`)
-                                Box(
+            // Preserve Stage & Drawer subtrees across fold/unfold (`700.dp`) transitions (`A06-11`).
+            val latestDrawerBody = rememberUpdatedState(drawerBody)
+            val movableDrawerSlot = remember {
+                movableContentOf {
+                    latestDrawerBody.value()
+                }
+            }
+            val latestMainStage = rememberUpdatedState(mainStageColumn)
+            val movableMainStageSlot = remember {
+                movableContentOf<Modifier> { mod ->
+                    latestMainStage.value(mod)
+                }
+            }
+            val latestMaxDrawerWidthDp = rememberUpdatedState(maxAllowedDrawerWidthDp)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isFullScreenOverlayActive) {
+                            Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                if (hasPermanentDrawer) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            AnimatedVisibility(
+                                visible = book != null || !ui.isPermanentDrawerCollapsed,
+                                enter = expandHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
+                                    fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                                exit = shrinkHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
+                                    fadeOut(OrbitMotion.exitSpec(reducedMotion)),
+                            ) {
+                                Row(
                                     modifier = Modifier
-                                        .width(6.dp)
+                                        .width(expandedDrawerWidth)
                                         .fillMaxHeight()
-                                        .pointerInput(density) {
-                                            detectHorizontalDragGestures { _, dragAmount ->
-                                                val deltaDp = with(density) { dragAmount.toDp().value }
-                                                permanentDrawerWidthDp = (permanentDrawerWidthDp + deltaDp)
-                                                    .coerceIn(
-                                                        MIN_PERMANENT_DRAWER_WIDTH_DP,
-                                                        MAX_PERMANENT_DRAWER_WIDTH_DP,
-                                                    )
-                                            }
-                                        },
-                                    contentAlignment = Alignment.CenterEnd,
+                                        .background(colors.drawer),
                                 ) {
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (book != null && ui.showGlobalOverview) {
+                                            overview()
+                                        } else {
+                                            movableDrawerSlot()
+                                        }
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .width(OrbitSpacing.hairline)
                                             .fillMaxHeight()
-                                            .background(colors.hairline),
+                                            .background(if (isDraggingSash) colors.borderStrong else colors.hairline),
                                     )
                                 }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .width(OrbitSpacing.hairline)
-                                        .fillMaxHeight()
-                                        .background(colors.hairline),
+                            }
+                            if (book != null) Spacer(Modifier.width(book.hingeGapDp))
+                            movableMainStageSlot(Modifier.weight(1f))
+                            AnimatedVisibility(
+                                visible = isInlineDiffVisible,
+                                enter = expandHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
+                                    fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                                exit = shrinkHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
+                                    fadeOut(OrbitMotion.exitSpec(reducedMotion)),
+                            ) {
+                                GitDiffInspectorPane(
+                                    cwd = ui.activeCwd,
+                                    gitReview = ui.gitReview,
+                                    sessionTurnDiffs = ui.agentStage?.sessionTurnDiffs.orEmpty(),
+                                    stagedMode = ui.gitStagedMode,
+                                    selectedPath = ui.gitSelectedPath,
+                                    isRefreshing = ui.isRefreshingGitDiff,
+                                    onRefresh = { store.loadGitReview() },
+                                    onPullRefresh = { store.refreshGitDiff() },
+                                    onWrite = {
+                                        store.closeDiffInspector()
+                                        presentModal(ActiveModalSheet.GIT_WRITE)
+                                    },
+                                    onSetStagedMode = { store.setGitStagedMode(it) },
+                                    onSelectPath = { store.selectGitFileFilter(it) },
+                                    onQuoteLine = { path, lineLabel, content ->
+                                        store.addQuotedDiffLine(path, lineLabel, content)
+                                    },
+                                    onClose = { store.closeDiffInspector() },
+                                )
+                            }
+                            AnimatedVisibility(
+                                visible = isBriefingRailVisible,
+                                enter = expandHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
+                                    fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                                exit = shrinkHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
+                                    fadeOut(OrbitMotion.exitSpec(reducedMotion)),
+                            ) {
+                                PersonalAgentBriefingRail(
+                                    ui = ui,
+                                    store = store,
+                                    onClose = { showWideBriefingRail = false },
+                                    modifier = Modifier.width(WIDE_BRIEFING_RAIL_WIDTH),
                                 )
                             }
                         }
-                    }
-                    if (book != null) Spacer(Modifier.width(book.hingeGapDp))
-                    mainStageColumn(Modifier.weight(1f))
-                    if (isInlineDiffVisible) {
-                        GitDiffInspectorPane(
-                            cwd = ui.activeCwd,
-                            gitReview = ui.gitReview,
-                            sessionTurnDiffs = ui.agentStage?.sessionTurnDiffs.orEmpty(),
-                            stagedMode = ui.gitStagedMode,
-                            selectedPath = ui.gitSelectedPath,
-                            isRefreshing = ui.isRefreshingGitDiff,
-                            onRefresh = { store.loadGitReview() },
-                            onPullRefresh = { store.refreshGitDiff() },
-                            onWrite = {
-                                store.closeDiffInspector()
-                                presentModal(ActiveModalSheet.GIT_WRITE)
-                            },
-                            onSetStagedMode = { store.setGitStagedMode(it) },
-                            onSelectPath = { store.selectGitFileFilter(it) },
-                            onQuoteLine = { path, lineLabel, content ->
-                                store.addQuotedDiffLine(path, lineLabel, content)
-                            },
-                            onClose = { store.closeDiffInspector() },
-                        )
-                    } else {
-                        AnimatedVisibility(
-                            visible = isBriefingRailVisible,
-                            enter = expandHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
-                                fadeIn(OrbitMotion.uiSpec(reducedMotion)),
-                            exit = shrinkHorizontally(OrbitMotion.panelSpec(reducedMotion)) +
-                                fadeOut(OrbitMotion.exitSpec(reducedMotion)),
-                        ) {
-                            PersonalAgentBriefingRail(
-                                ui = ui,
-                                store = store,
-                                onClose = { showWideBriefingRail = false },
-                                modifier = Modifier.width(WIDE_BRIEFING_RAIL_WIDTH),
-                            )
-                        }
-                    }
-                }
-            } else {
-                ModalNavigationDrawer(
-                    drawerState = drawerState,
-                    gesturesEnabled = activeSheet == ActiveModalSheet.NONE,
-                    scrimColor = colors.fgPrimary.copy(alpha = if (colors.isDark) 0.42f else 0.28f),
-                    drawerContent = {
-                        ModalDrawerSheet(
-                            modifier = Modifier.width(320.dp),
-                            drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
-                            drawerContainerColor = colors.drawer,
-                            drawerContentColor = colors.fgPrimary,
-                        ) {
-                            drawerBody()
-                        }
-                    },
-                ) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        mainStageColumn(Modifier.fillMaxSize())
-                        // Block touches throughout closing glide so taps never bleed through onto Stage (`H-05`)
-                        if (isDrawerClosingNow || drawerClosingGuard) {
+
+                        // RTL-aware 32.dp invisible resize sash overlaid below the top bar chrome (`A06-08`).
+                        if (isWideScreen && !ui.isPermanentDrawerCollapsed) {
+                            DisposableEffect(Unit) {
+                                onDispose { isDraggingSash = false }
+                            }
+                            val rtlSign = if (layoutDirection == LayoutDirection.Rtl) -1f else 1f
                             Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(Unit) {
-                                        awaitPointerEventScope {
-                                            while (true) {
-                                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                                event.changes.forEach { it.consume() }
-                                            }
+                                    .offset(x = expandedDrawerWidth - DRAWER_SASH_TOUCH_WIDTH / 2)
+                                    .width(DRAWER_SASH_TOUCH_WIDTH)
+                                    .fillMaxHeight()
+                                    .windowInsetsPadding(topSafeInsets)
+                                    .padding(top = measuredTopBarHeightDp)
+                                    .pointerInput(density, rtlSign) {
+                                        detectHorizontalDragGestures(
+                                            onDragStart = {
+                                                isDraggingSash = true
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                            },
+                                            onDragEnd = { isDraggingSash = false },
+                                            onDragCancel = { isDraggingSash = false },
+                                        ) { _, dragAmount ->
+                                            val deltaDp = with(density) { dragAmount.toDp().value } * rtlSign
+                                            val upperBound = latestMaxDrawerWidthDp.value
+                                            permanentDrawerWidthDp = (permanentDrawerWidthDp + deltaDp)
+                                                .coerceIn(MIN_PERMANENT_DRAWER_WIDTH_DP, upperBound)
                                         }
                                     },
-                            )
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (isDraggingSash) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(32.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.borderStrong, CircleShape),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val modalDrawerWidth = minOf(
+                        COMPACT_DRAWER_MAX_WIDTH,
+                        (this@BoxWithConstraints.maxWidth - COMPACT_DRAWER_SCRIM_MARGIN).coerceAtLeast(COMPACT_DRAWER_MIN_WIDTH),
+                    )
+                    val drawerGesturesEnabled = activeSheet == ActiveModalSheet.NONE &&
+                        !showForkDialog &&
+                        renameAgentId == null &&
+                        ui.pendingDeepLinkConfirmation == null &&
+                        !drawerGestureLock.isLockedByHorizontalScroll
+                    ModalNavigationDrawer(
+                        drawerState = drawerState,
+                        gesturesEnabled = drawerGesturesEnabled,
+                        scrimColor = MaterialTheme.colorScheme.scrim.copy(
+                            alpha = if (colors.isDark) 0.56f else 0.32f,
+                        ),
+                        drawerContent = {
+                            ModalDrawerSheet(
+                                drawerState = drawerState,
+                                modifier = Modifier.width(modalDrawerWidth),
+                                drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
+                                drawerContainerColor = colors.drawer,
+                                drawerContentColor = colors.fgPrimary,
+                            ) {
+                                movableDrawerSlot()
+                            }
+                        },
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            movableMainStageSlot(Modifier.fillMaxSize())
+                            // Block touches throughout closing glide so taps never bleed through onto Stage (`H-05`)
+                            if (isDrawerClosingNow || drawerClosingGuard) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(Unit) {
+                                            awaitPointerEventScope {
+                                                while (true) {
+                                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            }
+                                        },
+                                )
+                            }
                         }
                     }
                 }
@@ -1166,8 +1446,12 @@ fun OrbitAppShell(
                         ui = ui,
                         store = store,
                         onDiff = {
-                            presentModal(ActiveModalSheet.FULL_DIFF)
-                            store.loadGitReview()
+                            store.openDiffInspector(null)
+                            if (supportsThreePane) {
+                                dismissModal(currentPresentationId)
+                            } else {
+                                presentModal(ActiveModalSheet.FULL_DIFF)
+                            }
                         },
                         onPush = { command ->
                             terminalDraft = command
@@ -1215,8 +1499,13 @@ fun OrbitAppShell(
                                 dismissModal(currentPresentationId)
                             },
                             onDismiss = {
-                                store.closeDiffInspector()
-                                dismissModal(currentPresentationId)
+                                if (!supportsThreePane) {
+                                    store.closeDiffInspector()
+                                }
+                                dismissModal(
+                                    presentationId = currentPresentationId,
+                                    closeDiffInspector = !supportsThreePane,
+                                )
                             },
                         )
                     }
@@ -1295,6 +1584,34 @@ fun OrbitAppShell(
                         )
                     }
 
+                    ActiveModalSheet.CONTEXT_OCCUPANCY -> {
+                        val active = ui.activeAgent?.takeIf { !ui.isNewSessionMode && !it.isPersonalRouter }
+                        val currentHostId = ui.selectedHostId
+                        val sheetOccupancy = ui.contextOccupancy?.takeIf {
+                            active != null && it.agentId == active.agentId && it.contextWindowTokens > 0uL
+                        }
+                        val isCompactingCurrent = active != null &&
+                            currentHostId != null &&
+                            compactingContextScope == (currentHostId to active.agentId)
+                        ContextOccupancyDetailSheet(
+                            occupancy = sheetOccupancy,
+                            agentId = active?.agentId,
+                            isRefreshing = isRefreshingContextOccupancy,
+                            isCompacting = isCompactingCurrent,
+                            onRefresh = { triggerContextOccupancyRefresh(force = true) },
+                            onCompact = {
+                                if (currentHostId != null && active != null) {
+                                    runCompactContext(
+                                        hostId = currentHostId,
+                                        agentId = active.agentId,
+                                        closeSheetOnSuccess = true,
+                                    )
+                                }
+                            },
+                            onDismiss = { dismissModal(currentPresentationId) },
+                        )
+                    }
+
                     ActiveModalSheet.PAIR_QR -> {
                         PairQrSheet(
                             localDaemonAvailable = ui.localDaemonUri != null,
@@ -1331,7 +1648,9 @@ fun OrbitAppShell(
                         key(targetHostId) {
                             DirectoryBrowserSheet(
                                 initialPath = initialDirPath,
-                                hostDisplayName = targetHost?.displayName,
+                                hostDisplayName = targetHost?.let {
+                                    compactHostLabels[it.hostId] ?: formatCompactHostCardLabel(it, ui.hosts)
+                                },
                                 isMultiHost = ui.hosts.size > 1,
                                 listing = targetDetail?.directoryListing,
                                 pinnedProjects = hostPinned,
@@ -1478,11 +1797,13 @@ fun OrbitAppShell(
 
                     ActiveModalSheet.ARCHIVED_SESSIONS -> {
                         val hostsById = remember(ui.hosts) { ui.hosts.associateBy { it.hostId } }
-                        val archivedEntries = remember(ui.hosts, ui.hostDetail, ui.hostDetailsByHostId) {
+                        val archivedEntries = remember(ui.hosts, compactHostLabels, ui.hostDetail, ui.hostDetailsByHostId) {
                             ui.allArchivedAgents.map { (targetHostId, agent) ->
                                 ArchivedSessionEntry(
                                     hostId = targetHostId,
-                                    hostName = hostsById[targetHostId]?.displayName ?: targetHostId,
+                                    hostName = hostsById[targetHostId]?.let {
+                                        compactHostLabels[it.hostId] ?: formatCompactHostCardLabel(it, ui.hosts)
+                                    } ?: targetHostId,
                                     agent = agent,
                                 )
                             }
@@ -1626,14 +1947,12 @@ fun OrbitAppShell(
 
             // Transient toast overlay rendered AFTER full-screen Settings/Automations overlays (`P1-3`)
             // so toasts triggered inside Settings/Automations remain cleanly visible on top.
-            val isFullScreenOverlayActive = activeSheet == ActiveModalSheet.SETTINGS ||
-                activeSheet == ActiveModalSheet.AUTOMATIONS
-            val stageStartInset = if (isFullScreenOverlayActive) {
+            val targetStageStartInset = if (isFullScreenOverlayActive) {
                 0.dp
             } else {
                 effectiveDrawerWidth + (book?.hingeGapDp ?: 0.dp)
             }
-            val stageEndInset = if (isFullScreenOverlayActive) {
+            val targetStageEndInset = if (isFullScreenOverlayActive) {
                 0.dp
             } else {
                 when {
@@ -1642,12 +1961,26 @@ fun OrbitAppShell(
                     else -> 0.dp
                 }
             }
+            val stageStartInset by animateDpAsState(
+                targetValue = targetStageStartInset,
+                animationSpec = OrbitMotion.panelSpec(reducedMotion),
+                label = "toast_stage_start_inset",
+            )
+            val stageEndInset by animateDpAsState(
+                targetValue = targetStageEndInset,
+                animationSpec = OrbitMotion.panelSpec(reducedMotion),
+                label = "toast_stage_end_inset",
+            )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = stageStartInset, end = stageEndInset)
-                    .statusBarsPadding()
-                    .padding(top = 56.dp, start = OrbitSpacing.lg, end = OrbitSpacing.lg),
+                    .windowInsetsPadding(topSafeInsets)
+                    .padding(
+                        top = measuredTopBarHeightDp + OrbitSpacing.sm,
+                        start = OrbitSpacing.lg,
+                        end = OrbitSpacing.lg,
+                    ),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 AnimatedVisibility(
@@ -1664,7 +1997,13 @@ fun OrbitAppShell(
                             .clip(toastShape)
                             .background(colors.surfaceOverlay, toastShape)
                             .border(OrbitSpacing.hairline, colors.borderDefault, toastShape)
-                            .clickable { store.clearToast() }
+                            .semantics {
+                                liveRegion = LiveRegionMode.Polite
+                            }
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = stringResource(R.string.nav_close),
+                            ) { store.clearToast() }
                             .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1688,14 +2027,26 @@ fun OrbitAppShell(
                         renameHostId = null
                         renameAgentId = null
                     },
-                    title = { Text(stringResource(R.string.header_rename_session_title)) },
+                    containerColor = colors.surfaceOverlay,
+                    titleContentColor = colors.fgPrimary,
+                    textContentColor = colors.fgSecondary,
+                    title = {
+                        Text(
+                            text = stringResource(R.string.header_rename_session_title),
+                            style = typography.title,
+                        )
+                    },
                     text = {
                         OutlinedTextField(
                             value = renameTitleDraft,
                             onValueChange = { renameTitleDraft = it },
                             singleLine = true,
+                            textStyle = typography.subhead.copy(color = colors.fgPrimary),
                             placeholder = {
-                                Text(stringResource(R.string.header_rename_session_placeholder))
+                                Text(
+                                    text = stringResource(R.string.header_rename_session_placeholder),
+                                    style = typography.subhead,
+                                )
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -1732,7 +2083,11 @@ fun OrbitAppShell(
                                 }
                             },
                         ) {
-                            Text(stringResource(R.string.nav_save))
+                            Text(
+                                text = stringResource(R.string.nav_save),
+                                color = if (clean.isNotEmpty()) colors.primary else colors.fgMuted,
+                                style = typography.subheadSemiBold,
+                            )
                         }
                     },
                     dismissButton = {
@@ -1742,7 +2097,11 @@ fun OrbitAppShell(
                                 renameAgentId = null
                             },
                         ) {
-                            Text(stringResource(R.string.nav_cancel))
+                            Text(
+                                text = stringResource(R.string.nav_cancel),
+                                color = colors.fgSecondary,
+                                style = typography.subheadMedium,
+                            )
                         }
                     },
                 )
@@ -1802,6 +2161,7 @@ private fun PersonalAgentBriefingModalSheet(
                 store = store,
                 onClose = onDismiss,
                 modifier = Modifier.fillMaxSize(),
+                embeddedInSheet = true,
             )
         }
     }
@@ -1855,17 +2215,13 @@ private fun ShellSubagentsModalSheet(
                     color = colors.fgPrimary,
                     modifier = Modifier.weight(1f),
                 )
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
+                OrbitFloatingHeaderIconButton(
+                    onClick = onDismiss,
+                    contentDescription = stringResource(R.string.nav_close),
                 ) {
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.nav_close),
+                        contentDescription = null,
                         tint = colors.fgSecondary,
                         size = 16.dp,
                     )
@@ -1897,11 +2253,15 @@ private fun ShellSubagentsModalSheet(
                             else -> colors.fgMuted
                         }
                         val canInspect = !sub.childAgentId.isNullOrBlank() || !sub.providerSubagentId.isNullOrBlank()
-                        OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
+                        OrbitGroupedInsetCard(contentPadding = PaddingValues(0.dp)) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = canInspect && sub.hostId.isNotBlank()) {
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .clickable(
+                                        enabled = canInspect && sub.hostId.isNotBlank(),
+                                        role = Role.Button,
+                                    ) {
                                         onInspectSubagent(
                                             SubagentInspectorTarget(
                                                 hostId = sub.hostId,
@@ -1914,7 +2274,8 @@ private fun ShellSubagentsModalSheet(
                                                 avatarSlug = sub.avatarSlug,
                                             ),
                                         )
-                                    },
+                                    }
+                                    .padding(OrbitSpacing.md),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                             ) {
@@ -2051,28 +2412,27 @@ private fun ForkConversationDialog(
                     style = typography.subhead,
                     color = colors.fgSecondary,
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(text = "Title (optional)", style = typography.metaMedium, color = colors.fgMuted)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(colors.subtleFill)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
-                        BasicTextField(
-                            value = titleDraft,
-                            onValueChange = { titleDraft = it },
-                            singleLine = true,
-                            textStyle = typography.subhead.copy(color = colors.fgPrimary),
-                            cursorBrush = SolidColor(colors.primary),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-                Row(
+                OutlinedTextField(
+                    value = titleDraft,
+                    onValueChange = { titleDraft = it },
+                    singleLine = true,
+                    label = { Text(text = "Title (optional)", style = typography.metaMedium) },
+                    textStyle = typography.subhead.copy(color = colors.fgPrimary),
                     modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = OrbitSpacing.touchTarget)
+                        .clip(RoundedCornerShape(OrbitSpacing.sm))
+                        .toggleable(
+                            value = useWorktree,
+                            role = Role.Switch,
+                            onValueChange = { useWorktree = it },
+                        )
+                        .padding(horizontal = OrbitSpacing.xs, vertical = OrbitSpacing.xs),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                 ) {
                     Text(
                         text = stringResource(R.string.wave1_shell_sidebar_create_ws_worktree),
@@ -2082,37 +2442,34 @@ private fun ForkConversationDialog(
                     )
                     Switch(
                         checked = useWorktree,
-                        onCheckedChange = { useWorktree = it },
-                        colors = SwitchDefaults.colors(checkedTrackColor = colors.directAdded),
+                        onCheckedChange = null,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onPrimary,
+                            checkedTrackColor = colors.directAdded,
+                        ),
                     )
                 }
                 if (useWorktree) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = stringResource(R.string.wave1_shell_sidebar_create_ws_branch_hint),
-                            style = typography.metaMedium,
-                            color = colors.fgMuted,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.subtleFill)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        ) {
-                            if (branchDraft.isEmpty()) {
-                                Text("Auto-generated branch", style = typography.code, color = colors.fgMuted)
-                            }
-                            BasicTextField(
-                                value = branchDraft,
-                                onValueChange = { branchDraft = it },
-                                singleLine = true,
-                                textStyle = typography.code.copy(color = colors.fgPrimary),
-                                cursorBrush = SolidColor(colors.primary),
-                                modifier = Modifier.fillMaxWidth(),
+                    OutlinedTextField(
+                        value = branchDraft,
+                        onValueChange = { branchDraft = it },
+                        singleLine = true,
+                        label = {
+                            Text(
+                                text = stringResource(R.string.wave1_shell_sidebar_create_ws_branch_hint),
+                                style = typography.metaMedium,
                             )
-                        }
-                    }
+                        },
+                        placeholder = {
+                            Text(
+                                text = "Auto-generated branch",
+                                style = typography.code,
+                                color = colors.fgTertiary,
+                            )
+                        },
+                        textStyle = typography.code.copy(color = colors.fgPrimary),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         },
@@ -2137,181 +2494,218 @@ private fun ForkConversationDialog(
     )
 }
 
-private fun resolveHeaderGitBranch(ui: OrbitUiState): String? {
-    ui.gitReview?.branch?.takeIf { it.isNotBlank() }?.let { return it.trim() }
-    val detail = ui.hostDetail ?: return null
-    detail.discoveredProjects
-        .firstOrNull { OrbitFormatters.pathsEquivalent(it.path, ui.activeCwd) }
+private fun resolveHeaderGitBranch(
+    gitReviewBranch: String?,
+    discoveredProjects: List<uniffi.orbit_ffi_uniffi.FfiDiscoveredProject>?,
+    workspaces: List<uniffi.orbit_ffi_uniffi.FfiWorkspaceSummary>?,
+    activeCwd: String,
+): String? {
+    gitReviewBranch?.takeIf { it.isNotBlank() }?.let { return it.trim() }
+    discoveredProjects
+        ?.firstOrNull { OrbitFormatters.pathsEquivalent(it.path, activeCwd) }
         ?.gitBranch?.takeIf { it.isNotBlank() }
         ?.let { return it.trim() }
-    detail.workspaces
-        .firstOrNull { OrbitFormatters.pathsEquivalent(it.cwd, ui.activeCwd) }
+    workspaces
+        ?.firstOrNull { OrbitFormatters.pathsEquivalent(it.cwd, activeCwd) }
         ?.gitBranch?.takeIf { it.isNotBlank() }
         ?.let { return it.trim() }
     return null
 }
 
+private fun headerHostStatusColor(
+    state: FfiConnectionState,
+    colors: OrbitColors,
+): Color = when (state) {
+    FfiConnectionState.ONLINE_DIRECT -> colors.directAdded
+    FfiConnectionState.ONLINE_RELAY -> colors.relay
+    FfiConnectionState.CONNECTING_DIRECT, FfiConnectionState.CONNECTING_RELAY -> colors.warning
+    FfiConnectionState.DISCONNECTED -> colors.dangerRemoved
+}
+
+/**
+ * Renders a two-segment subtitle (`host / project`, `host · branch`, `repo · branch`, or
+ * `host · Select folder`) giving the trailing segment high shrink priority so `/ project`
+ * and `· branch` stay legible on narrow widths while the leading segment uses `MiddleEllipsis`.
+ */
 @Composable
-private fun OrbitScrollReactiveTopDivider(
-    allowsDivider: Boolean,
-    isScrolledProvider: () -> Boolean,
-    reducedMotion: Boolean,
+private fun OrbitSegmentedSubtitleText(
+    leadingText: String,
+    separator: String,
+    trailingText: String,
+    textColor: Color,
+    separatorColor: Color,
+    modifier: Modifier = Modifier,
 ) {
-    val colors = OrbitTheme.colors
-    val targetAlpha = if (allowsDivider && isScrolledProvider()) 1f else 0f
-    val alpha by animateFloatAsState(
-        targetValue = targetAlpha,
-        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 150),
-        label = "topbar_scroll_divider",
-    )
-    HorizontalDivider(
-        thickness = OrbitSpacing.hairline,
-        color = colors.hairline,
-        modifier = Modifier.graphicsLayer { this.alpha = alpha },
-    )
+    val typography = OrbitTheme.typography
+    Layout(
+        modifier = modifier,
+        content = {
+            Text(
+                text = leadingText,
+                style = typography.meta,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+            )
+            Text(
+                text = " $separator ",
+                style = typography.meta,
+                color = separatorColor,
+                maxLines = 1,
+                modifier = Modifier.clearAndSetSemantics {},
+            )
+            Text(
+                text = trailingText,
+                style = typography.meta,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+    ) { measurables, constraints ->
+        val leadingMeasurable = measurables.getOrNull(0)
+        val separatorMeasurable = measurables.getOrNull(1)
+        val trailingMeasurable = measurables.getOrNull(2)
+        if (leadingMeasurable == null || separatorMeasurable == null || trailingMeasurable == null) {
+            return@Layout layout(constraints.minWidth, constraints.minHeight) {}
+        }
+        val looseHeight = constraints.copy(minWidth = 0, minHeight = 0)
+        val separatorPlaceable = separatorMeasurable.measure(looseHeight)
+        val leadingPlaceable: Placeable
+        val trailingPlaceable: Placeable
+
+        if (!constraints.hasBoundedWidth) {
+            leadingPlaceable = leadingMeasurable.measure(looseHeight)
+            trailingPlaceable = trailingMeasurable.measure(looseHeight)
+        } else {
+            val available = (constraints.maxWidth - separatorPlaceable.width).coerceAtLeast(0)
+            val intrinsicHeight = constraints.maxHeight
+            val leadingNatural = leadingMeasurable.maxIntrinsicWidth(intrinsicHeight)
+            val trailingNatural = trailingMeasurable.maxIntrinsicWidth(intrinsicHeight)
+            val trailingPriorityBudget = (available * 0.65f).toInt()
+            val leadingBudget = (available - trailingPriorityBudget).coerceAtLeast(0)
+
+            when {
+                leadingNatural + trailingNatural <= available -> {
+                    trailingPlaceable = trailingMeasurable.measure(
+                        looseHeight.copy(maxWidth = available),
+                    )
+                    leadingPlaceable = leadingMeasurable.measure(
+                        looseHeight.copy(maxWidth = (available - trailingPlaceable.width).coerceAtLeast(0)),
+                    )
+                }
+                trailingNatural <= trailingPriorityBudget -> {
+                    trailingPlaceable = trailingMeasurable.measure(
+                        looseHeight.copy(maxWidth = trailingPriorityBudget.coerceAtMost(available)),
+                    )
+                    leadingPlaceable = leadingMeasurable.measure(
+                        looseHeight.copy(maxWidth = (available - trailingPlaceable.width).coerceAtLeast(0)),
+                    )
+                }
+                leadingNatural <= leadingBudget -> {
+                    leadingPlaceable = leadingMeasurable.measure(
+                        looseHeight.copy(maxWidth = leadingBudget.coerceAtMost(available)),
+                    )
+                    trailingPlaceable = trailingMeasurable.measure(
+                        looseHeight.copy(maxWidth = (available - leadingPlaceable.width).coerceAtLeast(0)),
+                    )
+                }
+                else -> {
+                    trailingPlaceable = trailingMeasurable.measure(
+                        looseHeight.copy(maxWidth = trailingPriorityBudget.coerceAtMost(available)),
+                    )
+                    leadingPlaceable = leadingMeasurable.measure(
+                        looseHeight.copy(maxWidth = (available - trailingPlaceable.width).coerceAtLeast(0)),
+                    )
+                }
+            }
+        }
+
+        val totalWidth = (leadingPlaceable.width + separatorPlaceable.width + trailingPlaceable.width)
+            .coerceIn(constraints.minWidth, constraints.maxWidth)
+        val totalHeight = maxOf(leadingPlaceable.height, separatorPlaceable.height, trailingPlaceable.height)
+            .coerceIn(constraints.minHeight, constraints.maxHeight)
+
+        layout(totalWidth, totalHeight) {
+            leadingPlaceable.placeRelative(
+                x = 0,
+                y = (totalHeight - leadingPlaceable.height) / 2,
+            )
+            separatorPlaceable.placeRelative(
+                x = leadingPlaceable.width,
+                y = (totalHeight - separatorPlaceable.height) / 2,
+            )
+            trailingPlaceable.placeRelative(
+                x = leadingPlaceable.width + separatorPlaceable.width,
+                y = (totalHeight - trailingPlaceable.height) / 2,
+            )
+        }
+    }
 }
 
 @Composable
-private fun OrbitStageTopBar(
-    ui: OrbitUiState,
-    isWideViewport: Boolean,
-    isBookDualPane: Boolean,
-    isWideScreen: Boolean,
+private fun WorkspaceEnvironmentMenuItems(
+    host: FfiHostCard?,
+    compactHostLabel: String,
+    isConnectionHealthy: Boolean,
+    activeCwd: String,
+    isCwdUnset: Boolean,
+    resolvedBranch: String,
+    activeWorkspaceId: String?,
     isInlineDiffOpen: Boolean,
-    isBriefingRailVisible: Boolean,
-    onTriggerOverviewOrBriefing: (isPersonalAgent: Boolean) -> Unit,
-    onNavigateToParent: (hostId: String, agentId: String) -> Unit,
-    onReconnectHost: (hostId: String) -> Unit,
-    onOpenDrawer: () -> Unit,
-    onTogglePermanentDrawer: () -> Unit,
+    ui: OrbitUiState,
+    onDismissMenu: () -> Unit,
     onOpenDirectoryBrowser: () -> Unit,
     onCopyPath: (String) -> Unit,
-    onOpenPairSheet: () -> Unit,
-    onToggleDiff: () -> Unit,
     onFiles: () -> Unit,
+    onToggleDiff: () -> Unit,
     onOpenFullDiff: () -> Unit,
     onOpenTerminal: () -> Unit,
-    onOpenSideQuestion: () -> Unit,
     onOpenWorkspaceBoard: () -> Unit,
-    onOpenSubagents: () -> Unit,
-    onOpenWorktreeHandoff: () -> Unit,
     onOpenDevScripts: () -> Unit,
-    onCompactContext: (String) -> Unit,
-    onOpenForkDialog: () -> Unit,
-    onOpenSearch: () -> Unit,
-    onOpenRenameDialog: (hostId: String, agentId: String, currentTitle: String) -> Unit,
-    onToggleBriefingRail: () -> Unit,
-    onDetachSubagent: (hostId: String, agentId: String) -> Unit,
-    onTogglePin: (hostId: String, agentId: String) -> Unit,
-    onCopyTranscript: () -> Unit,
-    onExportTranscript: () -> Unit,
-    onArchiveSession: (agentId: String, parentHostId: String?, parentAgentId: String?) -> Unit,
-    onOpenSettings: () -> Unit,
+    onOpenWorktreeHandoff: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
-    val haptics = rememberOrbitHaptics()
 
-    val hasHosts = ui.hosts.isNotEmpty()
-    val host = if (hasHosts) ui.selectedHost else null
-    val activeAgent = if (host != null && !ui.isNewSessionMode) ui.activeAgent else null
-    val activeWorkspace = ui.hostDetail?.workspaces?.firstOrNull { it.workspaceId == ui.activeWorkspaceId }
-    val parentAgentId = activeAgent?.parentAgentId?.trim()?.takeIf { it.isNotEmpty() }
-    val parentHostId = if (parentAgentId != null) {
-        activeAgent?.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: ui.selectedHostId
-    } else {
-        null
-    }
-    val parentAgentTitle = if (parentAgentId != null) {
-        ui.detailForHost(parentHostId)?.agents?.firstOrNull { it.agentId == parentAgentId }
-            ?.title?.trim()?.takeIf { it.isNotEmpty() }
-            ?: stringResource(R.string.stage_lineage_parent)
-    } else {
-        null
-    }
-
-    val isConnectionHealthy = host != null && (
-        host.connectionState == FfiConnectionState.ONLINE_DIRECT ||
-            host.connectionState == FfiConnectionState.ONLINE_RELAY
+    // Deferred menu-only telemetry & stats (computed strictly when dropdown is expanded; A04-08 / A05-09).
+    if (host != null && compactHostLabel.isNotBlank()) {
+        val routeLabel = when (host.connectionState) {
+            FfiConnectionState.CONNECTING_DIRECT,
+            FfiConnectionState.CONNECTING_RELAY -> stringResource(R.string.wave1_shell_sidebar_fleet_connecting)
+            FfiConnectionState.DISCONNECTED -> stringResource(R.string.wave1_shell_sidebar_fleet_offline)
+            else -> OrbitFormatters.topBarConnectionLabel(host.connectionState, host.viaSshTunnel)
+        }
+        val ping = host.lastPingMs
+        val routeSummary = if (isConnectionHealthy && ping != null) {
+            "$routeLabel · $ping ms"
+        } else {
+            routeLabel
+        }
+        val telemetrySubtitle = when {
+            !isCwdUnset && resolvedBranch.isNotBlank() -> "$resolvedBranch · $activeCwd"
+            !isCwdUnset -> activeCwd
+            resolvedBranch.isNotBlank() -> resolvedBranch
+            else -> null
+        }
+        OrbitMenuTelemetryHeader(
+            title = compactHostLabel,
+            subtitle = telemetrySubtitle,
+            statusDotColor = headerHostStatusColor(host.connectionState, colors),
+            trailingMeta = routeSummary,
         )
-    val isConnecting = host != null && (
-        host.connectionState == FfiConnectionState.CONNECTING_DIRECT ||
-            host.connectionState == FfiConnectionState.CONNECTING_RELAY
-        )
-    val isWorktree = activeAgent?.worktreeBranch?.isNotBlank() == true || activeWorkspace?.isWorktree == true
-    val resolvedBranch = activeAgent?.worktreeBranch?.takeIf { it.isNotBlank() }
-        ?: activeWorkspace?.gitBranch?.takeIf { it.isNotBlank() }
-        ?: resolveHeaderGitBranch(ui).orEmpty()
-
-    val headerModel = remember(
-        hasHosts,
-        activeAgent?.agentId,
-        activeAgent?.title,
-        activeAgent?.isPersonalRouter,
-        parentAgentTitle,
-        ui.activeCwd,
-        host?.displayName,
-        host?.hostId,
-        ui.hosts.size,
-        isConnectionHealthy,
-        isConnecting,
-        ui.isNetworkOffline,
-        resolvedBranch,
-        isWorktree,
-    ) {
-        resolveOrbitHeaderDisplayModel(
-            OrbitHeaderDisplayInput(
-                hasPairedHosts = hasHosts,
-                isShowingGlobalOverview = false,
-                isShowingPaSetup = false,
-                isPersonalAgentSession = activeAgent?.isPersonalRouter == true,
-                isDraft = hasHosts && activeAgent == null,
-                isNetworkOffline = ui.isNetworkOffline,
-                agentTitle = activeAgent?.title.orEmpty(),
-                parentAgentTitle = parentAgentTitle,
-                activeCwd = ui.activeCwd,
-                hostName = host?.displayName?.trim()?.ifEmpty { host.hostId }.orEmpty(),
-                hostCount = ui.hosts.size,
-                isConnectionHealthy = isConnectionHealthy,
-                isConnecting = isConnecting,
-                gitBranch = resolvedBranch,
-                isWorktree = isWorktree,
-            ),
-        )
-    }
-
-    val primaryTitle = when (headerModel.titleKind) {
-        OrbitHeaderTitleKind.ORBIT -> stringResource(R.string.app_name)
-        OrbitHeaderTitleKind.OVERVIEW -> stringResource(R.string.nav_overview)
-        OrbitHeaderTitleKind.PERSONAL_AGENT -> stringResource(R.string.header_personal_agent)
-        OrbitHeaderTitleKind.NEW_CONVERSATION -> stringResource(R.string.nav_new_session)
-        OrbitHeaderTitleKind.TEXT -> headerModel.titleText
-    }
-
-    val subtitleText = when (headerModel.subtitleKind) {
-        OrbitHeaderSubtitleKind.NONE -> ""
-        OrbitHeaderSubtitleKind.HOSTS_COUNT -> stringResource(R.string.header_hosts_count, ui.hosts.size)
-        OrbitHeaderSubtitleKind.NETWORK_OFFLINE -> stringResource(R.string.header_no_internet)
-        OrbitHeaderSubtitleKind.CONNECTING -> stringResource(R.string.header_reconnecting)
-        OrbitHeaderSubtitleKind.OFFLINE -> stringResource(R.string.header_offline_tap_reconnect)
-        OrbitHeaderSubtitleKind.SUBAGENT_PARENT -> stringResource(
-            R.string.header_subagent_parent,
-            headerModel.subtitlePrimary.ifBlank { stringResource(R.string.stage_lineage_parent) },
-        )
-        OrbitHeaderSubtitleKind.WORKTREE_BRANCH -> headerModel.subtitlePrimary
-        OrbitHeaderSubtitleKind.HOST_WORKTREE -> "${headerModel.subtitlePrimary} · ${headerModel.subtitleSecondary}"
-        OrbitHeaderSubtitleKind.HOST_REPO -> "${headerModel.subtitlePrimary} / ${headerModel.subtitleSecondary}"
-        OrbitHeaderSubtitleKind.REPO_BRANCH -> "${headerModel.subtitlePrimary} · ${headerModel.subtitleSecondary}"
-        OrbitHeaderSubtitleKind.REPO -> headerModel.subtitlePrimary
-        OrbitHeaderSubtitleKind.HOST_SELECT_PROJECT -> "${headerModel.subtitlePrimary} · ${stringResource(R.string.header_select_folder)}"
-        OrbitHeaderSubtitleKind.SELECT_PROJECT -> stringResource(R.string.header_select_folder)
+        OrbitMenuDivider()
     }
 
     val diffFiles = ui.gitReview?.diffFiles?.takeIf { it.isNotEmpty() }
         ?: ui.agentStage?.sessionTurnDiffs.orEmpty()
-    val diffFileCount = diffFiles.size
-    val diffAdd = diffFiles.sumOf { it.additions.toInt() }
-    val diffDel = diffFiles.sumOf { it.deletions.toInt() }
+    val diffStats = remember(diffFiles) {
+        Triple(
+            diffFiles.size,
+            diffFiles.sumOf { it.additions.toInt() },
+            diffFiles.sumOf { it.deletions.toInt() },
+        )
+    }
+    val (diffFileCount, diffAdd, diffDel) = diffStats
     val diffSubtitle = when {
         diffFileCount == 0 -> null
         diffAdd > 0 || diffDel > 0 -> {
@@ -2331,19 +2725,6 @@ private fun OrbitStageTopBar(
     } else {
         null
     }
-    val sessionSubagents = remember(
-        ui.selectedHostId,
-        ui.selectedAgentId,
-        ui.isNewSessionMode,
-        ui.agentStage?.insights?.subagents,
-        ui.hostDetail,
-        ui.hostDetailsByHostId,
-    ) {
-        resolveSessionSubagents(ui)
-    }
-    val subagentCount = sessionSubagents.size
-    val subagentSubtitle = if (subagentCount > 0) subagentCount.toString() else null
-    val activeWorkspaceId = ui.activeWorkspaceId
     val runningScriptsCount = remember(ui.hostDetail?.workspaceScripts, activeWorkspaceId) {
         if (activeWorkspaceId == null) 0
         else ui.hostDetail?.workspaceScripts?.get(activeWorkspaceId)
@@ -2354,6 +2735,284 @@ private fun OrbitStageTopBar(
         stringResource(R.string.wave1_shell_active_count, runningScriptsCount)
     } else {
         null
+    }
+
+    OrbitMenuActionRow(
+        title = stringResource(R.string.nav_open_folder),
+        lucideIconRes = OrbitLucideIcons.FolderOpen,
+        onClick = {
+            onDismissMenu()
+            onOpenDirectoryBrowser()
+        },
+    )
+    if (!isCwdUnset) {
+        OrbitMenuActionRow(
+            title = stringResource(R.string.nav_copy_path),
+            lucideIconRes = OrbitLucideIcons.Copy,
+            onClick = {
+                onDismissMenu()
+                onCopyPath(activeCwd)
+            },
+        )
+    }
+    OrbitMenuDivider()
+    OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_menu_workspace_tools))
+    OrbitMenuActionRow(
+        title = stringResource(R.string.nav_files),
+        lucideIconRes = OrbitLucideIcons.FolderTree,
+        onClick = {
+            onDismissMenu()
+            onFiles()
+        },
+    )
+    OrbitMenuActionRow(
+        title = stringResource(
+            if (isInlineDiffOpen) R.string.nav_hide_diff_review
+            else R.string.nav_diff_review,
+        ),
+        lucideIconRes = OrbitLucideIcons.FileDiff,
+        subtitle = diffSubtitle,
+        onClick = {
+            onDismissMenu()
+            onToggleDiff()
+        },
+    )
+    if (isInlineDiffOpen) {
+        OrbitMenuActionRow(
+            title = stringResource(R.string.nav_full_diff),
+            lucideIconRes = OrbitLucideIcons.Maximize2,
+            onClick = {
+                onDismissMenu()
+                onOpenFullDiff()
+            },
+        )
+    }
+    OrbitMenuActionRow(
+        title = stringResource(R.string.nav_terminal),
+        lucideIconRes = OrbitLucideIcons.SquareTerminal,
+        subtitle = terminalSubtitle,
+        onClick = {
+            onDismissMenu()
+            onOpenTerminal()
+        },
+    )
+    if (activeWorkspaceId != null) {
+        OrbitMenuActionRow(
+            title = stringResource(R.string.nav_workspace_board),
+            lucideIconRes = OrbitLucideIcons.Layers,
+            onClick = {
+                onDismissMenu()
+                onOpenWorkspaceBoard()
+            },
+        )
+        OrbitMenuActionRow(
+            title = stringResource(R.string.wave1_shell_menu_dev_scripts),
+            lucideIconRes = OrbitLucideIcons.Play,
+            subtitle = scriptsSubtitle,
+            onClick = {
+                onDismissMenu()
+                onOpenDevScripts()
+            },
+        )
+        OrbitMenuActionRow(
+            title = stringResource(R.string.wave1_shell_menu_worktree_handoff),
+            lucideIconRes = OrbitLucideIcons.ArrowLeftRight,
+            onClick = {
+                onDismissMenu()
+                onOpenWorktreeHandoff()
+            },
+        )
+    }
+}
+
+@Composable
+private fun OrbitStageTopBar(
+    ui: OrbitUiState,
+    compactHostLabels: Map<String, String>,
+    isWideViewport: Boolean,
+    isBookDualPane: Boolean,
+    isWideScreen: Boolean,
+    isInlineDiffOpen: Boolean,
+    isBriefingRailVisible: Boolean,
+    isRefreshingContextOccupancy: Boolean,
+    compactingContextScope: Pair<String, String>?,
+    onRefreshContextOccupancy: () -> Unit,
+    onOpenContextOccupancy: () -> Unit,
+    onTriggerOverviewOrBriefing: (isPersonalAgent: Boolean) -> Unit,
+    onNavigateToParent: (hostId: String, agentId: String) -> Unit,
+    onReconnectHost: (hostId: String) -> Unit,
+    onOpenDrawer: () -> Unit,
+    onTogglePermanentDrawer: () -> Unit,
+    onOpenDirectoryBrowser: () -> Unit,
+    onCopyPath: (String) -> Unit,
+    onOpenPairSheet: () -> Unit,
+    onToggleDiff: () -> Unit,
+    onFiles: () -> Unit,
+    onOpenFullDiff: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onOpenSideQuestion: () -> Unit,
+    onOpenWorkspaceBoard: () -> Unit,
+    onOpenSubagents: () -> Unit,
+    onOpenWorktreeHandoff: () -> Unit,
+    onOpenDevScripts: () -> Unit,
+    onCompactContext: (hostId: String, agentId: String) -> Unit,
+    onOpenForkDialog: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenRenameDialog: (hostId: String, agentId: String, currentTitle: String) -> Unit,
+    onToggleBriefingRail: () -> Unit,
+    onDetachSubagent: (hostId: String, agentId: String) -> Unit,
+    onTogglePin: (hostId: String, agentId: String) -> Unit,
+    onCopyTranscript: () -> Unit,
+    onExportTranscript: () -> Unit,
+    onArchiveSession: (hostId: String, agentId: String, parentHostId: String?, parentAgentId: String?) -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val hasHosts = ui.hosts.isNotEmpty()
+    val host = if (hasHosts) ui.selectedHost else null
+    val compactHostLabel = if (host != null) {
+        compactHostLabels[host.hostId] ?: formatCompactHostCardLabel(host, ui.hosts)
+    } else {
+        ""
+    }
+    val activeAgent = if (host != null && !ui.isNewSessionMode) ui.activeAgent else null
+    val activeWorkspaceId = ui.activeWorkspaceId
+    val workspaces = ui.hostDetail?.workspaces
+    val activeWorkspace = remember(workspaces, activeWorkspaceId) {
+        workspaces?.firstOrNull { it.workspaceId == activeWorkspaceId }
+    }
+    val parentAgentId = activeAgent?.parentAgentId?.trim()?.takeIf { it.isNotEmpty() }
+    val parentHostId = if (parentAgentId != null) {
+        activeAgent?.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: ui.selectedHostId
+    } else {
+        null
+    }
+    val parentAgents = if (parentAgentId != null) ui.detailForHost(parentHostId)?.agents else null
+    val fallbackParentLabel = if (parentAgentId != null) stringResource(R.string.stage_lineage_parent) else ""
+    val parentAgentTitle = remember(parentAgentId, parentAgents, fallbackParentLabel) {
+        if (parentAgentId == null) null
+        else parentAgents?.firstOrNull { it.agentId == parentAgentId }
+            ?.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackParentLabel
+    }
+
+    val isConnectionHealthy = host != null && (
+        host.connectionState == FfiConnectionState.ONLINE_DIRECT ||
+            host.connectionState == FfiConnectionState.ONLINE_RELAY
+        )
+    val isConnecting = host != null && (
+        host.connectionState == FfiConnectionState.CONNECTING_DIRECT ||
+            host.connectionState == FfiConnectionState.CONNECTING_RELAY
+        )
+    val isWorktree = activeAgent?.worktreeBranch?.isNotBlank() == true || activeWorkspace?.isWorktree == true
+    val gitReviewBranch = ui.gitReview?.branch
+    val discoveredProjects = ui.hostDetail?.discoveredProjects
+    val resolvedBranch = remember(
+        activeAgent?.worktreeBranch,
+        activeWorkspace?.gitBranch,
+        gitReviewBranch,
+        discoveredProjects,
+        workspaces,
+        ui.activeCwd,
+    ) {
+        activeAgent?.worktreeBranch?.takeIf { it.isNotBlank() }
+            ?: activeWorkspace?.gitBranch?.takeIf { it.isNotBlank() }
+            ?: resolveHeaderGitBranch(
+                gitReviewBranch = gitReviewBranch,
+                discoveredProjects = discoveredProjects,
+                workspaces = workspaces,
+                activeCwd = ui.activeCwd,
+            ).orEmpty()
+    }
+
+    val headerModel = remember(
+        hasHosts,
+        activeAgent?.agentId,
+        activeAgent?.title,
+        activeAgent?.isPersonalRouter,
+        parentAgentTitle,
+        ui.activeCwd,
+        compactHostLabel,
+        ui.hosts.size,
+        isConnectionHealthy,
+        isConnecting,
+        ui.isNetworkOffline,
+        resolvedBranch,
+        isWorktree,
+    ) {
+        resolveOrbitHeaderDisplayModel(
+            OrbitHeaderDisplayInput(
+                hasPairedHosts = hasHosts,
+                isShowingGlobalOverview = false,
+                isShowingPaSetup = false,
+                isPersonalAgentSession = activeAgent?.isPersonalRouter == true,
+                isDraft = hasHosts && activeAgent == null,
+                isNetworkOffline = ui.isNetworkOffline,
+                agentTitle = activeAgent?.title.orEmpty(),
+                parentAgentTitle = parentAgentTitle,
+                activeCwd = ui.activeCwd,
+                hostName = compactHostLabel,
+                hostCount = ui.hosts.size,
+                isConnectionHealthy = isConnectionHealthy,
+                isConnecting = isConnecting,
+                gitBranch = resolvedBranch,
+                isWorktree = isWorktree,
+            ),
+        )
+    }
+
+    val subtitleParts = remember(headerModel) {
+        resolveOrbitHeaderSubtitleParts(headerModel)
+    }
+
+    val primaryTitle = when (headerModel.titleKind) {
+        OrbitHeaderTitleKind.ORBIT -> stringResource(R.string.app_name)
+        OrbitHeaderTitleKind.OVERVIEW -> stringResource(R.string.nav_overview)
+        OrbitHeaderTitleKind.PERSONAL_AGENT -> stringResource(R.string.header_personal_agent)
+        OrbitHeaderTitleKind.NEW_CONVERSATION -> stringResource(R.string.nav_new_session)
+        OrbitHeaderTitleKind.TEXT -> headerModel.titleText
+    }
+
+    val selectFolderLabel = stringResource(R.string.header_select_folder)
+    val subtitleText = when (headerModel.subtitleKind) {
+        OrbitHeaderSubtitleKind.NONE -> ""
+        OrbitHeaderSubtitleKind.HOSTS_COUNT -> stringResource(R.string.header_hosts_count, ui.hosts.size)
+        OrbitHeaderSubtitleKind.NETWORK_OFFLINE -> stringResource(R.string.header_no_internet)
+        OrbitHeaderSubtitleKind.CONNECTING -> stringResource(R.string.header_reconnecting)
+        OrbitHeaderSubtitleKind.OFFLINE -> stringResource(R.string.header_offline_tap_reconnect)
+        OrbitHeaderSubtitleKind.SUBAGENT_PARENT -> stringResource(
+            R.string.header_subagent_parent,
+            headerModel.subtitlePrimary.ifBlank { stringResource(R.string.stage_lineage_parent) },
+        )
+        OrbitHeaderSubtitleKind.WORKTREE_BRANCH -> headerModel.subtitlePrimary
+        OrbitHeaderSubtitleKind.HOST_WORKTREE -> "${headerModel.subtitlePrimary} · ${headerModel.subtitleSecondary}"
+        OrbitHeaderSubtitleKind.HOST_REPO -> "${headerModel.subtitlePrimary} / ${headerModel.subtitleSecondary}"
+        OrbitHeaderSubtitleKind.REPO_BRANCH -> "${headerModel.subtitlePrimary} · ${headerModel.subtitleSecondary}"
+        OrbitHeaderSubtitleKind.REPO -> headerModel.subtitlePrimary
+        OrbitHeaderSubtitleKind.HOST_SELECT_PROJECT -> "${headerModel.subtitlePrimary} · $selectFolderLabel"
+        OrbitHeaderSubtitleKind.SELECT_PROJECT -> selectFolderLabel
+    }
+
+    val sessionSubagents = remember(
+        headerModel.mode,
+        ui.selectedHostId,
+        ui.selectedAgentId,
+        ui.isNewSessionMode,
+        ui.agentStage?.insights?.subagents,
+        ui.hostDetail,
+        ui.hostDetailsByHostId,
+    ) {
+        if (headerModel.mode == OrbitHeaderMode.ACTIVE_SESSION) {
+            resolveSessionSubagents(ui)
+        } else {
+            emptyList()
+        }
     }
 
     val overviewDotColor = remember(
@@ -2375,7 +3034,7 @@ private fun OrbitStageTopBar(
                 val hasSubApproval = sessionSubagents.any { it.isAwaitingPermission }
                 val hasRunningSub = sessionSubagents.any { it.status == FfiToolStatus.RUNNING }
                 val hasRunningBg = ui.agentStage?.insights?.backgroundTasks.orEmpty().any {
-                    it.status == uniffi.orbit_ffi_uniffi.FfiSessionBackgroundTaskStatus.RUNNING
+                    it.status == FfiSessionBackgroundTaskStatus.RUNNING
                 }
                 val hasArmedTimer = aid.isNotBlank() && ui.hostDetail?.conditionalTimers.orEmpty().any {
                     it.agentId == aid && it.state == FfiConditionalTimerState.ARMED
@@ -2394,22 +3053,6 @@ private fun OrbitStageTopBar(
         }
     }
 
-    val transportSummary = remember(host, isConnectionHealthy) {
-        if (host == null) null
-        else {
-            val name = host.displayName.trim().ifEmpty { host.hostId }
-            val route = OrbitFormatters.topBarConnectionLabel(host.connectionState, host.viaSshTunnel)
-            val ping = host.lastPingMs
-            if (isConnectionHealthy && ping != null) "$name · $route (${ping}ms)" else "$name · $route"
-        }
-    }
-
-    val isPinned = remember(ui.selectedHostId, activeAgent?.agentId, ui.sidebarView) {
-        val hid = ui.selectedHostId
-        val aid = activeAgent?.agentId
-        if (hid != null && aid != null) ui.isThreadPinned(hid, aid) else false
-    }
-
     var titleMenuExpanded by remember { mutableStateOf(false) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(headerModel.titleAction) {
@@ -2417,169 +3060,76 @@ private fun OrbitStageTopBar(
             titleMenuExpanded = false
         }
     }
-
-    @Composable
-    fun WorkspaceEnvironmentMenuItems(onDismissMenu: () -> Unit) {
-        if (!transportSummary.isNullOrBlank()) {
-            OrbitMenuSectionHeader(title = transportSummary)
-        }
-        OrbitMenuActionRow(
-            title = stringResource(R.string.nav_open_folder),
-            lucideIconRes = OrbitLucideIcons.FolderOpen,
-            onClick = {
-                onDismissMenu()
-                onOpenDirectoryBrowser()
-            },
-        )
-        if (!headerModel.isCwdUnset) {
-            OrbitMenuActionRow(
-                title = stringResource(R.string.nav_copy_path),
-                lucideIconRes = OrbitLucideIcons.Copy,
-                onClick = {
-                    onDismissMenu()
-                    onCopyPath(ui.activeCwd)
-                },
-            )
-        }
-        OrbitMenuDivider()
-        OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_menu_workspace_tools))
-        OrbitMenuActionRow(
-            title = stringResource(R.string.nav_files),
-            lucideIconRes = OrbitLucideIcons.FolderTree,
-            onClick = {
-                onDismissMenu()
-                onFiles()
-            },
-        )
-        OrbitMenuActionRow(
-            title = stringResource(
-                if (isInlineDiffOpen) R.string.nav_hide_diff_review
-                else R.string.nav_diff_review,
-            ),
-            lucideIconRes = OrbitLucideIcons.FileDiff,
-            subtitle = diffSubtitle,
-            onClick = {
-                onDismissMenu()
-                onToggleDiff()
-            },
-        )
-        if (isInlineDiffOpen) {
-            OrbitMenuActionRow(
-                title = stringResource(R.string.nav_full_diff),
-                lucideIconRes = OrbitLucideIcons.Maximize2,
-                onClick = {
-                    onDismissMenu()
-                    onOpenFullDiff()
-                },
-            )
-        }
-        OrbitMenuActionRow(
-            title = stringResource(R.string.nav_terminal),
-            lucideIconRes = OrbitLucideIcons.SquareTerminal,
-            subtitle = terminalSubtitle,
-            onClick = {
-                onDismissMenu()
-                onOpenTerminal()
-            },
-        )
-        if (activeWorkspaceId != null) {
-            OrbitMenuActionRow(
-                title = stringResource(R.string.nav_workspace_board),
-                lucideIconRes = OrbitLucideIcons.Layers,
-                onClick = {
-                    onDismissMenu()
-                    onOpenWorkspaceBoard()
-                },
-            )
-            OrbitMenuActionRow(
-                title = stringResource(R.string.wave1_shell_menu_dev_scripts),
-                lucideIconRes = OrbitLucideIcons.Play,
-                subtitle = scriptsSubtitle,
-                onClick = {
-                    onDismissMenu()
-                    onOpenDevScripts()
-                },
-            )
-            OrbitMenuActionRow(
-                title = stringResource(R.string.wave1_shell_menu_worktree_handoff),
-                lucideIconRes = OrbitLucideIcons.ArrowLeftRight,
-                onClick = {
-                    onDismissMenu()
-                    onOpenWorktreeHandoff()
-                },
-            )
+    // Never keep stale header popups open across host/session/draft scope switches (`A05-08`).
+    LaunchedEffect(ui.selectedHostId, activeAgent?.agentId, ui.isNewSessionMode) {
+        titleMenuExpanded = false
+        moreMenuExpanded = false
+    }
+    // On-demand Context Occupancy refresh solely when the user opens the `•••` menu (`Parity-6`).
+    val latestRefreshOccupancy = rememberUpdatedState(onRefreshContextOccupancy)
+    LaunchedEffect(moreMenuExpanded, host?.hostId, activeAgent?.agentId, activeAgent?.isPersonalRouter) {
+        if (moreMenuExpanded && host != null && activeAgent != null && !activeAgent.isPersonalRouter) {
+            latestRefreshOccupancy.value()
         }
     }
 
-    // Mobile Header v2: solid non-flickering canvas header, borderless monochrome glyphs, heightIn(min = 52dp)
+    // Floating transparent header bar aligned 0dp with sidebar top search row (`48dp + 6dp*2 = 60dp`).
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .background(colors.canvas)
-            .statusBarsPadding()
-            .heightIn(min = OrbitSpacing.topBarHeight)
-            .padding(horizontal = OrbitSpacing.sm, vertical = 2.dp),
+            .padding(
+                horizontal = OrbitSpacing.sm,
+                vertical = OrbitChromeTokens.TopBarVerticalPadding,
+            )
+            .heightIn(min = OrbitChromeTokens.TopBarHeight),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
-        // 1. Leading Slot: `<` Back to Parent (focused subagent) OR borderless Sidebar toggle
+        // 1. Leading Slot: `<` Back to Parent (focused subagent) OR floating circular Sidebar toggle
         if (headerModel.showsLeadingBack && parentHostId != null && parentAgentId != null) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .clickable {
-                        haptics.perform(OrbitHapticTier.SELECTION)
-                        onNavigateToParent(parentHostId, parentAgentId)
-                    },
-                contentAlignment = Alignment.Center,
+            OrbitFloatingHeaderIconButton(
+                onClick = {
+                    haptics.perform(OrbitHapticTier.SELECTION)
+                    onNavigateToParent(parentHostId, parentAgentId)
+                },
+                contentDescription = stringResource(R.string.header_back_to_parent),
             ) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.ChevronLeft,
-                    contentDescription = stringResource(R.string.header_back_to_parent),
+                    contentDescription = null,
                     tint = colors.fgPrimary,
-                    size = 20.dp,
+                    size = 19.dp,
                 )
             }
         } else {
             val showCollapsedTint = isWideViewport && !isBookDualPane && ui.isPermanentDrawerCollapsed
             val showApprovalDot = ui.totalPendingApprovals > 0u &&
                 (!isWideViewport || (!isBookDualPane && ui.isPermanentDrawerCollapsed))
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .clickable {
-                        haptics.perform(OrbitHapticTier.SELECTION)
-                        if (!isWideViewport) onOpenDrawer() else onTogglePermanentDrawer()
-                    },
-                contentAlignment = Alignment.Center,
+            val drawerButtonDescription = if (!isWideViewport) {
+                stringResource(R.string.nav_open_drawer)
+            } else if (ui.isPermanentDrawerCollapsed) {
+                stringResource(R.string.wave1_shell_topbar_expand_sidebar)
+            } else {
+                stringResource(R.string.wave1_shell_topbar_collapse_sidebar)
+            }
+            OrbitFloatingHeaderIconButton(
+                onClick = {
+                    haptics.perform(OrbitHapticTier.SELECTION)
+                    if (!isWideViewport) onOpenDrawer() else onTogglePermanentDrawer()
+                },
+                contentDescription = drawerButtonDescription,
+                badgeColor = if (showApprovalDot) colors.warning else null,
             ) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.PanelLeft,
-                    contentDescription = if (!isWideViewport) {
-                        stringResource(R.string.nav_open_drawer)
-                    } else if (ui.isPermanentDrawerCollapsed) {
-                        stringResource(R.string.wave1_shell_topbar_expand_sidebar)
-                    } else {
-                        stringResource(R.string.wave1_shell_topbar_collapse_sidebar)
-                    },
+                    contentDescription = null,
                     tint = if (showCollapsedTint) colors.fgSecondary else colors.fgPrimary,
-                    size = 19.dp,
+                    size = 18.dp,
                 )
-                if (showApprovalDot) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 10.dp, end = 10.dp)
-                            .size(6.dp)
-                            .background(colors.warning, CircleShape),
-                    )
-                }
             }
         }
 
-        // 2. Center Title + Silent-When-Healthy Context Subtitle (blank in Draft mode)
+        // 2. Center Title + Silent-When-Healthy Segmented Subtitle (blank in Draft mode)
         Box(modifier = Modifier.weight(1f)) {
             if (headerModel.mode == OrbitHeaderMode.DRAFT) {
                 // Intentionally blank: Draft Launchpad canvas owns project/host/mode selection.
@@ -2587,8 +3137,13 @@ private fun OrbitStageTopBar(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = OrbitChromeTokens.TopBarHeight)
                         .clip(RoundedCornerShape(OrbitSpacing.sm))
-                        .clickable {
+                        .semantics(mergeDescendants = true) {}
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = stringResource(R.string.nav_pair_host),
+                        ) {
                             haptics.perform(OrbitHapticTier.SELECTION)
                             onOpenPairSheet()
                         }
@@ -2606,16 +3161,55 @@ private fun OrbitStageTopBar(
             } else {
                 val isInteractiveTitle = headerModel.titleAction == OrbitHeaderTitleAction.WORKSPACE_MENU ||
                     (headerModel.titleAction == OrbitHeaderTitleAction.RECONNECT && host != null)
+                val titleClickLabel = when (headerModel.titleAction) {
+                    OrbitHeaderTitleAction.WORKSPACE_MENU ->
+                        stringResource(R.string.wave1_shell_menu_workspace_tools)
+                    OrbitHeaderTitleAction.RECONNECT -> if (host != null) {
+                        stringResource(
+                            R.string.wave1_shell_sidebar_reconnect_host,
+                            compactHostLabel.ifBlank { host.hostId },
+                        )
+                    } else {
+                        null
+                    }
+                    else -> null
+                }
+                val mergedTitleDescription = if (subtitleText.isNotBlank()) {
+                    "$primaryTitle, $subtitleText"
+                } else {
+                    primaryTitle
+                }
+                val subtitleColor = when (headerModel.degradedTone) {
+                    OrbitHeaderDegradedTone.NONE -> colors.fgTertiary
+                    OrbitHeaderDegradedTone.CONNECTING -> colors.fgSecondary
+                    OrbitHeaderDegradedTone.WARNING -> colors.warning
+                    OrbitHeaderDegradedTone.DANGER -> colors.dangerRemoved
+                }
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = OrbitChromeTokens.TopBarHeight)
                         .clip(RoundedCornerShape(OrbitSpacing.sm))
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = mergedTitleDescription
+                            if (!isInteractiveTitle) {
+                                heading()
+                            }
+                        }
                         .then(
                             if (isInteractiveTitle) {
-                                Modifier.clickable {
+                                Modifier.clickable(
+                                    role = Role.Button,
+                                    onClickLabel = titleClickLabel,
+                                ) {
                                     haptics.perform(OrbitHapticTier.SELECTION)
                                     when (headerModel.titleAction) {
-                                        OrbitHeaderTitleAction.WORKSPACE_MENU -> titleMenuExpanded = true
+                                        OrbitHeaderTitleAction.WORKSPACE_MENU -> {
+                                            focusManager.clearFocus(force = false)
+                                            keyboardController?.hide()
+                                            titleMenuExpanded = true
+                                        }
                                         OrbitHeaderTitleAction.RECONNECT -> host?.let { onReconnectHost(it.hostId) }
                                         else -> Unit
                                     }
@@ -2648,7 +3242,7 @@ private fun OrbitStageTopBar(
                                         OrbitLucideIcon(
                                             iconRes = OrbitLucideIcons.GitBranch,
                                             contentDescription = null,
-                                            tint = colors.fgMuted,
+                                            tint = colors.fgTertiary,
                                             size = 10.dp,
                                         )
                                     }
@@ -2675,24 +3269,35 @@ private fun OrbitStageTopBar(
                                     )
                                 }
                             }
-                            Text(
-                                text = subtitleText,
-                                style = typography.meta,
-                                color = when (headerModel.degradedTone) {
-                                    OrbitHeaderDegradedTone.NONE -> colors.fgMuted
-                                    OrbitHeaderDegradedTone.CONNECTING -> colors.fgSecondary
-                                    OrbitHeaderDegradedTone.WARNING -> colors.warning
-                                    OrbitHeaderDegradedTone.DANGER -> colors.dangerRemoved
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
+                            if (headerModel.degradedTone == OrbitHeaderDegradedTone.NONE && subtitleParts.isSplit) {
+                                val trailingLabel = if (subtitleParts.trailingIsSelectProject) {
+                                    selectFolderLabel
+                                } else {
+                                    subtitleParts.trailingText
+                                }
+                                OrbitSegmentedSubtitleText(
+                                    leadingText = subtitleParts.leadingText,
+                                    separator = subtitleParts.separator,
+                                    trailingText = trailingLabel,
+                                    textColor = subtitleColor,
+                                    separatorColor = colors.fgFaint,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                            } else {
+                                Text(
+                                    text = subtitleText,
+                                    style = typography.meta,
+                                    color = subtitleColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                            }
                             if (headerModel.showsTitleChevron) {
                                 OrbitLucideIcon(
                                     iconRes = OrbitLucideIcons.ChevronDown,
                                     contentDescription = null,
-                                    tint = colors.fgMuted.copy(alpha = 0.75f),
+                                    tint = colors.fgTertiary,
                                     size = 11.dp,
                                 )
                             }
@@ -2704,76 +3309,89 @@ private fun OrbitStageTopBar(
                     OrbitCompactDropdownMenu(
                         expanded = titleMenuExpanded,
                         onDismissRequest = { titleMenuExpanded = false },
-                        width = 256.dp,
+                        width = 264.dp,
+                        offset = DpOffset(0.dp, 4.dp),
+                        maxHeight = 400.dp,
                     ) {
-                        OrbitMenuScrollContainer(maxHeight = 400.dp) {
-                            WorkspaceEnvironmentMenuItems(onDismissMenu = { titleMenuExpanded = false })
-                        }
+                        WorkspaceEnvironmentMenuItems(
+                            host = host,
+                            compactHostLabel = compactHostLabel,
+                            isConnectionHealthy = isConnectionHealthy,
+                            activeCwd = ui.activeCwd,
+                            isCwdUnset = headerModel.isCwdUnset,
+                            resolvedBranch = resolvedBranch,
+                            activeWorkspaceId = activeWorkspaceId,
+                            isInlineDiffOpen = isInlineDiffOpen,
+                            ui = ui,
+                            onDismissMenu = { titleMenuExpanded = false },
+                            onOpenDirectoryBrowser = onOpenDirectoryBrowser,
+                            onCopyPath = onCopyPath,
+                            onFiles = onFiles,
+                            onToggleDiff = onToggleDiff,
+                            onOpenFullDiff = onOpenFullDiff,
+                            onOpenTerminal = onOpenTerminal,
+                            onOpenWorkspaceBoard = onOpenWorkspaceBoard,
+                            onOpenDevScripts = onOpenDevScripts,
+                            onOpenWorktreeHandoff = onOpenWorktreeHandoff,
+                        )
                     }
                 }
             }
         }
 
-        // 3. Trailing Controls (Strict <= 2 monochrome borderless glyphs: [Overview/Briefing] + [•••])
+        // 3. Trailing Controls (Strict <= 2 floating circular buttons: [Overview/Briefing] + [•••])
+        // Adjacent 48dp hit targets yield a crisp 8dp visual gap between their centered 40dp circles.
         if (host != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
             ) {
                 if (headerModel.showsOverviewButton) {
                     val isPa = headerModel.mode == OrbitHeaderMode.PERSONAL_AGENT
                     val isHighlighted = isPa && isWideScreen && isBriefingRailVisible
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.perform(OrbitHapticTier.SELECTION)
-                                onTriggerOverviewOrBriefing(isPa)
-                            },
-                        contentAlignment = Alignment.Center,
+                    val overviewDescription = if (isPa) {
+                        stringResource(
+                            if (isWideScreen && isBriefingRailVisible) R.string.wave1_shell_topbar_hide_briefing
+                            else R.string.wave1_shell_topbar_show_briefing,
+                        )
+                    } else {
+                        stringResource(R.string.header_session_overview)
+                    }
+                    OrbitFloatingHeaderIconButton(
+                        onClick = {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            onTriggerOverviewOrBriefing(isPa)
+                        },
+                        contentDescription = overviewDescription,
+                        active = isHighlighted,
+                        badgeColor = if (!isHighlighted) overviewDotColor else null,
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.LayoutList,
-                            contentDescription = if (isPa) {
-                                stringResource(
-                                    if (isWideScreen && isBriefingRailVisible) R.string.wave1_shell_topbar_hide_briefing
-                                    else R.string.wave1_shell_topbar_show_briefing,
-                                )
-                            } else {
-                                stringResource(R.string.header_session_overview)
-                            },
+                            contentDescription = null,
                             tint = if (isHighlighted) colors.primary else colors.fgPrimary,
-                            size = 19.dp,
+                            size = 18.dp,
                         )
-                        if (overviewDotColor != null && !isHighlighted) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(top = 10.dp, end = 10.dp)
-                                    .size(6.dp)
-                                    .background(overviewDotColor, CircleShape),
-                            )
-                        }
                     }
                 }
 
                 Box {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.perform(OrbitHapticTier.SELECTION)
-                                moreMenuExpanded = true
-                            },
-                        contentAlignment = Alignment.Center,
+                    OrbitFloatingHeaderIconButton(
+                        onClick = {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            focusManager.clearFocus(force = false)
+                            keyboardController?.hide()
+                            moreMenuExpanded = true
+                        },
+                        contentDescription = stringResource(R.string.nav_more_actions),
+                        active = moreMenuExpanded,
+                        badgeColor = null, // STRICTLY NO badge dot on ••• for context occupancy (Parity-6).
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.Ellipsis,
-                            contentDescription = stringResource(R.string.nav_more_actions),
+                            contentDescription = null,
                             tint = colors.fgPrimary,
-                            size = 19.dp,
+                            size = 18.dp,
                         )
                     }
 
@@ -2781,156 +3399,230 @@ private fun OrbitStageTopBar(
                     OrbitCompactDropdownMenu(
                         expanded = moreMenuExpanded,
                         onDismissRequest = { moreMenuExpanded = false },
-                        width = 256.dp,
+                        width = 264.dp,
+                        offset = DpOffset(0.dp, 4.dp),
+                        maxHeight = 420.dp,
                     ) {
-                        OrbitMenuScrollContainer(maxHeight = 420.dp) {
-                            if (isWideScreen && activeAgent?.isPersonalRouter != true) {
-                                OrbitMenuActionRow(
-                                    title = stringResource(
-                                        if (isBriefingRailVisible) R.string.header_hide_briefing
-                                        else R.string.header_show_briefing,
-                                    ),
-                                    lucideIconRes = OrbitLucideIcons.LayoutList,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onToggleBriefingRail()
-                                    },
-                                )
-                                OrbitMenuDivider()
-                            }
-                            if (activeAgent != null) {
-                                OrbitMenuSectionHeader(
-                                    title = stringResource(R.string.wave1_shell_menu_conversation_actions),
-                                )
-                                OrbitMenuActionRow(
-                                    title = stringResource(R.string.header_find_in_chat),
-                                    lucideIconRes = OrbitLucideIcons.Search,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onOpenSearch()
-                                    },
-                                )
-                                if (!activeAgent.isPersonalRouter) {
-                                    OrbitMenuActionRow(
-                                        title = stringResource(R.string.wave1_shell_menu_subagents),
-                                        lucideIconRes = OrbitLucideIcons.Users,
-                                        subtitle = subagentSubtitle,
-                                        onClick = {
-                                            moreMenuExpanded = false
-                                            onOpenSubagents()
-                                        },
-                                    )
-                                    OrbitMenuActionRow(
-                                        title = stringResource(R.string.nav_side_question),
-                                        lucideIconRes = OrbitLucideIcons.MessageCircleQuestion,
-                                        onClick = {
-                                            moreMenuExpanded = false
-                                            onOpenSideQuestion()
-                                        },
-                                    )
-                                    OrbitMenuActionRow(
-                                        title = stringResource(R.string.wave1_shell_menu_compact_context),
-                                        lucideIconRes = OrbitLucideIcons.FoldVertical,
-                                        onClick = {
-                                            moreMenuExpanded = false
-                                            onCompactContext(activeAgent.agentId)
-                                        },
-                                    )
-                                    OrbitMenuDivider()
-                                    OrbitMenuActionRow(
-                                        title = stringResource(R.string.nav_fork_conversation),
-                                        lucideIconRes = OrbitLucideIcons.GitFork,
-                                        onClick = {
-                                            moreMenuExpanded = false
-                                            onOpenForkDialog()
-                                        },
-                                    )
+                        if (isWideScreen && activeAgent?.isPersonalRouter != true) {
+                            OrbitMenuActionRow(
+                                title = stringResource(
+                                    if (isBriefingRailVisible) R.string.header_hide_briefing
+                                    else R.string.header_show_briefing,
+                                ),
+                                lucideIconRes = OrbitLucideIcons.LayoutList,
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onToggleBriefingRail()
+                                },
+                            )
+                            OrbitMenuDivider()
+                        }
+                        if (activeAgent != null) {
+                            val scopedHostId = host.hostId
+                            val scopedOccupancy: FfiContextOccupancyBreakdown? = if (!activeAgent.isPersonalRouter) {
+                                ui.contextOccupancy?.takeIf {
+                                    it.agentId == activeAgent.agentId && it.contextWindowTokens > 0uL
                                 }
-                                ui.selectedHostId?.let { hid ->
-                                    OrbitMenuActionRow(
-                                        title = stringResource(
-                                            if (isPinned) R.string.wave1_shell_sidebar_unpin_conv
-                                            else R.string.wave1_shell_sidebar_pin_conv,
-                                        ),
-                                        lucideIconRes = if (isPinned) OrbitLucideIcons.PinOff else OrbitLucideIcons.Pin,
-                                        onClick = {
-                                            moreMenuExpanded = false
-                                            onTogglePin(hid, activeAgent.agentId)
-                                        },
-                                    )
-                                    if (!activeAgent.isPersonalRouter) {
-                                        OrbitMenuActionRow(
-                                            title = stringResource(R.string.header_rename_session),
-                                            lucideIconRes = OrbitLucideIcons.Pencil,
-                                            onClick = {
-                                                moreMenuExpanded = false
-                                                onOpenRenameDialog(hid, activeAgent.agentId, activeAgent.title)
-                                            },
-                                        )
-                                    }
-                                }
-                                OrbitMenuDivider()
-                                OrbitMenuActionRow(
-                                    title = stringResource(R.string.header_copy_transcript),
-                                    lucideIconRes = OrbitLucideIcons.Copy,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onCopyTranscript()
-                                    },
-                                )
-                                OrbitMenuActionRow(
-                                    title = stringResource(R.string.nav_export_transcript),
-                                    lucideIconRes = OrbitLucideIcons.Download,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onExportTranscript()
-                                    },
-                                )
-                                OrbitMenuDivider()
-                                if (parentAgentId != null) {
-                                    ui.selectedHostId?.let { hid ->
-                                        OrbitMenuActionRow(
-                                            title = stringResource(R.string.header_detach_subagent),
-                                            lucideIconRes = OrbitLucideIcons.ArrowUpRight,
-                                            onClick = {
-                                                moreMenuExpanded = false
-                                                onDetachSubagent(hid, activeAgent.agentId)
-                                            },
-                                        )
-                                    }
-                                }
-                                OrbitMenuActionRow(
-                                    title = stringResource(R.string.nav_archive),
-                                    lucideIconRes = OrbitLucideIcons.Archive,
-                                    isDestructive = true,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onArchiveSession(activeAgent.agentId, parentHostId, parentAgentId)
-                                    },
-                                )
                             } else {
-                                WorkspaceEnvironmentMenuItems(onDismissMenu = { moreMenuExpanded = false })
+                                null
                             }
+                            if (!activeAgent.isPersonalRouter) {
+                                OrbitMenuSectionHeader(
+                                    title = stringResource(R.string.context_occupancy_sheet_title),
+                                )
+                                OrbitContextOccupancyMenuRow(
+                                    occupancy = scopedOccupancy,
+                                    isLoading = isRefreshingContextOccupancy && scopedOccupancy == null,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onOpenContextOccupancy()
+                                    },
+                                )
+                                OrbitMenuDivider()
+                            }
+
+                            val subagentCount = sessionSubagents.size
+                            val subagentSubtitle = if (subagentCount > 0) subagentCount.toString() else null
+                            val isPinned = remember(scopedHostId, activeAgent.agentId, ui.sidebarView) {
+                                ui.isThreadPinned(scopedHostId, activeAgent.agentId)
+                            }
+
+                            OrbitMenuSectionHeader(
+                                title = stringResource(R.string.wave1_shell_menu_conversation_actions),
+                            )
+                            OrbitMenuActionRow(
+                                title = stringResource(R.string.header_find_in_chat),
+                                lucideIconRes = OrbitLucideIcons.Search,
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onOpenSearch()
+                                },
+                            )
+                            if (!activeAgent.isPersonalRouter) {
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.wave1_shell_menu_subagents),
+                                    lucideIconRes = OrbitLucideIcons.Users,
+                                    subtitle = subagentSubtitle,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onOpenSubagents()
+                                    },
+                                )
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.nav_side_question),
+                                    lucideIconRes = OrbitLucideIcons.MessageCircleQuestion,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onOpenSideQuestion()
+                                    },
+                                )
+                                val isCompactingCurrent = compactingContextScope == (scopedHostId to activeAgent.agentId)
+                                val occupancyLevel = scopedOccupancy?.level
+                                val isCriticalOccupancy = occupancyLevel == FfiContextOccupancyLevel.CRITICAL
+                                val isWarningOccupancy = occupancyLevel == FfiContextOccupancyLevel.WARNING
+                                OrbitMenuActionRow(
+                                    title = when {
+                                        isCompactingCurrent -> stringResource(R.string.context_occupancy_compacting)
+                                        isCriticalOccupancy -> stringResource(R.string.context_occupancy_compact_urgent_cta)
+                                        else -> stringResource(R.string.wave1_shell_menu_compact_context)
+                                    },
+                                    lucideIconRes = OrbitLucideIcons.FoldVertical,
+                                    isDestructive = isCriticalOccupancy && !isCompactingCurrent,
+                                    enabled = !isCompactingCurrent,
+                                    trailingBadge = when {
+                                        isCompactingCurrent -> {
+                                            {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(13.dp),
+                                                    strokeWidth = 1.6.dp,
+                                                    color = colors.fgSecondary,
+                                                )
+                                            }
+                                        }
+                                        isWarningOccupancy -> {
+                                            {
+                                                OrbitLucideIcon(
+                                                    iconRes = OrbitLucideIcons.TriangleAlert,
+                                                    contentDescription = null,
+                                                    tint = colors.warning,
+                                                    size = 13.dp,
+                                                )
+                                            }
+                                        }
+                                        else -> null
+                                    },
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onCompactContext(scopedHostId, activeAgent.agentId)
+                                    },
+                                )
+                                OrbitMenuDivider()
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.nav_fork_conversation),
+                                    lucideIconRes = OrbitLucideIcons.GitFork,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onOpenForkDialog()
+                                    },
+                                )
+                            }
+                            OrbitMenuActionRow(
+                                title = stringResource(
+                                    if (isPinned) R.string.wave1_shell_sidebar_unpin_conv
+                                    else R.string.wave1_shell_sidebar_pin_conv,
+                                ),
+                                lucideIconRes = if (isPinned) OrbitLucideIcons.PinOff else OrbitLucideIcons.Pin,
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onTogglePin(scopedHostId, activeAgent.agentId)
+                                },
+                            )
+                            if (!activeAgent.isPersonalRouter) {
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.header_rename_session),
+                                    lucideIconRes = OrbitLucideIcons.Pencil,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onOpenRenameDialog(scopedHostId, activeAgent.agentId, activeAgent.title)
+                                    },
+                                )
+                            }
+                            OrbitMenuDivider()
+                            OrbitMenuActionRow(
+                                title = stringResource(R.string.header_copy_transcript),
+                                lucideIconRes = OrbitLucideIcons.Copy,
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onCopyTranscript()
+                                },
+                            )
+                            OrbitMenuActionRow(
+                                title = stringResource(R.string.nav_export_transcript),
+                                lucideIconRes = OrbitLucideIcons.Download,
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onExportTranscript()
+                                },
+                            )
+                            OrbitMenuDivider()
+                            if (parentAgentId != null) {
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.header_detach_subagent),
+                                    lucideIconRes = OrbitLucideIcons.ArrowUpRight,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onDetachSubagent(scopedHostId, activeAgent.agentId)
+                                    },
+                                )
+                            }
+                            OrbitMenuActionRow(
+                                title = stringResource(R.string.nav_archive),
+                                lucideIconRes = OrbitLucideIcons.Archive,
+                                isDestructive = true,
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onArchiveSession(scopedHostId, activeAgent.agentId, parentHostId, parentAgentId)
+                                },
+                            )
+                        } else {
+                            WorkspaceEnvironmentMenuItems(
+                                host = host,
+                                compactHostLabel = compactHostLabel,
+                                isConnectionHealthy = isConnectionHealthy,
+                                activeCwd = ui.activeCwd,
+                                isCwdUnset = headerModel.isCwdUnset,
+                                resolvedBranch = resolvedBranch,
+                                activeWorkspaceId = activeWorkspaceId,
+                                isInlineDiffOpen = isInlineDiffOpen,
+                                ui = ui,
+                                onDismissMenu = { moreMenuExpanded = false },
+                                onOpenDirectoryBrowser = onOpenDirectoryBrowser,
+                                onCopyPath = onCopyPath,
+                                onFiles = onFiles,
+                                onToggleDiff = onToggleDiff,
+                                onOpenFullDiff = onOpenFullDiff,
+                                onOpenTerminal = onOpenTerminal,
+                                onOpenWorkspaceBoard = onOpenWorkspaceBoard,
+                                onOpenDevScripts = onOpenDevScripts,
+                                onOpenWorktreeHandoff = onOpenWorktreeHandoff,
+                            )
                         }
                     }
                 }
             }
         } else if (!isWideViewport || (!isBookDualPane && ui.isPermanentDrawerCollapsed)) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .clickable {
-                        haptics.perform(OrbitHapticTier.SELECTION)
-                        onOpenSettings()
-                    },
-                contentAlignment = Alignment.Center,
+            OrbitFloatingHeaderIconButton(
+                onClick = {
+                    haptics.perform(OrbitHapticTier.SELECTION)
+                    onOpenSettings()
+                },
+                contentDescription = stringResource(R.string.nav_settings),
             ) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.Settings,
-                    contentDescription = stringResource(R.string.nav_settings),
+                    contentDescription = null,
                     tint = colors.fgPrimary,
-                    size = 19.dp,
+                    size = 18.dp,
                 )
             }
         }

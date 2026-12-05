@@ -7,28 +7,68 @@ public struct OrbitProviderIcon: View {
     public let provider: FfiProviderKind
     public var size: CGFloat
 
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.displayScale) private var displayScale
+
     @MainActor
-    private static var imageCache: [String: UIImage] = [:]
+    private static let imageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
 
     public init(provider: FfiProviderKind, size: CGFloat = 16) {
         self.provider = provider
         self.size = size
     }
 
-    /// Cached high-DPI original `UIImage` for native UIKit-backed SwiftUI controls (`Picker`, `Menu`, etc.).
+    private static func isMultiColorBrandMark(_ provider: FfiProviderKind) -> Bool {
+        switch provider {
+        case .codex, .claudeCode, .antigravity, .geminiCli, .mistralVibe:
+            return true
+        case .openCode, .cursorAgent, .copilot, .goose, .pi, .kimi, .cline, .augment, .acp:
+            return false
+        }
+    }
+
+    /// Cached high-DPI `UIImage` for SwiftUI views and UIKit-backed controls (`Picker`, `Menu`, etc.).
+    /// Multi-color brand marks always use `.alwaysOriginal`; monochrome marks render with adaptive
+    /// `OrbitPalette.fgPrimary` when `isDark` is provided, or `.alwaysTemplate` when `isDark == nil`
+    /// so UIKit controls tint them automatically across light and dark modes.
     @MainActor
-    public static func uiImage(for provider: FfiProviderKind, size: CGFloat = 18) -> UIImage {
-        let key = "\(provider)_\(Int((size * 10).rounded()))"
-        if let cached = imageCache[key] {
+    public static func uiImage(
+        for provider: FfiProviderKind,
+        size: CGFloat = 18,
+        displayScale: CGFloat? = nil,
+        isDark: Bool? = nil
+    ) -> UIImage {
+        let safeSize = max(size, 1.0)
+        let format = UIGraphicsImageRendererFormat.preferred()
+        let effectiveScale = max(displayScale ?? format.scale, 1.0)
+        let pixelSize = max(1, Int((safeSize * effectiveScale).rounded()))
+        let isMultiColor = isMultiColorBrandMark(provider)
+        let themeKey: String = {
+            if isMultiColor { return "orig" }
+            guard let isDark else { return "tpl" }
+            return isDark ? "1" : "0"
+        }()
+        let cacheKey = "\(provider):\(pixelSize):\(themeKey)" as NSString
+        if let cached = imageCache.object(forKey: cacheKey) {
             return cached
         }
 
-        let format = UIGraphicsImageRendererFormat.preferred()
+        format.scale = effectiveScale
         format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format)
-        let image = renderer.image { rendererCtx in
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: safeSize, height: safeSize), format: format)
+
+        let inkColor: UIColor = {
+            guard let isDark else { return UIColor.black }
+            return UIColor(isDark ? OrbitPalette.graphiteDark.fgPrimary : OrbitPalette.light.fgPrimary)
+        }()
+
+        let rendered = renderer.image { rendererCtx in
             let cg = rendererCtx.cgContext
-            let scale = size / 24.0
+            let scale = safeSize / 24.0
             cg.scaleBy(x: scale, y: scale)
 
             switch provider {
@@ -107,19 +147,141 @@ public struct OrbitProviderIcon: View {
                 )
                 cg.restoreGState()
 
-            default:
+            case .openCode:
                 cg.saveGState()
-                let accent = OrbitPalette.light.providerAccent(provider)
-                cg.setFillColor(UIColor(accent).cgColor)
-                cg.fillEllipse(in: CGRect(x: 3, y: 3, width: 18, height: 18))
-                cg.setFillColor(UIColor.white.withAlphaComponent(0.92).cgColor)
-                cg.fillEllipse(in: CGRect(x: 8.5, y: 8.5, width: 7, height: 7))
+                cg.setFillColor(inkColor.cgColor)
+                cg.addPath(openCodeFrameCGPath)
+                cg.fillPath(using: .evenOdd)
+                cg.setFillColor(inkColor.withAlphaComponent(0.55).cgColor)
+                cg.addPath(openCodeInnerRectCGPath)
+                cg.fillPath()
+                cg.restoreGState()
+
+            case .geminiCli:
+                cg.saveGState()
+                cg.addPath(geminiCGPath)
+                cg.clip(using: .winding)
+                let colors = [
+                    UIColor(Color(hex: "#4E8CFF")).cgColor,
+                    UIColor(Color(hex: "#8B7BFF")).cgColor
+                ] as CFArray
+                let locations: [CGFloat] = [0.0, 1.0]
+                if let gradient = CGGradient(
+                    colorsSpace: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                    colors: colors,
+                    locations: locations
+                ) {
+                    cg.drawLinearGradient(
+                        gradient,
+                        start: CGPoint(x: 3, y: 3),
+                        end: CGPoint(x: 21, y: 21),
+                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                    )
+                }
+                cg.restoreGState()
+
+            case .cursorAgent:
+                cg.saveGState()
+                cg.setFillColor(inkColor.withAlphaComponent(0.35).cgColor)
+                cg.addPath(cursorBackCGPath)
+                cg.fillPath()
+                cg.setFillColor(inkColor.cgColor)
+                cg.addPath(cursorTopCGPath)
+                cg.fillPath()
+                cg.setFillColor(inkColor.withAlphaComponent(0.72).cgColor)
+                cg.addPath(cursorRightCGPath)
+                cg.fillPath()
+                cg.restoreGState()
+
+            case .copilot:
+                cg.saveGState()
+                cg.setFillColor(inkColor.cgColor)
+                cg.addPath(copilotCGPath)
+                cg.fillPath(using: .evenOdd)
+                cg.addPath(copilotLeftEyeCGPath)
+                cg.addPath(copilotRightEyeCGPath)
+                cg.fillPath()
+                cg.restoreGState()
+
+            case .goose:
+                cg.saveGState()
+                cg.setFillColor(inkColor.cgColor)
+                cg.addPath(gooseCGPath)
+                cg.fillPath(using: .winding)
+                cg.restoreGState()
+
+            case .pi:
+                cg.saveGState()
+                cg.setFillColor(inkColor.cgColor)
+                cg.addPath(piCGPath)
+                cg.fillPath(using: .winding)
+                cg.restoreGState()
+
+            case .kimi:
+                cg.saveGState()
+                cg.setFillColor(inkColor.cgColor)
+                cg.addPath(kimiCGPath)
+                cg.fillPath(using: .winding)
+                cg.setFillColor(inkColor.withAlphaComponent(0.6).cgColor)
+                cg.fillEllipse(in: CGRect(x: 16.6, y: 3.6, width: 3.2, height: 3.2))
+                cg.restoreGState()
+
+            case .cline:
+                cg.saveGState()
+                cg.setStrokeColor(inkColor.cgColor)
+                cg.setLineWidth(2.0)
+                cg.addPath(clineFrameCGPath)
+                cg.strokePath()
+                cg.setLineCap(.round)
+                cg.setLineJoin(.round)
+                cg.addPath(clinePromptCGPath)
+                cg.strokePath()
+                cg.restoreGState()
+
+            case .mistralVibe:
+                cg.saveGState()
+                cg.setFillColor(UIColor(Color(hex: "#F59E0B")).cgColor)
+                cg.fill(CGRect(x: 3, y: 4, width: 3.6, height: 3.2))
+                cg.fill(CGRect(x: 17.4, y: 4, width: 3.6, height: 3.2))
+                cg.setFillColor(UIColor(Color(hex: "#F97316")).cgColor)
+                cg.fill(CGRect(x: 3, y: 7.6, width: 7.2, height: 3.2))
+                cg.fill(CGRect(x: 13.8, y: 7.6, width: 7.2, height: 3.2))
+                cg.setFillColor(UIColor(Color(hex: "#EA580C")).cgColor)
+                cg.fill(CGRect(x: 3, y: 11.2, width: 18, height: 3.2))
+                cg.setFillColor(UIColor(Color(hex: "#C2410C")).cgColor)
+                cg.fill(CGRect(x: 3, y: 14.8, width: 3.6, height: 4.8))
+                cg.fill(CGRect(x: 10.2, y: 14.8, width: 3.6, height: 4.8))
+                cg.fill(CGRect(x: 17.4, y: 14.8, width: 3.6, height: 4.8))
+                cg.restoreGState()
+
+            case .augment:
+                cg.saveGState()
+                cg.setFillColor(inkColor.cgColor)
+                cg.addPath(augmentCGPath)
+                cg.fillPath(using: .evenOdd)
+                cg.restoreGState()
+
+            case .acp:
+                cg.saveGState()
+                let acpInk = inkColor.withAlphaComponent(0.85).cgColor
+                cg.setStrokeColor(acpInk)
+                cg.setLineWidth(1.8)
+                cg.setLineJoin(.round)
+                cg.addPath(acpHexCGPath)
+                cg.strokePath()
+                cg.setFillColor(acpInk)
+                cg.fillEllipse(in: CGRect(x: 9.4, y: 9.4, width: 5.2, height: 5.2))
+                cg.setLineWidth(1.7)
+                cg.setLineCap(.round)
+                cg.addPath(acpSpokesCGPath)
+                cg.strokePath()
                 cg.restoreGState()
             }
         }
-        .withRenderingMode(.alwaysOriginal)
 
-        imageCache[key] = image
+        let renderingMode: UIImage.RenderingMode = (isMultiColor || isDark != nil) ? .alwaysOriginal : .alwaysTemplate
+        let image = rendered.withRenderingMode(renderingMode)
+        imageCache.setObject(image, forKey: cacheKey, cost: pixelSize * pixelSize * 4)
         return image
     }
 
@@ -146,7 +308,7 @@ public struct OrbitProviderIcon: View {
     }
 
     public var body: some View {
-        Image(uiImage: Self.uiImage(for: provider, size: size))
+        Image(uiImage: Self.uiImage(for: provider, size: size, displayScale: displayScale, isDark: palette.isDark))
             .resizable()
             .frame(width: size, height: size)
             .accessibilityHidden(true)
@@ -166,7 +328,87 @@ public struct OrbitProviderIcon: View {
         "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"
     )
 
-    // MARK: - Minimal W3C SVG Path Parser (M/L/H/V/C/A/Z)
+    private static let openCodeFrameCGPath: CGPath = parseSVGPath(
+        "M4 4.5A1.5 1.5 0 0 1 5.5 3h13A1.5 1.5 0 0 1 20 4.5v15a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19.5v-15Zm3 1.5v12h10V6H7Z"
+    )
+
+    private static let openCodeInnerRectCGPath: CGPath = CGPath(
+        roundedRect: CGRect(x: 9.5, y: 10, width: 5, height: 5.5),
+        cornerWidth: 0.75,
+        cornerHeight: 0.75,
+        transform: nil
+    )
+
+    private static let geminiCGPath: CGPath = parseSVGPath(
+        "M12 2c.6 5.2 4.8 9.4 10 10-5.2.6-9.4 4.8-10 10-.6-5.2-4.8-9.4-10-10 5.2-.6 9.4-4.8 10-10Z"
+    )
+
+    private static let cursorBackCGPath: CGPath = parseSVGPath(
+        "M12 2.2 20.5 7.1v9.8L12 21.8 3.5 16.9V7.1L12 2.2Z"
+    )
+
+    private static let cursorTopCGPath: CGPath = parseSVGPath(
+        "M12 2.2 20.5 7.1 12 12 3.5 7.1 12 2.2Z"
+    )
+
+    private static let cursorRightCGPath: CGPath = parseSVGPath(
+        "M12 12v9.8l8.5-4.9V7.1L12 12Z"
+    )
+
+    private static let copilotCGPath: CGPath = parseSVGPath(
+        "M7.5 6.2C9 5.4 10.5 5 12 5s3 .4 4.5 1.2c2.1 1.1 3.7 3.1 4.2 5.4l.7 3.1a2 2 0 0 1-1.9 2.4h-1.8a3.2 3.2 0 0 1-2.8 1.9H9.1a3.2 3.2 0 0 1-2.8-1.9H4.5a2 2 0 0 1-1.9-2.4l.7-3.1c.5-2.3 2.1-4.3 4.2-5.4ZM7.8 11a2.2 2.2 0 0 0-2.1 1.7l-.3 1.4A1.5 1.5 0 0 0 6.9 16h10.2a1.5 1.5 0 0 0 1.5-1.9l-.3-1.4A2.2 2.2 0 0 0 16.2 11H7.8Z"
+    )
+
+    private static let copilotLeftEyeCGPath: CGPath = CGPath(
+        roundedRect: CGRect(x: 8.6, y: 12.4, width: 1.8, height: 2.4),
+        cornerWidth: 0.9,
+        cornerHeight: 0.9,
+        transform: nil
+    )
+
+    private static let copilotRightEyeCGPath: CGPath = CGPath(
+        roundedRect: CGRect(x: 13.6, y: 12.4, width: 1.8, height: 2.4),
+        cornerWidth: 0.9,
+        cornerHeight: 0.9,
+        transform: nil
+    )
+
+    private static let gooseCGPath: CGPath = parseSVGPath(
+        "M15.6 4.2a3.4 3.4 0 0 1 3.3 2.7l2.1.7-2.2 1.2a5.8 5.8 0 0 1-3 3.7l-1.3.7c.7 2.2-.3 4.8-2.6 5.9L5 20.4l3.5-4.1c-2.5-.8-4.1-3.3-3.7-6 .5-3.2 3.5-5.3 6.7-4.8l1.2.2c.6-.9 1.7-1.5 2.9-1.5Z"
+    )
+
+    private static let piCGPath: CGPath = parseSVGPath(
+        "M4.5 7.2c0-.7.6-1.2 1.2-1.2h12.6a1.2 1.2 0 1 1 0 2.4h-2v7.2c0 .9.4 1.3 1.1 1.3.4 0 .7-.1 1-.3a1 1 0 0 1 1.1 1.6c-.7.5-1.6.8-2.6.8-1.9 0-3.1-1.2-3.1-3.3V8.4h-3.6v6.5c0 2.1-.9 3.6-2.5 4.4a1.2 1.2 0 0 1-1.1-2.1c.8-.4 1.2-1.1 1.2-2.3V8.4H5.7c-.6 0-1.2-.5-1.2-1.2Z"
+    )
+
+    private static let kimiCGPath: CGPath = parseSVGPath(
+        "M6.2 4.5a1.3 1.3 0 0 1 2.6 0v6.2l6.1-6.2a1.3 1.3 0 1 1 1.9 1.8l-5.3 5.4 5.7 6.5a1.3 1.3 0 1 1-2 1.7l-6.4-7.3v6.9a1.3 1.3 0 1 1-2.6 0v-15Z"
+    )
+
+    private static let clineFrameCGPath: CGPath = CGPath(
+        roundedRect: CGRect(x: 2.8, y: 4.2, width: 18.4, height: 15.6),
+        cornerWidth: 3.2,
+        cornerHeight: 3.2,
+        transform: nil
+    )
+
+    private static let clinePromptCGPath: CGPath = parseSVGPath(
+        "m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4"
+    )
+
+    private static let augmentCGPath: CGPath = parseSVGPath(
+        "M12 3.2 20.2 19.5h-3.4l-1.8-3.7H9l-1.8 3.7H3.8L12 3.2Zm0 5.5-1.9 4.3h3.8L12 8.7Z"
+    )
+
+    private static let acpHexCGPath: CGPath = parseSVGPath(
+        "M12 2.5L20.2 7.25V16.75L12 21.5L3.8 16.75V7.25L12 2.5Z"
+    )
+
+    private static let acpSpokesCGPath: CGPath = parseSVGPath(
+        "M12 5.4V9.2M17.5 15.2L14.3 13.3M6.5 15.2L9.7 13.3"
+    )
+
+    // MARK: - Minimal W3C SVG Path Parser (M/L/H/V/C/S/A/Z)
 
     private static func parseSVGPath(_ d: String) -> CGPath {
         let path = CGMutablePath()
@@ -234,6 +476,7 @@ public struct OrbitProviderIcon: View {
 
         var current = CGPoint.zero
         var subpathStart = CGPoint.zero
+        var lastCubicControl: CGPoint?
         var cmd: UInt8 = 0
 
         while idx < count {
@@ -253,6 +496,7 @@ public struct OrbitProviderIcon: View {
                 path.move(to: pt)
                 current = pt
                 subpathStart = pt
+                lastCubicControl = nil
                 // Subsequent coordinate pairs are implicit L / l
                 cmd = rel ? 108 : 76
 
@@ -265,6 +509,7 @@ public struct OrbitProviderIcon: View {
                     path.addLine(to: pt)
                     current = pt
                 } while hasMoreNumbers()
+                lastCubicControl = nil
 
             case 72, 104: // H / h
                 let rel = (cmd == 104)
@@ -274,6 +519,7 @@ public struct OrbitProviderIcon: View {
                     path.addLine(to: pt)
                     current = pt
                 } while hasMoreNumbers()
+                lastCubicControl = nil
 
             case 86, 118: // V / v
                 let rel = (cmd == 118)
@@ -283,6 +529,7 @@ public struct OrbitProviderIcon: View {
                     path.addLine(to: pt)
                     current = pt
                 } while hasMoreNumbers()
+                lastCubicControl = nil
 
             case 67, 99: // C / c
                 let rel = (cmd == 99)
@@ -294,6 +541,25 @@ public struct OrbitProviderIcon: View {
                     let c2 = rel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
                     let end = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
                     path.addCurve(to: end, control1: c1, control2: c2)
+                    lastCubicControl = c2
+                    current = end
+                } while hasMoreNumbers()
+
+            case 83, 115: // S / s (smooth cubic Bézier)
+                let rel = (cmd == 115)
+                repeat {
+                    let x2 = readNumber(), y2 = readNumber()
+                    let x = readNumber(), y = readNumber()
+                    let c1: CGPoint = {
+                        if let prev = lastCubicControl {
+                            return CGPoint(x: 2 * current.x - prev.x, y: 2 * current.y - prev.y)
+                        }
+                        return current
+                    }()
+                    let c2 = rel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
+                    let end = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                    path.addCurve(to: end, control1: c1, control2: c2)
+                    lastCubicControl = c2
                     current = end
                 } while hasMoreNumbers()
 
@@ -320,12 +586,15 @@ public struct OrbitProviderIcon: View {
                     )
                     current = end
                 } while hasMoreNumbers()
+                lastCubicControl = nil
 
             case 90, 122: // Z / z
                 path.closeSubpath()
                 current = subpathStart
+                lastCubicControl = nil
 
             default:
+                lastCubicControl = nil
                 idx += 1
             }
         }

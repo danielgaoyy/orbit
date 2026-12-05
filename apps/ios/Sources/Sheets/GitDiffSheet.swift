@@ -100,11 +100,108 @@ private enum GitDiffHeuristics {
     }
 }
 
+// MARK: - Lightweight Diff Projection Cache Types
+
+private struct DiffFileDigest: Equatable {
+    let path: String
+    let additions: UInt32
+    let deletions: UInt32
+    let lineCount: Int
+    let firstLine: String?
+    let lastLine: String?
+
+    init(file: FfiDiffFile) {
+        self.path = file.path
+        self.additions = file.additions
+        self.deletions = file.deletions
+        self.lineCount = file.lines.count
+        self.firstLine = file.lines.first?.content
+        self.lastLine = file.lines.last?.content
+    }
+}
+
+private struct ReviewRevisionKey: Equatable {
+    let hostId: String
+    let cwd: String
+    let revision: UInt64
+    let statusRevision: UInt64
+    let diffRevision: UInt64
+    let cwdIdentityEpoch: UInt64
+    let diffFileCount: Int
+    let changedFileCount: Int
+    let staged: Bool
+
+    init(_ review: FfiGitReview) {
+        self.hostId = review.hostId
+        self.cwd = review.cwd
+        self.revision = review.revision
+        self.statusRevision = review.statusRevision
+        self.diffRevision = review.diffRevision
+        self.cwdIdentityEpoch = review.cwdIdentityEpoch
+        self.diffFileCount = review.diffFiles.count
+        self.changedFileCount = review.changedFiles.count
+        self.staged = review.staged
+    }
+}
+
+private struct DiffProjectionKey: Equatable {
+    let scope: OrbitGitReviewScope
+    let targetHostId: String
+    let targetCwd: String
+    let matchesStoreTarget: Bool
+    let localReviewVersion: UInt64
+    let unstagedKey: ReviewRevisionKey?
+    let stagedKey: ReviewRevisionKey?
+    let storeReviewKey: ReviewRevisionKey?
+    let storeStagedMode: Bool
+    let storeStagedCacheDigest: [DiffFileDigest]
+    let storeUnstagedCacheDigest: [DiffFileDigest]
+    let trimmedLowerFilter: String
+    let fallbackDigest: [DiffFileDigest]
+}
+
+private struct CachedDiffProjection {
+    var key: DiffProjectionKey? = nil
+    var baseDiffFiles: [FfiDiffFile] = []
+    var effectiveDiffFiles: [FfiDiffFile] = []
+    var filteredDiffFiles: [FfiDiffFile] = []
+    var totalChangedCount: Int = 0
+    var totalAdditions: Int = 0
+    var totalDeletions: Int = 0
+    var untrackedPaths: Set<String> = []
+    var autoCollapsedByPath: [String: Bool] = [:]
+    var hunkOffsetsByPath: [String: [Int]] = [:]
+    var gutterDigitsByPath: [String: Int] = [:]
+}
+
+/// Isolated observer for `.all` empty-review fallback so `GitDiffWorkspacePanel` never re-renders
+/// at 20–40 Hz on streaming assistant token deltas (I21-01).
+private struct SessionTurnDiffsFallbackBridge: View {
+    @ObservedObject var stageState: OrbitStageStreamState
+    let onUpdate: ([FfiDiffFile]) -> Void
+
+    private var digest: [DiffFileDigest] {
+        (stageState.agentStage?.sessionTurnDiffs ?? []).map(DiffFileDigest.init(file:))
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onAppear {
+                onUpdate(stageState.agentStage?.sessionTurnDiffs ?? [])
+            }
+            .onChange(of: digest) { _ in
+                onUpdate(stageState.agentStage?.sessionTurnDiffs ?? [])
+            }
+    }
+}
+
 // MARK: - Shared Git Review Workspace Panel
 
 private struct GitDiffWorkspacePanel: View {
     @ObservedObject var store: OrbitIosStore
-    @ObservedObject private var stageState: OrbitStageStreamState
     let isModalSheet: Bool
     let targetHostId: String?
     let targetRootCwd: String?
@@ -114,10 +211,13 @@ private struct GitDiffWorkspacePanel: View {
 
     // Scoped Git Review & Race-Guard State (H-41, H-47)
     @State private var reviewGeneration: UInt64 = 0
+    @State private var localReviewVersion: UInt64 = 0
     @State private var activeScope: OrbitHostRequestScope? = nil
     @State private var scopedCwd: String = ""
     @State private var confirmedUnstagedReview: FfiGitReview? = nil
     @State private var confirmedStagedReview: FfiGitReview? = nil
+    @State private var fallbackSessionTurnDiffs: [FfiDiffFile] = []
+    @State private var cachedProjection = CachedDiffProjection()
     @State private var lastConfirmedCwdEpoch: UInt64 = 0
     @State private var isLoadingDiff: Bool = false
     @State private var isReverifyingDiff: Bool = false
@@ -131,6 +231,7 @@ private struct GitDiffWorkspacePanel: View {
     @State private var scopedConflicts: [GitConflictFile] = []
     @State private var scopedRebaseStatus: GitRebaseStatus? = nil
     @State private var refreshTask: Task<Void, Never>? = nil
+    @State private var pendingJumpTask: Task<Void, Never>? = nil
 
     private enum ActiveInlinePanel: Hashable, Identifiable {
         var id: Self { self }
@@ -184,11 +285,23 @@ private struct GitDiffWorkspacePanel: View {
         onClose: @escaping () -> Void
     ) {
         self.store = store
-        self._stageState = ObservedObject(wrappedValue: store.stageState)
         self.isModalSheet = isModalSheet
         self.targetHostId = targetHostId
         self.targetRootCwd = targetRootCwd
         self.onClose = onClose
+    }
+
+    private var targetHost: FfiHostCard? {
+        guard !currentTargetHostId.isEmpty else { return nil }
+        return store.hosts.first(where: { $0.hostId == currentTargetHostId })
+    }
+
+    private var compactTargetHostLabel: String? {
+        guard store.hosts.count > 1, !currentTargetHostId.isEmpty else { return nil }
+        if let host = targetHost {
+            return OrbitFormatters.compactHostLabel(for: host, in: store.hosts)
+        }
+        return OrbitFormatters.compactHostLabel(hostId: currentTargetHostId, displayName: "", in: store.hosts)
     }
 
     private var currentTargetHostId: String {
@@ -233,7 +346,49 @@ private struct GitDiffWorkspacePanel: View {
         }
     }
 
-    private var effectiveDiffFiles: [FfiDiffFile] {
+    private var trimmedFilterQuery: String {
+        store.diffFileFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func makeProjectionKey() -> DiffProjectionKey {
+        let usesStoreFallback = confirmedUnstagedReview == nil && confirmedStagedReview == nil
+        let matchedStore = usesStoreFallback ? matchedStoreGitReview : nil
+        let storeCacheKey = matchedStore.map { "\($0.hostId)::\(OrbitPathLogic.normalizePath($0.cwd))" }
+        let stagedCacheDigest: [DiffFileDigest] = {
+            guard usesStoreFallback, let matchedStore else { return [] }
+            let direct = storeCacheKey.flatMap { store.gitStagedDiffCache[$0] }
+                ?? store.gitStagedDiffCache["\(matchedStore.hostId)::\(matchedStore.cwd)"]
+                ?? []
+            return direct.map(DiffFileDigest.init(file:))
+        }()
+        let unstagedCacheDigest: [DiffFileDigest] = {
+            guard usesStoreFallback, let matchedStore else { return [] }
+            let direct = storeCacheKey.flatMap { store.gitUnstagedDiffCache[$0] }
+                ?? store.gitUnstagedDiffCache["\(matchedStore.hostId)::\(matchedStore.cwd)"]
+                ?? []
+            return direct.map(DiffFileDigest.init(file:))
+        }()
+        let fallbackDigest: [DiffFileDigest] = store.gitReviewScope == .all && matchesStoreTarget
+            ? fallbackSessionTurnDiffs.map(DiffFileDigest.init(file:))
+            : []
+        return DiffProjectionKey(
+            scope: store.gitReviewScope,
+            targetHostId: currentTargetHostId,
+            targetCwd: currentTargetCwd,
+            matchesStoreTarget: matchesStoreTarget,
+            localReviewVersion: localReviewVersion,
+            unstagedKey: confirmedUnstagedReview.map(ReviewRevisionKey.init),
+            stagedKey: confirmedStagedReview.map(ReviewRevisionKey.init),
+            storeReviewKey: matchedStore.map(ReviewRevisionKey.init),
+            storeStagedMode: usesStoreFallback ? store.gitStagedMode : false,
+            storeStagedCacheDigest: stagedCacheDigest,
+            storeUnstagedCacheDigest: unstagedCacheDigest,
+            trimmedLowerFilter: trimmedFilterQuery.lowercased(),
+            fallbackDigest: fallbackDigest
+        )
+    }
+
+    private func buildDiffProjection(for key: DiffProjectionKey) -> CachedDiffProjection {
         let unstaged = confirmedUnstagedReview
         let staged = confirmedStagedReview
 
@@ -256,85 +411,142 @@ private struct GitDiffWorkspacePanel: View {
             )
         }
 
+        let baseFiles: [FfiDiffFile]
         if unstaged == nil && staged == nil {
             if matchedStoreGitReview != nil {
-                return store.effectiveGitDiffFiles(for: store.gitReviewScope)
+                baseFiles = store.effectiveGitDiffFiles(for: key.scope)
+            } else {
+                baseFiles = []
             }
-            return []
-        }
+        } else {
+            switch key.scope {
+            case .staged:
+                let base = staged?.diffFiles ?? []
+                var seen = Set(base.map(\.path))
+                var merged = base
+                for entry in (staged?.changedFiles ?? unstaged?.changedFiles ?? []) where entry.staged && !seen.contains(entry.path) {
+                    seen.insert(entry.path)
+                    merged.append(syntheticEntry(for: entry))
+                }
+                baseFiles = merged
 
-        switch store.gitReviewScope {
-        case .staged:
-            let base = staged?.diffFiles ?? []
-            var seen = Set(base.map(\.path))
-            var merged = base
-            for entry in (staged?.changedFiles ?? unstaged?.changedFiles ?? []) where entry.staged && !seen.contains(entry.path) {
-                seen.insert(entry.path)
-                merged.append(syntheticEntry(for: entry))
-            }
-            return merged
+            case .workingTree:
+                let base = unstaged?.diffFiles ?? []
+                var seen = Set(base.map(\.path))
+                var merged = base
+                for entry in (unstaged?.changedFiles ?? staged?.changedFiles ?? []) where (!entry.staged || entry.untracked) && !seen.contains(entry.path) {
+                    seen.insert(entry.path)
+                    merged.append(syntheticEntry(for: entry))
+                }
+                baseFiles = merged
 
-        case .workingTree:
-            let base = unstaged?.diffFiles ?? []
-            var seen = Set(base.map(\.path))
-            var merged = base
-            for entry in (unstaged?.changedFiles ?? staged?.changedFiles ?? []) where (!entry.staged || entry.untracked) && !seen.contains(entry.path) {
-                seen.insert(entry.path)
-                merged.append(syntheticEntry(for: entry))
-            }
-            return merged
-
-        case .all:
-            var mergedByPath: [String: FfiDiffFile] = [:]
-            var orderedPaths: [String] = []
-            for file in (unstaged?.diffFiles ?? []) {
-                mergedByPath[file.path] = file
-                orderedPaths.append(file.path)
-            }
-            for file in (staged?.diffFiles ?? []) {
-                if let existing = mergedByPath[file.path] {
-                    mergedByPath[file.path] = FfiDiffFile(
-                        path: file.path,
-                        additions: existing.additions + file.additions,
-                        deletions: existing.deletions + file.deletions,
-                        lines: existing.lines + file.lines
-                    )
-                } else {
+            case .all:
+                var mergedByPath: [String: FfiDiffFile] = [:]
+                var orderedPaths: [String] = []
+                for file in (unstaged?.diffFiles ?? []) {
                     mergedByPath[file.path] = file
                     orderedPaths.append(file.path)
                 }
+                for file in (staged?.diffFiles ?? []) {
+                    if let existing = mergedByPath[file.path] {
+                        mergedByPath[file.path] = FfiDiffFile(
+                            path: file.path,
+                            additions: existing.additions + file.additions,
+                            deletions: existing.deletions + file.deletions,
+                            lines: existing.lines + file.lines
+                        )
+                    } else {
+                        mergedByPath[file.path] = file
+                        orderedPaths.append(file.path)
+                    }
+                }
+                for entry in (unstaged?.changedFiles ?? staged?.changedFiles ?? []) where mergedByPath[entry.path] == nil {
+                    mergedByPath[entry.path] = syntheticEntry(for: entry)
+                    orderedPaths.append(entry.path)
+                }
+                baseFiles = orderedPaths.compactMap { mergedByPath[$0] }
             }
-            for entry in (unstaged?.changedFiles ?? staged?.changedFiles ?? []) where mergedByPath[entry.path] == nil {
-                mergedByPath[entry.path] = syntheticEntry(for: entry)
-                orderedPaths.append(entry.path)
-            }
-            let out = orderedPaths.compactMap { mergedByPath[$0] }
-            if out.isEmpty, matchesStoreTarget, let sessionDiffs = store.agentStage?.sessionTurnDiffs, !sessionDiffs.isEmpty {
-                return sessionDiffs
-            }
-            return out
         }
-    }
 
-    private var trimmedFilterQuery: String {
-        store.diffFileFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var filteredDiffFiles: [FfiDiffFile] {
-        let q = trimmedFilterQuery.lowercased()
-        guard !q.isEmpty else { return effectiveDiffFiles }
-        return effectiveDiffFiles.filter { file in
-            file.path.lowercased().contains(q)
-                || OrbitPathLogic.basename(file.path).lowercased().contains(q)
+        let effectiveFiles: [FfiDiffFile]
+        if key.scope == .all && baseFiles.isEmpty && key.matchesStoreTarget {
+            if !fallbackSessionTurnDiffs.isEmpty {
+                effectiveFiles = fallbackSessionTurnDiffs
+            } else if let sessionDiffs = store.agentStage?.sessionTurnDiffs, !sessionDiffs.isEmpty {
+                effectiveFiles = sessionDiffs
+            } else {
+                effectiveFiles = []
+            }
+        } else {
+            effectiveFiles = baseFiles
         }
+
+        let filteredFiles: [FfiDiffFile]
+        if key.trimmedLowerFilter.isEmpty {
+            filteredFiles = effectiveFiles
+        } else {
+            let q = key.trimmedLowerFilter
+            filteredFiles = effectiveFiles.filter { file in
+                file.path.lowercased().contains(q)
+                    || OrbitPathLogic.basename(file.path).lowercased().contains(q)
+            }
+        }
+
+        var totalAdds = 0
+        var totalDels = 0
+        var autoCollapsed: [String: Bool] = [:]
+        var hunkOffsets: [String: [Int]] = [:]
+        var gutterDigits: [String: Int] = [:]
+        autoCollapsed.reserveCapacity(effectiveFiles.count)
+        hunkOffsets.reserveCapacity(effectiveFiles.count)
+        gutterDigits.reserveCapacity(effectiveFiles.count)
+
+        for file in effectiveFiles {
+            totalAdds += Int(file.additions)
+            totalDels += Int(file.deletions)
+            autoCollapsed[file.path] = GitDiffHeuristics.shouldAutoCollapse(path: file.path)
+
+            var offsets: [Int] = []
+            var maxLineNo: UInt32 = 0
+            for (idx, line) in file.lines.enumerated() {
+                if line.kind == .hunkHeader {
+                    offsets.append(idx)
+                }
+                if let oldLine = line.oldLine, oldLine > maxLineNo {
+                    maxLineNo = oldLine
+                }
+                if let newLine = line.newLine, newLine > maxLineNo {
+                    maxLineNo = newLine
+                }
+            }
+            hunkOffsets[file.path] = offsets
+            gutterDigits[file.path] = max(2, String(max(1, maxLineNo)).count)
+        }
+
+        var untracked: Set<String> = []
+        for entry in (activeReview?.changedFiles ?? []) where entry.untracked || entry.status.contains("?") {
+            untracked.insert(entry.path)
+        }
+
+        return CachedDiffProjection(
+            key: key,
+            baseDiffFiles: baseFiles,
+            effectiveDiffFiles: effectiveFiles,
+            filteredDiffFiles: filteredFiles,
+            totalChangedCount: max(effectiveFiles.count, activeReview?.changedFiles.count ?? 0),
+            totalAdditions: totalAdds,
+            totalDeletions: totalDels,
+            untrackedPaths: untracked,
+            autoCollapsedByPath: autoCollapsed,
+            hunkOffsetsByPath: hunkOffsets,
+            gutterDigitsByPath: gutterDigits
+        )
     }
 
-    private var areAnyFilteredFilesExpanded: Bool {
-        filteredDiffFiles.contains(where: { isFileExpanded($0.path) })
-    }
-
-    private var totalChangedCount: Int {
-        max(effectiveDiffFiles.count, activeReview?.changedFiles.count ?? 0)
+    private func syncProjectionIfNeeded() {
+        let key = makeProjectionKey()
+        guard cachedProjection.key != key else { return }
+        cachedProjection = buildDiffProjection(for: key)
     }
 
     private var displayedError: String? {
@@ -343,43 +555,50 @@ private struct GitDiffWorkspacePanel: View {
         return nil
     }
 
-    private func isFileExpanded(_ path: String) -> Bool {
+    private func isFileExpanded(_ path: String, projection: CachedDiffProjection) -> Bool {
         if let explicit = expandedOverrides[path] {
             return explicit
         }
-        return !GitDiffHeuristics.shouldAutoCollapse(path: path)
+        let autoCollapsed = projection.autoCollapsedByPath[path] ?? GitDiffHeuristics.shouldAutoCollapse(path: path)
+        return !autoCollapsed
     }
 
-    private func isUntrackedPath(_ path: String) -> Bool {
-        let entries = activeReview?.changedFiles ?? []
-        return entries.contains(where: { $0.path == path && ($0.untracked || $0.status.contains("?")) })
-    }
-
-    private func toggleAllFilteredFiles() {
+    private func toggleAllFilteredFiles(projection: CachedDiffProjection, anyExpanded: Bool) {
         OrbitHaptics.trigger(.selection)
         OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
-            if areAnyFilteredFilesExpanded {
-                for file in filteredDiffFiles {
+            if anyExpanded {
+                for file in projection.filteredDiffFiles {
                     expandedOverrides[file.path] = false
                 }
             } else {
-                let hasNonGenerated = filteredDiffFiles.contains {
-                    !GitDiffHeuristics.shouldAutoCollapse(path: $0.path)
+                let hasNonGenerated = projection.filteredDiffFiles.contains { file in
+                    !(projection.autoCollapsedByPath[file.path] ?? GitDiffHeuristics.shouldAutoCollapse(path: file.path))
                 }
-                for file in filteredDiffFiles {
-                    expandedOverrides[file.path] = hasNonGenerated
-                        ? !GitDiffHeuristics.shouldAutoCollapse(path: file.path)
-                        : true
+                for file in projection.filteredDiffFiles {
+                    let autoCollapsed = projection.autoCollapsedByPath[file.path]
+                        ?? GitDiffHeuristics.shouldAutoCollapse(path: file.path)
+                    expandedOverrides[file.path] = hasNonGenerated ? !autoCollapsed : true
                 }
             }
         }
     }
 
     var body: some View {
+        let projectionKey = makeProjectionKey()
+        let projection = cachedProjection.key == projectionKey
+            ? cachedProjection
+            : buildDiffProjection(for: projectionKey)
+        let anyFilteredExpanded = projection.filteredDiffFiles.contains {
+            isFileExpanded($0.path, projection: projection)
+        }
+        let needsSessionFallbackObserver = store.gitReviewScope == .all
+            && matchesStoreTarget
+            && projection.baseDiffFiles.isEmpty
+
         VStack(spacing: 0) {
             headerBar
-            branchAndStagedControls
-            gitWriteActionsBar
+            branchAndStagedControls(projection: projection, anyFilteredExpanded: anyFilteredExpanded)
+            gitWriteActionsBar(totalChangedCount: projection.totalChangedCount)
 
             if let rebase = scopedRebaseStatus, rebase.inProgress {
                 rebaseProgressBanner(rebase)
@@ -394,30 +613,57 @@ private struct GitDiffWorkspacePanel: View {
                 errorBanner(err)
             }
 
-            if diffUnverified && !effectiveDiffFiles.isEmpty {
-                HStack {
+            if diffUnverified && !projection.effectiveDiffFiles.isEmpty {
+                HStack(spacing: OrbitSpacing.sm) {
                     Text(diffVerificationError ?? OrbitL10n.tr("Diff could not be verified"))
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.warning)
-                    Spacer()
-                    Button(OrbitL10n.tr("Retry")) {
+                        .lineLimit(2)
+                    Spacer(minLength: OrbitSpacing.xs)
+                    Button {
+                        OrbitHaptics.trigger(.selection)
                         Task { await refreshScopedGitReview(triggerRemote: true) }
+                    } label: {
+                        Text(OrbitL10n.tr("Retry"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.primary)
+                            .padding(.horizontal, OrbitSpacing.sm)
+                            .orbitHitTarget()
                     }
-                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.vertical, 2)
+                .background(palette.warning.opacity(palette.isDark ? 0.12 : 0.08))
             }
 
             OrbitHairline()
-            diffScrollBody
+            diffScrollBody(projection: projection)
         }
-        .onAppear { resetScopedReview() }
+        .background {
+            if needsSessionFallbackObserver {
+                SessionTurnDiffsFallbackBridge(stageState: store.stageState) { diffs in
+                    guard fallbackSessionTurnDiffs != diffs else { return }
+                    fallbackSessionTurnDiffs = diffs
+                    localReviewVersion &+= 1
+                }
+            }
+        }
+        .onAppear {
+            syncProjectionIfNeeded()
+            resetScopedReview()
+        }
         .onDisappear {
             collabMetadataGeneration &+= 1
             reviewGeneration &+= 1
             activeScope = nil
             refreshTask?.cancel()
             refreshTask = nil
+            pendingJumpTask?.cancel()
+            pendingJumpTask = nil
+        }
+        .onChange(of: projectionKey) { _ in
+            syncProjectionIfNeeded()
         }
         .onChange(of: store.hostSelectionEpoch) { _ in resetScopedReview() }
         .onChange(of: targetHostId) { _ in resetScopedReview() }
@@ -453,7 +699,7 @@ private struct GitDiffWorkspacePanel: View {
                     if let err = displayedError {
                         errorBanner(err)
                     }
-                    inlineActionPanel(panel)
+                    inlineActionPanel(panel, totalChangedCount: projection.totalChangedCount)
                 }
                 .padding(OrbitSpacing.lg)
             }
@@ -490,74 +736,152 @@ private struct GitDiffWorkspacePanel: View {
     // MARK: - Clean Single Header
 
     private var headerBar: some View {
-        HStack(spacing: OrbitSpacing.sm) {
-            Text(OrbitL10n.tr("Git Review"))
-                .font(OrbitTypography.title)
-                .foregroundStyle(palette.fgPrimary)
+        HStack(spacing: OrbitSpacing.xs) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Git Review"))
+                        .font(OrbitTypography.title)
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
 
-            if isReverifyingDiff || isMutating {
-                OrbitSpinnerRingView(color: palette.fgSecondary, size: 13)
+                    if isReverifyingDiff || isMutating {
+                        OrbitSpinnerRingView(color: palette.fgSecondary, size: 13)
+                    }
+                }
+
+                if let hostLabel = compactTargetHostLabel {
+                    HStack(spacing: 5) {
+                        if let state = targetHost?.connectionState {
+                            Circle()
+                                .fill(palette.connectionColor(state))
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                        }
+                        Text(hostLabel)
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
             }
 
-            Spacer()
+            Spacer(minLength: OrbitSpacing.xs)
+
+            Button {
+                OrbitHaptics.trigger(.selection)
+                refreshTask?.cancel()
+                refreshTask = Task {
+                    await refreshScopedGitReview(triggerRemote: true)
+                    guard !Task.isCancelled else { return }
+                    await refreshScopedCollabMetadata()
+                }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .frame(width: 32, height: 32)
+                    .background(palette.subtleFill, in: Circle())
+                    .orbitHitTarget()
+            }
+            .buttonStyle(.plain)
+            .disabled(isLoadingDiff || isReverifyingDiff || isMutating)
+            .opacity((isLoadingDiff || isReverifyingDiff || isMutating) ? 0.45 : 1.0)
+            .accessibilityLabel(OrbitL10n.tr("Refresh"))
 
             if isModalSheet {
                 Button(action: onClose) {
                     Text(OrbitL10n.tr("Done"))
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.primary)
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
+                        .padding(.horizontal, OrbitSpacing.xs)
+                        .orbitHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(OrbitL10n.tr("Close Git Review"))
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .frame(height: 50)
+        .padding(.vertical, OrbitSpacing.xs)
+        .frame(minHeight: 50)
     }
 
     // MARK: - Branch + Ahead/Behind + Scope Switcher + Filter
 
-    private var branchAndStagedControls: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+    private func branchAndStagedControls(
+        projection: CachedDiffProjection,
+        anyFilteredExpanded: Bool
+    ) -> some View {
+        let branchName = activeReview?.branch ?? (matchesStoreTarget ? store.activeGitBranch : nil) ?? "HEAD"
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
                 HStack(spacing: OrbitSpacing.xs) {
                     Image(systemName: "arrow.triangle.branch")
                         .font(OrbitTypography.iconMicro)
                         .foregroundStyle(palette.primary)
+                        .accessibilityHidden(true)
 
-                    Text(activeReview?.branch ?? (matchesStoreTarget ? store.activeGitBranch : nil) ?? "HEAD")
+                    Text(branchName)
                         .font(OrbitTypography.code(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .padding(.horizontal, OrbitSpacing.sm + 2)
                 .padding(.vertical, 4)
                 .background(palette.subtleFill)
                 .clipShape(Capsule())
+                .accessibilityElement(children: .combine)
 
                 if let ahead = activeReview?.ahead, let behind = activeReview?.behind, (ahead > 0 || behind > 0) {
                     HStack(spacing: OrbitSpacing.xs) {
                         if ahead > 0 {
                             Text("↑\(ahead)")
                                 .font(OrbitTypography.meta(.medium))
+                                .monospacedDigit()
                                 .foregroundStyle(palette.added)
                         }
                         if behind > 0 {
                             Text("↓\(behind)")
                                 .font(OrbitTypography.meta(.medium))
+                                .monospacedDigit()
                                 .foregroundStyle(palette.warning)
                         }
                     }
+                    .layoutPriority(1)
                 }
 
-                Spacer()
+                Spacer(minLength: OrbitSpacing.xs)
 
-                Text(OrbitL10n.fmt("%d files", effectiveDiffFiles.count))
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.fgMuted)
-                    .monospacedDigit()
+                HStack(spacing: OrbitSpacing.xs + 2) {
+                    if projection.totalAdditions > 0 || projection.totalDeletions > 0 {
+                        HStack(spacing: 3) {
+                            if projection.totalAdditions > 0 {
+                                Text("+\(projection.totalAdditions)")
+                                    .font(OrbitTypography.meta(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(diffStatInk(added: true))
+                            }
+                            if projection.totalDeletions > 0 {
+                                Text("-\(projection.totalDeletions)")
+                                    .font(OrbitTypography.meta(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(diffStatInk(added: false))
+                            }
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(
+                            OrbitL10n.fmt("%d additions, %d deletions", projection.totalAdditions, projection.totalDeletions)
+                        )
+                    }
+
+                    Text(OrbitL10n.fmt("%d files", projection.effectiveDiffFiles.count))
+                        .font(OrbitTypography.meta(.regular))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                }
+                .layoutPriority(1)
             }
 
             // Segmented Unstaged / Staged / All Changes Toggle
@@ -577,19 +901,23 @@ private struct GitDiffWorkspacePanel: View {
                     .strokeBorder(palette.hairline, lineWidth: 0.5)
             )
 
-            // File Filter + Collapse/Expand Toggle
-            if !effectiveDiffFiles.isEmpty {
+            // File Filter + Collapse/Expand Toggle (36pt visual pill inside unclipped 44pt tap height)
+            if !projection.effectiveDiffFiles.isEmpty {
                 HStack(spacing: OrbitSpacing.sm) {
-                    HStack(spacing: OrbitSpacing.sm) {
+                    HStack(spacing: 0) {
                         Image(systemName: "magnifyingglass")
                             .font(OrbitTypography.iconSmall)
                             .foregroundStyle(palette.fgMuted)
+                            .padding(.leading, OrbitSpacing.md)
+                            .padding(.trailing, OrbitSpacing.sm)
+                            .accessibilityHidden(true)
 
                         TextField(OrbitL10n.tr("Filter modified files…"), text: $store.diffFileFilterQuery)
                             .font(OrbitTypography.subhead(.regular))
                             .foregroundStyle(palette.fgPrimary)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
+                            .padding(.trailing, store.diffFileFilterQuery.isEmpty ? OrbitSpacing.md : 0)
 
                         if !store.diffFileFilterQuery.isEmpty {
                             Button {
@@ -599,34 +927,35 @@ private struct GitDiffWorkspacePanel: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(OrbitTypography.iconSmall)
                                     .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Rectangle())
+                                    .orbitHitTarget()
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(OrbitL10n.tr("Clear Diff File Filter"))
                         }
                     }
-                    .padding(.leading, OrbitSpacing.md)
-                    .padding(.trailing, OrbitSpacing.xs)
-                    .frame(height: 36)
-                    .background(palette.subtleFill)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .background {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.hairline, lineWidth: 0.5)
-                    )
+                            .fill(palette.subtleFill)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+                            )
+                            .padding(.vertical, 4)
+                    }
 
                     Button {
-                        toggleAllFilteredFiles()
+                        toggleAllFilteredFiles(projection: projection, anyExpanded: anyFilteredExpanded)
                     } label: {
                         HStack(spacing: OrbitSpacing.xs) {
                             Image(
-                                systemName: areAnyFilteredFilesExpanded
+                                systemName: anyFilteredExpanded
                                     ? "rectangle.compress.vertical"
                                     : "rectangle.expand.vertical"
                             )
                             .font(OrbitTypography.iconMicro)
-                            Text(areAnyFilteredFilesExpanded ? OrbitL10n.tr("Collapse") : OrbitL10n.tr("Expand"))
+                            .accessibilityHidden(true)
+                            Text(anyFilteredExpanded ? OrbitL10n.tr("Collapse") : OrbitL10n.tr("Expand"))
                                 .font(OrbitTypography.meta(.semibold))
                                 .lineLimit(1)
                         }
@@ -639,15 +968,24 @@ private struct GitDiffWorkspacePanel: View {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(palette.hairline, lineWidth: 0.5)
                         )
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(anyFilteredExpanded ? OrbitL10n.tr("Collapse") : OrbitL10n.tr("Expand"))
                 }
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.bottom, OrbitSpacing.sm)
+        .padding(.bottom, OrbitSpacing.xs)
+    }
+
+    private func diffStatInk(added: Bool) -> Color {
+        if palette.isDark {
+            return added ? palette.added : palette.removed
+        }
+        return added ? Color(hex: "#0B5D40") : Color(hex: "#9E1F2E")
     }
 
     private func stagedSegmentButton(
@@ -659,7 +997,8 @@ private struct GitDiffWorkspacePanel: View {
             Text(title)
                 .font(OrbitTypography.subhead(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 38)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(isSelected ? palette.elevated : Color.clear)
@@ -667,11 +1006,12 @@ private struct GitDiffWorkspacePanel: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Git Write Actions Strip (Stage/Unstage, Commit, Push, Stash, PR, Branch)
 
-    private var gitWriteActionsBar: some View {
+    private func gitWriteActionsBar(totalChangedCount: Int) -> some View {
         let stashes = scopedStashes
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
@@ -680,11 +1020,13 @@ private struct GitDiffWorkspacePanel: View {
                         Task { await stageOrUnstageScoped(paths: [], all: true, unstage: true) }
                     }
                     .disabled(totalChangedCount == 0)
+                    .opacity(totalChangedCount == 0 ? 0.45 : 1.0)
                 } else {
                     gitActionChip(OrbitL10n.tr("Stage All"), icon: "plus.circle", active: false) {
                         Task { await stageOrUnstageScoped(paths: [], all: true, unstage: false) }
                     }
                     .disabled(totalChangedCount == 0)
+                    .opacity(totalChangedCount == 0 ? 0.45 : 1.0)
                 }
 
                 gitActionChip(
@@ -739,6 +1081,7 @@ private struct GitDiffWorkspacePanel: View {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 11, weight: .semibold))
+                            .accessibilityHidden(true)
                         Text(OrbitL10n.tr("Branch"))
                             .font(OrbitTypography.meta(.semibold))
                     }
@@ -747,13 +1090,14 @@ private struct GitDiffWorkspacePanel: View {
                     .frame(minHeight: 34)
                     .background(palette.subtleFill, in: Capsule())
                     .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
-                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
                 }
             }
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.bottom, OrbitSpacing.xs)
         }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .disabled(isMutating || store.gitWriteBusy)
         .opacity((isMutating || store.gitWriteBusy) ? 0.65 : 1.0)
     }
@@ -777,8 +1121,10 @@ private struct GitDiffWorkspacePanel: View {
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.system(size: 11, weight: .semibold))
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(OrbitTypography.meta(.semibold))
+                    .monospacedDigit()
             }
             .foregroundStyle(active ? palette.onPrimary : palette.fgPrimary)
             .padding(.horizontal, 11)
@@ -787,16 +1133,17 @@ private struct GitDiffWorkspacePanel: View {
             .overlay(
                 Capsule().strokeBorder(active ? Color.clear : palette.hairline, lineWidth: 0.5)
             )
-            .frame(minHeight: OrbitSpacing.hitTarget)
+            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     // MARK: - Inline Action Panels (Push, Typed-Filename Discard, Commit, Stash, PR)
 
     @ViewBuilder
-    private func inlineActionPanel(_ panel: ActiveInlinePanel) -> some View {
+    private func inlineActionPanel(_ panel: ActiveInlinePanel, totalChangedCount: Int) -> some View {
         switch panel {
         case .push:
             pushInlineCard
@@ -805,10 +1152,23 @@ private struct GitDiffWorkspacePanel: View {
         case .commit:
             commitInlineCard
         case .stash:
-            stashInlineCard
+            stashInlineCard(totalChangedCount: totalChangedCount)
         case .pr:
             prInlineCard
         }
+    }
+
+    private func panelCloseButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.fgSecondary)
+                .frame(width: 30, height: 30)
+                .background(palette.subtleFill, in: Circle())
+                .orbitHitTarget()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(OrbitL10n.tr("Close"))
     }
 
     private var pushInlineCard: some View {
@@ -818,15 +1178,7 @@ private struct GitDiffWorkspacePanel: View {
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
-                Button {
-                    activePanel = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
+                panelCloseButton { activePanel = nil }
             }
 
             HStack(spacing: OrbitSpacing.sm) {
@@ -836,7 +1188,7 @@ private struct GitDiffWorkspacePanel: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .padding(.horizontal, 10)
-                    .frame(height: 36)
+                    .frame(minHeight: 40)
                     .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 TextField(OrbitL10n.tr("Branch (current)"), text: $pushBranchInput)
@@ -845,7 +1197,7 @@ private struct GitDiffWorkspacePanel: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .padding(.horizontal, 10)
-                    .frame(height: 36)
+                    .frame(minHeight: 40)
                     .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
@@ -867,11 +1219,14 @@ private struct GitDiffWorkspacePanel: View {
                     }
                     .foregroundStyle(palette.onPrimary)
                     .padding(.horizontal, OrbitSpacing.md)
-                    .frame(height: 34)
+                    .frame(height: 36)
                     .background(palette.primary, in: Capsule())
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isMutating)
+                .opacity(isMutating ? 0.45 : 1.0)
             }
         }
         .padding(OrbitSpacing.md)
@@ -884,16 +1239,23 @@ private struct GitDiffWorkspacePanel: View {
             targetPath: targetPath,
             userInput: discardConfirmInput
         )
+        let canDiscard = matchesExact && !isMutating
 
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.xs) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(palette.danger)
+                    .accessibilityHidden(true)
                 Text(OrbitL10n.tr("Discard Local Changes"))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.danger)
                 Spacer()
+                panelCloseButton {
+                    activePanel = nil
+                    discardConfirmInput = ""
+                    discardIncludeUntracked = false
+                }
             }
 
             Text(OrbitL10n.fmt("Type \"%@\" (exact filename) to permanently discard changes to %@.", expectedBase, targetPath))
@@ -906,7 +1268,7 @@ private struct GitDiffWorkspacePanel: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .padding(.horizontal, 10)
-                .frame(height: 38)
+                .frame(minHeight: 40)
                 .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -927,10 +1289,13 @@ private struct GitDiffWorkspacePanel: View {
                 } label: {
                     Text(OrbitL10n.tr("Cancel"))
                         .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgSecondary)
+                        .foregroundStyle(palette.fgPrimary)
                         .padding(.horizontal, OrbitSpacing.md)
-                        .frame(height: 34)
+                        .frame(height: 36)
                         .background(palette.elevated, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
@@ -944,16 +1309,16 @@ private struct GitDiffWorkspacePanel: View {
                 } label: {
                     Text(OrbitL10n.tr("Discard File"))
                         .font(OrbitTypography.meta(.semibold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(palette.onPrimary)
                         .padding(.horizontal, OrbitSpacing.md)
-                        .frame(height: 34)
-                        .background(
-                            (matchesExact && !isMutating) ? palette.danger : palette.danger.opacity(0.35),
-                            in: Capsule()
-                        )
+                        .frame(height: 36)
+                        .background(palette.danger, in: Capsule())
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!matchesExact || isMutating)
+                .disabled(!canDiscard)
+                .opacity(canDiscard ? 1.0 : 0.45)
             }
         }
         .padding(OrbitSpacing.md)
@@ -966,8 +1331,9 @@ private struct GitDiffWorkspacePanel: View {
     }
 
     private var commitInlineCard: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            HStack {
+        let isCommitDisabled = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack(spacing: OrbitSpacing.xs) {
                 Text(OrbitL10n.tr("Commit Changes"))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
@@ -981,17 +1347,23 @@ private struct GitDiffWorkspacePanel: View {
                         } else {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 11, weight: .semibold))
+                                .accessibilityHidden(true)
                         }
                         Text(OrbitL10n.tr("Generate"))
                             .font(OrbitTypography.meta(.semibold))
                     }
                     .foregroundStyle(palette.primary)
                     .padding(.horizontal, 10)
-                    .frame(height: 28)
+                    .frame(height: 32)
                     .background(palette.subtleFill, in: Capsule())
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isGeneratingCommitMsg || isMutating)
+                .opacity((isGeneratingCommitMsg || isMutating) ? 0.45 : 1.0)
+
+                panelCloseButton { activePanel = nil }
             }
 
             TextEditor(text: $commitMessage)
@@ -1019,39 +1391,30 @@ private struct GitDiffWorkspacePanel: View {
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.onPrimary)
                         .padding(.horizontal, OrbitSpacing.md)
-                        .frame(height: 34)
-                        .background(
-                            commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating
-                                ? palette.fgMuted.opacity(0.4)
-                                : palette.primary,
-                            in: Capsule()
-                        )
+                        .frame(height: 36)
+                        .background(palette.primary, in: Capsule())
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating)
+                .disabled(isCommitDisabled)
+                .opacity(isCommitDisabled ? 0.42 : 1.0)
             }
         }
         .padding(OrbitSpacing.md)
         .orbitGroupedInsetCard(cornerRadius: 12)
     }
 
-    private var stashInlineCard: some View {
+    private func stashInlineCard(totalChangedCount: Int) -> some View {
         let stashes = scopedStashes
+        let isSaveDisabled = totalChangedCount == 0 || isMutating
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack {
                 Text(OrbitL10n.tr("Stash"))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
-                Button {
-                    activePanel = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
+                panelCloseButton { activePanel = nil }
             }
 
             HStack(spacing: OrbitSpacing.sm) {
@@ -1059,7 +1422,7 @@ private struct GitDiffWorkspacePanel: View {
                     .font(OrbitTypography.subhead(.regular))
                     .foregroundStyle(palette.fgPrimary)
                     .padding(.horizontal, 10)
-                    .frame(height: 36)
+                    .frame(minHeight: 40)
                     .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 Button {
@@ -1069,14 +1432,14 @@ private struct GitDiffWorkspacePanel: View {
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.onPrimary)
                         .padding(.horizontal, OrbitSpacing.md)
-                        .frame(height: 34)
-                        .background(
-                            (totalChangedCount == 0 || isMutating) ? palette.fgMuted.opacity(0.4) : palette.primary,
-                            in: Capsule()
-                        )
+                        .frame(height: 36)
+                        .background(palette.primary, in: Capsule())
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(totalChangedCount == 0 || isMutating)
+                .disabled(isSaveDisabled)
+                .opacity(isSaveDisabled ? 0.42 : 1.0)
             }
 
             Toggle(OrbitL10n.tr("Include untracked files"), isOn: $stashIncludeUntracked)
@@ -1086,9 +1449,12 @@ private struct GitDiffWorkspacePanel: View {
 
             if !stashes.isEmpty {
                 OrbitHairline()
-                VStack(spacing: OrbitSpacing.xs) {
-                    ForEach(stashes.prefix(8), id: \.stashRef) { entry in
-                        HStack(spacing: OrbitSpacing.sm) {
+                VStack(spacing: 0) {
+                    ForEach(Array(stashes.prefix(8).enumerated()), id: \.element.stashRef) { idx, entry in
+                        if idx > 0 {
+                            OrbitHairline()
+                        }
+                        HStack(spacing: OrbitSpacing.xs) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.message.isEmpty ? entry.stashRef : entry.message)
                                     .font(OrbitTypography.meta(.semibold))
@@ -1103,34 +1469,46 @@ private struct GitDiffWorkspacePanel: View {
                                 .foregroundStyle(palette.fgMuted)
                                 .lineLimit(1)
                             }
-                            Spacer(minLength: 4)
-                            Button(OrbitL10n.tr("Pop")) {
-                                Task { await applyStashScoped(entry, pop: true) }
-                            }
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.primary)
-                            .buttonStyle(.plain)
-
-                            Button(OrbitL10n.tr("Apply")) {
-                                Task { await applyStashScoped(entry, pop: false) }
-                            }
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgSecondary)
-                            .buttonStyle(.plain)
+                            Spacer(minLength: OrbitSpacing.xs)
 
                             Button {
-                                dropConfirmEntry = entry
+                                Task { await applyStashScoped(entry, pop: true) }
                             } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(palette.danger)
-                                    .frame(width: 28, height: 28)
+                                Text(OrbitL10n.tr("Pop"))
+                                    .font(OrbitTypography.meta(.semibold))
+                                    .foregroundStyle(palette.primary)
+                                    .padding(.horizontal, OrbitSpacing.sm + 2)
+                                    .frame(height: 32)
+                                    .background(palette.subtleFill, in: Capsule())
+                                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel(OrbitL10n.tr("Drop Stash"))
+                            .disabled(isMutating)
+
+                            Menu {
+                                Button {
+                                    Task { await applyStashScoped(entry, pop: false) }
+                                } label: {
+                                    Label(OrbitL10n.tr("Apply"), systemImage: "arrow.down.doc")
+                                }
+                                Section {
+                                    Button(role: .destructive) {
+                                        dropConfirmEntry = entry
+                                    } label: {
+                                        Label(OrbitL10n.tr("Drop Stash"), systemImage: "trash")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .orbitHitTarget()
+                            }
+                            .disabled(isMutating)
+                            .accessibilityLabel(OrbitL10n.tr("More actions"))
                         }
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 4)
                     }
                 }
             } else {
@@ -1144,28 +1522,21 @@ private struct GitDiffWorkspacePanel: View {
     }
 
     private var prInlineCard: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+        let isCreateDisabled = prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack {
                 Text(OrbitL10n.tr("Create Pull Request"))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
-                Button {
-                    activePanel = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
+                panelCloseButton { activePanel = nil }
             }
 
             TextField(OrbitL10n.tr("PR title"), text: $prTitleInput)
                 .font(OrbitTypography.subhead(.regular))
                 .foregroundStyle(palette.fgPrimary)
                 .padding(.horizontal, 10)
-                .frame(height: 36)
+                .frame(minHeight: 40)
                 .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             TextField(OrbitL10n.tr("Base branch (e.g. main)"), text: $prBaseBranch)
@@ -1174,7 +1545,7 @@ private struct GitDiffWorkspacePanel: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .padding(.horizontal, 10)
-                .frame(height: 36)
+                .frame(minHeight: 40)
                 .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             TextEditor(text: $prBodyInput)
@@ -1198,16 +1569,14 @@ private struct GitDiffWorkspacePanel: View {
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.onPrimary)
                         .padding(.horizontal, OrbitSpacing.md)
-                        .frame(height: 34)
-                        .background(
-                            prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating
-                                ? palette.fgMuted.opacity(0.4)
-                                : palette.primary,
-                            in: Capsule()
-                        )
+                        .frame(height: 36)
+                        .background(palette.primary, in: Capsule())
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating)
+                .disabled(isCreateDisabled)
+                .opacity(isCreateDisabled ? 0.42 : 1.0)
             }
         }
         .padding(OrbitSpacing.md)
@@ -1217,28 +1586,32 @@ private struct GitDiffWorkspacePanel: View {
     // MARK: - Status Banners
 
     private func errorBanner(_ err: String) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: OrbitSpacing.xs) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11.5))
+                .font(.system(size: 12))
                 .foregroundStyle(palette.danger)
+                .accessibilityHidden(true)
             Text(err)
                 .font(OrbitTypography.meta(.regular))
                 .foregroundStyle(palette.danger)
                 .lineLimit(2)
-            Spacer()
+            Spacer(minLength: OrbitSpacing.xs)
             Button {
                 localError = nil
                 store.gitWriteError = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.fgSecondary)
+                    .orbitHitTarget()
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Dismiss"))
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 6)
-        .background(palette.danger.opacity(0.08))
+        .padding(.leading, OrbitSpacing.lg)
+        .padding(.trailing, OrbitSpacing.xs)
+        .padding(.vertical, 2)
+        .background(palette.danger.opacity(palette.isDark ? 0.14 : 0.08))
     }
 
     private func openPrStatusBanner(_ pr: GitPrStatus, number: UInt64) -> some View {
@@ -1246,10 +1619,12 @@ private struct GitDiffWorkspacePanel: View {
             Image(systemName: "arrow.triangle.pull")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(palette.direct)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(OrbitL10n.fmt("PR #%@ · %@", String(number), pr.title ?? ""))
                     .font(OrbitTypography.meta(.semibold))
+                    .monospacedDigit()
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                 HStack(spacing: 6) {
@@ -1263,21 +1638,29 @@ private struct GitDiffWorkspacePanel: View {
                         Text("•\(pr.pendingChecks)").foregroundStyle(palette.warning)
                     }
                     if let decision = pr.reviewDecision, !decision.isEmpty {
-                        Text(decision).foregroundStyle(palette.fgMuted)
+                        Text(decision).foregroundStyle(palette.fgMuted).lineLimit(1)
                     }
                 }
-                .font(.system(size: 11, weight: .medium))
+                .font(OrbitTypography.meta(.medium))
+                .monospacedDigit()
             }
+            .accessibilityElement(children: .combine)
 
             Spacer(minLength: 4)
 
             if let urlStr = pr.url, let url = URL(string: urlStr) {
-                Button(OrbitL10n.tr("Open")) {
+                Button {
                     OrbitHaptics.trigger(.selection)
                     OrbitExternalLinkRouter.open(url)
+                } label: {
+                    Text(OrbitL10n.tr("Open"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.accentSky)
+                        .padding(.horizontal, OrbitSpacing.sm)
+                        .frame(height: 32)
+                        .background(palette.subtleFill, in: Capsule())
+                        .orbitHitTarget()
                 }
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.accentSky)
                 .buttonStyle(.plain)
                 .contextMenu {
                     Button {
@@ -1295,86 +1678,140 @@ private struct GitDiffWorkspacePanel: View {
                 }
             }
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 8)
+        .padding(.leading, OrbitSpacing.lg)
+        .padding(.trailing, OrbitSpacing.sm)
+        .padding(.vertical, 4)
         .background(palette.recessed)
     }
 
     private func rebaseProgressBanner(_ rebase: GitRebaseStatus) -> some View {
-        HStack(spacing: OrbitSpacing.sm) {
+        HStack(spacing: OrbitSpacing.xs) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.warning)
+                .accessibilityHidden(true)
             Text(OrbitL10n.tr("Rebase in Progress"))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgPrimary)
-            Spacer()
-            Button(OrbitL10n.tr("Continue")) { Task { await performRebaseActionScoped("continue") } }
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.direct)
-            Button(OrbitL10n.tr("Skip")) { Task { await performRebaseActionScoped("skip") } }
-                .font(OrbitTypography.meta(.medium))
-                .foregroundStyle(palette.fgSecondary)
-            Button(OrbitL10n.tr("Abort")) { Task { await performRebaseActionScoped("abort") } }
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.danger)
+                .lineLimit(1)
+            Spacer(minLength: OrbitSpacing.xs)
+
+            Button {
+                Task { await performRebaseActionScoped("continue") }
+            } label: {
+                Text(OrbitL10n.tr("Continue"))
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(palette.direct)
+                    .padding(.horizontal, OrbitSpacing.sm + 2)
+                    .frame(height: 32)
+                    .background(palette.elevated, in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                    .orbitHitTarget()
+            }
+            .buttonStyle(.plain)
+            .disabled(isMutating)
+
+            Menu {
+                Button {
+                    Task { await performRebaseActionScoped("skip") }
+                } label: {
+                    Label(OrbitL10n.tr("Skip"), systemImage: "forward.end")
+                }
+                Section {
+                    Button(role: .destructive) {
+                        Task { await performRebaseActionScoped("abort") }
+                    } label: {
+                        Label(OrbitL10n.tr("Abort"), systemImage: "xmark.octagon")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .orbitHitTarget()
+            }
+            .disabled(isMutating)
+            .accessibilityLabel(OrbitL10n.tr("More actions"))
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 8)
-        .background(palette.warning.opacity(0.10))
+        .padding(.leading, OrbitSpacing.lg)
+        .padding(.trailing, OrbitSpacing.xs)
+        .padding(.vertical, 4)
+        .background(palette.warning.opacity(palette.isDark ? 0.14 : 0.10))
     }
 
     private var conflictsBanner: some View {
         let conflicts = scopedConflicts
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 2) {
             Text("\(OrbitL10n.tr("Merge Conflicts")) (\(conflicts.count))")
                 .font(OrbitTypography.meta(.semibold))
+                .monospacedDigit()
                 .foregroundStyle(palette.danger)
+                .padding(.top, 4)
             ForEach(conflicts.prefix(4), id: \.path) { file in
-                HStack(spacing: 6) {
+                HStack(spacing: OrbitSpacing.sm) {
                     Text(OrbitPathLogic.basename(file.path))
                         .font(OrbitTypography.code(.medium))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
-                    Spacer()
-                    Button(OrbitL10n.tr("Keep Ours")) {
-                        Task { await resolveConflictScoped(file: file, resolution: .ours) }
+                        .truncationMode(.middle)
+                    Spacer(minLength: OrbitSpacing.xs)
+
+                    Menu {
+                        Button(OrbitL10n.tr("Keep Ours")) {
+                            Task { await resolveConflictScoped(file: file, resolution: .ours) }
+                        }
+                        Button(OrbitL10n.tr("Keep Theirs")) {
+                            Task { await resolveConflictScoped(file: file, resolution: .theirs) }
+                        }
+                        Button(OrbitL10n.tr("Keep Both")) {
+                            Task { await resolveConflictScoped(file: file, resolution: .both) }
+                        }
+                    } label: {
+                        Text(OrbitL10n.tr("Resolve"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .padding(.horizontal, OrbitSpacing.sm + 2)
+                            .frame(height: 32)
+                            .background(palette.elevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                            .orbitHitTarget()
                     }
-                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.accentSky)
-                    Button(OrbitL10n.tr("Keep Theirs")) {
-                        Task { await resolveConflictScoped(file: file, resolution: .theirs) }
-                    }
-                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.warning)
-                    Button(OrbitL10n.tr("Keep Both")) {
-                        Task { await resolveConflictScoped(file: file, resolution: .both) }
-                    }
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(palette.fgSecondary)
+                    .disabled(isMutating)
+                    .accessibilityLabel(OrbitL10n.fmt("Resolve %@", OrbitPathLogic.basename(file.path)))
                 }
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 8)
-        .background(palette.danger.opacity(0.08))
+        .padding(.vertical, 4)
+        .background(palette.danger.opacity(palette.isDark ? 0.14 : 0.08))
     }
 
     // MARK: - Virtualized Diff Stream
 
-    private var diffScrollBody: some View {
-        ScrollViewReader { proxy in
+    private func diffScrollBody(projection: CachedDiffProjection) -> some View {
+        let effectiveFiles = projection.effectiveDiffFiles
+        let filteredFiles = projection.filteredDiffFiles
+
+        return ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                if !filteredDiffFiles.isEmpty {
+                if !filteredFiles.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: OrbitSpacing.xs) {
-                            ForEach(filteredDiffFiles, id: \.path) { file in
+                            ForEach(filteredFiles, id: \.path) { file in
+                                let base = OrbitPathLogic.basename(file.path)
                                 Button {
                                     OrbitHaptics.trigger(.selection)
+                                    let wasCollapsed = !isFileExpanded(file.path, projection: projection)
                                     expandedOverrides[file.path] = true
-                                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
-                                        proxy.scrollTo("diff-file-\(file.path)", anchor: .top)
-                                    }
+                                    scheduleScroll(
+                                        proxy: proxy,
+                                        targetId: "diff-file-\(file.path)",
+                                        anchor: .top,
+                                        needsLayoutDelay: wasCollapsed
+                                    )
                                 } label: {
                                     HStack(spacing: OrbitSpacing.xs) {
-                                        Text(OrbitPathLogic.basename(file.path))
+                                        Text(base)
                                             .font(OrbitTypography.code(.medium))
                                             .foregroundStyle(palette.fgPrimary)
                                             .lineLimit(1)
@@ -1382,12 +1819,14 @@ private struct GitDiffWorkspacePanel: View {
                                         if file.additions > 0 {
                                             Text("+\(file.additions)")
                                                 .font(OrbitTypography.meta(.medium))
-                                                .foregroundStyle(palette.added)
+                                                .monospacedDigit()
+                                                .foregroundStyle(diffStatInk(added: true))
                                         }
                                         if file.deletions > 0 {
                                             Text("-\(file.deletions)")
                                                 .font(OrbitTypography.meta(.medium))
-                                                .foregroundStyle(palette.removed)
+                                                .monospacedDigit()
+                                                .foregroundStyle(diffStatInk(added: false))
                                         }
                                     }
                                     .padding(.horizontal, OrbitSpacing.sm + 2)
@@ -1399,15 +1838,19 @@ private struct GitDiffWorkspacePanel: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(
+                                    "\(base), \(OrbitL10n.fmt("%d additions, %d deletions", Int(file.additions), Int(file.deletions)))"
+                                )
                             }
                         }
                         .padding(.horizontal, OrbitSpacing.lg)
                         .padding(.vertical, OrbitSpacing.xs)
                     }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                     OrbitHairline()
                 }
 
-                if isLoadingDiff && effectiveDiffFiles.isEmpty {
+                if isLoadingDiff && effectiveFiles.isEmpty {
                     VStack(spacing: OrbitSpacing.sm) {
                         OrbitSpinnerRingView(color: palette.fgSecondary, size: 18)
                         Text(OrbitL10n.tr("Loading diff…"))
@@ -1415,77 +1858,126 @@ private struct GitDiffWorkspacePanel: View {
                             .foregroundStyle(palette.fgMuted)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if effectiveDiffFiles.isEmpty {
+                } else if effectiveFiles.isEmpty {
                     if diffUnverified || !hasConfirmedDiff {
                         unverifiedDiffState
                     } else {
                         cleanTreeZeroState
                     }
-                } else if filteredDiffFiles.isEmpty {
+                } else if filteredFiles.isEmpty {
                     filteredZeroState
                 } else {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(alignment: .leading, spacing: OrbitSpacing.md) {
-                            ForEach(filteredDiffFiles, id: \.path) { file in
-                                DiffFileSectionCard(
-                                    store: store,
-                                    file: file,
-                                    isExpanded: isFileExpanded(file.path),
-                                    isAutoCollapsedKind: GitDiffHeuristics.shouldAutoCollapse(path: file.path),
-                                    isStagedScope: store.gitReviewScope == .staged,
-                                    onToggleExpand: {
-                                        OrbitHaptics.trigger(.selection)
-                                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
-                                            expandedOverrides[file.path] = !isFileExpanded(file.path)
-                                        }
-                                    },
-                                    onJumpToHunk: { hunkOffset in
-                                        OrbitHaptics.trigger(.selection)
-                                        expandedOverrides[file.path] = true
-                                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
-                                            proxy.scrollTo("diff-hunk-\(file.path)-\(hunkOffset)", anchor: .top)
-                                        }
-                                    },
-                                    onOpenInFiles: {
-                                        store.openWorkspaceFiles(
-                                            initialPath: file.path, hostId: currentTargetHostId, rootCwd: currentTargetCwd
-                                        )
-                                    },
-                                    onStageToggle: {
-                                        Task {
-                                            await stageOrUnstageScoped(
-                                                paths: [file.path],
-                                                all: false,
-                                                unstage: store.gitReviewScope == .staged
+                    GeometryReader { geo in
+                        let cardAvailableWidth = max(1, geo.size.width - OrbitSpacing.lg * 2)
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVStack(alignment: .leading, spacing: OrbitSpacing.md) {
+                                ForEach(filteredFiles, id: \.path) { file in
+                                    let isExpanded = isFileExpanded(file.path, projection: projection)
+                                    let isAutoCollapsed = projection.autoCollapsedByPath[file.path]
+                                        ?? GitDiffHeuristics.shouldAutoCollapse(path: file.path)
+                                    let offsets = projection.hunkOffsetsByPath[file.path] ?? []
+                                    let digits = projection.gutterDigitsByPath[file.path] ?? 2
+
+                                    DiffFileSectionCard(
+                                        file: file,
+                                        hunkOffsets: offsets,
+                                        gutterDigits: digits,
+                                        availableWidth: cardAvailableWidth,
+                                        isExpanded: isExpanded,
+                                        isAutoCollapsedKind: isAutoCollapsed,
+                                        isStagedScope: store.gitReviewScope == .staged,
+                                        onToggleExpand: {
+                                            OrbitHaptics.trigger(.selection)
+                                            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                                                expandedOverrides[file.path] = !isExpanded
+                                            }
+                                        },
+                                        onJumpToHunk: { hunkOffset, didExpandCap in
+                                            OrbitHaptics.trigger(.selection)
+                                            let wasCollapsed = !isExpanded
+                                            expandedOverrides[file.path] = true
+                                            scheduleScroll(
+                                                proxy: proxy,
+                                                targetId: "diff-hunk-\(file.path)-\(hunkOffset)",
+                                                anchor: .topLeading,
+                                                needsLayoutDelay: wasCollapsed || didExpandCap
                                             )
-                                        }
-                                    },
-                                    onRequestDiscard: store.gitReviewScope != .staged ? {
-                                        OrbitHaptics.trigger(.warning)
-                                        discardConfirmInput = ""
-                                        discardIncludeUntracked = isUntrackedPath(file.path)
-                                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
-                                            activePanel = .discard(path: file.path)
-                                        }
-                                    } : nil
-                                )
-                                .id("diff-file-\(file.path)")
+                                        },
+                                        onOpenInFiles: {
+                                            store.openWorkspaceFiles(
+                                                initialPath: file.path,
+                                                hostId: currentTargetHostId,
+                                                rootCwd: currentTargetCwd
+                                            )
+                                        },
+                                        onCopyPath: {
+                                            UIPasteboard.general.string = file.path
+                                            OrbitHaptics.trigger(.selection)
+                                            store.showToast(OrbitL10n.tr("Path copied"))
+                                        },
+                                        onStageToggle: {
+                                            Task {
+                                                await stageOrUnstageScoped(
+                                                    paths: [file.path],
+                                                    all: false,
+                                                    unstage: store.gitReviewScope == .staged
+                                                )
+                                            }
+                                        },
+                                        onQuoteLine: { line in
+                                            store.quoteDiffLine(path: file.path, line: line)
+                                        },
+                                        onRequestDiscard: store.gitReviewScope != .staged ? {
+                                            OrbitHaptics.trigger(.warning)
+                                            discardConfirmInput = ""
+                                            discardIncludeUntracked = projection.untrackedPaths.contains(file.path)
+                                            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                                                activePanel = .discard(path: file.path)
+                                            }
+                                        } : nil
+                                    )
+                                    .id("diff-file-\(file.path)")
+                                }
                             }
+                            .padding(OrbitSpacing.lg)
                         }
-                        .padding(OrbitSpacing.lg)
-                    }
-                    .refreshable {
-                        OrbitHaptics.trigger(.selection)
-                        await refreshScopedGitReview(triggerRemote: true)
-                        await refreshScopedCollabMetadata()
-                    }
-                    .onAppear {
-                        jumpToRequestedDiffFileIfNeeded(proxy: proxy)
-                    }
-                    .onChange(of: store.jumpToDiffFilePath) { _ in
-                        jumpToRequestedDiffFileIfNeeded(proxy: proxy)
+                        .scrollDismissesKeyboard(.interactively)
+                        .refreshable {
+                            OrbitHaptics.trigger(.selection)
+                            await refreshScopedGitReview(triggerRemote: true)
+                            await refreshScopedCollabMetadata()
+                        }
+                        .onAppear {
+                            jumpToRequestedDiffFileIfNeeded(proxy: proxy)
+                        }
+                        .onChange(of: store.jumpToDiffFilePath) { _ in
+                            jumpToRequestedDiffFileIfNeeded(proxy: proxy)
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    private func scheduleScroll(
+        proxy: ScrollViewProxy,
+        targetId: String,
+        anchor: UnitPoint,
+        needsLayoutDelay: Bool
+    ) {
+        pendingJumpTask?.cancel()
+        if !needsLayoutDelay {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                proxy.scrollTo(targetId, anchor: anchor)
+            }
+            return
+        }
+        pendingJumpTask = Task { @MainActor in
+            await Task.yield()
+            do { try await Task.sleep(nanoseconds: 65_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                proxy.scrollTo(targetId, anchor: anchor)
             }
         }
     }
@@ -1493,7 +1985,10 @@ private struct GitDiffWorkspacePanel: View {
     private func jumpToRequestedDiffFileIfNeeded(proxy: ScrollViewProxy) {
         guard let jump = store.jumpToDiffFilePath else { return }
         expandedOverrides[jump] = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+        pendingJumpTask?.cancel()
+        pendingJumpTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
             OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                 proxy.scrollTo("diff-file-\(jump)", anchor: .top)
             }
@@ -1515,6 +2010,7 @@ private struct GitDiffWorkspacePanel: View {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 24))
                 .foregroundStyle(palette.warning)
+                .accessibilityHidden(true)
             Text(OrbitL10n.tr("Diff could not be verified"))
                 .font(OrbitTypography.body(.medium))
                 .foregroundStyle(palette.fgPrimary)
@@ -1524,6 +2020,7 @@ private struct GitDiffWorkspacePanel: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, OrbitSpacing.xl)
             Button {
+                OrbitHaptics.trigger(.selection)
                 Task { await refreshScopedGitReview(triggerRemote: true) }
             } label: {
                 Text(OrbitL10n.tr("Retry"))
@@ -1532,6 +2029,8 @@ private struct GitDiffWorkspacePanel: View {
                     .padding(.horizontal, OrbitSpacing.lg)
                     .frame(height: 38)
                     .background(palette.primary, in: Capsule())
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             Spacer()
@@ -1545,6 +2044,7 @@ private struct GitDiffWorkspacePanel: View {
             Image(systemName: "magnifyingglass")
                 .font(OrbitTypography.title)
                 .foregroundStyle(palette.fgMuted)
+                .accessibilityHidden(true)
             Text(OrbitL10n.tr("No matching files"))
                 .font(OrbitTypography.body(.medium))
                 .foregroundStyle(palette.fgPrimary)
@@ -1562,8 +2062,7 @@ private struct GitDiffWorkspacePanel: View {
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.primary)
                     .padding(.horizontal, OrbitSpacing.md)
-                    .frame(minHeight: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
+                    .orbitHitTarget()
             }
             .buttonStyle(.plain)
             Spacer()
@@ -1579,6 +2078,7 @@ private struct GitDiffWorkspacePanel: View {
                     Image(systemName: "checkmark.circle")
                         .font(OrbitTypography.title)
                         .foregroundStyle(palette.direct)
+                        .accessibilityHidden(true)
                     Text(OrbitL10n.tr("Working tree clean"))
                         .font(OrbitTypography.body(.medium))
                         .foregroundStyle(palette.fgPrimary)
@@ -1591,6 +2091,7 @@ private struct GitDiffWorkspacePanel: View {
                 }
                 .frame(minWidth: geo.size.width, minHeight: geo.size.height)
             }
+            .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 OrbitHaptics.trigger(.selection)
                 await refreshScopedGitReview(triggerRemote: true)
@@ -1632,12 +2133,16 @@ private struct GitDiffWorkspacePanel: View {
 
     private func resetScopedReview() {
         refreshTask?.cancel()
+        pendingJumpTask?.cancel()
+        pendingJumpTask = nil
         reviewGeneration &+= 1
         collabMetadataGeneration &+= 1
         activeScope = captureTargetScope()
         scopedCwd = requestedCwd
         confirmedUnstagedReview = nil
         confirmedStagedReview = nil
+        fallbackSessionTurnDiffs = matchesStoreTarget ? (store.agentStage?.sessionTurnDiffs ?? []) : []
+        localReviewVersion &+= 1
         lastConfirmedCwdEpoch = 0
         scopedPrStatus = nil
         scopedStashes = []
@@ -1785,6 +2290,7 @@ private struct GitDiffWorkspacePanel: View {
         } else {
             confirmedUnstagedReview = snap
         }
+        localReviewVersion &+= 1
         if matchesStoreTarget {
             store.applyGitReviewSnapshot(snap, stagedHint: staged)
         }
@@ -2187,18 +2693,22 @@ private struct GitDiffWorkspacePanel: View {
     }
 }
 
-// MARK: - Virtualized & Collapsible File Diff Card (Sibling Clickable Actions, Zero Button-in-Button)
+// MARK: - Virtualized & Collapsible File Diff Card (Sibling Clickable Actions, Zero Store Subscription)
 
 private struct DiffFileSectionCard: View {
-    @ObservedObject var store: OrbitIosStore
     let file: FfiDiffFile
+    let hunkOffsets: [Int]
+    let gutterDigits: Int
+    let availableWidth: CGFloat
     let isExpanded: Bool
     let isAutoCollapsedKind: Bool
     let isStagedScope: Bool
     let onToggleExpand: () -> Void
-    let onJumpToHunk: (Int) -> Void
+    let onJumpToHunk: (_ hunkOffset: Int, _ didExpandCap: Bool) -> Void
     let onOpenInFiles: () -> Void
+    let onCopyPath: () -> Void
     let onStageToggle: () -> Void
+    let onQuoteLine: (FfiDiffLine) -> Void
     var onRequestDiscard: (() -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
@@ -2206,12 +2716,6 @@ private struct DiffFileSectionCard: View {
     @State private var currentHunkCursor = -1
 
     private let initialLineCap = 120
-
-    private var hunkOffsets: [Int] {
-        file.lines.enumerated().compactMap { idx, line in
-            line.kind == .hunkHeader ? idx : nil
-        }
-    }
 
     private var displayedLines: ArraySlice<FfiDiffLine> {
         if showAllLines || file.lines.count <= initialLineCap {
@@ -2224,9 +2728,22 @@ private struct DiffFileSectionCard: View {
         !showAllLines && file.lines.count > initialLineCap
     }
 
+    private var gutterColumnWidth: CGFloat {
+        let cellW = OrbitTypography.terminalCellMetrics().width
+        return ceil(CGFloat(max(2, gutterDigits)) * cellW) + 2
+    }
+
+    private var basename: String {
+        OrbitPathLogic.basename(file.path)
+    }
+
     var body: some View {
+        let statAddedColor = palette.isDark ? palette.added : Color(hex: "#0B5D40")
+        let statRemovedColor = palette.isDark ? palette.removed : Color(hex: "#9E1F2E")
+        let gutterW = gutterColumnWidth
+
         VStack(alignment: .leading, spacing: 0) {
-            // Strict sibling clickable header + action buttons (zero nested button-in-button)
+            // Strict sibling clickable header + Stage/Unstage + restrained overflow Menu (zero button-in-button)
             HStack(spacing: 0) {
                 Button(action: onToggleExpand) {
                     HStack(spacing: OrbitSpacing.sm) {
@@ -2234,6 +2751,7 @@ private struct DiffFileSectionCard: View {
                             .font(OrbitTypography.iconMicro)
                             .foregroundStyle(palette.fgMuted)
                             .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .accessibilityHidden(true)
 
                         Text(file.path)
                             .font(OrbitTypography.code(.semibold))
@@ -2251,126 +2769,139 @@ private struct DiffFileSectionCard: View {
                                 .padding(.vertical, 1)
                                 .background(palette.subtleFill)
                                 .clipShape(Capsule())
+                                .layoutPriority(1)
                         }
 
-                        HStack(spacing: OrbitSpacing.xs) {
-                            if file.additions > 0 {
-                                Text("+\(file.additions)")
-                                    .font(OrbitTypography.meta(.medium))
-                                    .foregroundStyle(palette.added)
+                        if file.additions > 0 || file.deletions > 0 {
+                            HStack(spacing: OrbitSpacing.xs) {
+                                if file.additions > 0 {
+                                    Text("+\(file.additions)")
+                                        .font(OrbitTypography.meta(.medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(statAddedColor)
+                                }
+                                if file.deletions > 0 {
+                                    Text("-\(file.deletions)")
+                                        .font(OrbitTypography.meta(.medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(statRemovedColor)
+                                }
                             }
-                            if file.deletions > 0 {
-                                Text("-\(file.deletions)")
-                                    .font(OrbitTypography.meta(.medium))
-                                    .foregroundStyle(palette.removed)
-                            }
+                            .layoutPriority(1)
                         }
                     }
                     .padding(.leading, OrbitSpacing.md)
                     .padding(.trailing, OrbitSpacing.xs)
+                    .padding(.vertical, 6)
                     .frame(minHeight: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-
-                Button {
-                    OrbitHaptics.trigger(.selection)
-                    onOpenInFiles()
-                } label: {
-                    Image(systemName: "doc.text")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .frame(width: 38, height: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(OrbitL10n.fmt("Open %@ in Files", OrbitPathLogic.basename(file.path)))
+                .accessibilityLabel(
+                    "\(file.path), \(OrbitL10n.fmt("%d additions, %d deletions", Int(file.additions), Int(file.deletions)))"
+                )
+                .accessibilityHint(isExpanded ? OrbitL10n.tr("Collapse") : OrbitL10n.tr("Expand"))
 
                 Button(action: onStageToggle) {
                     Image(systemName: isStagedScope ? "minus.circle" : "plus.circle")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(isStagedScope ? palette.warning : palette.direct)
-                        .frame(width: 38, height: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
+                        .orbitHitTarget()
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isStagedScope ? OrbitL10n.tr("Unstage") : OrbitL10n.tr("Stage"))
+                .accessibilityLabel(
+                    isStagedScope
+                        ? "\(OrbitL10n.tr("Unstage")) \(basename)"
+                        : "\(OrbitL10n.tr("Stage")) \(basename)"
+                )
 
-                if let onRequestDiscard, !isStagedScope {
-                    Button(action: onRequestDiscard) {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(palette.danger)
-                            .frame(width: 38, height: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.fmt("Discard changes to %@", OrbitPathLogic.basename(file.path)))
-                }
-
-                if hunkOffsets.count > 1 {
+                Menu {
                     Button {
-                        let nextCursor = (currentHunkCursor < 0 || currentHunkCursor + 1 >= hunkOffsets.count)
-                            ? 0
-                            : (currentHunkCursor + 1)
-                        currentHunkCursor = nextCursor
-                        let targetOffset = hunkOffsets[nextCursor]
-                        if targetOffset >= initialLineCap {
-                            showAllLines = true
-                        }
-                        onJumpToHunk(targetOffset)
+                        OrbitHaptics.trigger(.selection)
+                        onOpenInFiles()
                     } label: {
-                        HStack(spacing: 2) {
-                            Image(systemName: "arrow.down")
-                                .font(OrbitTypography.iconMicro)
-                            Text("\(hunkOffsets.count)")
-                                .font(OrbitTypography.meta(.medium))
-                        }
-                        .foregroundStyle(palette.fgSecondary)
-                        .padding(.horizontal, OrbitSpacing.sm)
-                        .padding(.vertical, 3)
-                        .background(palette.subtleFill)
-                        .clipShape(Capsule())
-                        .padding(.trailing, OrbitSpacing.sm)
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
+                        Label(OrbitL10n.tr("Open in Files"), systemImage: "doc.text")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.fmt("Jump Next Hunk (%d hunks)", hunkOffsets.count))
+
+                    if hunkOffsets.count > 1 {
+                        Button {
+                            let nextCursor = (currentHunkCursor < 0 || currentHunkCursor + 1 >= hunkOffsets.count)
+                                ? 0
+                                : (currentHunkCursor + 1)
+                            currentHunkCursor = nextCursor
+                            let targetOffset = hunkOffsets[nextCursor]
+                            let didExpandCap = !showAllLines && targetOffset >= initialLineCap
+                            if didExpandCap {
+                                showAllLines = true
+                            }
+                            onJumpToHunk(targetOffset, didExpandCap)
+                        } label: {
+                            Label(
+                                OrbitL10n.fmt("Jump Next Hunk (%d hunks)", hunkOffsets.count),
+                                systemImage: "arrow.down"
+                            )
+                        }
+                    }
+
+                    Button {
+                        onCopyPath()
+                    } label: {
+                        Label(OrbitL10n.tr("Copy Path"), systemImage: "doc.on.doc")
+                    }
+
+                    if let onRequestDiscard, !isStagedScope {
+                        Section {
+                            Button(role: .destructive, action: onRequestDiscard) {
+                                Label(OrbitL10n.tr("Discard Changes…"), systemImage: "arrow.uturn.backward")
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .orbitHitTarget()
                 }
+                .accessibilityLabel(OrbitL10n.tr("More actions"))
             }
             .background(palette.elevated)
 
             if isExpanded {
                 OrbitHairline()
 
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(displayedLines.enumerated()), id: \.offset) { offset, line in
-                        diffLineRow(line)
-                            .id("diff-hunk-\(file.path)-\(offset)")
-                    }
-
-                    if hasCappedRemainingLines {
-                        OrbitHairline()
-                        Button {
-                            OrbitHaptics.trigger(.selection)
-                            showAllLines = true
-                        } label: {
-                            HStack(spacing: OrbitSpacing.xs) {
-                                Image(systemName: "arrow.down.to.line")
-                                    .font(OrbitTypography.iconMicro)
-                                Text(OrbitL10n.fmt("Show all %d lines", file.lines.count))
-                                    .font(OrbitTypography.subhead(.medium))
-                            }
-                            .foregroundStyle(palette.primary)
-                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                            .background(palette.elevated)
-                            .contentShape(Rectangle())
+                ScrollView(.horizontal, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(displayedLines.enumerated()), id: \.offset) { offset, line in
+                            diffLineRow(line, gutterWidth: gutterW, minRowWidth: availableWidth)
+                                .id("diff-hunk-\(file.path)-\(offset)")
                         }
-                        .buttonStyle(.plain)
                     }
+                    .frame(minWidth: availableWidth, alignment: .leading)
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .background(palette.code)
+
+                if hasCappedRemainingLines {
+                    OrbitHairline()
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        showAllLines = true
+                    } label: {
+                        HStack(spacing: OrbitSpacing.xs) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(OrbitTypography.iconMicro)
+                                .accessibilityHidden(true)
+                            Text(OrbitL10n.fmt("Show all %d lines", file.lines.count))
+                                .font(OrbitTypography.subhead(.medium))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(palette.primary)
+                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                        .background(palette.elevated)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -2381,52 +2912,101 @@ private struct DiffFileSectionCard: View {
     }
 
     @ViewBuilder
-    private func diffLineRow(_ line: FfiDiffLine) -> some View {
+    private func diffLineRow(_ line: FfiDiffLine, gutterWidth: CGFloat, minRowWidth: CGFloat) -> some View {
         let canQuote = (line.kind == .added || line.kind == .removed || line.kind == .context)
 
-        Button {
-            guard canQuote else { return }
-            store.quoteDiffLine(path: file.path, line: line)
-        } label: {
-            HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.xs + 2) {
-                Text(line.oldLine.map(String.init) ?? "")
-                    .font(OrbitTypography.code(.regular).monospacedDigit())
-                    .foregroundStyle(palette.fgMuted)
-                    .lineLimit(1)
-                    .frame(minWidth: 36, alignment: .trailing)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                Text(line.newLine.map(String.init) ?? "")
-                    .font(OrbitTypography.code(.regular).monospacedDigit())
-                    .foregroundStyle(palette.fgMuted)
-                    .lineLimit(1)
-                    .frame(minWidth: 36, alignment: .trailing)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                Text(linePrefix(line.kind))
-                    .font(OrbitTypography.code(.semibold))
-                    .foregroundStyle(lineColor(line.kind))
-                    .frame(width: 10, alignment: .center)
-
+        if line.kind == .hunkHeader {
+            HStack(spacing: 0) {
                 Text(line.content)
-                    .font(OrbitTypography.code(.regular))
-                    .foregroundStyle(lineColor(line.kind))
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if canQuote {
-                    Image(systemName: "text.quote")
-                        .font(OrbitTypography.iconMicro)
-                        .foregroundStyle(palette.fgMuted.opacity(0.55))
-                }
+                    .font(OrbitTypography.code(.medium))
+                    .foregroundStyle(palette.accentSky)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.leading, OrbitSpacing.sm + 4)
+                    .padding(.trailing, OrbitSpacing.sm + 2)
+                    .padding(.vertical, 5)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, OrbitSpacing.sm)
-            .padding(.vertical, 3)
-            .background(lineBackground(line.kind))
-            .contentShape(Rectangle())
+            .frame(minWidth: minRowWidth, maxWidth: .infinity, alignment: .leading)
+            .background(lineBackground(.hunkHeader))
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(palette.accentSky.opacity(palette.isDark ? 0.72 : 0.65))
+                    .frame(width: 2)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(line.content)
+        } else {
+            Button {
+                guard canQuote else { return }
+                onQuoteLine(line)
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.xs + 2) {
+                    Text(line.oldLine.map(String.init) ?? "")
+                        .font(OrbitTypography.code(.regular).monospacedDigit())
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .frame(width: gutterWidth, alignment: .trailing)
+
+                    Text(line.newLine.map(String.init) ?? "")
+                        .font(OrbitTypography.code(.regular).monospacedDigit())
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .frame(width: gutterWidth, alignment: .trailing)
+
+                    Text(linePrefix(line.kind))
+                        .font(OrbitTypography.code(.semibold))
+                        .foregroundStyle(prefixColor(line.kind))
+                        .frame(width: 10, alignment: .center)
+
+                    Text(line.content.isEmpty ? " " : line.content)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(contentColor(line.kind))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Spacer(minLength: OrbitSpacing.md)
+
+                    if canQuote {
+                        Image(systemName: "text.quote")
+                            .font(OrbitTypography.iconMicro)
+                            .foregroundStyle(palette.fgMuted.opacity(0.45))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.leading, OrbitSpacing.sm + 2)
+                .padding(.trailing, OrbitSpacing.sm)
+                .padding(.vertical, 3.5)
+                .frame(minWidth: minRowWidth, maxWidth: .infinity, alignment: .leading)
+                .background(lineBackground(line.kind))
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(leadingStripeColor(line.kind))
+                        .frame(width: 2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canQuote)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityLabel(for: line))
+            .accessibilityHint(canQuote ? OrbitL10n.tr("Double tap to quote line into composer") : "")
         }
-        .buttonStyle(.plain)
-        .disabled(!canQuote)
+    }
+
+    private func accessibilityLabel(for line: FfiDiffLine) -> String {
+        let lineNumber = line.newLine ?? line.oldLine
+        let numText = lineNumber.map { " \($0)" } ?? ""
+        switch line.kind {
+        case .added:
+            return "+\(numText): \(line.content)"
+        case .removed:
+            return "-\(numText): \(line.content)"
+        case .context:
+            return "\(numText.trimmingCharacters(in: .whitespaces)): \(line.content)"
+        case .hunkHeader, .meta:
+            return line.content
+        }
     }
 
     private func linePrefix(_ kind: FfiDiffLineKind) -> String {
@@ -2438,22 +3018,55 @@ private struct DiffFileSectionCard: View {
         }
     }
 
-    private func lineColor(_ kind: FfiDiffLineKind) -> Color {
+    private func prefixColor(_ kind: FfiDiffLineKind) -> Color {
         switch kind {
-        case .added: return palette.added
-        case .removed: return palette.removed
-        case .hunkHeader: return palette.primary
-        case .meta: return palette.fgMuted
-        case .context: return palette.fgPrimary
+        case .added:
+            return palette.isDark ? palette.added : Color(hex: "#0B5D40")
+        case .removed:
+            return palette.isDark ? palette.removed : Color(hex: "#9E1F2E")
+        case .hunkHeader:
+            return palette.accentSky
+        case .meta, .context:
+            return palette.fgMuted
+        }
+    }
+
+    private func leadingStripeColor(_ kind: FfiDiffLineKind) -> Color {
+        switch kind {
+        case .added:
+            return palette.added.opacity(palette.isDark ? 0.65 : 0.70)
+        case .removed:
+            return palette.removed.opacity(palette.isDark ? 0.65 : 0.70)
+        case .hunkHeader:
+            return palette.accentSky.opacity(palette.isDark ? 0.72 : 0.65)
+        case .meta, .context:
+            return Color.clear
+        }
+    }
+
+    private func contentColor(_ kind: FfiDiffLineKind) -> Color {
+        switch kind {
+        case .added, .removed, .context:
+            return palette.fgPrimary
+        case .hunkHeader:
+            return palette.accentSky
+        case .meta:
+            return palette.fgMuted
         }
     }
 
     private func lineBackground(_ kind: FfiDiffLineKind) -> Color {
         switch kind {
-        case .added: return palette.added.opacity(0.12)
-        case .removed: return palette.removed.opacity(0.12)
-        case .hunkHeader: return palette.primary.opacity(0.08)
-        case .meta, .context: return Color.clear
+        case .added:
+            return palette.added.opacity(palette.isDark ? 0.16 : 0.10)
+        case .removed:
+            return palette.removed.opacity(palette.isDark ? 0.16 : 0.09)
+        case .hunkHeader:
+            return palette.accentSky.opacity(palette.isDark ? 0.14 : 0.08)
+        case .meta:
+            return palette.subtleFill.opacity(0.5)
+        case .context:
+            return Color.clear
         }
     }
 }

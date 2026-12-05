@@ -20,6 +20,7 @@ struct CachedSubagentAvatarView: View {
     var size: CGFloat = 24
     var assetOverride: OrbitSubagentAvatarAsset? = nil
     var statusDotColor: Color? = nil
+    var accessibilityLabelText: String? = nil
 
     @Environment(\.orbitPalette) private var palette
 
@@ -45,7 +46,8 @@ struct CachedSubagentAvatarView: View {
 
         @MainActor
         func bitmap(for asset: OrbitSubagentAvatarAsset, size: CGFloat, displayScale: CGFloat, isDark: Bool) -> UIImage {
-            let pixels = max(1, Int((size * displayScale).rounded()))
+            let safeScale = max(displayScale, 1.0)
+            let pixels = max(1, Int((size * safeScale).rounded()))
             let key = "\(asset.id):\(pixels):\(isDark ? 1 : 0)" as NSString
             if let cached = bitmaps.object(forKey: key) { return cached }
 
@@ -76,7 +78,7 @@ struct CachedSubagentAvatarView: View {
 
     var body: some View {
         let asset = assetOverride ?? OrbitSubagentAvatarRoster.asset(forSeed: seed)
-        ZStack(alignment: .bottomTrailing) {
+        let avatar = ZStack(alignment: .bottomTrailing) {
             Image(uiImage: Self.cache.bitmap(for: asset, size: size, displayScale: displayScale, isDark: palette.isDark))
                 .resizable()
                 .frame(width: size, height: size)
@@ -92,7 +94,15 @@ struct CachedSubagentAvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .accessibilityLabel(asset.name)
+
+        if let label = accessibilityLabelText?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            avatar
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+        } else {
+            avatar
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -107,9 +117,9 @@ public enum OrbitAppearanceMode: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .system: return "System"
-        case .light: return "Light"
-        case .dark: return "Dark"
+        case .system: return OrbitL10n.tr("System")
+        case .light: return OrbitL10n.tr("Light")
+        case .dark: return OrbitL10n.tr("Dark")
         }
     }
 
@@ -410,11 +420,15 @@ public enum OrbitTypography {
     public static let subheadLineSpacing: CGFloat = 3
     public static let metaLineSpacing: CGFloat = 2
 
-    public static func terminalCellMetrics() -> (width: CGFloat, height: CGFloat) {
+    private static let cachedTerminalCellMetrics: (width: CGFloat, height: CGFloat) = {
         let sample = ("M" as NSString).size(withAttributes: [.font: terminalUIFont])
         let cellWidth = max(sample.width, 7.2)
         let cellHeight = max(ceil(terminalUIFont.lineHeight) + metaLineSpacing, 16.0)
         return (cellWidth, cellHeight)
+    }()
+
+    public static func terminalCellMetrics() -> (width: CGFloat, height: CGFloat) {
+        cachedTerminalCellMetrics
     }
 }
 
@@ -429,6 +443,9 @@ public enum OrbitSpacing {
     public static let xxl: CGFloat = 32
 
     public static let hitTarget: CGFloat = 44
+    public static let topBarHeight: CGFloat = 44
+    public static let chromeCircleSize: CGFloat = 40
+    public static let topBarVerticalPadding: CGFloat = 6
     public static let sidebarWidth: CGFloat = 260
     public static let drawerWidth: CGFloat = 316
     public static let inspectorWidth: CGFloat = 360
@@ -469,7 +486,7 @@ public extension View {
             .contentShape(Rectangle())
     }
 
-    /// Floating iOS 26+ Liquid Glass surface with an elevated hairline fallback on iOS 16.4–18.
+    /// Floating iOS 26+ Liquid Glass surface with a translucent `.ultraThinMaterial` hairline fallback on iOS 16.4–18.
     @ViewBuilder
     func orbitGlassSurface<S: InsettableShape>(
         in shape: S,
@@ -479,6 +496,7 @@ public extension View {
         fallbackBorder: Color,
         fallbackShadowOpacity: Double = 0
     ) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             let glass: Glass = {
                 var value = Glass.regular
@@ -492,26 +510,41 @@ public extension View {
             }()
             self.glassEffect(glass, in: shape)
         } else {
-            self
-                .background(fallbackFill)
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(fallbackBorder, lineWidth: 0.5))
-                .shadow(
-                    color: fallbackShadowOpacity > 0 ? Color.black.opacity(fallbackShadowOpacity) : .clear,
-                    radius: fallbackShadowOpacity > 0 ? 10 : 0,
-                    y: fallbackShadowOpacity > 0 ? 2 : 0
+            self.modifier(
+                OrbitGlassFallbackModifier(
+                    shape: shape,
+                    tint: tint,
+                    fallbackFill: fallbackFill,
+                    fallbackBorder: fallbackBorder,
+                    fallbackShadowOpacity: fallbackShadowOpacity
                 )
+            )
         }
+        #else
+        self.modifier(
+            OrbitGlassFallbackModifier(
+                shape: shape,
+                tint: tint,
+                fallbackFill: fallbackFill,
+                fallbackBorder: fallbackBorder,
+                fallbackShadowOpacity: fallbackShadowOpacity
+            )
+        )
+        #endif
     }
 
     /// Soft edge effect on iOS 26+ so scrolled content dissolves smoothly under floating Liquid Glass chrome.
     @ViewBuilder
     func orbitSoftScrollEdgeEffect() -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             self.scrollEdgeEffectStyle(.soft, for: .all)
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 
     /// Subtle symbol replacement transition on iOS 17+ for copy/checkmark toggles.
@@ -567,6 +600,36 @@ public struct OrbitGroupedInsetCardModifier: ViewModifier {
     }
 }
 
+private struct OrbitGlassFallbackModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.displayScale) private var displayScale
+    let shape: S
+    let tint: Color?
+    let fallbackFill: Color
+    let fallbackBorder: Color
+    let fallbackShadowOpacity: Double
+
+    func body(content: Content) -> some View {
+        let strokeWidth = 1.0 / max(displayScale, 1.0)
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(fallbackFill.opacity(0.35))
+                    if let tint {
+                        shape.fill(tint)
+                    }
+                }
+            }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(fallbackBorder, lineWidth: strokeWidth))
+            .shadow(
+                color: fallbackShadowOpacity > 0 ? Color.black.opacity(fallbackShadowOpacity) : .clear,
+                radius: fallbackShadowOpacity > 0 ? 10 : 0,
+                y: fallbackShadowOpacity > 0 ? 2 : 0
+            )
+    }
+}
+
 public struct OrbitGlassContainer<Content: View>: View {
     private let spacing: CGFloat
     private let content: Content
@@ -577,6 +640,7 @@ public struct OrbitGlassContainer<Content: View>: View {
     }
 
     public var body: some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             GlassEffectContainer(spacing: spacing) {
                 content
@@ -584,6 +648,123 @@ public struct OrbitGlassContainer<Content: View>: View {
         } else {
             content
         }
+        #else
+        content
+        #endif
+    }
+}
+
+/// Translucent top-edge canvas gradient fade scrim behind floating header chrome.
+public struct OrbitHeaderVeil: View {
+    public var height: CGFloat
+    @Environment(\.orbitPalette) private var palette
+
+    public init(height: CGFloat = OrbitSpacing.topBarHeight + OrbitSpacing.topBarVerticalPadding * 2) {
+        self.height = height
+    }
+
+    public var body: some View {
+        LinearGradient(
+            stops: [
+                .init(color: palette.canvas.opacity(0.94), location: 0.0),
+                .init(color: palette.canvas.opacity(0.76), location: 0.45),
+                .init(color: palette.canvas.opacity(0.32), location: 0.78),
+                .init(color: palette.canvas.opacity(0.0), location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct OrbitFloatingChromeButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            configuration.label
+        } else {
+            fallbackBody(configuration)
+        }
+        #else
+        fallbackBody(configuration)
+        #endif
+    }
+
+    private func fallbackBody(_ configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1.0)
+            .opacity(configuration.isPressed ? 0.78 : 1.0)
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
+    }
+}
+
+/// Restrained `40pt` floating circular chrome control centered inside a `44x44pt` HIG hit target.
+/// Note: Never pass `badgeColor` on the `•••` header button for context occupancy.
+public struct OrbitFloatingChromeButton: View {
+    public let systemName: String
+    public let accessibilityLabel: String
+    public var isActive: Bool
+    public var badgeColor: Color?
+    public let action: () -> Void
+
+    @Environment(\.orbitPalette) private var palette
+
+    public init(
+        systemName: String,
+        accessibilityLabel: String,
+        isActive: Bool = false,
+        badgeColor: Color? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.systemName = systemName
+        self.accessibilityLabel = accessibilityLabel
+        self.isActive = isActive
+        self.badgeColor = badgeColor
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: systemName)
+                    .font(OrbitTypography.icon)
+                    .imageScale(.medium)
+                    .foregroundStyle(isActive ? palette.primary : palette.fgPrimary)
+                    .frame(width: OrbitSpacing.chromeCircleSize, height: OrbitSpacing.chromeCircleSize)
+                    .orbitGlassSurface(
+                        in: Circle(),
+                        tint: isActive ? palette.primary.opacity(palette.isDark ? 0.16 : 0.08) : nil,
+                        interactive: true,
+                        fallbackFill: palette.elevated,
+                        fallbackBorder: isActive ? palette.borderDefault : palette.hairline,
+                        fallbackShadowOpacity: palette.isDark ? 0.18 : 0.06
+                    )
+
+                if let badgeColor {
+                    Circle()
+                        .fill(badgeColor)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(palette.canvas, lineWidth: 1.5))
+                        .offset(x: -2, y: 2)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(OrbitFloatingChromeButtonStyle())
+        .accessibilityLabel(self.accessibilityLabel)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
@@ -592,39 +773,52 @@ public struct OrbitGlassContainer<Content: View>: View {
 // MARK: - Canonical Motion Tokens, Semantic Haptics & Localization Helper
 
 public enum OrbitHapticTier: Sendable {
+    case light
     case selection
     case action
     case success
     case warning
 }
 
-/// Unified 4-tier semantic haptics helper (H-36).
+/// Unified semantic haptics helper reusing warm `@MainActor` feedback generators (H-36).
 public enum OrbitHaptics {
-    public static func trigger(_ tier: OrbitHapticTier) {
-        let fire: () -> Void = {
-            switch tier {
-            case .selection:
-                let generator = UISelectionFeedbackGenerator()
-                generator.prepare()
-                generator.selectionChanged()
-            case .action:
-                let generator = UIImpactFeedbackGenerator(style: .medium)
-                generator.prepare()
-                generator.impactOccurred()
-            case .success:
-                let generator = UINotificationFeedbackGenerator()
-                generator.prepare()
-                generator.notificationOccurred(.success)
-            case .warning:
-                let generator = UINotificationFeedbackGenerator()
-                generator.prepare()
-                generator.notificationOccurred(.warning)
-            }
+    @MainActor private static let lightGenerator = UIImpactFeedbackGenerator(style: .light)
+    @MainActor private static let selectionGenerator = UISelectionFeedbackGenerator()
+    @MainActor private static let actionGenerator = UIImpactFeedbackGenerator(style: .medium)
+    @MainActor private static let notificationGenerator = UINotificationFeedbackGenerator()
+
+    @MainActor
+    private static func fireOnMain(_ tier: OrbitHapticTier) {
+        switch tier {
+        case .light:
+            lightGenerator.prepare()
+            lightGenerator.impactOccurred()
+        case .selection:
+            selectionGenerator.prepare()
+            selectionGenerator.selectionChanged()
+        case .action:
+            actionGenerator.prepare()
+            actionGenerator.impactOccurred()
+        case .success:
+            notificationGenerator.prepare()
+            notificationGenerator.notificationOccurred(.success)
+        case .warning:
+            notificationGenerator.prepare()
+            notificationGenerator.notificationOccurred(.warning)
         }
+    }
+
+    public static func trigger(_ tier: OrbitHapticTier) {
         if Thread.isMainThread {
-            fire()
+            MainActor.assumeIsolated {
+                fireOnMain(tier)
+            }
         } else {
-            DispatchQueue.main.async(execute: fire)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    fireOnMain(tier)
+                }
+            }
         }
     }
 }
@@ -663,49 +857,98 @@ public enum OrbitMotion {
 
 public enum OrbitL10n {
     private static let languageDefaultsKey = "orbit.ios.preferredLanguage"
-    private static let cacheLock = NSLock()
-    private static var cachedLanguageCode: String?
-    private static var cachedBundle: Bundle = .main
-    private static var cachedLocale: Locale = .current
 
-    private static func resolvedLanguageCache() -> (bundle: Bundle, locale: Locale) {
-        let code = UserDefaults.standard.string(forKey: languageDefaultsKey) ?? ""
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        if cachedLanguageCode == code {
-            return (cachedBundle, cachedLocale)
+    private final class CacheState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var needsRefresh = true
+        private var generation: UInt64 = 0
+        private var cachedLanguageCode: String?
+        private var cachedBundle: Bundle = .main
+        private var cachedLocale: Locale = .autoupdatingCurrent
+        private var defaultsObserver: NSObjectProtocol?
+
+        init() {
+            defaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification,
+                object: UserDefaults.standard,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidate()
+            }
         }
-        let resolvedBundle: Bundle
-        if !code.isEmpty,
-           let path = Bundle.main.path(forResource: code, ofType: "lproj"),
-           let localized = Bundle(path: path) {
-            resolvedBundle = localized
-        } else {
-            resolvedBundle = .main
+
+        deinit {
+            if let defaultsObserver {
+                NotificationCenter.default.removeObserver(defaultsObserver)
+            }
         }
-        let resolvedLocale = code.isEmpty ? Locale.current : Locale(identifier: code)
-        cachedLanguageCode = code
-        cachedBundle = resolvedBundle
-        cachedLocale = resolvedLocale
-        return (resolvedBundle, resolvedLocale)
+
+        func invalidate() {
+            lock.lock()
+            generation &+= 1
+            needsRefresh = true
+            lock.unlock()
+        }
+
+        func resolved() -> (bundle: Bundle, locale: Locale) {
+            lock.lock()
+            if !needsRefresh {
+                let snapshot = (cachedBundle, cachedLocale)
+                lock.unlock()
+                return snapshot
+            }
+            let seenGeneration = generation
+            lock.unlock()
+
+            let code = UserDefaults.standard.string(forKey: languageDefaultsKey) ?? ""
+
+            lock.lock()
+            defer { lock.unlock() }
+            if cachedLanguageCode == code {
+                if generation == seenGeneration {
+                    needsRefresh = false
+                }
+                return (cachedBundle, cachedLocale)
+            }
+            let resolvedBundle: Bundle
+            if !code.isEmpty,
+               let path = Bundle.main.path(forResource: code, ofType: "lproj"),
+               let localized = Bundle(path: path) {
+                resolvedBundle = localized
+            } else {
+                resolvedBundle = .main
+            }
+            let resolvedLocale = code.isEmpty ? Locale.autoupdatingCurrent : Locale(identifier: code)
+            cachedLanguageCode = code
+            cachedBundle = resolvedBundle
+            cachedLocale = resolvedLocale
+            if generation == seenGeneration {
+                needsRefresh = false
+            }
+            return (resolvedBundle, resolvedLocale)
+        }
+    }
+
+    private static let cacheState = CacheState()
+
+    public static func invalidateCache() {
+        cacheState.invalidate()
     }
 
     public static var effectiveLocale: Locale {
-        resolvedLanguageCache().locale
-    }
-
-    private static var activeBundle: Bundle {
-        resolvedLanguageCache().bundle
+        cacheState.resolved().locale
     }
 
     /// Looks up a localized string from `Localizable.xcstrings` (`en`, `zh-Hans`, `ja`) with optional in-app language override.
     public static func tr(_ key: String) -> String {
-        NSLocalizedString(key, tableName: nil, bundle: activeBundle, value: key, comment: "")
+        let bundle = cacheState.resolved().bundle
+        return NSLocalizedString(key, tableName: nil, bundle: bundle, value: key, comment: "")
     }
 
     public static func fmt(_ key: String, _ args: CVarArg...) -> String {
-        let format = tr(key)
-        return String(format: format, locale: effectiveLocale, arguments: args)
+        let resolved = cacheState.resolved()
+        let format = NSLocalizedString(key, tableName: nil, bundle: resolved.bundle, value: key, comment: "")
+        return String(format: format, locale: resolved.locale, arguments: args)
     }
 }
 
@@ -736,6 +979,7 @@ public enum OrbitErrorFormatter {
 
 public struct OrbitHairline: View {
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.displayScale) private var displayScale
     public var axis: Axis = .horizontal
 
     public init(axis: Axis = .horizontal) {
@@ -743,15 +987,19 @@ public struct OrbitHairline: View {
     }
 
     public var body: some View {
-        if axis == .horizontal {
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.5)
-        } else {
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(width: 0.5)
+        let thickness = 1.0 / max(displayScale, 1.0)
+        Group {
+            if axis == .horizontal {
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: thickness)
+            } else {
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: thickness)
+            }
         }
+        .accessibilityHidden(true)
     }
 }
 
@@ -759,6 +1007,8 @@ public struct PulsingDotView: View {
     public let color: Color
     public var size: CGFloat = 6
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
     @State private var isPulsing = false
 
     public init(color: Color, size: CGFloat = 6) {
@@ -766,20 +1016,52 @@ public struct PulsingDotView: View {
         self.size = size
     }
 
-    public var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
-            .opacity(reduceMotion ? 1.0 : (isPulsing ? 0.38 : 1.0))
-            .animation(
-                reduceMotion ? nil : .easeInOut(duration: 1.0).repeatForever(autoreverses: true),
-                value: isPulsing
-            )
-            .onAppear {
-                if !reduceMotion {
+    private var shouldAnimate: Bool {
+        isVisible && scenePhase == .active && !reduceMotion
+    }
+
+    private func syncAnimation() {
+        let target = shouldAnimate
+        if target {
+            guard !isPulsing else { return }
+            DispatchQueue.main.async {
+                if shouldAnimate {
                     isPulsing = true
                 }
             }
+        } else if isPulsing {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                isPulsing = false
+            }
+        }
+    }
+
+    public var body: some View {
+        Circle()
+            .fill(color)
+            .opacity(shouldAnimate && isPulsing ? 0.38 : 1.0)
+            .animation(
+                shouldAnimate ? .easeInOut(duration: 1.0).repeatForever(autoreverses: true) : nil,
+                value: isPulsing
+            )
+            .frame(width: size, height: size)
+            .onAppear {
+                isVisible = true
+                syncAnimation()
+            }
+            .onDisappear {
+                isVisible = false
+                isPulsing = false
+            }
+            .onChange(of: scenePhase) { _ in
+                syncAnimation()
+            }
+            .onChange(of: reduceMotion) { _ in
+                syncAnimation()
+            }
+            .accessibilityHidden(true)
     }
 }
 
@@ -787,6 +1069,8 @@ public struct OrbitSpinnerRingView: View {
     public let color: Color
     public var size: CGFloat = 12.5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
     @State private var isSpinning = false
 
     public init(color: Color, size: CGFloat = 12.5) {
@@ -794,51 +1078,144 @@ public struct OrbitSpinnerRingView: View {
         self.size = size
     }
 
+    private var shouldAnimate: Bool {
+        isVisible && scenePhase == .active && !reduceMotion
+    }
+
+    private func syncAnimation() {
+        let target = shouldAnimate
+        if target {
+            guard !isSpinning else { return }
+            DispatchQueue.main.async {
+                if shouldAnimate {
+                    isSpinning = true
+                }
+            }
+        } else if isSpinning {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                isSpinning = false
+            }
+        }
+    }
+
     public var body: some View {
         Circle()
-            .trim(from: 0, to: reduceMotion ? 1.0 : 0.72)
+            .trim(from: 0, to: reduceMotion ? 0.78 : 0.72)
             .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-            .frame(width: size, height: size)
-            .opacity(reduceMotion ? (isSpinning ? 0.45 : 1.0) : 1.0)
-            .rotationEffect(.degrees(reduceMotion ? 0 : (isSpinning ? 360 : 0)))
+            .rotationEffect(.degrees(shouldAnimate && isSpinning ? 360 : 0))
             .animation(
-                reduceMotion
-                    ? .easeInOut(duration: 2.4).repeatForever(autoreverses: true)
-                    : .linear(duration: 0.9).repeatForever(autoreverses: false),
+                shouldAnimate ? .linear(duration: 0.9).repeatForever(autoreverses: false) : nil,
                 value: isSpinning
             )
+            .frame(width: size, height: size)
             .onAppear {
-                isSpinning = true
+                isVisible = true
+                syncAnimation()
             }
+            .onDisappear {
+                isVisible = false
+                isSpinning = false
+            }
+            .onChange(of: scenePhase) { _ in
+                syncAnimation()
+            }
+            .onChange(of: reduceMotion) { _ in
+                syncAnimation()
+            }
+            .accessibilityHidden(true)
     }
 }
 
 public enum OrbitFormatters {
+    private static func hostLabelInput(for host: FfiHostCard) -> OrbitHostLabelInput {
+        let custom = host.customDirectEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryEndpoint: String? = {
+            if let custom, !custom.isEmpty {
+                return custom
+            }
+            if let sanitized = OrbitEndpointLogic.sanitizeDirectEndpoints(host.directEndpoints).first {
+                return sanitized
+            }
+            return host.relayUrl
+        }()
+        return OrbitHostLabelInput(
+            hostId: host.hostId,
+            displayName: host.displayName,
+            hostname: host.hostname,
+            fallbackEndpoint: primaryEndpoint
+        )
+    }
+
+    public static func compactHostLabel(for host: FfiHostCard, in allHosts: [FfiHostCard] = []) -> String {
+        let target = hostLabelInput(for: host)
+        if allHosts.isEmpty || (allHosts.count == 1 && allHosts[0].hostId == host.hostId) {
+            return OrbitHostLabelLogic.label(for: target, among: [target])
+        }
+        var inputs = allHosts.map(hostLabelInput(for:))
+        if !inputs.contains(where: { $0.hostId == target.hostId }) {
+            inputs.append(target)
+        }
+        return OrbitHostLabelLogic.label(for: target, among: inputs)
+    }
+
+    public static func compactHostLabel(
+        hostId: String,
+        displayName: String,
+        hostname: String = "",
+        in allHosts: [FfiHostCard] = []
+    ) -> String {
+        if let matched = allHosts.first(where: { $0.hostId == hostId }) {
+            let effectiveDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? matched.displayName
+                : displayName
+            let effectiveHostname = hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? matched.hostname
+                : hostname
+            let target = OrbitHostLabelInput(
+                hostId: hostId,
+                displayName: effectiveDisplay,
+                hostname: effectiveHostname,
+                fallbackEndpoint: hostLabelInput(for: matched).fallbackEndpoint
+            )
+            let inputs = allHosts.map { $0.hostId == hostId ? target : hostLabelInput(for: $0) }
+            return OrbitHostLabelLogic.label(for: target, among: inputs)
+        }
+        let target = OrbitHostLabelInput(hostId: hostId, displayName: displayName, hostname: hostname)
+        if allHosts.isEmpty {
+            return OrbitHostLabelLogic.label(for: target, among: [target])
+        }
+        return OrbitHostLabelLogic.label(for: target, among: allHosts.map(hostLabelInput(for:)) + [target])
+    }
+
     public static func connectionLabel(_ state: FfiConnectionState) -> String {
         switch state {
         case .onlineDirect:
-            return "LAN Direct"
+            return OrbitL10n.tr("LAN Direct")
         case .onlineRelay:
-            return "E2EE Relay"
+            return OrbitL10n.tr("E2EE Relay")
         case .connectingDirect:
-            return "Connecting Direct…"
+            return OrbitL10n.tr("Connecting Direct…")
         case .connectingRelay:
-            return "Connecting Relay…"
+            return OrbitL10n.tr("Connecting Relay…")
         case .disconnected:
-            return "Offline"
+            return OrbitL10n.tr("Offline")
         }
     }
 
     public static func compactTopBarConnectionLabel(for host: FfiHostCard) -> String {
         switch host.connectionState {
         case .onlineDirect:
-            return (host.viaSshTunnel || host.routeMode == .sshTunnel) ? "SSH" : "Direct"
+            return (host.viaSshTunnel || host.routeMode == .sshTunnel)
+                ? OrbitL10n.tr("SSH")
+                : OrbitL10n.tr("Direct")
         case .onlineRelay:
-            return "Relay"
+            return OrbitL10n.tr("Relay")
         case .connectingDirect, .connectingRelay:
-            return "Connecting"
+            return OrbitL10n.tr("Connecting")
         case .disconnected:
-            return "Offline"
+            return OrbitL10n.tr("Offline")
         }
     }
 
@@ -911,19 +1288,19 @@ public enum OrbitFormatters {
     public static func compactEffortLabel(_ effort: FfiReasoningEffort) -> String {
         switch effort {
         case .off:
-            return "Off"
+            return OrbitL10n.tr("Off")
         case .low:
-            return "Low"
+            return OrbitL10n.tr("Low")
         case .medium:
-            return "Med"
+            return OrbitL10n.tr("Med")
         case .high:
-            return "High"
+            return OrbitL10n.tr("High")
         case .xhigh:
-            return "XHigh"
+            return OrbitL10n.tr("XHigh")
         case .max:
-            return "Max"
+            return OrbitL10n.tr("Max")
         case .ultra:
-            return "Ultra"
+            return OrbitL10n.tr("Ultra")
         }
     }
 
@@ -934,15 +1311,15 @@ public enum OrbitFormatters {
     public static func sessionModeLabel(_ mode: FfiSessionMode) -> String {
         switch normalizePermissionMode(mode) {
         case .default:
-            return "Always Ask"
+            return OrbitL10n.tr("Always Ask")
         case .plan:
-            return "Plan Mode"
+            return OrbitL10n.tr("Plan Mode")
         case .acceptEdits:
-            return "Accept Edits"
+            return OrbitL10n.tr("Accept Edits")
         case .auto:
-            return "Auto (Guardian)"
+            return OrbitL10n.tr("Auto (Guardian)")
         case .fullAccess:
-            return "Full Access"
+            return OrbitL10n.tr("Full Access")
         case let .custom(name):
             return name
         }
@@ -966,13 +1343,13 @@ public enum OrbitFormatters {
     public static func routeModeLabel(_ mode: FfiHostRouteMode) -> String {
         switch mode {
         case .auto:
-            return "Auto"
+            return OrbitL10n.tr("Auto")
         case .directOnly:
-            return "Direct Only"
+            return OrbitL10n.tr("Direct Only")
         case .relayOnly:
-            return "Relay Only"
+            return OrbitL10n.tr("Relay Only")
         case .sshTunnel:
-            return "SSH Tunnel"
+            return OrbitL10n.tr("SSH Tunnel")
         }
     }
 
@@ -1094,18 +1471,20 @@ public enum OrbitFormatters {
         guard let target = date else { return nil }
         let delta = Int(target.timeIntervalSinceNow)
         if delta <= 0 {
-            return "Resets soon"
+            return OrbitL10n.tr("Resets soon")
         }
         let hours = delta / 3600
         let minutes = (delta % 3600) / 60
         if hours >= 24 {
             let days = hours / 24
             let remHours = hours % 24
-            return remHours > 0 ? "Resets in \(days)d \(remHours)h" : "Resets in \(days)d"
+            return remHours > 0
+                ? OrbitL10n.fmt("Resets in %dd %dh", days, remHours)
+                : OrbitL10n.fmt("Resets in %dd", days)
         } else if hours > 0 {
-            return "Resets in \(hours)h \(minutes)m"
+            return OrbitL10n.fmt("Resets in %dh %dm", hours, minutes)
         } else {
-            return "Resets in \(max(1, minutes))m"
+            return OrbitL10n.fmt("Resets in %dm", max(1, minutes))
         }
     }
 
@@ -1114,31 +1493,45 @@ public enum OrbitFormatters {
         guard let parsed = parseRfc3339(rfc3339) else { return "" }
         let elapsed = max(0, Int(Date().timeIntervalSince(parsed)))
         if elapsed < 45 {
-            return "now"
+            return OrbitL10n.tr("now")
         } else if elapsed < 3600 {
-            return "\(elapsed / 60)m"
+            return OrbitL10n.fmt("%dm", elapsed / 60)
         } else if elapsed < 86400 {
-            return "\(elapsed / 3600)h"
+            return OrbitL10n.fmt("%dh", elapsed / 3600)
         } else {
-            return "\(elapsed / 86400)d"
+            return OrbitL10n.fmt("%dd", elapsed / 86400)
         }
     }
 
-    private static let shortDateLock = NSLock()
+    private final class ShortDateFormatterCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedLocaleId: String?
+        private var sameYearFormatter: DateFormatter?
+        private var withYearFormatter: DateFormatter?
 
-    private static let shortDateSameYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.setLocalizedDateFormatFromTemplate("MMMd")
-        return f
-    }()
+        func string(from date: Date, sameYear: Bool, locale: Locale) -> String {
+            let localeId = locale.identifier
+            lock.lock()
+            defer { lock.unlock() }
+            if cachedLocaleId != localeId || sameYearFormatter == nil || withYearFormatter == nil {
+                let same = DateFormatter()
+                same.locale = locale
+                same.setLocalizedDateFormatFromTemplate("MMMd")
+                let withYear = DateFormatter()
+                withYear.locale = locale
+                withYear.setLocalizedDateFormatFromTemplate("MMMdyyyy")
+                cachedLocaleId = localeId
+                sameYearFormatter = same
+                withYearFormatter = withYear
+            }
+            guard let formatter = sameYear ? sameYearFormatter : withYearFormatter else {
+                return ""
+            }
+            return formatter.string(from: date)
+        }
+    }
 
-    private static let shortDateWithYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.setLocalizedDateFormatFromTemplate("MMMdyyyy")
-        return f
-    }()
+    private static let shortDateCache = ShortDateFormatterCache()
 
     public static func relativeTimeLabel(
         timestampMs: Int64,
@@ -1146,27 +1539,25 @@ public enum OrbitFormatters {
     ) -> String {
         let diffSec = max(0, Int((nowMs - timestampMs) / 1000))
         if diffSec < 60 {
-            return "just now"
+            return OrbitL10n.tr("just now")
         }
         let mins = diffSec / 60
         if mins < 60 {
-            return "\(mins)m ago"
+            return OrbitL10n.fmt("%dm ago", mins)
         }
         let hours = mins / 60
         if hours < 24 {
-            return "\(hours)h ago"
+            return OrbitL10n.fmt("%dh ago", hours)
         }
         let days = hours / 24
         if days < 30 {
-            return "\(days)d ago"
+            return OrbitL10n.fmt("%dd ago", days)
         }
         let date = Date(timeIntervalSince1970: Double(timestampMs) / 1000.0)
         let nowDate = Date(timeIntervalSince1970: Double(nowMs) / 1000.0)
         let cal = Calendar.current
         let sameYear = cal.component(.year, from: date) == cal.component(.year, from: nowDate)
-        shortDateLock.lock()
-        defer { shortDateLock.unlock() }
-        return (sameYear ? shortDateSameYearFormatter : shortDateWithYearFormatter).string(from: date)
+        return shortDateCache.string(from: date, sameYear: sameYear, locale: OrbitL10n.effectiveLocale)
     }
 
     public static func stripWorkspacePrefix(_ rawPath: String, cwd: String) -> String {
@@ -1340,6 +1731,21 @@ public enum OrbitFormatters {
         return relativeTimeLabel(timestampMs: ms)
     }
 
+    private static func stripLeadingClaudePrefix(_ value: String) -> String {
+        let prefix = "claude"
+        guard value.count > prefix.count else {
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let prefixEnd = value.index(value.startIndex, offsetBy: prefix.count)
+        guard value[..<prefixEnd].caseInsensitiveCompare(prefix) == .orderedSame,
+              value[prefixEnd].isWhitespace else {
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return value[prefixEnd...]
+            .drop(while: \.isWhitespace)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Compact model label aligned with HarmonyOS `resolveCompactAgentModelLabel` (H-01).
     public static func compactAgentModelLabel(
         agent: FfiAgentCard?,
@@ -1358,11 +1764,7 @@ public enum OrbitFormatters {
         }
         let compact: String
         if agent.provider == .claudeCode {
-            compact = formatted.replacingOccurrences(
-                of: "^Claude\\s+",
-                with: "",
-                options: [.regularExpression, .caseInsensitive]
-            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            compact = stripLeadingClaudePrefix(formatted)
         } else {
             compact = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1432,13 +1834,13 @@ public enum OrbitFormatters {
         guard timestampMs > 0 else { return "" }
         let diffSec = max(0, Int((nowMs - timestampMs) / 1000))
         if diffSec < 45 {
-            return "now"
+            return OrbitL10n.tr("now")
         } else if diffSec < 3600 {
-            return "\(diffSec / 60)m"
+            return OrbitL10n.fmt("%dm", diffSec / 60)
         } else if diffSec < 86400 {
-            return "\(diffSec / 3600)h"
+            return OrbitL10n.fmt("%dh", diffSec / 3600)
         } else {
-            return "\(diffSec / 86400)d"
+            return OrbitL10n.fmt("%dd", diffSec / 86400)
         }
     }
 
@@ -1497,57 +1899,60 @@ public struct OrbitAgentMetaLineView: View {
         self.secondaryMeta = secondaryMeta
     }
 
-    private var hasModel: Bool {
-        let trimmed = modelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && trimmed.lowercased() != "default"
-    }
-
     public var body: some View {
+        let trimmedModel = modelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showModel = !trimmedModel.isEmpty && trimmedModel.lowercased() != "default"
+        let trimmedEffort = effortLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedStatus = statusText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecondary = secondaryMeta?.trimmingCharacters(in: .whitespacesAndNewlines)
+
         HStack(spacing: 4) {
             OrbitProviderIcon(provider: provider, size: 11)
                 .frame(width: 11, height: 11)
-                .fixedSize()
 
-            if hasModel {
-                Text(modelLabel.trimmingCharacters(in: .whitespacesAndNewlines))
+            if showModel {
+                Text(trimmedModel)
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if let effort = effortLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !effort.isEmpty {
+                if let effort = trimmedEffort, !effort.isEmpty {
                     Text(effort)
                         .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgFaint)
+                        .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
-                        .fixedSize()
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
                 }
             } else {
                 Text(fallbackLabel)
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
             }
 
-            if let status = statusText?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+            if let status = trimmedStatus, !status.isEmpty {
                 Text("·")
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgFaint)
-                    .fixedSize()
+                    .accessibilityHidden(true)
 
                 Text(status)
                     .font(OrbitTypography.meta(statusEmphasis ? .medium : .regular))
                     .foregroundStyle(statusColor ?? palette.fgMuted)
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
             }
 
-            if let secondary = secondaryMeta?.trimmingCharacters(in: .whitespacesAndNewlines), !secondary.isEmpty {
+            if let secondary = trimmedSecondary, !secondary.isEmpty {
                 Text("·")
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgFaint)
-                    .fixedSize()
+                    .accessibilityHidden(true)
 
                 Text(secondary)
                     .font(OrbitTypography.meta(.regular))
@@ -1556,10 +1961,38 @@ public struct OrbitAgentMetaLineView: View {
                     .truncationMode(.tail)
             }
         }
+        .accessibilityElement(children: .combine)
     }
 }
 
 // MARK: - Compact Liquid Glass Popover Primitives
+
+private struct OrbitPopoverRowButtonStyle: ButtonStyle {
+    let isSelected: Bool
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                ZStack {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(palette.activeRowFill.opacity(0.85))
+                    }
+                    if configuration.isPressed {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(palette.subtleFill)
+                    }
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
+    }
+}
 
 public struct OrbitPopoverSectionHeader: View {
     public let title: String
@@ -1573,24 +2006,28 @@ public struct OrbitPopoverSectionHeader: View {
     }
 
     public var body: some View {
+        let trimmedTrailing = trailing?.trimmingCharacters(in: .whitespacesAndNewlines)
         HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgMuted)
                 .lineLimit(1)
 
             Spacer(minLength: 8)
 
-            if let trailing, !trailing.isEmpty {
-                Text(trailing)
-                    .font(.system(size: 11.5, weight: .regular))
+            if let trimmedTrailing, !trimmedTrailing.isEmpty {
+                Text(trimmedTrailing)
+                    .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
         }
-        .frame(height: 22)
         .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .frame(minHeight: 24)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -1609,9 +2046,10 @@ public struct OrbitPopoverLeadingIcon: View {
     public var body: some View {
         if let systemName {
             Image(systemName: systemName)
-                .font(.system(size: 13.5, weight: .medium))
+                .font(OrbitTypography.iconSmall)
                 .foregroundStyle(color ?? palette.fgSecondary)
                 .frame(width: 16, alignment: .center)
+                .accessibilityHidden(true)
         }
     }
 }
@@ -1621,6 +2059,7 @@ public struct OrbitPopoverOptionRow<Leading: View, TrailingBadge: View>: View {
     public let subtitle: String?
     public let isSelected: Bool
     public let action: () -> Void
+    private let hasLeading: Bool
     private let leading: Leading
     private let trailingBadge: TrailingBadge
 
@@ -1634,30 +2073,57 @@ public struct OrbitPopoverOptionRow<Leading: View, TrailingBadge: View>: View {
         @ViewBuilder leading: () -> Leading,
         @ViewBuilder trailingBadge: () -> TrailingBadge
     ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            isSelected: isSelected,
+            hasLeading: Leading.self != EmptyView.self,
+            action: action,
+            leading: leading,
+            trailingBadge: trailingBadge
+        )
+    }
+
+    fileprivate init(
+        title: String,
+        subtitle: String? = nil,
+        isSelected: Bool,
+        hasLeading: Bool,
+        action: @escaping () -> Void,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder trailingBadge: () -> TrailingBadge
+    ) {
         self.title = title
         self.subtitle = subtitle
         self.isSelected = isSelected
+        self.hasLeading = hasLeading
         self.action = action
         self.leading = leading()
         self.trailingBadge = trailingBadge()
     }
 
     public var body: some View {
+        let trimmedSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSubtitle = !(trimmedSubtitle?.isEmpty ?? true)
+        let firstLineBoxHeight: CGFloat = 18
+
         Button(action: action) {
-            HStack(alignment: subtitle == nil ? .center : .top, spacing: 8) {
-                leading
-                    .padding(.top, subtitle == nil ? 0 : 2)
+            HStack(alignment: hasSubtitle ? .top : .center, spacing: 8) {
+                if hasLeading {
+                    leading
+                        .frame(minHeight: hasSubtitle ? firstLineBoxHeight : nil, alignment: .center)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                        .font(OrbitTypography.subhead(isSelected ? .medium : .regular))
                         .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.88))
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 11.5, weight: .regular))
+                    if let trimmedSubtitle, !trimmedSubtitle.isEmpty {
+                        Text(trimmedSubtitle)
+                            .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(2)
                     }
@@ -1668,21 +2134,19 @@ public struct OrbitPopoverOptionRow<Leading: View, TrailingBadge: View>: View {
 
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(OrbitTypography.iconMicro)
                         .foregroundStyle(palette.fgPrimary)
-                        .padding(.top, subtitle == nil ? 0 : 2)
+                        .frame(height: hasSubtitle ? firstLineBoxHeight : nil, alignment: .center)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, subtitle == nil ? 0 : 7)
-            .frame(minHeight: subtitle == nil ? 36 : 46)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill.opacity(0.85) : Color.clear)
-            )
+            .padding(.vertical, hasSubtitle ? 8 : 10)
+            .frame(minHeight: OrbitSpacing.hitTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPopoverRowButtonStyle(isSelected: isSelected))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -1699,6 +2163,7 @@ extension OrbitPopoverOptionRow where Leading == OrbitPopoverLeadingIcon, Traili
             title: title,
             subtitle: subtitle,
             isSelected: isSelected,
+            hasLeading: systemImage != nil,
             action: action,
             leading: {
                 OrbitPopoverLeadingIcon(systemName: systemImage, color: iconColor)
@@ -1725,22 +2190,39 @@ public struct OrbitPopoverActionRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(OrbitTypography.iconSmall)
                     .foregroundStyle(palette.fgSecondary)
                     .frame(width: 16, alignment: .center)
+                    .accessibilityHidden(true)
 
                 Text(title)
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(OrbitTypography.subhead(.regular))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
             }
             .padding(.horizontal, 10)
-            .frame(height: 36)
+            .padding(.vertical, 10)
+            .frame(minHeight: OrbitSpacing.hitTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPopoverRowButtonStyle(isSelected: false))
+    }
+}
+
+private struct OrbitCompactPopoverBackgroundModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+        } else {
+            content.presentationBackground(.ultraThinMaterial)
+        }
+        #else
+        content.presentationBackground(.ultraThinMaterial)
+        #endif
     }
 }
 
@@ -1759,6 +2241,7 @@ public extension View {
             content()
                 .environment(\.orbitPalette, palette)
                 .presentationCompactAdaptation(.popover)
+                .modifier(OrbitCompactPopoverBackgroundModifier())
         }
     }
 }

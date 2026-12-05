@@ -1,13 +1,18 @@
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonSubhead,
   orbitInputSubhead,
-  orbitTextMono,
-  orbitTextSheetTitle
+  orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitSheetHeader,
+  OrbitSpinner,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
+} from '../common/OrbitCommonControls';
 
 /**
  * Single-modal Workspace Rename Sheet (`route.kind === 'rename_workspace'`).
@@ -59,6 +64,12 @@ export struct RenameWorkspaceSheet {
       this.submitting = false;
       this.titleDraft = this.initialTitle.trim();
     }
+  }
+
+  private closeSheet(): void {
+    this.store.shellStore.setTextInputFocused(false);
+    dismissHarmonyKeyboard(this.getUIContext());
+    this.onClose();
   }
 
   private async submit(): Promise<void> {
@@ -119,94 +130,115 @@ export struct RenameWorkspaceSheet {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_MD }) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: 2 }) {
-          Text(this.isSessionMode() ? $r('app.string.header_rename_session_title') : $r('app.string.workspace_rename_title'))
-            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-          Text(this.isSessionMode() ? this.agentId : this.workspaceId)
-            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+    Column({ space: 0 }) {
+      OrbitSheetHeader({
+        title: this.isSessionMode()
+          ? $r('app.string.header_rename_session_title')
+          : $r('app.string.workspace_rename_title'),
+        subtitle: this.isSessionMode() ? this.agentId : this.workspaceId,
+        subtitleMono: true,
+        onClose: (): void => {
+          this.closeSheet();
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_close'))
-        .onClick(() => {
-          this.onClose();
-        })
-      }
-      .width('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_LG,
-        top: OrbitTokens.SPACE_MD
       })
-      .alignItems(VerticalAlign.Center)
 
-      Column({ space: OrbitTokens.SPACE_SM }) {
-        TextInput({
-          placeholder: this.isSessionMode()
-            ? $r('app.string.header_rename_session_placeholder')
-            : $r('app.string.workspace_rename_placeholder'),
-          text: this.titleDraft
-        })
-          .attributeModifier(
-            orbitInputSubhead(
-              this.store.palette.fgPrimary,
-              this.store.palette.fgMuted,
-              this.store.palette.recessed
+      Scroll() {
+        Column({ space: OrbitTokens.SPACE_SM }) {
+          TextInput({
+            placeholder: this.isSessionMode()
+              ? $r('app.string.header_rename_session_placeholder')
+              : $r('app.string.workspace_rename_placeholder'),
+            text: this.titleDraft
+          })
+            .attributeModifier(
+              orbitInputSubhead(
+                this.store.palette.fgPrimary,
+                this.store.palette.fgMuted,
+                this.store.palette.recessed
+              )
             )
-          )
-          .height(OrbitTokens.HIT_COMPACT)
-          .borderRadius(OrbitTokens.RADIUS_MD)
-          .width('100%')
-          .enabled(!this.submitting)
-          .onFocus(() => {
-            this.store.shellStore.setTextInputFocused(true);
-          })
-          .onBlur(() => {
-            this.store.shellStore.setTextInputFocused(false);
-          })
-          .onChange((val: string) => {
-            this.titleDraft = val;
-          })
-          .onSubmit(() => {
-            void this.submit();
-          })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .width('100%')
+            .enabled(!this.submitting)
+            .onFocus((): void => {
+              this.store.shellStore.setTextInputFocused(true);
+            })
+            .onBlur((): void => {
+              this.store.shellStore.setTextInputFocused(false);
+            })
+            .onChange((val: string): void => {
+              this.titleDraft = val;
+            })
+            .onSubmit((): void => {
+              void this.submit();
+            })
+        }
+        .width('100%')
+        .padding({
+          left: OrbitTokens.SPACE_LG,
+          right: OrbitTokens.SPACE_LG,
+          top: OrbitTokens.SPACE_MD,
+          bottom: OrbitTokens.SPACE_MD
+        })
       }
       .width('100%')
-      .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+      .layoutWeight(1)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .onWillScroll(
+        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
 
       Row({ space: OrbitTokens.SPACE_SM }) {
         Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonSubhead(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-          .height(42)
+          .constraintSize({ minHeight: 44 })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
           .enabled(!this.submitting)
-          .onClick(() => {
-            this.onClose();
+          .onClick((): void => {
+            this.closeSheet();
           })
 
-        Button($r('app.string.workspace_rename_confirm'), { type: ButtonType.Capsule, stateEffect: true })
-          .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-          .height(42)
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            if (this.submitting) {
+              OrbitSpinner({
+                spinnerSize: 14,
+                tone: 'onAccent'
+              })
+            }
+            Text($r('app.string.workspace_rename_confirm'))
+              .attributeModifier(orbitTextSubhead(this.store.palette.onAccent, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+          .backgroundColor(this.store.palette.accentPrimaryFill)
+          .constraintSize({ minHeight: 44 })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
           .layoutWeight(2)
           .enabled(!this.submitting && this.titleDraft.trim().length > 0)
-          .onClick(() => {
+          .onClick((): void => {
             void this.submit();
           })
       }
@@ -214,7 +246,10 @@ export struct RenameWorkspaceSheet {
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
-        bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
+        top: OrbitTokens.SPACE_SM,
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_SM
+          : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
       })
     }
     .width('100%')

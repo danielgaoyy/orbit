@@ -19,7 +19,12 @@ public enum OrbitExternalLinkRouter {
         controlTintColor: UIColor? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
-        let classification = OrbitExternalLinkLogic.classify(url.absoluteString)
+        let raw = url.absoluteString
+        guard !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            completion?(false)
+            return
+        }
+        let classification = OrbitExternalLinkLogic.classify(raw)
         let steps = OrbitExternalLinkLogic.launchOrder(classification: classification, mode: mode)
         guard !steps.isEmpty else {
             completion?(false)
@@ -67,6 +72,8 @@ public enum OrbitExternalLinkRouter {
         case .inAppSafari:
             guard let scheme = url.scheme?.lowercased(),
                   scheme == "http" || scheme == "https",
+                  let host = url.host,
+                  !host.isEmpty,
                   let presenter = topMostPresenter() else {
                 runSteps(
                     steps,
@@ -116,6 +123,7 @@ public enum OrbitExternalLinkRouter {
         if current.presentedViewController != nil
             || current.isBeingDismissed
             || current.isBeingPresented
+            || current.viewIfLoaded?.window == nil
             || current is SFSafariViewController {
             return nil
         }

@@ -1,4 +1,9 @@
 import {
+  CapsuleSegmentButtonV2,
+  LengthMetrics,
+  SegmentButtonV2Items
+} from '@kit.ArkUI';
+import {
   ExecuteWorktreeHandoffRequestDto,
   HandoffFileChangeDto,
   OrbitHandoffGuardState,
@@ -11,19 +16,35 @@ import {
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitSurfaceModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputMono,
+  orbitInteractiveRowBg,
+  orbitSegmentSelectedBg,
+  orbitSegmentSelectedFg,
+  orbitSwitchPointColor,
   orbitTextBody,
   orbitTextMeta,
   orbitTextMono,
-  orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitHeaderIconButton,
+  OrbitSheetHeader,
+  OrbitSpinner,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
+} from '../common/OrbitCommonControls';
+
+interface WorktreeHandoffFileRowVm {
+  key: string;
+  file: HandoffFileChangeDto;
+}
 
 /**
  * Bidirectional Git Worktree <-> Local Handoff Sheet (PR-5).
@@ -45,9 +66,19 @@ export struct WorktreeHandoffSheet {
   @Local private allowThreeWay: boolean = false;
   @Local private branchInput: string = '';
   @Local private preview: WorktreeHandoffPreviewDto | null = null;
+  @Local private hasPreviewError: boolean = false;
+  @Local private previewError: string = '';
   @Local private outcome: WorktreeHandoffOutcomeDto | null = null;
   @Local private loadingPreview: boolean = false;
   @Local private executing: boolean = false;
+  @Local private directionItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: $r('app.string.handoff_dir_to_local') },
+    { text: $r('app.string.handoff_dir_to_worktree') }
+  ]);
+  @Local private modeItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: $r('app.string.handoff_mode_apply') },
+    { text: $r('app.string.handoff_mode_move') }
+  ]);
 
   private lastTargetSig: string = '';
   private previewReqSeq: number = 0;
@@ -69,6 +100,7 @@ export struct WorktreeHandoffSheet {
     this.disposed = true;
     this.previewReqSeq += 1;
     this.executeReqSeq += 1;
+    this.store.shellStore.setTextInputFocused(false);
   }
 
   @Monitor('hostId', 'workspaceId', 'sourceAgentId')
@@ -79,6 +111,8 @@ export struct WorktreeHandoffSheet {
       this.previewReqSeq += 1;
       this.executeReqSeq += 1;
       this.preview = null;
+      this.hasPreviewError = false;
+      this.previewError = '';
       this.outcome = null;
       this.loadingPreview = false;
       this.executing = false;
@@ -86,6 +120,12 @@ export struct WorktreeHandoffSheet {
       this.branchInput = '';
       void this.refreshPreview();
     }
+  }
+
+  private closeSheet(): void {
+    this.store.shellStore.setTextInputFocused(false);
+    dismissHarmonyKeyboard(this.getUIContext());
+    this.onClose();
   }
 
   private async refreshPreview(): Promise<void> {
@@ -96,12 +136,16 @@ export struct WorktreeHandoffSheet {
     const cleanWs = this.workspaceId.trim();
     if (cleanHost.length === 0 || cleanWs.length === 0) {
       this.preview = null;
+      this.hasPreviewError = false;
+      this.previewError = '';
       return;
     }
     const sig = this.targetSig();
     this.previewReqSeq += 1;
     const seq = this.previewReqSeq;
     this.loadingPreview = true;
+    this.hasPreviewError = false;
+    this.previewError = '';
     this.outcome = null;
     const req: PreviewWorktreeHandoffRequestDto = {
       host_id: cleanHost,
@@ -114,6 +158,8 @@ export struct WorktreeHandoffSheet {
     const res = await this.store.previewScopedWorktreeHandoff(req);
     if (!this.disposed && !this.executing && seq === this.previewReqSeq && sig === this.targetSig()) {
       this.preview = res.ok ? res.data : null;
+      this.hasPreviewError = !res.ok;
+      this.previewError = res.ok ? '' : res.errorDetail;
       this.loadingPreview = false;
       if (!res.ok) {
         this.store.showToastResource(
@@ -196,6 +242,58 @@ export struct WorktreeHandoffSheet {
     return this.guardState.canExecute;
   }
 
+  @Computed
+  get directionIndex(): number {
+    return this.handoffDirection === 'local_to_worktree' ? 1 : 0;
+  }
+
+  @Computed
+  get modeIndex(): number {
+    return this.handoffMode === 'move' ? 1 : 0;
+  }
+
+  @Computed
+  get cardSurfaceMod(): OrbitSurfaceModifier {
+    return OrbitTheme.raisedCard(this.store.palette);
+  }
+
+  @Computed
+  get previewFileRows(): WorktreeHandoffFileRowVm[] {
+    if (this.preview === null || this.preview.files.length === 0) {
+      return [];
+    }
+    const files = this.preview.files;
+    const seen: Map<string, number> = new Map<string, number>();
+    const out: WorktreeHandoffFileRowVm[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const base = `hf_${f.path}`;
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      out.push({
+        key: count === 0 ? base : `${base}#${count}`,
+        file: f
+      });
+    }
+    return out;
+  }
+
+  @Builder
+  private renderHeaderRefreshAction(): void {
+    OrbitHeaderIconButton({
+      symbol: $r('sys.symbol.arrow_clockwise'),
+      iconSize: 18,
+      iconColor: ORBIT_COLOR.iconPrimary,
+      accessibilityLabel: $r('app.string.handoff_preview_refresh'),
+      buttonSize: OrbitTokens.HIT_COMPACT,
+      showFallbackBorder: false,
+      isEnabled: !this.executing && !this.loadingPreview,
+      onAction: (): void => {
+        void this.refreshPreview();
+      }
+    })
+  }
+
   private localizedOutcomeResource(outcome: WorktreeHandoffOutcomeDto): Resource {
     const fileCount = Math.max(0, Math.floor(outcome.applied_files));
     const isMove = outcome.mode === 'move';
@@ -219,151 +317,83 @@ export struct WorktreeHandoffSheet {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_MD }) {
-      // Sheet Header
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: 2 }) {
-          Text($r('app.string.handoff_title'))
-            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-          Text(this.title.length > 0 ? this.title : basenameOfPath(this.cwd))
-            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+    Column({ space: 0 }) {
+      OrbitSheetHeader({
+        title: $r('app.string.handoff_title'),
+        subtitle: this.title.length > 0 ? this.title : basenameOfPath(this.cwd),
+        subtitleMono: true,
+        trailingActions: (): void => {
+          this.renderHeaderRefreshAction();
+        },
+        onClose: (): void => {
+          this.closeSheet();
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+      })
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_refresh_cw'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
+      List({ space: OrbitTokens.SPACE_MD }) {
+        // Direction Selector
+        ListItem() {
+          CapsuleSegmentButtonV2({
+            items: this.directionItems,
+            selectedIndex: this.directionIndex,
+            onItemClicked: (idx: number): void => {
+              const nextDir = idx === 1 ? 'local_to_worktree' : 'worktree_to_local';
+              if (!this.executing && this.handoffDirection !== nextDir) {
+                this.handoffDirection = nextDir;
+                this.store.triggerHapticPreset('selection');
+                void this.refreshPreview();
+              }
+            },
+            itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+            itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+            itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+            itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT),
+            itemPadding: {
+              top: LengthMetrics.vp(4),
+              bottom: LengthMetrics.vp(4),
+              start: LengthMetrics.vp(6),
+              end: LengthMetrics.vp(6)
+            }
           })
+            .width('100%')
+            .enabled(!this.executing)
+            .opacity(this.executing ? 0.55 : 1)
         }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.handoff_preview_refresh'))
-        .enabled(!this.executing && !this.loadingPreview)
-        .onClick(() => {
-          void this.refreshPreview();
-        })
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
+        // Mode Selector (Apply vs Move)
+        ListItem() {
+          CapsuleSegmentButtonV2({
+            items: this.modeItems,
+            selectedIndex: this.modeIndex,
+            onItemClicked: (idx: number): void => {
+              const nextMode = idx === 1 ? 'move' : 'apply';
+              if (!this.executing && this.handoffMode !== nextMode) {
+                this.handoffMode = nextMode;
+                this.store.triggerHapticPreset('selection');
+              }
+            },
+            itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+            itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+            itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+            itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT),
+            itemPadding: {
+              top: LengthMetrics.vp(4),
+              bottom: LengthMetrics.vp(4),
+              start: LengthMetrics.vp(6),
+              end: LengthMetrics.vp(6)
+            }
           })
+            .width('100%')
+            .enabled(!this.executing)
+            .opacity(this.executing ? 0.55 : 1)
         }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_close'))
-        .onClick(() => {
-          this.onClose();
-        })
-      }
-      .width('100%')
-      .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: OrbitTokens.SPACE_MD })
-      .alignItems(VerticalAlign.Center)
 
-      Scroll() {
-        Column({ space: OrbitTokens.SPACE_MD }) {
-          // Direction Selector
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Button($r('app.string.handoff_dir_to_local'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.handoffDirection === 'worktree_to_local'
-                    ? this.store.palette.onAccent
-                    : this.store.palette.fgPrimary,
-                  this.handoffDirection === 'worktree_to_local'
-                    ? this.store.palette.accentPrimaryFill
-                    : this.store.palette.subtleSurface
-                )
-              )
-              .height(34)
-              .layoutWeight(1)
-              .enabled(!this.executing)
-              .onClick(() => {
-                if (!this.executing && this.handoffDirection !== 'worktree_to_local') {
-                  this.handoffDirection = 'worktree_to_local';
-                  void this.refreshPreview();
-                }
-              })
-
-            Button($r('app.string.handoff_dir_to_worktree'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.handoffDirection === 'local_to_worktree'
-                    ? this.store.palette.onAccent
-                    : this.store.palette.fgPrimary,
-                  this.handoffDirection === 'local_to_worktree'
-                    ? this.store.palette.accentPrimaryFill
-                    : this.store.palette.subtleSurface
-                )
-              )
-              .height(34)
-              .layoutWeight(1)
-              .enabled(!this.executing)
-              .onClick(() => {
-                if (!this.executing && this.handoffDirection !== 'local_to_worktree') {
-                  this.handoffDirection = 'local_to_worktree';
-                  void this.refreshPreview();
-                }
-              })
-          }
-          .width('100%')
-
-          // Mode Selector (Apply vs Move)
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Button($r('app.string.handoff_mode_apply'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.handoffMode === 'apply'
-                    ? this.store.palette.onAccent
-                    : this.store.palette.fgPrimary,
-                  this.handoffMode === 'apply'
-                    ? this.store.palette.accentPrimaryFill
-                    : this.store.palette.subtleSurface
-                )
-              )
-              .height(34)
-              .layoutWeight(1)
-              .enabled(!this.executing)
-              .onClick(() => {
-                if (!this.executing) {
-                  this.handoffMode = 'apply';
-                }
-              })
-
-            Button($r('app.string.handoff_mode_move'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.handoffMode === 'move'
-                    ? this.store.palette.onAccent
-                    : this.store.palette.fgPrimary,
-                  this.handoffMode === 'move'
-                    ? this.store.palette.accentPrimaryFill
-                    : this.store.palette.subtleSurface
-                )
-              )
-              .height(34)
-              .layoutWeight(1)
-              .enabled(!this.executing)
-              .onClick(() => {
-                if (!this.executing) {
-                  this.handoffMode = 'move';
-                }
-              })
-          }
-          .width('100%')
-
-          // Options Card
+        // Options Card
+        ListItem() {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Row({ space: OrbitTokens.SPACE_SM }) {
               Text($r('app.string.handoff_include_committed'))
@@ -371,15 +401,37 @@ export struct WorktreeHandoffSheet {
                 .layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: this.includeCommitted })
                 .selectedColor(this.store.palette.accentPrimaryFill)
+                .switchPointColor(orbitSwitchPointColor(this.includeCommitted))
+                .accessibilityText($r('app.string.handoff_include_committed'))
                 .enabled(!this.executing)
-                .onChange((isOn: boolean) => {
-                  if (!this.executing) {
+                .onChange((isOn: boolean): void => {
+                  if (!this.executing && isOn !== this.includeCommitted) {
                     this.includeCommitted = isOn;
+                    this.store.triggerHapticPreset('selection');
                     void this.refreshPreview();
                   }
                 })
             }
             .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({
+              left: OrbitTokens.SPACE_XS,
+              right: OrbitTokens.SPACE_XS,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .borderRadius(OrbitTokens.RADIUS_SM)
+            .attributeModifier(
+              orbitInteractiveRowBg(Color.Transparent, this.store.palette.subtleSurface, !this.executing)
+            )
+            .alignItems(VerticalAlign.Center)
+            .onClick((): void => {
+              if (!this.executing) {
+                this.includeCommitted = !this.includeCommitted;
+                this.store.triggerHapticPreset('selection');
+                void this.refreshPreview();
+              }
+            })
 
             if (this.handoffDirection === 'local_to_worktree') {
               TextInput({
@@ -393,11 +445,18 @@ export struct WorktreeHandoffSheet {
                     this.store.palette.recessed
                   )
                 )
-                .height(38)
+                .constraintSize({ minHeight: 44 })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                 .borderRadius(OrbitTokens.RADIUS_MD)
                 .width('100%')
                 .enabled(!this.executing)
-                .onChange((val: string) => {
+                .onFocus((): void => {
+                  this.store.shellStore.setTextInputFocused(true);
+                })
+                .onBlur((): void => {
+                  this.store.shellStore.setTextInputFocused(false);
+                })
+                .onChange((val: string): void => {
                   if (!this.executing) {
                     this.branchInput = val;
                   }
@@ -407,10 +466,12 @@ export struct WorktreeHandoffSheet {
           .width('100%')
           .padding(OrbitTokens.SPACE_MD)
           .borderRadius(OrbitTokens.RADIUS_MD)
-          .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+          .attributeModifier(this.cardSurfaceMod)
+        }
 
-          // Dry-Run Preview Area
-          if (this.loadingPreview) {
+        // Dry-Run Preview Status / Loading / Error Retry
+        if (this.loadingPreview) {
+          ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
               OrbitSpinner({
                 spinnerSize: 15,
@@ -422,7 +483,44 @@ export struct WorktreeHandoffSheet {
             .width('100%')
             .justifyContent(FlexAlign.Center)
             .padding(OrbitTokens.SPACE_LG)
-          } else if (this.preview !== null) {
+          }
+        } else if (this.hasPreviewError && this.preview === null) {
+          ListItem() {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              Text(
+                this.previewError.length > 0
+                  ? $r('app.string.handoff_preview_failed_detail', this.previewError)
+                  : $r('app.string.handoff_preview_failed')
+              )
+                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+                .width('100%')
+
+              Button($r('app.string.common_retry'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
+                )
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({
+                  left: OrbitTokens.SPACE_LG,
+                  right: OrbitTokens.SPACE_LG,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .enabled(!this.executing && !this.loadingPreview)
+                .onClick((): void => {
+                  this.store.triggerHapticPreset('selection');
+                  void this.refreshPreview();
+                })
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(OrbitTokens.SPACE_MD)
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .backgroundColor(this.store.palette.statusDangerSoft)
+          }
+        } else if (this.preview !== null) {
+          ListItem() {
             Column({ space: OrbitTokens.SPACE_SM }) {
               if (this.guardState.hasHardBlocker) {
                 Column({ space: OrbitTokens.SPACE_XS }) {
@@ -437,6 +535,7 @@ export struct WorktreeHandoffSheet {
                 Column({ space: OrbitTokens.SPACE_XS }) {
                   Text($r('app.string.handoff_conflicts_warning', this.preview.conflicts.length))
                     .attributeModifier(orbitTextSubhead(this.store.palette.statusDanger, FontWeight.Bold))
+                    .fontFeature('"tnum" 1')
                   Text($r('app.string.handoff_untracked_conflict'))
                     .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
                 }
@@ -448,6 +547,7 @@ export struct WorktreeHandoffSheet {
                 Column({ space: OrbitTokens.SPACE_XS }) {
                   Text($r('app.string.handoff_conflicts_warning', this.preview.conflicts.length))
                     .attributeModifier(orbitTextSubhead(this.store.palette.statusDanger, FontWeight.Bold))
+                    .fontFeature('"tnum" 1')
                   if (this.guardState.canOfferThreeWay) {
                     Row({ space: OrbitTokens.SPACE_SM }) {
                       Text($r('app.string.handoff_allow_three_way'))
@@ -455,14 +555,26 @@ export struct WorktreeHandoffSheet {
                         .layoutWeight(1)
                       Toggle({ type: ToggleType.Switch, isOn: this.allowThreeWay })
                         .selectedColor(this.store.palette.statusDanger)
+                        .switchPointColor(orbitSwitchPointColor(this.allowThreeWay))
+                        .accessibilityText($r('app.string.handoff_allow_three_way'))
                         .enabled(!this.executing)
-                        .onChange((isOn: boolean) => {
-                          if (!this.executing) {
+                        .onChange((isOn: boolean): void => {
+                          if (!this.executing && isOn !== this.allowThreeWay) {
                             this.allowThreeWay = isOn;
+                            this.store.triggerHapticPreset('selection');
                           }
                         })
                     }
                     .width('100%')
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                    .alignItems(VerticalAlign.Center)
+                    .onClick((): void => {
+                      if (!this.executing) {
+                        this.allowThreeWay = !this.allowThreeWay;
+                        this.store.triggerHapticPreset('selection');
+                      }
+                    })
                   }
                 }
                 .width('100%')
@@ -475,6 +587,7 @@ export struct WorktreeHandoffSheet {
               ) {
                 Text($r('app.string.handoff_clean_preview', this.preview.files.length))
                   .attributeModifier(orbitTextMeta(this.store.palette.statusDirect, FontWeight.Medium))
+                  .fontFeature('"tnum" 1')
                   .width('100%')
               } else {
                 Text($r('app.string.handoff_empty_preview'))
@@ -487,49 +600,76 @@ export struct WorktreeHandoffSheet {
                   .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
                   .width('100%')
               }
-
-              ForEach(
-                this.preview.files,
-                (file: HandoffFileChangeDto) => {
-                  Row({ space: OrbitTokens.SPACE_XS }) {
-                    Text(file.status)
-                      .attributeModifier(
-                        orbitTextMono(
-                          file.has_conflict === true
-                            ? this.store.palette.statusDanger
-                            : this.store.palette.accentPrimary,
-                          FontWeight.Bold
-                        )
-                      )
-                      .width(24)
-                    Text(file.path)
-                      .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .layoutWeight(1)
-                    if (file.insertions > 0) {
-                      Text(`+${file.insertions}`)
-                        .attributeModifier(orbitTextMeta(this.store.palette.statusDirect))
-                    }
-                    if (file.deletions > 0) {
-                      Text(`-${file.deletions}`)
-                        .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-                    }
-                  }
-                  .width('100%')
-                  .padding({ top: 4, bottom: 4 })
-                  .alignItems(VerticalAlign.Center)
-                },
-                (file: HandoffFileChangeDto): string => `hf_${file.path}_${file.status}`
-              )
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_MD)
             .borderRadius(OrbitTokens.RADIUS_MD)
-            .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+            .attributeModifier(this.cardSurfaceMod)
           }
 
-          if (this.outcome !== null) {
+          if (this.previewFileRows.length > 0) {
+            ListItemGroup() {
+              Repeat<WorktreeHandoffFileRowVm>(this.previewFileRows)
+                .each((ri: RepeatItem<WorktreeHandoffFileRowVm>): void => {
+                  ListItem() {
+                    Row({ space: OrbitTokens.SPACE_XS }) {
+                      Text(ri.item.file.status)
+                        .attributeModifier(
+                          orbitTextMono(
+                            ri.item.file.has_conflict === true
+                              ? this.store.palette.statusDanger
+                              : this.store.palette.accentPrimary,
+                            FontWeight.Bold
+                          )
+                        )
+                        .width(24)
+                      Text(ri.item.file.path)
+                        .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .ellipsisMode(EllipsisMode.CENTER)
+                        .layoutWeight(1)
+                      if (ri.item.file.insertions > 0) {
+                        Text(`+${ri.item.file.insertions}`)
+                          .attributeModifier(orbitTextMeta(this.store.palette.statusDirect))
+                          .fontFeature('"tnum" 1')
+                          .flexShrink(0)
+                      }
+                      if (ri.item.file.deletions > 0) {
+                        Text(`-${ri.item.file.deletions}`)
+                          .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+                          .fontFeature('"tnum" 1')
+                          .flexShrink(0)
+                      }
+                    }
+                    .width('100%')
+                    .padding({
+                      left: OrbitTokens.SPACE_MD,
+                      right: OrbitTokens.SPACE_MD,
+                      top: OrbitTokens.SPACE_SM,
+                      bottom: OrbitTokens.SPACE_SM
+                    })
+                    .alignItems(VerticalAlign.Center)
+                  }
+                })
+                .key((row: WorktreeHandoffFileRowVm): string => row.key)
+                .virtualScroll({ totalCount: this.previewFileRows.length })
+            }
+            .backgroundColor(this.store.palette.listCard)
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+            .clip(true)
+            .divider({
+              strokeWidth: OrbitTokens.HAIRLINE,
+              color: this.store.palette.hairline,
+              startMargin: OrbitTokens.SPACE_MD,
+              endMargin: OrbitTokens.SPACE_MD
+            })
+          }
+        }
+
+        if (this.outcome !== null) {
+          ListItem() {
             Column({ space: OrbitTokens.SPACE_XS }) {
               Text(this.localizedOutcomeResource(this.outcome))
                 .attributeModifier(orbitTextBody(this.store.palette.statusDirect, FontWeight.Medium))
@@ -547,30 +687,70 @@ export struct WorktreeHandoffSheet {
             .borderRadius(OrbitTokens.RADIUS_MD)
           }
         }
-        .width('100%')
-        .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
       }
       .width('100%')
       .layoutWeight(1)
+      .cachedCount(8)
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_LG,
+        top: OrbitTokens.SPACE_MD,
+        bottom: OrbitTokens.SPACE_MD
+      })
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.None)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
 
       Row({ space: OrbitTokens.SPACE_SM }) {
         Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonSubhead(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-          .height(OrbitTokens.HIT_MIN)
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
-          .onClick(() => {
-            this.onClose();
+          .onClick((): void => {
+            this.closeSheet();
           })
 
-        Button($r('app.string.handoff_execute'), { type: ButtonType.Capsule, stateEffect: true })
-          .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-          .height(OrbitTokens.HIT_MIN)
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            if (this.executing) {
+              OrbitSpinner({
+                spinnerSize: 14,
+                tone: 'onAccent'
+              })
+            }
+            Text($r('app.string.handoff_execute'))
+              .attributeModifier(orbitTextSubhead(this.store.palette.onAccent, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+          .backgroundColor(this.store.palette.accentPrimaryFill)
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
           .layoutWeight(2)
           .enabled(this.canExecute)
-          .onClick(() => {
+          .onClick((): void => {
             void this.runExecute();
           })
       }
@@ -578,7 +758,10 @@ export struct WorktreeHandoffSheet {
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
-        bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
+        top: OrbitTokens.SPACE_SM,
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_SM
+          : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
       })
     }
     .width('100%')

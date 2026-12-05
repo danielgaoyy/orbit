@@ -5,15 +5,17 @@ import {
   openExternalLinkSmart,
   openExternalWebUrl
 } from '../../model/OrbitDeviceBridge';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitTokens,
   orbitCompactMenu,
   orbitMenuCustomItem,
+  orbitNativeMenuOptions,
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
-  OrbitIcon,
+  OrbitHeaderIconButton,
   OrbitMenuActionParams,
   OrbitMenuActionRow
 } from '../common/OrbitCommonControls';
@@ -21,6 +23,8 @@ import {
   classifyExternalLink,
   extractDisplayHost
 } from '../stage/OrbitExternalLinkLogic';
+
+const BROWSER_BOTTOM_BUTTON_SIZE: number = 44;
 
 /**
  * Full-screen persistent-cookie in-app browser hosted in its own `bindContentCover` slot on
@@ -36,13 +40,14 @@ export struct OrbitExternalBrowserOverlay {
   @Event onClose: (presentationId: number) => void = (_id: number) => {};
   @Event onNativeDisappear: (presentationId: number) => void = (_id: number) => {};
 
-  @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private currentUrl: string = '';
   @Local private pageTitle: string = '';
   @Local private loadProgress: number = 0;
   @Local private canGoBack: boolean = false;
   @Local private canGoForward: boolean = false;
+  @Local private isOverflowMenuOpen: boolean = false;
 
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
   private capturedPresentationId: number = 0;
   private readonly webCtrl: webview.WebviewController = new webview.WebviewController();
   private readonly backHandler: () => boolean = (): boolean => {
@@ -73,11 +78,57 @@ export struct OrbitExternalBrowserOverlay {
   }
 
   aboutToDisappear(): void {
+    this.isOverflowMenuOpen = false;
     const id = this.capturedPresentationId > 0 ? this.capturedPresentationId : this.presentationId;
     this.store.shellStore.clearExternalBrowserBackHandler(id, this.backHandler);
     this.flushCookiesQuietly();
     if (id > 0) {
       this.onNativeDisappear(id);
+    }
+  }
+
+  @Computed
+  get isCompactWidth(): boolean {
+    return this.store.windowWidthVp < OrbitTokens.BP_FOLDABLE_MIN;
+  }
+
+  @Computed
+  get isLoadingProgressVisible(): boolean {
+    return this.loadProgress > 0 && this.loadProgress < 100;
+  }
+
+  private closeOverlay(): void {
+    this.isOverflowMenuOpen = false;
+    this.flushCookiesQuietly();
+    const id = this.capturedPresentationId > 0 ? this.capturedPresentationId : this.presentationId;
+    this.onClose(id);
+  }
+
+  private goBack(): void {
+    try {
+      if (this.webCtrl.accessBackward()) {
+        this.webCtrl.backward();
+      }
+    } catch (_err) {
+      // Ignore transient navigation errors.
+    }
+  }
+
+  private goForward(): void {
+    try {
+      if (this.webCtrl.accessForward()) {
+        this.webCtrl.forward();
+      }
+    } catch (_err) {
+      // Ignore transient navigation errors.
+    }
+  }
+
+  private reloadPage(): void {
+    try {
+      this.webCtrl.refresh();
+    } catch (_err) {
+      // Ignore transient reload errors.
     }
   }
 
@@ -125,12 +176,15 @@ export struct OrbitExternalBrowserOverlay {
   private renderMenuAction(params: OrbitMenuActionParams): void {
     OrbitMenuActionRow({
       icon: params.icon,
+      symbol: params.symbol,
+      symbolWeight: params.symbolWeight ?? FontWeight.Normal,
       iconColor: params.iconColor,
       label: params.label,
       labelColor: params.labelColor,
       labelInfo: params.labelInfo,
       selected: params.selected ?? false,
-      iconSize: params.iconSize ?? OrbitTokens.MENU_ICON_SIZE
+      iconSize: params.iconSize ??
+        (params.symbol !== undefined ? OrbitTokens.MENU_SYMBOL_SIZE : OrbitTokens.MENU_ICON_SIZE)
     })
   }
 
@@ -140,25 +194,27 @@ export struct OrbitExternalBrowserOverlay {
       MenuItemGroup() {
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_arrow_up_right'),
+            symbol: $r('sys.symbol.arrow_right_up_and_square'),
             iconColor: this.store.palette.iconPrimary,
             label: $r('app.string.browser_open_in_system')
           });
         })
           .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
+          .onClick((): void => {
+            this.isOverflowMenuOpen = false;
             openExternalWebUrl(this.getUIContext().getHostContext(), this.activeUrl());
           })
 
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_copy'),
+            symbol: $r('sys.symbol.plus_square_on_square'),
             iconColor: this.store.palette.iconPrimary,
             label: $r('app.string.browser_copy_link')
           });
         })
           .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
+          .onClick((): void => {
+            this.isOverflowMenuOpen = false;
             this.store.copyToClipboard(this.activeUrl(), $r('app.string.stage_copied_link'));
           })
       }
@@ -169,26 +225,21 @@ export struct OrbitExternalBrowserOverlay {
   build() {
     Column({ space: 0 }) {
       // Top browser chrome bar
-      Row({ space: OrbitTokens.SPACE_XS }) {
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 16,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_close'))
-        .onClick(() => {
-          this.flushCookiesQuietly();
-          const id = this.capturedPresentationId > 0 ? this.capturedPresentationId : this.presentationId;
-          this.onClose(id);
+      Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.xmark'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: this.store.palette.iconPrimary,
+          accessibilityLabel: $r('app.string.action_close'),
+          buttonSize: OrbitTokens.HIT_COMPACT,
+          showFallbackBorder: false,
+          onAction: (): void => {
+            this.closeOverlay();
+          }
         })
 
-        Column({ space: 1 }) {
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
           Text(
             this.pageTitle.trim().length > 0
               ? this.pageTitle.trim()
@@ -208,89 +259,71 @@ export struct OrbitExternalBrowserOverlay {
         .layoutWeight(1)
         .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_XS })
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_chevron_left'),
-            iconSize: 16,
-            iconColor: this.canGoBack
-              ? this.store.palette.iconPrimary
-              : this.store.palette.fgFaint
-          })
-        }
-        .width(OrbitTokens.CONTROL_SM)
-        .height(OrbitTokens.CONTROL_SM)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .enabled(this.canGoBack)
-        .accessibilityText($r('app.string.browser_back_a11y'))
-        .onClick(() => {
-          try {
-            if (this.webCtrl.accessBackward()) {
-              this.webCtrl.backward();
+        if (!this.isCompactWidth) {
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.chevron_backward'),
+            iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+            iconWeight: FontWeight.Normal,
+            iconColor: this.store.palette.iconPrimary,
+            accessibilityLabel: $r('app.string.browser_back_a11y'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            showFallbackBorder: false,
+            isEnabled: this.canGoBack,
+            onAction: (): void => {
+              this.goBack();
             }
-          } catch (_err) {
-            // Ignore transient navigation errors.
-          }
-        })
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_chevron_right'),
-            iconSize: 16,
-            iconColor: this.canGoForward
-              ? this.store.palette.iconPrimary
-              : this.store.palette.fgFaint
           })
-        }
-        .width(OrbitTokens.CONTROL_SM)
-        .height(OrbitTokens.CONTROL_SM)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .enabled(this.canGoForward)
-        .accessibilityText($r('app.string.browser_forward_a11y'))
-        .onClick(() => {
-          try {
-            if (this.webCtrl.accessForward()) {
-              this.webCtrl.forward();
+
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.chevron_forward'),
+            iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+            iconWeight: FontWeight.Normal,
+            iconColor: this.store.palette.iconPrimary,
+            accessibilityLabel: $r('app.string.browser_forward_a11y'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            showFallbackBorder: false,
+            isEnabled: this.canGoForward,
+            onAction: (): void => {
+              this.goForward();
             }
-          } catch (_err) {
-            // Ignore transient navigation errors.
-          }
-        })
+          })
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_refresh_cw'),
-            iconSize: 14,
-            iconColor: this.store.palette.iconSecondary
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.arrow_clockwise'),
+            iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+            iconWeight: FontWeight.Normal,
+            iconColor: this.store.palette.iconPrimary,
+            accessibilityLabel: $r('app.string.browser_reload_a11y'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            showFallbackBorder: false,
+            onAction: (): void => {
+              this.reloadPage();
+            }
           })
         }
-        .width(OrbitTokens.CONTROL_SM)
-        .height(OrbitTokens.CONTROL_SM)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText($r('app.string.browser_reload_a11y'))
-        .onClick(() => {
-          try {
-            this.webCtrl.refresh();
-          } catch (_err) {
-            // Ignore transient reload errors.
-          }
-        })
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_ellipsis'),
-            iconSize: 16,
-            iconColor: this.store.palette.iconPrimary
+        Column() {
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.dot_grid_2x2'),
+            iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+            iconWeight: FontWeight.Normal,
+            iconColor: this.store.palette.iconPrimary,
+            isActive: this.isOverflowMenuOpen,
+            accessibilityLabel: $r('app.string.browser_more_a11y'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            showFallbackBorder: false,
+            onAction: (): void => {
+              this.isOverflowMenuOpen = !this.isOverflowMenuOpen;
+            }
           })
         }
-        .width(OrbitTokens.CONTROL_SM)
-        .height(OrbitTokens.CONTROL_SM)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText($r('app.string.browser_more_a11y'))
-        .bindMenu(this.renderOverflowMenu())
+        .bindMenu(
+          this.isOverflowMenuOpen,
+          this.renderOverflowMenu(),
+          orbitNativeMenuOptions(Placement.BottomRight, HapticFeedbackMode.AUTO, (): void => {
+            this.isOverflowMenuOpen = false;
+          })
+        )
       }
       .width('100%')
       .padding({
@@ -300,88 +333,165 @@ export struct OrbitExternalBrowserOverlay {
         bottom: OrbitTokens.SPACE_SM
       })
       .backgroundColor(this.store.palette.drawer)
-      .border({
-        width: { bottom: OrbitTokens.HAIRLINE },
-        color: this.store.palette.hairline
-      })
       .alignItems(VerticalAlign.Center)
 
-      if (this.loadProgress > 0 && this.loadProgress < 100) {
+      Divider()
+        .strokeWidth(OrbitTokens.HAIRLINE)
+        .color(this.store.palette.hairline)
+        .width('100%')
+
+      Stack({ alignContent: Alignment.Top }) {
+        if (this.initialUrl.trim().length > 0) {
+          Web({ src: this.initialUrl.trim(), controller: this.webCtrl })
+            .javaScriptAccess(true)
+            .domStorageAccess(true)
+            .databaseAccess(true)
+            .fileAccess(false)
+            .geolocationAccess(false)
+            .zoomAccess(true)
+            .darkMode(WebDarkMode.Auto)
+            .width('100%')
+            .height('100%')
+            .backgroundColor(this.store.palette.canvas)
+            .onControllerAttached((): void => {
+              this.applyCookiePreferences();
+            })
+            .onProgressChange((event) => {
+              if (event !== undefined && event !== null) {
+                this.loadProgress = event.newProgress;
+              }
+            })
+            .onTitleReceive((event) => {
+              if (event !== undefined && event !== null && event.title.trim().length > 0) {
+                this.pageTitle = event.title.trim();
+              }
+            })
+            .onPageEnd((event) => {
+              if (event !== undefined && event !== null && event.url.trim().length > 0) {
+                this.currentUrl = event.url.trim();
+              }
+              this.loadProgress = 100;
+              this.syncNavButtons();
+              this.flushCookiesQuietly();
+            })
+            .onLoadIntercept((event) => {
+              if (event === undefined || event === null || event.data === undefined || event.data === null) {
+                return false;
+              }
+              if (!event.data.isMainFrame()) {
+                return false;
+              }
+              const reqUrl = event.data.getRequestUrl();
+              if (reqUrl === undefined || reqUrl === null || reqUrl.trim().length === 0) {
+                return false;
+              }
+              if (reqUrl.trim().toLowerCase() === 'about:blank') {
+                return false;
+              }
+              const kind = classifyExternalLink(reqUrl);
+              if (kind === 'blocked_or_invalid') {
+                return true;
+              }
+              if (kind === 'non_web_scheme') {
+                // Forward app deep-link schemes (e.g., SSO callback / native app handoff / mailto:) to OS.
+                openExternalLinkSmart(
+                  this.getUIContext().getHostContext(),
+                  reqUrl,
+                  undefined,
+                  'system_browser'
+                );
+                return true;
+              }
+              return false;
+            })
+        }
+
         Progress({ value: this.loadProgress, total: 100, type: ProgressType.Linear })
           .width('100%')
           .height(2)
           .color(this.store.palette.accentPrimary)
           .backgroundColor(Color.Transparent)
+          .style({
+            strokeWidth: 2,
+            enableSmoothEffect: !this.store.shellStore.reducedMotion
+          })
+          .opacity(this.isLoadingProgressVisible ? 1 : 0)
+          .animation(
+            OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.store.shellStore.reducedMotion)
+          )
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
       }
+      .width('100%')
+      .layoutWeight(1)
 
-      if (this.initialUrl.trim().length > 0) {
-        Web({ src: this.initialUrl.trim(), controller: this.webCtrl })
-          .javaScriptAccess(true)
-          .domStorageAccess(true)
-          .databaseAccess(true)
-          .fileAccess(false)
-          .geolocationAccess(false)
-          .zoomAccess(true)
-          .darkMode(WebDarkMode.Auto)
-          .layoutWeight(1)
+      if (this.isCompactWidth) {
+        Column({ space: 0 }) {
+          Divider()
+            .strokeWidth(OrbitTokens.HAIRLINE)
+            .color(this.store.palette.hairline)
+            .width('100%')
+
+          Row() {
+            OrbitHeaderIconButton({
+              symbol: $r('sys.symbol.chevron_backward'),
+              iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+              iconWeight: FontWeight.Normal,
+              iconColor: this.store.palette.iconPrimary,
+              accessibilityLabel: $r('app.string.browser_back_a11y'),
+              buttonSize: BROWSER_BOTTOM_BUTTON_SIZE,
+              showFallbackBorder: false,
+              isEnabled: this.canGoBack,
+              onAction: (): void => {
+                this.goBack();
+              }
+            })
+
+            OrbitHeaderIconButton({
+              symbol: $r('sys.symbol.chevron_forward'),
+              iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+              iconWeight: FontWeight.Normal,
+              iconColor: this.store.palette.iconPrimary,
+              accessibilityLabel: $r('app.string.browser_forward_a11y'),
+              buttonSize: BROWSER_BOTTOM_BUTTON_SIZE,
+              showFallbackBorder: false,
+              isEnabled: this.canGoForward,
+              onAction: (): void => {
+                this.goForward();
+              }
+            })
+
+            OrbitHeaderIconButton({
+              symbol: $r('sys.symbol.arrow_clockwise'),
+              iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+              iconWeight: FontWeight.Normal,
+              iconColor: this.store.palette.iconPrimary,
+              accessibilityLabel: $r('app.string.browser_reload_a11y'),
+              buttonSize: BROWSER_BOTTOM_BUTTON_SIZE,
+              showFallbackBorder: false,
+              onAction: (): void => {
+                this.reloadPage();
+              }
+            })
+          }
           .width('100%')
-          .backgroundColor(this.store.palette.canvas)
-          .onControllerAttached(() => {
-            this.applyCookiePreferences();
+          .padding({
+            left: OrbitTokens.SPACE_MD + this.store.safeLeftVp,
+            right: OrbitTokens.SPACE_MD + this.store.safeRightVp,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
           })
-          .onProgressChange((event) => {
-            if (event !== undefined && event !== null) {
-              this.loadProgress = event.newProgress;
-            }
-          })
-          .onTitleReceive((event) => {
-            if (event !== undefined && event !== null && event.title.trim().length > 0) {
-              this.pageTitle = event.title.trim();
-            }
-          })
-          .onPageEnd((event) => {
-            if (event !== undefined && event !== null && event.url.trim().length > 0) {
-              this.currentUrl = event.url.trim();
-            }
-            this.loadProgress = 100;
-            this.syncNavButtons();
-            this.flushCookiesQuietly();
-          })
-          .onLoadIntercept((event) => {
-            if (event === undefined || event === null || event.data === undefined || event.data === null) {
-              return false;
-            }
-            if (!event.data.isMainFrame()) {
-              return false;
-            }
-            const reqUrl = event.data.getRequestUrl();
-            if (reqUrl === undefined || reqUrl === null || reqUrl.trim().length === 0) {
-              return false;
-            }
-            if (reqUrl.trim().toLowerCase() === 'about:blank') {
-              return false;
-            }
-            const kind = classifyExternalLink(reqUrl);
-            if (kind === 'blocked_or_invalid') {
-              return true;
-            }
-            if (kind === 'non_web_scheme') {
-              // Forward app deep-link schemes (e.g., SSO callback / native app handoff / mailto:) to OS.
-              openExternalLinkSmart(
-                this.getUIContext().getHostContext(),
-                reqUrl,
-                undefined,
-                'system_browser'
-              );
-              return true;
-            }
-            return false;
-          })
+          .justifyContent(FlexAlign.SpaceEvenly)
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding({ bottom: this.store.safeBottomVp })
+        .backgroundColor(this.store.palette.drawer)
       }
     }
     .width('100%')
     .height('100%')
-    .padding({ bottom: this.store.safeBottomVp })
+    .padding({ bottom: this.isCompactWidth ? 0 : this.store.safeBottomVp })
     .backgroundColor(this.store.palette.canvas)
     .expandSafeArea(
       [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],

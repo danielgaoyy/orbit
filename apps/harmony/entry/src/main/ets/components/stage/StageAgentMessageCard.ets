@@ -3,13 +3,35 @@ import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels'
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
   ORBIT_COLOR,
+  OrbitInteractiveRowModifier,
   OrbitTokens,
+  orbitInteractiveRowBg,
   orbitTextBody,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import { OrbitIcon } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
 import { resolveAgentVisibility } from './StageFoldLogic';
+
+const AGENT_HEADER_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
+  Color.Transparent,
+  ORBIT_COLOR.headerBtnPressed,
+  true
+);
+
+const AGENT_CARD_PAD_NAVIGABLE: Padding = {
+  left: OrbitTokens.SPACE_XS,
+  right: OrbitTokens.SPACE_XS,
+  top: OrbitTokens.SPACE_XS,
+  bottom: OrbitTokens.SPACE_MD
+};
+
+const AGENT_CARD_PAD_STATIC: Padding = {
+  left: OrbitTokens.SPACE_MD,
+  right: OrbitTokens.SPACE_MD,
+  top: OrbitTokens.SPACE_MD,
+  bottom: OrbitTokens.SPACE_MD
+};
 
 @ComponentV2
 export struct StageAgentMessageCard {
@@ -23,10 +45,6 @@ export struct StageAgentMessageCard {
 
   private get effectiveHostId(): string {
     return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId;
-  }
-
-  private get effectiveAgentId(): string {
-    return this.agentId.trim().length > 0 ? this.agentId.trim() : this.store.selectedAgentId;
   }
 
   private get effectiveCwd(): string {
@@ -55,7 +73,7 @@ export struct StageAgentMessageCard {
   }
 
   @Computed
-  get sourceLabel(): string {
+  get sourceLabelText(): string {
     if (this.item.displaySourceTitle.trim().length > 0) {
       return this.item.displaySourceTitle.trim();
     }
@@ -65,22 +83,69 @@ export struct StageAgentMessageCard {
     if (this.resolvedSourceAgentId.length > 0) {
       return this.resolvedSourceAgentId;
     }
-    return 'Agent';
+    return '';
   }
 
   @Computed
-  get displayBodyText(): string {
-    if (this.item.cleanText.trim().length > 0) {
-      return this.item.cleanText.trim();
+  get sourceLabel(): ResourceStr {
+    return this.sourceLabelText.length > 0
+      ? this.sourceLabelText
+      : $r('app.string.briefing_agentFallback');
+  }
+
+  @Computed
+  get isDeliveryFailure(): boolean {
+    const status = this.item.deliveryStatus;
+    return status === 'dropped' || status === 'failed';
+  }
+
+  @Computed
+  get deliveryStatusLabel(): ResourceStr | null {
+    const status = this.item.deliveryStatus;
+    if (status.length === 0) {
+      return null;
     }
+    if (status === 'queued') {
+      return $r('app.string.stage_delivery_queued');
+    }
+    if (status === 'dispatched') {
+      return $r('app.string.stage_delivery_dispatched');
+    }
+    if (status === 'settled') {
+      return $r('app.string.stage_delivery_settled');
+    }
+    if (status === 'dropped') {
+      return $r('app.string.stage_delivery_dropped');
+    }
+    if (status === 'failed') {
+      return $r('app.string.stage_delivery_failed');
+    }
+    return status;
+  }
+
+  @Computed
+  get trimmedCleanText(): string {
+    return this.item.cleanText.trim();
+  }
+
+  @Computed
+  get trimmedRawText(): string {
     return this.item.rawText.trim();
   }
 
   @Computed
+  get displayBodyText(): string {
+    return this.trimmedCleanText.length > 0 ? this.trimmedCleanText : this.trimmedRawText;
+  }
+
+  @Computed
   get hasCleanedWrapperDiff(): boolean {
-    const clean = this.item.cleanText.trim();
-    const raw = this.item.rawText.trim();
-    return clean.length > 0 && clean !== raw;
+    return this.trimmedCleanText.length > 0 && this.trimmedCleanText !== this.trimmedRawText;
+  }
+
+  @Computed
+  get shouldRenderPlainBody(): boolean {
+    return this.hasCleanedWrapperDiff || (this.trimmedCleanText.length > 0 && this.item.blocks.length === 0);
   }
 
   private canNavigateToSource(): boolean {
@@ -95,7 +160,81 @@ export struct StageAgentMessageCard {
     const targetHost = this.resolvedSourceHostId.length > 0
       ? this.resolvedSourceHostId
       : this.effectiveHostId;
+    this.store.triggerHapticPreset('selection');
     this.store.selectAgentOnHost(targetHost, targetAgent);
+  }
+
+  @Builder
+  private renderHeaderRow(): void {
+    Row({ space: OrbitTokens.SPACE_XS }) {
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitIcon({
+          icon: this.isDeliveryFailure
+            ? $r('app.media.ic_lucide_triangle_alert')
+            : $r('app.media.ic_lucide_message_square_text'),
+          iconSize: 12,
+          iconColor: this.isDeliveryFailure
+            ? ORBIT_COLOR.statusDanger
+            : ORBIT_COLOR.accentPrimary
+        })
+      }
+      .width(14)
+      .height(OrbitTokens.LINE_HEIGHT_META)
+      .flexShrink(0)
+
+      Text(this.sourceLabel)
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+        .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      if (this.deliveryStatusLabel !== null) {
+        Text(this.deliveryStatusLabel)
+          .attributeModifier(
+            orbitTextMeta(
+              this.isDeliveryFailure ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted
+            )
+          )
+          .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+          .maxLines(1)
+          .flexShrink(0)
+      }
+
+      if (this.canNavigateToSource()) {
+        Stack({ alignContent: Alignment.Center }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_arrow_up_right'),
+            iconSize: 11,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
+        }
+        .width(12)
+        .height(OrbitTokens.LINE_HEIGHT_META)
+        .flexShrink(0)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+  }
+
+  @Builder
+  private renderBodyContent(): void {
+    if (this.shouldRenderPlainBody) {
+      Text(this.displayBodyText)
+        .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
+        .wordBreak(WordBreak.BREAK_WORD)
+        .copyOption(CopyOptions.LocalDevice)
+        .width('100%')
+    } else if (this.item.blocks.length > 0 || this.displayBodyText.length > 0) {
+      RichMarkdownView({
+        modelBlocks: this.item.blocks,
+        fallbackText: this.displayBodyText,
+        turnIndex: this.turnIndex,
+        hostId: this.effectiveHostId,
+        cwd: this.effectiveCwd
+      })
+    }
   }
 
   build() {
@@ -104,60 +243,44 @@ export struct StageAgentMessageCard {
     } else {
       // Both incoming delegated direct messages and inline agent cards render as left-aligned
       // hairline recessed surfaces (never impersonating human right-aligned StagePromptBubble).
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          OrbitIcon({
-            icon: this.item.deliveryStatus === 'failed'
-              ? $r('app.media.ic_lucide_triangle_alert')
-              : $r('app.media.ic_lucide_message_square_text'),
-            iconSize: 12,
-            iconColor: this.item.deliveryStatus === 'failed'
-              ? ORBIT_COLOR.statusDanger
-              : ORBIT_COLOR.accentPrimary
+      Column({ space: this.canNavigateToSource() ? 0 : OrbitTokens.SPACE_XS }) {
+        if (this.canNavigateToSource()) {
+          Column() {
+            this.renderHeaderRow()
+          }
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({
+            left: OrbitTokens.SPACE_SM,
+            right: OrbitTokens.SPACE_SM,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
           })
-          Text(this.sourceLabel)
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-          if (this.item.deliveryStatus.length > 0) {
-            Text(this.item.deliveryStatus)
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-          }
-          if (this.canNavigateToSource()) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_arrow_up_right'),
-              iconSize: 11,
-              iconColor: ORBIT_COLOR.fgMuted
-            })
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-        .onClick(() => {
-          if (this.canNavigateToSource()) {
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .attributeModifier(AGENT_HEADER_PRESS_BG_MOD)
+          .hoverEffect(HoverEffect.Highlight)
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityText($r('app.string.stage_from_source', this.sourceLabelText))
+          .accessibilityDescription($r('app.string.action_open'))
+          .onClick((): void => {
             this.navigateToSourceAgent();
-          }
-        })
-
-        if (this.hasCleanedWrapperDiff || (this.item.cleanText.trim().length > 0 && this.item.blocks.length === 0)) {
-          Text(this.displayBodyText)
-            .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
-            .wordBreak(WordBreak.BREAK_WORD)
-            .copyOption(CopyOptions.LocalDevice)
-            .width('100%')
-        } else if (this.item.blocks.length > 0 || this.displayBodyText.length > 0) {
-          RichMarkdownView({
-            modelBlocks: this.item.blocks,
-            fallbackText: this.displayBodyText,
-            turnIndex: this.turnIndex,
-            hostId: this.effectiveHostId,
-            cwd: this.effectiveCwd
           })
+
+          Column() {
+            this.renderBodyContent()
+          }
+          .width('100%')
+          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+          .alignItems(HorizontalAlign.Start)
+        } else {
+          this.renderHeaderRow()
+          this.renderBodyContent()
         }
       }
       .width('100%')
-      .padding(OrbitTokens.SPACE_MD)
+      .padding(this.canNavigateToSource() ? AGENT_CARD_PAD_NAVIGABLE : AGENT_CARD_PAD_STATIC)
       .backgroundColor(ORBIT_COLOR.recessed)
       .borderRadius(OrbitTokens.RADIUS_MD)
       .border({

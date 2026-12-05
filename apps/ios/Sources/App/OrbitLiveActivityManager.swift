@@ -27,17 +27,32 @@ enum OrbitLiveActivityPresentation: Equatable {
 public final class OrbitLiveActivityManager: ObservableObject {
     public static let shared = OrbitLiveActivityManager()
 
+    private static let minimumUpdateInterval: TimeInterval = 1.0
+    private static let staleTimeoutSeconds: TimeInterval = 1800
+    private static let gracefulDismissalSeconds: TimeInterval = 120
+
     @Published public private(set) var isActivityActive: Bool = false
     @Published public private(set) var currentLiveActivityTokenHex: String? = nil
 
     public var onLiveActivityTokenUpdated: ((String) -> Void)?
 
     #if canImport(ActivityKit)
+    private enum PendingMutation: Equatable {
+        case endAll(sourcePresentation: OrbitLiveActivityPresentation?)
+        case sync(session: OrbitLiveActivitySession, enabled: Bool, sourcePresentation: OrbitLiveActivityPresentation?)
+    }
+
+    private var observedActivityId: String?
     private var tokenObservationTask: Task<Void, Never>?
+    private var stateObservationTask: Task<Void, Never>?
+    private var mutationTask: Task<Void, Never>?
+    private var pendingMutation: PendingMutation?
     private var lastSyncedSession: OrbitLiveActivitySession?
+    private var backgroundFlushTaskId: UIBackgroundTaskIdentifier = .invalid
     #endif
 
     private var submittedPresentation: OrbitLiveActivityPresentation?
+    private var lastAttemptedPresentation: OrbitLiveActivityPresentation?
     private var appliedPresentation: OrbitLiveActivityPresentation?
     private var lastPresentationTime: TimeInterval = -.infinity
     private var trailingPresentationTask: Task<Void, Never>?
@@ -49,22 +64,30 @@ public final class OrbitLiveActivityManager: ObservableObject {
 
     func submitPresentation(_ presentation: OrbitLiveActivityPresentation) {
         submittedPresentation = presentation
-        if appliedPresentation == presentation {
+        #if canImport(ActivityKit)
+        let hasPendingMutation = (pendingMutation != nil)
+        #else
+        let hasPendingMutation = false
+        #endif
+        if appliedPresentation == presentation && !hasPendingMutation {
             trailingPresentationTask?.cancel()
             trailingPresentationTask = nil
             return
         }
-        let running: Bool
-        if case let .session(session) = presentation { running = session.isRunning } else { running = false }
+
         let elapsed = ProcessInfo.processInfo.systemUptime - lastPresentationTime
-        if presentation == .disabled || running || elapsed >= 1 {
+        if shouldBypassThrottle(for: presentation) || elapsed >= Self.minimumUpdateInterval {
             trailingPresentationTask?.cancel()
             trailingPresentationTask = nil
             applyPresentation(presentation)
         } else if trailingPresentationTask == nil {
+            let delaySeconds = max(0, Self.minimumUpdateInterval - elapsed)
             trailingPresentationTask = Task { [weak self] in
-                do { try await Task.sleep(nanoseconds: UInt64(max(0, 1 - elapsed) * 1_000_000_000)) }
-                catch { return }
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+                } catch {
+                    return
+                }
                 guard let self else { return }
                 self.trailingPresentationTask = nil
                 if let latest = self.submittedPresentation, latest != self.appliedPresentation {
@@ -74,18 +97,129 @@ public final class OrbitLiveActivityManager: ObservableObject {
         }
     }
 
+    /// Immediately flushes any throttled Live Activity presentation before the app suspends in the background.
+    public func flushPendingPresentationForBackground() {
+        trailingPresentationTask?.cancel()
+        trailingPresentationTask = nil
+        if let latest = submittedPresentation, latest != appliedPresentation {
+            applyPresentation(latest)
+        }
+        #if canImport(ActivityKit)
+        guard let activeMutationTask = mutationTask else { return }
+        endBackgroundFlushTaskIfNeeded()
+        let taskId = UIApplication.shared.beginBackgroundTask(withName: "OrbitLiveActivityFlush") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundFlushTaskIfNeeded()
+            }
+        }
+        guard taskId != .invalid else { return }
+        backgroundFlushTaskId = taskId
+        Task { @MainActor [weak self] in
+            await activeMutationTask.value
+            self?.endBackgroundFlushTaskIfNeeded()
+        }
+        #endif
+    }
+
+    /// Reconciles local observation and presentation state with ActivityKit when returning to the foreground.
+    public func refreshOnForeground() {
+        #if canImport(ActivityKit)
+        guard #available(iOS 16.2, *) else { return }
+        endBackgroundFlushTaskIfNeeded()
+        let liveActivities = Activity<OrbitAgentActivityAttributes>.activities.filter {
+            isLiveActivityState($0.activityState)
+        }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            if isActivityActive || !liveActivities.isEmpty || observedActivityId != nil {
+                stopObservingActivity()
+                lastSyncedSession = nil
+                isActivityActive = false
+                enqueueMutation(.endAll(sourcePresentation: submittedPresentation == .disabled ? .disabled : nil))
+            }
+            appliedPresentation = (submittedPresentation == .disabled) ? .disabled : nil
+            return
+        }
+
+        if liveActivities.isEmpty {
+            stopObservingActivity()
+            isActivityActive = false
+            lastSyncedSession = nil
+            if case let .session(session) = submittedPresentation,
+               session.isRunning || session.pendingDecisionCount > 0 {
+                appliedPresentation = nil
+                trailingPresentationTask?.cancel()
+                trailingPresentationTask = nil
+                applyPresentation(.session(session))
+            }
+            return
+        }
+
+        if let observedId = observedActivityId,
+           liveActivities.contains(where: { $0.id == observedId }) {
+            isActivityActive = true
+        } else if let primary = liveActivities.first {
+            isActivityActive = true
+            observeActivityLifecycleIfNeeded(for: primary)
+        }
+
+        if let latest = submittedPresentation, latest != appliedPresentation {
+            trailingPresentationTask?.cancel()
+            trailingPresentationTask = nil
+            applyPresentation(latest)
+        }
+        #endif
+    }
+
+    private func shouldBypassThrottle(for next: OrbitLiveActivityPresentation) -> Bool {
+        if next == .disabled {
+            return true
+        }
+        guard let previous = appliedPresentation ?? lastAttemptedPresentation else {
+            return true
+        }
+        switch (previous, next) {
+        case let (.session(prev), .session(curr)):
+            if prev.hostId != curr.hostId || prev.agentId != curr.agentId {
+                return true
+            }
+            if prev.isRunning != curr.isRunning {
+                return true
+            }
+            if prev.pendingDecisionCount != curr.pendingDecisionCount {
+                return true
+            }
+            return false
+        case (.disabled, .session), (.noSession, .session), (.session, .noSession), (.session, .disabled):
+            return true
+        case (.disabled, .noSession), (.noSession, .disabled), (.noSession, .noSession), (.disabled, .disabled):
+            return false
+        }
+    }
+
     private func applyPresentation(_ presentation: OrbitLiveActivityPresentation) {
-        appliedPresentation = presentation
+        lastAttemptedPresentation = presentation
         lastPresentationTime = ProcessInfo.processInfo.systemUptime
         switch presentation {
         case .disabled, .noSession:
-            endAllActivities()
+            trailingPresentationTask?.cancel()
+            trailingPresentationTask = nil
+            #if canImport(ActivityKit)
+            guard #available(iOS 16.2, *) else {
+                appliedPresentation = presentation
+                return
+            }
+            stopObservingActivity()
+            lastSyncedSession = nil
+            isActivityActive = false
+            enqueueMutation(.endAll(sourcePresentation: presentation))
+            #else
+            appliedPresentation = presentation
+            #endif
         case let .session(value):
-            syncSessionState(
-                enabled: true, hostId: value.hostId, hostName: value.hostName, agentId: value.agentId,
-                agentTitle: value.agentTitle, providerLabel: value.providerLabel, statusLabel: value.statusLabel,
-                isRunning: value.isRunning, pendingDecisionCount: value.pendingDecisionCount
-            )
+            #if canImport(ActivityKit)
+            guard #available(iOS 16.2, *) else { return }
+            enqueueMutation(.sync(session: value, enabled: true, sourcePresentation: presentation))
+            #endif
         }
     }
 
@@ -113,165 +247,387 @@ public final class OrbitLiveActivityManager: ObservableObject {
     ) {
         #if canImport(ActivityKit)
         guard #available(iOS 16.2, *) else { return }
-        guard enabled && ActivityAuthorizationInfo().areActivitiesEnabled else {
-            endAllActivities()
-            return
-        }
-
-        let shouldDisplay = isRunning || pendingDecisionCount > 0
-        guard shouldDisplay else {
-            endActivityGracefully(
-                hostId: hostId,
-                hostName: hostName,
-                agentId: agentId,
-                agentTitle: agentTitle,
-                statusLabel: statusLabel
-            )
-            return
-        }
-
-        let eventKind = pendingDecisionCount > 0 ? "permission_required" : "running"
-        let cleanTitle = agentTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Orbit Agent"
-            : agentTitle
-        let bodyText = pendingDecisionCount > 0
-            ? (pendingDecisionCount == 1 ? "Decision waiting" : "\(pendingDecisionCount) decisions waiting")
-            : statusLabel
-        let deepLink = "orbit://open?host=\(hostId)&agent=\(agentId)"
-
         let session = OrbitLiveActivitySession(
-            hostId: hostId, hostName: hostName, agentId: agentId, agentTitle: cleanTitle,
-            providerLabel: providerLabel, statusLabel: statusLabel, isRunning: isRunning,
-            pendingDecisionCount: pendingDecisionCount
-        )
-        if session == lastSyncedSession && isActivityActive { return }
-        lastSyncedSession = session
-
-        let contentState = OrbitAgentActivityAttributes.ContentState(
-            eventKind: eventKind,
             hostId: hostId,
-            agentId: agentId,
-            title: "\(cleanTitle) · \(hostName)",
-            body: bodyText,
-            deepLink: deepLink,
             hostName: hostName,
-            agentTitle: cleanTitle,
+            agentId: agentId,
+            agentTitle: agentTitle,
+            providerLabel: providerLabel,
             statusLabel: statusLabel,
             isRunning: isRunning,
             pendingDecisionCount: pendingDecisionCount
         )
+        enqueueMutation(.sync(session: session, enabled: enabled, sourcePresentation: nil))
+        #endif
+    }
 
-        let existingActivities = Activity<OrbitAgentActivityAttributes>.activities
-        if let active = existingActivities.first(where: { $0.attributes.hostId == hostId && $0.attributes.agentId == agentId }) {
-            isActivityActive = true
-            observePushTokens(for: active)
-            Task {
-                await active.update(ActivityContent(state: contentState, staleDate: Date().addingTimeInterval(1800)))
+    public func endAllActivities() {
+        trailingPresentationTask?.cancel()
+        trailingPresentationTask = nil
+        lastAttemptedPresentation = nil
+        appliedPresentation = nil
+        #if canImport(ActivityKit)
+        guard #available(iOS 16.2, *) else { return }
+        stopObservingActivity()
+        lastSyncedSession = nil
+        isActivityActive = false
+        enqueueMutation(.endAll(sourcePresentation: nil))
+        #endif
+    }
+
+    private func cleanAgentTitle(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? OrbitL10n.tr("Orbit Agent") : trimmed
+    }
+
+    private func cleanHostName(_ raw: String, fallbackHostId: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallbackHostId }
+        let compacted = OrbitHostLabelLogic.compactLabel(displayName: trimmed)
+        return compacted.isEmpty ? fallbackHostId : compacted
+    }
+
+    private func formattedActivityTitle(agentTitle: String, hostName: String) -> String {
+        hostName.isEmpty ? agentTitle : "\(agentTitle) · \(hostName)"
+    }
+
+    #if canImport(ActivityKit)
+    @available(iOS 16.2, *)
+    private func enqueueMutation(_ mutation: PendingMutation) {
+        pendingMutation = mutation
+        guard mutationTask == nil else { return }
+        mutationTask = Task { @MainActor [weak self] in
+            await self?.drainPendingMutations()
+        }
+    }
+
+    @available(iOS 16.2, *)
+    private func drainPendingMutations() async {
+        while let next = pendingMutation {
+            pendingMutation = nil
+            await executeMutation(next)
+        }
+        mutationTask = nil
+        endBackgroundFlushTaskIfNeeded()
+    }
+
+    @available(iOS 16.2, *)
+    private func executeMutation(_ mutation: PendingMutation) async {
+        switch mutation {
+        case let .endAll(sourcePresentation):
+            await endAllActivitiesSerialized(sourcePresentation: sourcePresentation)
+        case let .sync(rawSession, enabled, sourcePresentation):
+            await syncSessionStateSerialized(
+                rawSession: rawSession,
+                enabled: enabled,
+                sourcePresentation: sourcePresentation
+            )
+        }
+    }
+
+    @available(iOS 16.2, *)
+    private func endAllActivitiesSerialized(sourcePresentation: OrbitLiveActivityPresentation?) async {
+        stopObservingActivity()
+        lastSyncedSession = nil
+        isActivityActive = false
+        let activities = Activity<OrbitAgentActivityAttributes>.activities
+        for activity in activities where isLiveActivityState(activity.activityState) {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+        guard pendingMutation == nil else { return }
+        if let sourcePresentation,
+           submittedPresentation == nil || submittedPresentation == sourcePresentation {
+            appliedPresentation = sourcePresentation
+        }
+    }
+
+    @available(iOS 16.2, *)
+    private func syncSessionStateSerialized(
+        rawSession: OrbitLiveActivitySession,
+        enabled: Bool,
+        sourcePresentation: OrbitLiveActivityPresentation?
+    ) async {
+        guard enabled else {
+            await endAllActivitiesSerialized(sourcePresentation: sourcePresentation)
+            return
+        }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            await endAllActivitiesSerialized(sourcePresentation: nil)
+            if pendingMutation == nil {
+                appliedPresentation = nil
             }
             return
         }
 
-        // End stale activities for other sessions so Dynamic Island stays calm and singular.
-        for stale in existingActivities {
-            Task {
+        let cleanTitle = cleanAgentTitle(rawSession.agentTitle)
+        let cleanHost = cleanHostName(rawSession.hostName, fallbackHostId: rawSession.hostId)
+        let shouldDisplay = rawSession.isRunning || rawSession.pendingDecisionCount > 0
+        guard shouldDisplay else {
+            await endActivityGracefully(
+                hostId: rawSession.hostId,
+                hostName: cleanHost,
+                agentId: rawSession.agentId,
+                agentTitle: cleanTitle,
+                statusLabel: rawSession.statusLabel,
+                sourcePresentation: sourcePresentation
+            )
+            return
+        }
+
+        let eventKind = rawSession.pendingDecisionCount > 0 ? "permission_required" : "running"
+        let bodyText: String
+        if rawSession.pendingDecisionCount > 0 {
+            bodyText = rawSession.pendingDecisionCount == 1
+                ? OrbitL10n.tr("Decision waiting")
+                : OrbitL10n.fmt("%d decisions waiting", rawSession.pendingDecisionCount)
+        } else {
+            bodyText = rawSession.statusLabel
+        }
+        let deepLink = OrbitAgentActivityAttributes.ContentState.deepLink(
+            hostId: rawSession.hostId,
+            agentId: rawSession.agentId
+        )
+
+        let normalizedSession = OrbitLiveActivitySession(
+            hostId: rawSession.hostId,
+            hostName: cleanHost,
+            agentId: rawSession.agentId,
+            agentTitle: cleanTitle,
+            providerLabel: rawSession.providerLabel,
+            statusLabel: rawSession.statusLabel,
+            isRunning: rawSession.isRunning,
+            pendingDecisionCount: rawSession.pendingDecisionCount
+        )
+
+        let existingActivities = Activity<OrbitAgentActivityAttributes>.activities.filter {
+            isLiveActivityState($0.activityState)
+        }
+        let matchingActive = existingActivities.first {
+            $0.attributes.hostId == rawSession.hostId && $0.attributes.agentId == rawSession.agentId
+        }
+
+        if let active = matchingActive, normalizedSession == lastSyncedSession && isActivityActive {
+            observeActivityLifecycleIfNeeded(for: active)
+            if let sourcePresentation {
+                appliedPresentation = sourcePresentation
+            }
+            return
+        }
+
+        let contentState = OrbitAgentActivityAttributes.ContentState(
+            eventKind: eventKind,
+            hostId: rawSession.hostId,
+            agentId: rawSession.agentId,
+            title: formattedActivityTitle(agentTitle: cleanTitle, hostName: cleanHost),
+            body: bodyText,
+            deepLink: deepLink,
+            hostName: cleanHost,
+            agentTitle: cleanTitle,
+            statusLabel: rawSession.statusLabel,
+            isRunning: rawSession.isRunning,
+            pendingDecisionCount: rawSession.pendingDecisionCount
+        )
+
+        if let active = matchingActive {
+            for duplicate in existingActivities where duplicate.id != active.id {
+                await duplicate.end(nil, dismissalPolicy: .immediate)
+            }
+            guard pendingMutation == nil else { return }
+            isActivityActive = true
+            observeActivityLifecycleIfNeeded(for: active)
+            await active.update(
+                ActivityContent(
+                    state: contentState,
+                    staleDate: Date().addingTimeInterval(Self.staleTimeoutSeconds)
+                )
+            )
+            guard pendingMutation == nil else { return }
+            guard isLiveActivityState(active.activityState) else {
+                handleObservedActivityEnded(activityId: active.id)
+                return
+            }
+            lastSyncedSession = normalizedSession
+            if let sourcePresentation {
+                appliedPresentation = sourcePresentation
+            }
+            return
+        }
+
+        // End stale activities for other sessions first so Dynamic Island stays calm and singular.
+        if !existingActivities.isEmpty {
+            stopObservingActivity()
+            for stale in existingActivities {
                 await stale.end(nil, dismissalPolicy: .immediate)
             }
         }
+        guard pendingMutation == nil else { return }
 
         let attributes = OrbitAgentActivityAttributes(
-            hostId: hostId,
-            agentId: agentId,
-            providerLabel: providerLabel,
+            hostId: rawSession.hostId,
+            agentId: rawSession.agentId,
+            providerLabel: rawSession.providerLabel,
             startedAt: Date()
         )
         do {
             let activity = try Activity<OrbitAgentActivityAttributes>.request(
                 attributes: attributes,
-                content: ActivityContent(state: contentState, staleDate: Date().addingTimeInterval(1800)),
+                content: ActivityContent(
+                    state: contentState,
+                    staleDate: Date().addingTimeInterval(Self.staleTimeoutSeconds)
+                ),
                 pushType: .token
             )
             isActivityActive = true
-            observePushTokens(for: activity)
-        } catch {
-            isActivityActive = false
-        }
-        #endif
-    }
-
-    public func endAllActivities() {
-        #if canImport(ActivityKit)
-        guard #available(iOS 16.2, *) else { return }
-        tokenObservationTask?.cancel()
-        tokenObservationTask = nil
-        lastSyncedSession = nil
-        isActivityActive = false
-        for activity in Activity<OrbitAgentActivityAttributes>.activities {
-            Task {
-                await activity.end(nil, dismissalPolicy: .immediate)
+            lastSyncedSession = normalizedSession
+            if let sourcePresentation {
+                appliedPresentation = sourcePresentation
             }
+            observeActivityLifecycleIfNeeded(for: activity)
+        } catch {
+            stopObservingActivity()
+            isActivityActive = false
+            lastSyncedSession = nil
+            appliedPresentation = nil
         }
-        #endif
     }
 
-    #if canImport(ActivityKit)
     @available(iOS 16.2, *)
     private func endActivityGracefully(
         hostId: String,
         hostName: String,
         agentId: String,
         agentTitle: String,
-        statusLabel: String
-    ) {
-        let activities = Activity<OrbitAgentActivityAttributes>.activities
+        statusLabel: String,
+        sourcePresentation: OrbitLiveActivityPresentation?
+    ) async {
+        stopObservingActivity()
+        if submittedPresentation == nil || submittedPresentation == sourcePresentation {
+            trailingPresentationTask?.cancel()
+            trailingPresentationTask = nil
+        }
+        lastSyncedSession = nil
+        isActivityActive = false
+
+        let activities = Activity<OrbitAgentActivityAttributes>.activities.filter {
+            isLiveActivityState($0.activityState)
+        }
         guard !activities.isEmpty else {
-            isActivityActive = false
+            if pendingMutation == nil, let sourcePresentation {
+                appliedPresentation = sourcePresentation
+            }
             return
         }
+
+        let cleanTitle = cleanAgentTitle(agentTitle)
+        let cleanHost = cleanHostName(hostName, fallbackHostId: hostId)
         let matching = activities.filter { $0.attributes.hostId == hostId && $0.attributes.agentId == agentId }
         for stale in activities where !matching.contains(where: { $0.id == stale.id }) {
-            Task { await stale.end(nil, dismissalPolicy: .immediate) }
+            await stale.end(nil, dismissalPolicy: .immediate)
         }
+
         let finalState = OrbitAgentActivityAttributes.ContentState(
             eventKind: "turn_completed",
             hostId: hostId,
             agentId: agentId,
-            title: "\(agentTitle) · \(hostName)",
+            title: formattedActivityTitle(agentTitle: cleanTitle, hostName: cleanHost),
             body: statusLabel,
-            deepLink: "orbit://open?host=\(hostId)&agent=\(agentId)",
-            hostName: hostName,
-            agentTitle: agentTitle,
+            deepLink: OrbitAgentActivityAttributes.ContentState.deepLink(hostId: hostId, agentId: agentId),
+            hostName: cleanHost,
+            agentTitle: cleanTitle,
             statusLabel: statusLabel,
             isRunning: false,
             pendingDecisionCount: 0
         )
-        lastSyncedSession = nil
-        isActivityActive = false
         for activity in matching {
-            Task {
-                await activity.end(
-                    ActivityContent(state: finalState, staleDate: nil),
-                    dismissalPolicy: .after(Date().addingTimeInterval(120))
-                )
+            await activity.end(
+                ActivityContent(state: finalState, staleDate: nil),
+                dismissalPolicy: .after(Date().addingTimeInterval(Self.gracefulDismissalSeconds))
+            )
+        }
+        if pendingMutation == nil,
+           let sourcePresentation,
+           submittedPresentation == nil || submittedPresentation == sourcePresentation {
+            appliedPresentation = sourcePresentation
+        }
+    }
+
+    @available(iOS 16.2, *)
+    private func observeActivityLifecycleIfNeeded(for activity: Activity<OrbitAgentActivityAttributes>) {
+        let activityId = activity.id
+        guard observedActivityId != activityId else { return }
+        stopObservingActivity()
+        observedActivityId = activityId
+
+        if let existingToken = activity.pushToken {
+            publishPushTokenIfChanged(existingToken)
+        }
+
+        tokenObservationTask = Task { @MainActor [weak self] in
+            for await tokenData in activity.pushTokenUpdates {
+                guard !Task.isCancelled else { return }
+                guard let self, self.observedActivityId == activityId else { return }
+                self.publishPushTokenIfChanged(tokenData)
+            }
+        }
+
+        stateObservationTask = Task { @MainActor [weak self] in
+            for await state in activity.activityStateUpdates {
+                guard !Task.isCancelled else { return }
+                guard state == .dismissed || state == .ended else { continue }
+                guard let self, self.observedActivityId == activityId else { return }
+                self.handleObservedActivityEnded(activityId: activityId)
+                return
             }
         }
     }
 
     @available(iOS 16.2, *)
-    private func observePushTokens(for activity: Activity<OrbitAgentActivityAttributes>) {
-        tokenObservationTask?.cancel()
-        tokenObservationTask = Task { [weak self] in
-            for await tokenData in activity.pushTokenUpdates {
-                let hex = tokenData.map { String(format: "%02x", $0) }.joined()
-                guard !hex.isEmpty else { continue }
-                await MainActor.run {
-                    guard let self else { return }
-                    if self.currentLiveActivityTokenHex != hex {
-                        self.currentLiveActivityTokenHex = hex
-                        self.onLiveActivityTokenUpdated?(hex)
-                    }
-                }
-            }
+    private func handleObservedActivityEnded(activityId: String) {
+        if observedActivityId == activityId {
+            stopObservingActivity()
         }
+        let hasOtherLive = Activity<OrbitAgentActivityAttributes>.activities.contains {
+            $0.id != activityId && isLiveActivityState($0.activityState)
+        }
+        if !hasOtherLive {
+            isActivityActive = false
+            lastSyncedSession = nil
+            lastAttemptedPresentation = nil
+            appliedPresentation = nil
+        }
+    }
+
+    private func stopObservingActivity() {
+        tokenObservationTask?.cancel()
+        tokenObservationTask = nil
+        stateObservationTask?.cancel()
+        stateObservationTask = nil
+        observedActivityId = nil
+        currentLiveActivityTokenHex = nil
+    }
+
+    private func publishPushTokenIfChanged(_ tokenData: Data) {
+        let hex = tokenData.map { String(format: "%02x", $0) }.joined()
+        guard !hex.isEmpty, currentLiveActivityTokenHex != hex else { return }
+        currentLiveActivityTokenHex = hex
+        onLiveActivityTokenUpdated?(hex)
+    }
+
+    @available(iOS 16.2, *)
+    private func isLiveActivityState(_ state: ActivityState) -> Bool {
+        switch state {
+        case .ended, .dismissed:
+            return false
+        default:
+            return true
+        }
+    }
+
+    private func endBackgroundFlushTaskIfNeeded() {
+        guard backgroundFlushTaskId != .invalid else { return }
+        let taskId = backgroundFlushTaskId
+        backgroundFlushTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(taskId)
     }
     #endif
 }

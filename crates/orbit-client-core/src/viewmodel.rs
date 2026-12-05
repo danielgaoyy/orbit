@@ -74,6 +74,12 @@ fn default_true() -> bool {
 
 impl SavedHostProfile {
     pub fn effective_display_name(&self) -> String {
+        self.effective_display_name_with_fallback(None)
+    }
+
+    /// Resolve host display name with strict precedence:
+    /// `custom_name` -> `ssh_alias` -> transient `fallback_label` (e.g. same-mesh peer label) -> `hostname`.
+    pub fn effective_display_name_with_fallback(&self, fallback_label: Option<&str>) -> String {
         if let Some(ref cn) = self.custom_name
             && !cn.trim().is_empty()
         {
@@ -83,6 +89,12 @@ impl SavedHostProfile {
             && !alias.trim().is_empty()
         {
             return alias.trim().to_string();
+        }
+        if let Some(lbl) = fallback_label.map(str::trim).filter(|s| !s.is_empty())
+            && !lbl.eq_ignore_ascii_case(self.hostname.trim())
+            && lbl != self.host_id.trim()
+        {
+            return lbl.to_string();
         }
         self.hostname.clone()
     }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Automations Filter, Route & Quick-Start Models (H-48, H-49, H-50)
 
@@ -258,19 +259,280 @@ private enum OrbitAutomationFormatters {
     }
 }
 
-/// Isolated 1Hz leaf countdown view so armed timers never trigger parent ScrollView redraws.
+@MainActor
+private func dismissAutomationsKeyboard() {
+    UIApplication.shared.sendAction(
+        #selector(UIResponder.resignFirstResponder),
+        to: nil,
+        from: nil,
+        for: nil
+    )
+}
+
+@MainActor
+private func automationsCompactHostLabel(for hostId: String, in store: OrbitIosStore) -> String? {
+    guard !hostId.isEmpty else { return nil }
+    if let host = store.hosts.first(where: { $0.hostId == hostId }) {
+        let label = OrbitFormatters.compactHostLabel(for: host, in: store.hosts)
+        return label.isEmpty ? nil : label
+    }
+    if let detailHost = store.detail(forHostId: hostId)?.host {
+        let label = OrbitFormatters.compactHostLabel(for: detailHost, in: store.hosts)
+        return label.isEmpty ? nil : label
+    }
+    return nil
+}
+
+/// Restrained uppercase section heading with VoiceOver header trait and 44pt trailing action target.
+private struct OrbitAutomationSectionHeader: View {
+    let title: String
+    var trailingTitle: String? = nil
+    var trailingAction: (() -> Void)? = nil
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: OrbitSpacing.sm) {
+            Text(title)
+                .font(OrbitTypography.meta(.medium))
+                .monospacedDigit()
+                .foregroundStyle(palette.fgMuted)
+                .textCase(.uppercase)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: OrbitSpacing.xs)
+            if let trailingTitle, let trailingAction {
+                Button(action: trailingAction) {
+                    Text(trailingTitle)
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.accentSky)
+                        .padding(.horizontal, OrbitSpacing.xs)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, OrbitSpacing.xs)
+        .padding(.bottom, trailingTitle == nil ? 2 : 0)
+    }
+}
+
+/// Parity-5 compact host selector using `OrbitFormatters.compactHostLabel(for:in:)` with middle truncation,
+/// 44pt HIG hit targets, and a native `Menu` + `Section` picker when more than 4 hosts are paired.
+private struct OrbitAutomationsHostScopeBar: View {
+    let hosts: [FfiHostCard]
+    let selectedHostId: String
+    let onSelect: (String) -> Void
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        if hosts.count > 1 {
+            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                Text(OrbitL10n.tr("Target Host"))
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, OrbitSpacing.xs)
+                    .accessibilityAddTraits(.isHeader)
+
+                if hosts.count <= 4 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: OrbitSpacing.xs + 2) {
+                            ForEach(hosts, id: \.hostId) { host in
+                                let isSelected = host.hostId == selectedHostId
+                                let label = OrbitFormatters.compactHostLabel(for: host, in: hosts)
+                                Button {
+                                    OrbitHaptics.trigger(.selection)
+                                    onSelect(host.hostId)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(palette.connectionColor(host.connectionState))
+                                            .frame(width: 6, height: 6)
+                                            .accessibilityHidden(true)
+                                        Text(label)
+                                            .font(OrbitTypography.meta(isSelected ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    .foregroundStyle(isSelected ? palette.onPrimary : palette.fgSecondary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .frame(minHeight: 32)
+                                    .background(
+                                        isSelected ? palette.primary : palette.elevated,
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                isSelected ? Color.clear : palette.hairline,
+                                                lineWidth: 0.5
+                                            )
+                                    )
+                                    .frame(minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(label)
+                                .accessibilityValue(OrbitFormatters.connectionLabel(host.connectionState))
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            }
+                        }
+                    }
+                } else {
+                    let selectedHost = hosts.first(where: { $0.hostId == selectedHostId })
+                    let selectedLabel = selectedHost.map { OrbitFormatters.compactHostLabel(for: $0, in: hosts) }
+                        ?? OrbitL10n.tr("Target Host")
+                    Menu {
+                        Section(OrbitL10n.tr("Target Host")) {
+                            ForEach(hosts, id: \.hostId) { host in
+                                let isSelected = host.hostId == selectedHostId
+                                let label = OrbitFormatters.compactHostLabel(for: host, in: hosts)
+                                Button {
+                                    OrbitHaptics.trigger(.selection)
+                                    onSelect(host.hostId)
+                                } label: {
+                                    if isSelected {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: OrbitSpacing.sm) {
+                            if let selectedHost {
+                                Circle()
+                                    .fill(palette.connectionColor(selectedHost.connectionState))
+                                    .frame(width: 7, height: 7)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(selectedLabel)
+                                .font(OrbitTypography.subhead(.medium))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: OrbitSpacing.xs)
+                            if let selectedHost {
+                                Text(OrbitFormatters.compactTopBarConnectionLabel(for: selectedHost))
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .lineLimit(1)
+                            }
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(OrbitTypography.iconMicro)
+                                .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .orbitGroupedInsetCard(cornerRadius: 12)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(OrbitL10n.tr("Switch host"))
+                    .accessibilityValue(selectedLabel)
+                }
+            }
+        }
+    }
+}
+
+/// Bounded countdown entries anchored to `fireAtDate` that emit one final `"Due now"` tick and then stop permanently.
+private struct OrbitBoundedCountdownEntries: Sequence, IteratorProtocol, Sendable {
+    private var initialDate: Date?
+    private var nextAlignedDate: Date?
+    private let fireAtDate: Date
+    private let step: TimeInterval
+    private var emittedTerminal = false
+
+    init(startDate: Date, fireAtDate: Date, step: TimeInterval) {
+        self.fireAtDate = fireAtDate
+        self.step = Swift.max(1.0, step)
+        if startDate >= fireAtDate {
+            self.initialDate = startDate
+            self.nextAlignedDate = nil
+            self.emittedTerminal = true
+        } else {
+            self.initialDate = startDate
+            let remaining = fireAtDate.timeIntervalSince(startDate)
+            let stepsLeft = floor(remaining / self.step)
+            let candidate = fireAtDate.addingTimeInterval(-stepsLeft * self.step)
+            if candidate > startDate.addingTimeInterval(0.05) && candidate < fireAtDate {
+                self.nextAlignedDate = candidate
+            } else {
+                let following = candidate.addingTimeInterval(self.step)
+                self.nextAlignedDate = following < fireAtDate ? following : nil
+            }
+        }
+    }
+
+    mutating func next() -> Date? {
+        if let first = initialDate {
+            initialDate = nil
+            return first
+        }
+        if let current = nextAlignedDate {
+            let candidate = current.addingTimeInterval(step)
+            nextAlignedDate = candidate < fireAtDate ? candidate : nil
+            return current
+        }
+        if !emittedTerminal {
+            emittedTerminal = true
+            return fireAtDate
+        }
+        return nil
+    }
+}
+
+private struct OrbitBoundedCountdownSchedule: TimelineSchedule, Sendable {
+    let fireAtDate: Date
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> OrbitBoundedCountdownEntries {
+        let step: TimeInterval = (mode == .lowFrequency) ? 60.0 : 1.0
+        return OrbitBoundedCountdownEntries(startDate: startDate, fireAtDate: fireAtDate, step: step)
+    }
+}
+
+/// Isolated leaf countdown view anchored to `fireAtMs` that pauses off-screen/background/covered routes
+/// and detaches immediately once expired.
 private struct OrbitTimerCountdownText: View {
     let fireAtMs: UInt64
     let font: Font
     let color: Color
+    var isPaused: Bool = false
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
+
+    private var fireAtDate: Date {
+        Date(timeIntervalSince1970: Double(fireAtMs) / 1000.0)
+    }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { context in
-            Text(OrbitAutomationFormatters.countdownLabel(fireAtMs: fireAtMs, now: context.date))
-                .font(font)
-                .foregroundStyle(color)
-                .monospacedDigit()
+        let targetDate = fireAtDate
+        let now = Date()
+        let shouldTick = isVisible && !isPaused && scenePhase == .active && targetDate > now
+
+        Group {
+            if shouldTick {
+                TimelineView(OrbitBoundedCountdownSchedule(fireAtDate: targetDate)) { context in
+                    Text(OrbitAutomationFormatters.countdownLabel(fireAtMs: fireAtMs, now: context.date))
+                        .font(font)
+                        .foregroundStyle(color)
+                        .monospacedDigit()
+                }
+            } else {
+                Text(OrbitAutomationFormatters.countdownLabel(fireAtMs: fireAtMs, now: now))
+                    .font(font)
+                    .foregroundStyle(color)
+                    .monospacedDigit()
+            }
         }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
     }
 }
 
@@ -299,6 +561,33 @@ struct AutomationsSheet: View {
     @State private var loadNonce: UInt64 = 0
     @State private var historyExpanded = false
     @State private var historyVisibleLimit = 20
+    @State private var toggleTasks: [String: Task<Void, Never>] = [:]
+
+    private struct AutomationsViewSnapshot {
+        let visibleSchedules: [FfiScheduleSpec]
+        let activeRuntimeItems: [OrbitAutomationActiveItem]
+        let historyItems: [OrbitAutomationActiveItem]
+        let activeScheduleCount: Int
+        let activeGoalCount: Int
+        let activeMonitorCount: Int
+        let activeWorkflowCount: Int
+        let armedTimerCount: Int
+
+        var totalActiveRuntimeCount: Int {
+            activeGoalCount + activeMonitorCount + activeWorkflowCount + armedTimerCount
+        }
+
+        func badgeCount(for filter: OrbitAutomationFilter) -> Int {
+            switch filter {
+            case .all: return totalActiveRuntimeCount + activeScheduleCount
+            case .schedules: return activeScheduleCount
+            case .goals: return activeGoalCount
+            case .timers: return armedTimerCount
+            case .monitors: return activeMonitorCount
+            case .workflows: return activeWorkflowCount
+            }
+        }
+    }
 
     private var activeHostId: String {
         if let overrideHostId, store.hosts.contains(where: { $0.hostId == overrideHostId }) {
@@ -307,104 +596,110 @@ struct AutomationsSheet: View {
         return store.selectedHostId ?? store.hosts.first?.hostId ?? ""
     }
 
-    private var schedules: [FfiScheduleSpec] {
-        let raw = store.hostDetailsByHostId[activeHostId]?.schedules ?? []
-        return raw.sorted { lhs, rhs in
-            let lActive = lhs.status == .active
-            let rActive = rhs.status == .active
-            if lActive != rActive { return lActive }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    private func makeSnapshot(hostId: String, filter: OrbitAutomationFilter) -> AutomationsViewSnapshot {
+        let rawSchedules = store.detail(forHostId: hostId)?.schedules ?? []
+        var activeScheduleCount = 0
+        for sched in rawSchedules where sched.status == .active {
+            activeScheduleCount += 1
         }
+        let visibleSchedules: [FfiScheduleSpec] = {
+            guard filter == .all || filter == .schedules else { return [] }
+            return rawSchedules.sorted { lhs, rhs in
+                let lActive = lhs.status == .active
+                let rActive = rhs.status == .active
+                if lActive != rActive { return lActive }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        }()
+
+        var activeGoalCount = 0
+        var activeMonitorCount = 0
+        var activeWorkflowCount = 0
+        var armedTimerCount = 0
+
+        var primaryActive: [OrbitAutomationActiveItem] = []
+        var armedTimers: [FfiConditionalTimerRecord] = []
+        var history: [OrbitAutomationActiveItem] = []
+
+        let includeGoals = (filter == .all || filter == .goals)
+        for goal in goals {
+            if OrbitAutomationFormatters.isGoalActive(goal.status) {
+                activeGoalCount += 1
+                if includeGoals { primaryActive.append(.goal(goal)) }
+            } else if includeGoals {
+                history.append(.goal(goal))
+            }
+        }
+
+        let includeMonitors = (filter == .all || filter == .monitors)
+        for mon in monitors {
+            if OrbitAutomationFormatters.isMonitorActive(mon.status) {
+                activeMonitorCount += 1
+                if includeMonitors { primaryActive.append(.monitor(mon)) }
+            } else if includeMonitors {
+                history.append(.monitor(mon))
+            }
+        }
+
+        let includeWorkflows = (filter == .all || filter == .workflows)
+        for run in workflows {
+            if OrbitAutomationFormatters.isWorkflowActive(run.status) {
+                activeWorkflowCount += 1
+                if includeWorkflows { primaryActive.append(.workflow(run)) }
+            } else if includeWorkflows {
+                history.append(.workflow(run))
+            }
+        }
+
+        let includeTimers = (filter == .all || filter == .timers)
+        for timer in timers {
+            if timer.state == .armed {
+                armedTimerCount += 1
+                if includeTimers { armedTimers.append(timer) }
+            } else if includeTimers {
+                history.append(.timer(timer))
+            }
+        }
+
+        primaryActive.sort { $0.sortTimestampMs > $1.sortTimestampMs }
+        armedTimers.sort { $0.fireAtMs < $1.fireAtMs }
+        history.sort { $0.sortTimestampMs > $1.sortTimestampMs }
+
+        return AutomationsViewSnapshot(
+            visibleSchedules: visibleSchedules,
+            activeRuntimeItems: primaryActive + armedTimers.map { .timer($0) },
+            historyItems: history,
+            activeScheduleCount: activeScheduleCount,
+            activeGoalCount: activeGoalCount,
+            activeMonitorCount: activeMonitorCount,
+            activeWorkflowCount: activeWorkflowCount,
+            armedTimerCount: armedTimerCount
+        )
     }
 
-    private var activeRuntimeItems: [OrbitAutomationActiveItem] {
-        var primary: [OrbitAutomationActiveItem] = []
-        if activeFilter == .all || activeFilter == .goals {
-            primary += goals
-                .filter { OrbitAutomationFormatters.isGoalActive($0.status) }
-                .map { .goal($0) }
+    private func calmStatusSummary(for snapshot: AutomationsViewSnapshot, hostLabel: String?) -> String {
+        let base: String = {
+            if isInitialLoading {
+                return OrbitL10n.tr("Loading automations…")
+            }
+            let active = snapshot.totalActiveRuntimeCount
+            let sched = snapshot.activeScheduleCount
+            if active > 0 && sched > 0 {
+                return OrbitL10n.fmt("%d active · %d scheduled", active, sched)
+            } else if active > 0 {
+                return OrbitL10n.fmt("%d active", active)
+            } else if sched > 0 {
+                return OrbitL10n.fmt("%d scheduled", sched)
+            } else if let loadError, !loadError.isEmpty {
+                return OrbitL10n.tr("Unable to load automations")
+            } else {
+                return OrbitL10n.tr("All quiet")
+            }
+        }()
+        if let hostLabel, !hostLabel.isEmpty {
+            return "\(hostLabel) · \(base)"
         }
-        if activeFilter == .all || activeFilter == .monitors {
-            primary += monitors
-                .filter { OrbitAutomationFormatters.isMonitorActive($0.status) }
-                .map { .monitor($0) }
-        }
-        if activeFilter == .all || activeFilter == .workflows {
-            primary += workflows
-                .filter { OrbitAutomationFormatters.isWorkflowActive($0.status) }
-                .map { .workflow($0) }
-        }
-        primary.sort { $0.sortTimestampMs > $1.sortTimestampMs }
-
-        var armedTimers: [OrbitAutomationActiveItem] = []
-        if activeFilter == .all || activeFilter == .timers {
-            armedTimers = timers
-                .filter { $0.state == .armed }
-                .sorted { $0.fireAtMs < $1.fireAtMs }
-                .map { .timer($0) }
-        }
-        return primary + armedTimers
-    }
-
-    private var visibleSchedules: [FfiScheduleSpec] {
-        guard activeFilter == .all || activeFilter == .schedules else { return [] }
-        return schedules
-    }
-
-    private var historyItems: [OrbitAutomationActiveItem] {
-        var out: [OrbitAutomationActiveItem] = []
-        if activeFilter == .all || activeFilter == .goals {
-            out += goals
-                .filter { !OrbitAutomationFormatters.isGoalActive($0.status) }
-                .map { .goal($0) }
-        }
-        if activeFilter == .all || activeFilter == .monitors {
-            out += monitors
-                .filter { !OrbitAutomationFormatters.isMonitorActive($0.status) }
-                .map { .monitor($0) }
-        }
-        if activeFilter == .all || activeFilter == .workflows {
-            out += workflows
-                .filter { !OrbitAutomationFormatters.isWorkflowActive($0.status) }
-                .map { .workflow($0) }
-        }
-        if activeFilter == .all || activeFilter == .timers {
-            out += timers
-                .filter { $0.state != .armed }
-                .map { .timer($0) }
-        }
-        out.sort { $0.sortTimestampMs > $1.sortTimestampMs }
-        return out
-    }
-
-    private var totalActiveRuntimeCount: Int {
-        goals.filter { OrbitAutomationFormatters.isGoalActive($0.status) }.count
-            + monitors.filter { OrbitAutomationFormatters.isMonitorActive($0.status) }.count
-            + workflows.filter { OrbitAutomationFormatters.isWorkflowActive($0.status) }.count
-            + timers.filter { $0.state == .armed }.count
-    }
-
-    private var activeScheduleCount: Int {
-        schedules.filter { $0.status == .active }.count
-    }
-
-    private var calmStatusSummary: String {
-        if isInitialLoading {
-            return OrbitL10n.tr("Loading automations…")
-        }
-        let active = totalActiveRuntimeCount
-        let sched = activeScheduleCount
-        if active > 0 && sched > 0 {
-            return OrbitL10n.fmt("%d active · %d scheduled", active, sched)
-        } else if active > 0 {
-            return OrbitL10n.fmt("%d active", active)
-        } else if sched > 0 {
-            return OrbitL10n.fmt("%d scheduled", sched)
-        } else if let loadError, !loadError.isEmpty {
-            return OrbitL10n.tr("Unable to load automations")
-        } else {
-            return OrbitL10n.tr("All quiet")
-        }
+        return base
     }
 
     var body: some View {
@@ -421,15 +716,51 @@ struct AutomationsSheet: View {
                                 dismiss()
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .font(OrbitTypography.iconSmall.weight(.semibold))
                                     .foregroundStyle(palette.fgSecondary)
                                     .frame(width: 30, height: 30)
                                     .background(palette.subtleFill, in: Circle())
+                                    .orbitHitTarget()
                             }
+                            .buttonStyle(.plain)
                             .accessibilityLabel(OrbitL10n.tr("Close"))
                         }
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button {
+                            Menu {
+                                Section(OrbitL10n.tr("New Automation")) {
+                                    ForEach(OrbitAutomationCreateKind.allCases) { kind in
+                                        Button {
+                                            OrbitHaptics.trigger(.selection)
+                                            navPath.append(
+                                                .create(
+                                                    kind: kind,
+                                                    presetName: nil,
+                                                    presetCron: nil,
+                                                    presetPrompt: nil
+                                                )
+                                            )
+                                        } label: {
+                                            Label(kind.label, systemImage: kind.systemImage)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus")
+                                        .font(OrbitTypography.iconMicro)
+                                        .accessibilityHidden(true)
+                                    Text(OrbitL10n.tr("New"))
+                                        .font(OrbitTypography.meta(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(activeHostId.isEmpty ? palette.fgMuted : palette.onPrimary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 32)
+                                .background(activeHostId.isEmpty ? palette.subtleFill : palette.primary, in: Capsule())
+                                .frame(minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
+                            } primaryAction: {
                                 OrbitHaptics.trigger(.selection)
                                 navPath.append(
                                     .create(
@@ -439,20 +770,9 @@ struct AutomationsSheet: View {
                                         presetPrompt: nil
                                     )
                                 )
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 12, weight: .semibold))
-                                    Text(OrbitL10n.tr("New"))
-                                        .font(OrbitTypography.meta(.semibold))
-                                }
-                                .foregroundStyle(palette.onPrimary)
-                                .padding(.horizontal, 12)
-                                .frame(height: 30)
-                                .background(palette.primary, in: Capsule())
                             }
-                            .buttonStyle(.plain)
                             .disabled(activeHostId.isEmpty)
+                            .accessibilityLabel(OrbitL10n.tr("Create new automation"))
                         }
                     }
                     .navigationDestination(for: OrbitAutomationRoute.self) { route in
@@ -463,6 +783,7 @@ struct AutomationsSheet: View {
             OrbitFullScreenToastOverlay(store: store)
         }
         .task(id: activeHostId) {
+            cancelAllToggleTasks()
             goals = []
             monitors = []
             timers = []
@@ -477,26 +798,45 @@ struct AutomationsSheet: View {
             historyExpanded = false
             historyVisibleLimit = 20
         }
+        .onDisappear {
+            loadNonce &+= 1
+            cancelAllToggleTasks()
+        }
+    }
+
+    private func cancelAllToggleTasks() {
+        for task in toggleTasks.values {
+            task.cancel()
+        }
+        toggleTasks.removeAll()
     }
 
     // MARK: - Root List Surface
 
     private var automationsRootList: some View {
-        ScrollView(.vertical, showsIndicators: true) {
+        let hostId = activeHostId
+        let snapshot = makeSnapshot(hostId: hostId, filter: activeFilter)
+        let compactHost = store.hosts.count > 1 ? automationsCompactHostLabel(for: hostId, in: store) : nil
+        let timersPaused = !navPath.isEmpty
+
+        return ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
                 // Calm status summary + multi-host selector
-                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                    Text(calmStatusSummary)
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                    Text(calmStatusSummary(for: snapshot, hostLabel: compactHost))
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgMuted)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .padding(.horizontal, OrbitSpacing.xs)
 
-                    OrbitSettingsHostScopeBar(
+                    OrbitAutomationsHostScopeBar(
                         hosts: store.hosts,
-                        selectedHostId: activeHostId
+                        selectedHostId: hostId
                     ) { hid in
-                        if hid != activeHostId {
+                        if hid != hostId {
+                            cancelAllToggleTasks()
                             goals = []
                             monitors = []
                             timers = []
@@ -510,35 +850,35 @@ struct AutomationsSheet: View {
                 }
 
                 // 6-Pill Filter Strip (All, Schedules, Goals, Timers, Monitors, Workflows — NO Hooks/Guardian!)
-                filterPillStrip
+                filterPillStrip(snapshot: snapshot)
 
                 if let loadError, !loadError.isEmpty {
                     OrbitSettingsErrorCard(message: loadError)
                 }
 
-                if activeHostId.isEmpty {
+                if hostId.isEmpty {
                     OrbitSettingsEmptyCard(
                         icon: "desktopcomputer",
                         title: OrbitL10n.tr("No host connected"),
                         subtitle: OrbitL10n.tr("Pair or connect a host in Settings to manage automations.")
                     )
-                } else if isInitialLoading && activeRuntimeItems.isEmpty && visibleSchedules.isEmpty && historyItems.isEmpty {
+                } else if isInitialLoading && snapshot.activeRuntimeItems.isEmpty && snapshot.visibleSchedules.isEmpty && snapshot.historyItems.isEmpty {
                     OrbitSettingsLoadingCard(message: OrbitL10n.tr("Loading automations…"))
                 } else {
-                    if !activeRuntimeItems.isEmpty {
-                        activeRuntimeSection
+                    if !snapshot.activeRuntimeItems.isEmpty {
+                        activeRuntimeSection(items: snapshot.activeRuntimeItems, hostLabel: compactHost, timersPaused: timersPaused)
                     }
 
-                    if !visibleSchedules.isEmpty {
-                        schedulesSection
+                    if !snapshot.visibleSchedules.isEmpty {
+                        schedulesSection(items: snapshot.visibleSchedules, hostLabel: compactHost)
                     }
 
-                    if activeRuntimeItems.isEmpty && visibleSchedules.isEmpty && (loadError == nil || loadError?.isEmpty == true) {
-                        emptyOrTemplatesSection
+                    if snapshot.activeRuntimeItems.isEmpty && snapshot.visibleSchedules.isEmpty && (loadError == nil || loadError?.isEmpty == true) {
+                        emptyOrTemplatesSection(hasHistory: !snapshot.historyItems.isEmpty)
                     }
 
-                    if !historyItems.isEmpty {
-                        historySection
+                    if !snapshot.historyItems.isEmpty {
+                        historySection(items: snapshot.historyItems, hostLabel: compactHost, timersPaused: timersPaused)
                     }
                 }
             }
@@ -546,6 +886,7 @@ struct AutomationsSheet: View {
             .padding(.top, OrbitSpacing.sm)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .orbitSoftScrollEdgeEffect()
         .refreshable {
             let hid = activeHostId
             await OrbitSettingsRefreshHelper.settle {
@@ -554,24 +895,25 @@ struct AutomationsSheet: View {
         }
     }
 
-    private var filterPillStrip: some View {
+    private func filterPillStrip(snapshot: AutomationsViewSnapshot) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(OrbitAutomationFilter.allCases) { filter in
                     let selected = activeFilter == filter
-                    let count = badgeCount(for: filter)
+                    let count = snapshot.badgeCount(for: filter)
                     Button {
                         OrbitHaptics.trigger(.selection)
-                        withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                             activeFilter = filter
                         }
                     } label: {
                         HStack(spacing: 5) {
                             Text(filter.label)
                                 .font(OrbitTypography.meta(selected ? .semibold : .medium))
+                                .lineLimit(1)
                             if count > 0 {
                                 Text("\(count)")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(OrbitTypography.meta(.semibold))
                                     .monospacedDigit()
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
@@ -583,7 +925,8 @@ struct AutomationsSheet: View {
                         }
                         .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
                         .padding(.horizontal, 12)
-                        .frame(height: 32)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 32)
                         .background(selected ? palette.primary : palette.elevated, in: Capsule())
                         .overlay(
                             Capsule().strokeBorder(
@@ -591,34 +934,30 @@ struct AutomationsSheet: View {
                                 lineWidth: 0.5
                             )
                         )
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(count > 0 ? "\(filter.label), \(count)" : filter.label)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private func badgeCount(for filter: OrbitAutomationFilter) -> Int {
-        switch filter {
-        case .all: return totalActiveRuntimeCount + activeScheduleCount
-        case .schedules: return activeScheduleCount
-        case .goals: return goals.filter { OrbitAutomationFormatters.isGoalActive($0.status) }.count
-        case .timers: return timers.filter { $0.state == .armed }.count
-        case .monitors: return monitors.filter { OrbitAutomationFormatters.isMonitorActive($0.status) }.count
-        case .workflows: return workflows.filter { OrbitAutomationFormatters.isWorkflowActive($0.status) }.count
         }
     }
 
     // MARK: - Section 1: Active Runtime Work
 
-    private var activeRuntimeSection: some View {
+    private func activeRuntimeSection(
+        items: [OrbitAutomationActiveItem],
+        hostLabel: String?,
+        timersPaused: Bool
+    ) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Active"))
-            VStack(spacing: 0) {
-                ForEach(Array(activeRuntimeItems.enumerated()), id: \.element.id) { idx, item in
+            OrbitAutomationSectionHeader(title: OrbitL10n.tr("Active"))
+            LazyVStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                     if idx > 0 { OrbitHairline().padding(.leading, 48) }
-                    runtimeItemRow(item, dimmed: false)
+                    runtimeItemRow(item, hostLabel: hostLabel, dimmed: false, timersPaused: timersPaused)
                 }
             }
             .orbitGroupedInsetCard()
@@ -627,13 +966,13 @@ struct AutomationsSheet: View {
 
     // MARK: - Section 2: Recurring Schedules
 
-    private var schedulesSection: some View {
+    private func schedulesSection(items: [FfiScheduleSpec], hostLabel: String?) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Schedules"))
-            VStack(spacing: 0) {
-                ForEach(Array(visibleSchedules.enumerated()), id: \.element.scheduleId) { idx, sched in
+            OrbitAutomationSectionHeader(title: OrbitL10n.tr("Schedules"))
+            LazyVStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.scheduleId) { idx, sched in
                     if idx > 0 { OrbitHairline().padding(.leading, 48) }
-                    scheduleRow(sched)
+                    scheduleRow(sched, hostLabel: hostLabel)
                 }
             }
             .orbitGroupedInsetCard()
@@ -641,17 +980,20 @@ struct AutomationsSheet: View {
     }
 
     /// Schedule row with strictly isolated trailing `Toggle` (tapping row body pushes Detail; toggling switch only pauses/resumes).
-    private func scheduleRow(_ sched: FfiScheduleSpec) -> some View {
+    private func scheduleRow(_ sched: FfiScheduleSpec, hostLabel: String?) -> some View {
         let isActive = pendingScheduleToggles[sched.scheduleId] ?? (sched.status == .active)
         let cadence = OrbitAutomationFormatters.humanCron(sched.cronExpr)
         let subtitle: String = {
+            var parts = [cadence]
             if sched.status == .completed {
-                return "\(cadence) · \(OrbitL10n.tr("Completed"))"
+                parts.append(OrbitL10n.tr("Completed"))
+            } else if sched.runCount > 0 {
+                parts.append(OrbitL10n.fmt("%d runs", Int(sched.runCount)))
             }
-            if sched.runCount > 0 {
-                return "\(cadence) · \(OrbitL10n.fmt("%d runs", Int(sched.runCount)))"
+            if let hostLabel, !hostLabel.isEmpty {
+                parts.append(hostLabel)
             }
-            return cadence
+            return parts.joined(separator: " · ")
         }()
 
         return HStack(spacing: OrbitSpacing.sm) {
@@ -661,9 +1003,10 @@ struct AutomationsSheet: View {
             } label: {
                 HStack(spacing: OrbitSpacing.md) {
                     Image(systemName: sched.kind == .heartbeat ? "heart.text.square" : "clock.arrow.circlepath")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(OrbitTypography.icon)
                         .foregroundStyle(isActive ? palette.fgPrimary : palette.fgMuted)
                         .frame(width: 24, alignment: .center)
+                        .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(sched.name)
@@ -672,18 +1015,22 @@ struct AutomationsSheet: View {
                             .lineLimit(1)
                         Text(subtitle)
                             .font(OrbitTypography.meta(.regular))
+                            .monospacedDigit()
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.vertical, 11)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
             }
             .buttonStyle(.plain)
 
             if sched.status != .completed {
-                Toggle("", isOn: Binding(
+                Toggle(OrbitL10n.fmt("Enable schedule %@", sched.name), isOn: Binding(
                     get: { isActive },
                     set: { nextOn in
                         toggleSchedule(sched, active: nextOn)
@@ -699,15 +1046,22 @@ struct AutomationsSheet: View {
                 }
             } else {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(OrbitTypography.iconMicro)
                     .foregroundStyle(palette.fgFaint)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .frame(minHeight: 56)
     }
 
-    private func runtimeItemRow(_ item: OrbitAutomationActiveItem, dimmed: Bool) -> some View {
+    @ViewBuilder
+    private func runtimeItemRow(
+        _ item: OrbitAutomationActiveItem,
+        hostLabel: String?,
+        dimmed: Bool,
+        timersPaused: Bool
+    ) -> some View {
         switch item {
         case .goal(let goal):
             let passed = goal.criteria.filter(\.passed).count
@@ -717,101 +1071,129 @@ struct AutomationsSheet: View {
                     parts.append("\(passed)/\(goal.criteria.count)")
                 }
                 parts.append(OrbitAutomationFormatters.goalStatusLabel(goal.status))
+                if let hostLabel, !hostLabel.isEmpty {
+                    parts.append(hostLabel)
+                }
                 return parts.joined(separator: " · ")
             }()
-            return AnyView(
-                automationNavRow(
-                    icon: "target",
-                    title: goal.objective,
-                    subtitle: subtitle,
-                    trailingText: nil,
-                    statusTone: goalTone(goal.status),
-                    dimmed: dimmed
-                ) {
-                    navPath.append(.goalDetail(goal.goalId))
-                }
-            )
+            automationNavRow(
+                icon: "target",
+                title: goal.objective,
+                subtitle: subtitle,
+                trailingText: nil,
+                statusTone: goalTone(goal.status),
+                dimmed: dimmed
+            ) {
+                navPath.append(.goalDetail(goal.goalId))
+            }
 
         case .timer(let timer):
-            return AnyView(
-                Button {
-                    OrbitHaptics.trigger(.selection)
-                    navPath.append(.timerDetail(timer.timerId))
-                } label: {
-                    HStack(spacing: OrbitSpacing.md) {
-                        Image(systemName: "timer")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(dimmed ? palette.fgMuted : palette.fgPrimary)
-                            .frame(width: 24, alignment: .center)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(timer.prompt)
-                                .font(OrbitTypography.subhead(.medium))
-                                .foregroundStyle(dimmed ? palette.fgSecondary : palette.fgPrimary)
-                                .lineLimit(1)
-                            Text(timer.conditionLabel.isEmpty
-                                 ? OrbitAutomationFormatters.timerStateLabel(timer.state)
-                                 : "\(timer.conditionLabel) · \(OrbitAutomationFormatters.timerStateLabel(timer.state))")
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if timer.state == .armed {
-                            OrbitTimerCountdownText(
-                                fireAtMs: timer.fireAtMs,
-                                font: OrbitTypography.meta(.semibold),
-                                color: palette.accentSky
-                            )
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(palette.accentSky.opacity(0.12), in: Capsule())
-                        }
-
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.fgFaint)
-                    }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 11)
-                    .frame(minHeight: 56)
-                    .opacity(dimmed ? 0.72 : 1.0)
-                    .contentShape(Rectangle())
+            let timerSubtitle: String = {
+                var parts: [String] = []
+                if !timer.conditionLabel.isEmpty {
+                    parts.append(timer.conditionLabel)
                 }
-                .buttonStyle(.plain)
-            )
+                parts.append(OrbitAutomationFormatters.timerStateLabel(timer.state))
+                if let hostLabel, !hostLabel.isEmpty {
+                    parts.append(hostLabel)
+                }
+                return parts.joined(separator: " · ")
+            }()
+            Button {
+                OrbitHaptics.trigger(.selection)
+                navPath.append(.timerDetail(timer.timerId))
+            } label: {
+                HStack(spacing: OrbitSpacing.md) {
+                    Image(systemName: "timer")
+                        .font(OrbitTypography.icon)
+                        .foregroundStyle(dimmed ? palette.fgMuted : palette.fgPrimary)
+                        .frame(width: 24, alignment: .center)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(timer.prompt)
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(dimmed ? palette.fgSecondary : palette.fgPrimary)
+                            .lineLimit(1)
+                        Text(timerSubtitle)
+                            .font(OrbitTypography.meta(.regular))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if timer.state == .armed {
+                        OrbitTimerCountdownText(
+                            fireAtMs: timer.fireAtMs,
+                            font: OrbitTypography.meta(.semibold),
+                            color: palette.accentSky,
+                            isPaused: timersPaused
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(palette.accentSky.opacity(palette.isDark ? 0.18 : 0.12), in: Capsule())
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(OrbitTypography.iconMicro)
+                        .foregroundStyle(palette.fgFaint)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.vertical, 11)
+                .frame(minHeight: 56)
+                .opacity(dimmed ? 0.72 : 1.0)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
+            }
+            .buttonStyle(.plain)
 
         case .monitor(let mon):
-            let subtitle = "\(OrbitAutomationFormatters.monitorStatusLabel(mon.status)) · \(OrbitL10n.fmt("%d matches", Int(mon.matchCount)))"
-            return AnyView(
-                automationNavRow(
-                    icon: "waveform.path.ecg",
-                    title: mon.name,
-                    subtitle: subtitle,
-                    trailingText: nil,
-                    statusTone: monitorTone(mon.status),
-                    dimmed: dimmed
-                ) {
-                    navPath.append(.monitorDetail(mon.monitorId))
+            let subtitle: String = {
+                var parts = [
+                    OrbitAutomationFormatters.monitorStatusLabel(mon.status),
+                    OrbitL10n.fmt("%d matches", Int(mon.matchCount))
+                ]
+                if let hostLabel, !hostLabel.isEmpty {
+                    parts.append(hostLabel)
                 }
-            )
+                return parts.joined(separator: " · ")
+            }()
+            automationNavRow(
+                icon: "waveform.path.ecg",
+                title: mon.name,
+                subtitle: subtitle,
+                trailingText: nil,
+                statusTone: monitorTone(mon.status),
+                dimmed: dimmed
+            ) {
+                navPath.append(.monitorDetail(mon.monitorId))
+            }
 
         case .workflow(let run):
             let completed = run.steps.filter { $0.status == .succeeded }.count
-            let subtitle = "\(OrbitAutomationFormatters.workflowStatusLabel(run.status)) · \(completed)/\(run.steps.count) \(OrbitL10n.tr("steps"))"
-            return AnyView(
-                automationNavRow(
-                    icon: "square.3.layers.3d",
-                    title: run.name,
-                    subtitle: subtitle,
-                    trailingText: nil,
-                    statusTone: workflowTone(run.status),
-                    dimmed: dimmed
-                ) {
-                    navPath.append(.workflowDetail(run.runId))
+            let subtitle: String = {
+                var parts = [
+                    OrbitAutomationFormatters.workflowStatusLabel(run.status),
+                    "\(completed)/\(run.steps.count) \(OrbitL10n.tr("steps"))"
+                ]
+                if let hostLabel, !hostLabel.isEmpty {
+                    parts.append(hostLabel)
                 }
-            )
+                return parts.joined(separator: " · ")
+            }()
+            automationNavRow(
+                icon: "square.3.layers.3d",
+                title: run.name,
+                subtitle: subtitle,
+                trailingText: nil,
+                statusTone: workflowTone(run.status),
+                dimmed: dimmed
+            ) {
+                navPath.append(.workflowDetail(run.runId))
+            }
         }
     }
 
@@ -830,9 +1212,10 @@ struct AutomationsSheet: View {
         } label: {
             HStack(spacing: OrbitSpacing.md) {
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(OrbitTypography.icon)
                     .foregroundStyle(dimmed ? palette.fgMuted : statusTone)
                     .frame(width: 24, alignment: .center)
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -841,26 +1224,31 @@ struct AutomationsSheet: View {
                         .lineLimit(1)
                     Text(subtitle)
                         .font(OrbitTypography.meta(.regular))
+                        .monospacedDigit()
                         .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let trailingText {
                     Text(trailingText)
                         .font(OrbitTypography.meta(.semibold))
+                        .monospacedDigit()
                         .foregroundStyle(statusTone)
                 }
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(OrbitTypography.iconMicro)
                     .foregroundStyle(palette.fgFaint)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.vertical, 11)
             .frame(minHeight: 56)
             .opacity(dimmed ? 0.72 : 1.0)
             .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
         }
         .buttonStyle(.plain)
     }
@@ -868,9 +1256,9 @@ struct AutomationsSheet: View {
     // MARK: - Empty & Quick-Start Templates Section
 
     @ViewBuilder
-    private var emptyOrTemplatesSection: some View {
+    private func emptyOrTemplatesSection(hasHistory: Bool) -> some View {
         if activeFilter == .all || activeFilter == .schedules {
-            if historyItems.isEmpty {
+            if !hasHistory {
                 OrbitSettingsEmptyCard(
                     icon: "clock.arrow.circlepath",
                     title: activeFilter == .schedules
@@ -883,7 +1271,7 @@ struct AutomationsSheet: View {
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Quick-Start Templates"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Quick-Start Templates"))
                 VStack(spacing: 0) {
                     ForEach(Array(OrbitAutomationTemplates.all.enumerated()), id: \.element.id) { idx, tpl in
                         if idx > 0 { OrbitHairline().padding(.leading, 48) }
@@ -900,9 +1288,10 @@ struct AutomationsSheet: View {
                         } label: {
                             HStack(spacing: OrbitSpacing.md) {
                                 Image(systemName: tpl.icon)
-                                    .font(.system(size: 15, weight: .medium))
+                                    .font(OrbitTypography.icon)
                                     .foregroundStyle(palette.accentSky)
                                     .frame(width: 24, alignment: .center)
+                                    .accessibilityHidden(true)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
@@ -910,11 +1299,15 @@ struct AutomationsSheet: View {
                                             .font(OrbitTypography.subhead(.medium))
                                             .foregroundStyle(palette.fgPrimary)
                                             .lineLimit(1)
+                                            .layoutPriority(1)
                                         Text(tpl.cadenceLabel)
-                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .font(OrbitTypography.meta(.semibold))
+                                            .monospacedDigit()
                                             .foregroundStyle(palette.fgSecondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1.5)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
                                             .background(palette.subtleFill, in: Capsule())
                                     }
                                     Text(tpl.description)
@@ -926,12 +1319,15 @@ struct AutomationsSheet: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 Image(systemName: "plus.circle")
-                                    .font(.system(size: 15, weight: .medium))
+                                    .font(OrbitTypography.icon)
                                     .foregroundStyle(palette.accentSky)
+                                    .accessibilityHidden(true)
                             }
                             .padding(.horizontal, OrbitSpacing.lg)
                             .padding(.vertical, 11)
+                            .frame(minHeight: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
+                            .accessibilityElement(children: .combine)
                         }
                         .buttonStyle(.plain)
                     }
@@ -969,15 +1365,19 @@ struct AutomationsSheet: View {
 
     // MARK: - Section 3: Collapsible History
 
-    private var historySection: some View {
-        let visible = Array(historyItems.prefix(historyVisibleLimit))
-        let remaining = max(0, historyItems.count - visible.count)
+    private func historySection(
+        items: [OrbitAutomationActiveItem],
+        hostLabel: String?,
+        timersPaused: Bool
+    ) -> some View {
+        let visible = Array(items.prefix(historyVisibleLimit))
+        let remaining = max(0, items.count - visible.count)
 
         return VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
             VStack(spacing: 0) {
                 Button {
                     OrbitHaptics.trigger(.selection)
-                    withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                         historyExpanded.toggle()
                     }
                 } label: {
@@ -985,41 +1385,48 @@ struct AutomationsSheet: View {
                         Text(OrbitL10n.tr("History"))
                             .font(OrbitTypography.subhead(.medium))
                             .foregroundStyle(palette.fgPrimary)
-                        Text(OrbitL10n.fmt("%d items", historyItems.count))
+                        Text(OrbitL10n.fmt("%d items", items.count))
                             .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgMuted)
                             .monospacedDigit()
                         Spacer(minLength: 0)
                         Image(systemName: historyExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(OrbitTypography.iconMicro)
                             .foregroundStyle(palette.fgMuted)
+                            .accessibilityHidden(true)
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, 13)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityValue(historyExpanded ? OrbitL10n.tr("Expanded") : OrbitL10n.tr("Collapsed"))
 
                 if historyExpanded {
-                    ForEach(visible) { item in
-                        OrbitHairline().padding(.leading, 48)
-                        runtimeItemRow(item, dimmed: true)
-                    }
-
-                    if remaining > 0 {
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        Button {
-                            OrbitHaptics.trigger(.selection)
-                            historyVisibleLimit += 20
-                        } label: {
-                            Text(OrbitL10n.fmt("Show more (%d remaining)", remaining))
-                                .font(OrbitTypography.meta(.semibold))
-                                .foregroundStyle(palette.accentSky)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .contentShape(Rectangle())
+                    LazyVStack(spacing: 0) {
+                        ForEach(visible) { item in
+                            OrbitHairline().padding(.leading, 48)
+                            runtimeItemRow(item, hostLabel: hostLabel, dimmed: true, timersPaused: timersPaused)
                         }
-                        .buttonStyle(.plain)
+
+                        if remaining > 0 {
+                            OrbitHairline().padding(.leading, OrbitSpacing.lg)
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                historyVisibleLimit += 20
+                            } label: {
+                                Text(OrbitL10n.fmt("Show more (%d remaining)", remaining))
+                                    .font(OrbitTypography.meta(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.accentSky)
+                                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
@@ -1152,106 +1559,120 @@ struct AutomationsSheet: View {
         // Refresh host detail in parallel so recurring schedules stay up to date
         store.reloadHostDetail(hostId)
 
-        let outcome: OrbitScopedOutcome<(
-            goals: [FfiGoalRunRecord],
-            monitors: [FfiMonitorWatchRecord],
-            timers: [FfiConditionalTimerRecord],
-            workflows: [FfiWorkflowRunRecord],
-            firstError: String?,
-            succeededCount: Int
-        )> = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
-            var firstError: String? = nil
-            var succeededCount = 0
-
-            let g: [FfiGoalRunRecord]
-            do {
-                g = try core.listGoalRuns(hostId: hid, agentId: nil)
-                succeededCount += 1
-            } catch {
-                g = []
-                if firstError == nil { firstError = OrbitErrorFormatter.humanize(error) }
-            }
-
-            let m: [FfiMonitorWatchRecord]
-            do {
-                m = try core.listMonitorWatches(hostId: hid, agentId: nil)
-                succeededCount += 1
-            } catch {
-                m = []
-                if firstError == nil { firstError = OrbitErrorFormatter.humanize(error) }
-            }
-
-            let t: [FfiConditionalTimerRecord]
-            do {
-                t = try core.listConditionalTimers(hostId: hid, agentId: nil, includeResolved: true)
-                succeededCount += 1
-            } catch {
-                t = []
-                if firstError == nil { firstError = OrbitErrorFormatter.humanize(error) }
-            }
-
-            let w: [FfiWorkflowRunRecord]
-            do {
-                w = try core.listWorkflowRuns(hostId: hid, includeCompleted: true)
-                succeededCount += 1
-            } catch {
-                w = []
-                if firstError == nil { firstError = OrbitErrorFormatter.humanize(error) }
-            }
-
-            return (
-                goals: g,
-                monitors: m,
-                timers: t,
-                workflows: w,
-                firstError: firstError,
-                succeededCount: succeededCount
-            )
+        async let goalsOutcome = store.runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listGoalRuns(hostId: hid, agentId: nil)
+        }
+        async let monitorsOutcome = store.runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listMonitorWatches(hostId: hid, agentId: nil)
+        }
+        async let timersOutcome = store.runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listConditionalTimers(hostId: hid, agentId: nil, includeResolved: true)
+        }
+        async let workflowsOutcome = store.runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listWorkflowRuns(hostId: hid, includeCompleted: true)
         }
 
-        guard loadNonce == nonce, activeHostId == hostId else { return }
+        let (gOut, mOut, tOut, wOut) = await (goalsOutcome, monitorsOutcome, timersOutcome, workflowsOutcome)
+        guard !Task.isCancelled, loadNonce == nonce, activeHostId == hostId else { return }
         isInitialLoading = false
-        switch outcome {
-        case .success(let fetched):
-            if fetched.succeededCount == 0, let err = fetched.firstError {
-                goals = []
-                monitors = []
-                timers = []
-                workflows = []
-                loadError = err
-            } else {
-                goals = fetched.goals
-                monitors = fetched.monitors
-                timers = fetched.timers
-                workflows = fetched.workflows
-                loadError = fetched.firstError
-                if hostId == store.selectedHostId {
-                    store.goalRuns = fetched.goals
-                    store.monitorWatches = fetched.monitors
-                    store.conditionalTimers = fetched.timers
-                    store.workflowRuns = fetched.workflows
-                }
-            }
-        case .stale:
-            break
+
+        var firstError: String? = nil
+        var succeededCount = 0
+        var sawStale = false
+
+        let fetchedGoals: [FfiGoalRunRecord]
+        switch gOut {
+        case .success(let items):
+            fetchedGoals = items
+            succeededCount += 1
         case .failure(let msg):
-            loadError = msg
+            fetchedGoals = []
+            if firstError == nil { firstError = msg }
+        case .stale:
+            fetchedGoals = []
+            sawStale = true
+        }
+
+        let fetchedMonitors: [FfiMonitorWatchRecord]
+        switch mOut {
+        case .success(let items):
+            fetchedMonitors = items
+            succeededCount += 1
+        case .failure(let msg):
+            fetchedMonitors = []
+            if firstError == nil { firstError = msg }
+        case .stale:
+            fetchedMonitors = []
+            sawStale = true
+        }
+
+        let fetchedTimers: [FfiConditionalTimerRecord]
+        switch tOut {
+        case .success(let items):
+            fetchedTimers = items
+            succeededCount += 1
+        case .failure(let msg):
+            fetchedTimers = []
+            if firstError == nil { firstError = msg }
+        case .stale:
+            fetchedTimers = []
+            sawStale = true
+        }
+
+        let fetchedWorkflows: [FfiWorkflowRunRecord]
+        switch wOut {
+        case .success(let items):
+            fetchedWorkflows = items
+            succeededCount += 1
+        case .failure(let msg):
+            fetchedWorkflows = []
+            if firstError == nil { firstError = msg }
+        case .stale:
+            fetchedWorkflows = []
+            sawStale = true
+        }
+
+        if sawStale && succeededCount == 0 && firstError == nil {
+            return
+        }
+        if succeededCount == 0, let err = firstError {
+            goals = []
+            monitors = []
+            timers = []
+            workflows = []
+            loadError = err
+        } else {
+            goals = fetchedGoals
+            monitors = fetchedMonitors
+            timers = fetchedTimers
+            workflows = fetchedWorkflows
+            loadError = firstError
+            if hostId == store.selectedHostId {
+                store.goalRuns = fetchedGoals
+                store.monitorWatches = fetchedMonitors
+                store.conditionalTimers = fetchedTimers
+                store.workflowRuns = fetchedWorkflows
+            }
         }
     }
 
     private func toggleSchedule(_ sched: FfiScheduleSpec, active: Bool) {
         let hid = activeHostId
         guard !hid.isEmpty else { return }
-        pendingScheduleToggles[sched.scheduleId] = active
+        let scheduleId = sched.scheduleId
+        toggleTasks[scheduleId]?.cancel()
+        pendingScheduleToggles[scheduleId] = active
         OrbitHaptics.trigger(.selection)
-        Task {
+        toggleTasks[scheduleId] = Task {
             let outcome = await store.runScopedCoreRpc(hostId: hid) { core, resolvedHid in
                 if active {
-                    core.resumeSchedule(hostId: resolvedHid, scheduleId: sched.scheduleId)
+                    core.resumeSchedule(hostId: resolvedHid, scheduleId: scheduleId)
                 } else {
-                    core.pauseSchedule(hostId: resolvedHid, scheduleId: sched.scheduleId)
+                    core.pauseSchedule(hostId: resolvedHid, scheduleId: scheduleId)
                 }
             }
+            guard !Task.isCancelled, activeHostId == hid else { return }
+            toggleTasks.removeValue(forKey: scheduleId)
             switch outcome {
             case .success:
                 store.reloadHostDetail(hid)
@@ -1261,9 +1682,9 @@ struct AutomationsSheet: View {
                         : OrbitL10n.fmt("Paused %@", sched.name)
                 )
             case .stale:
-                pendingScheduleToggles.removeValue(forKey: sched.scheduleId)
+                pendingScheduleToggles.removeValue(forKey: scheduleId)
             case .failure(let msg):
-                pendingScheduleToggles.removeValue(forKey: sched.scheduleId)
+                pendingScheduleToggles.removeValue(forKey: scheduleId)
                 store.showToast(msg)
             }
         }
@@ -1365,10 +1786,11 @@ private struct OrbitScheduleDetailPage: View {
     @State private var pendingActive: Bool? = nil
 
     private var schedule: FfiScheduleSpec? {
-        store.hostDetailsByHostId[hostId]?.schedules.first(where: { $0.scheduleId == scheduleId })
+        store.detail(forHostId: hostId)?.schedules.first(where: { $0.scheduleId == scheduleId })
     }
 
     var body: some View {
+        let compactHost = store.hosts.count > 1 ? automationsCompactHostLabel(for: hostId, in: store) : nil
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                 if let sched = schedule {
@@ -1381,11 +1803,12 @@ private struct OrbitScheduleDetailPage: View {
                                     .foregroundStyle(palette.fgPrimary)
                                 Text(OrbitAutomationFormatters.humanCron(sched.cronExpr))
                                     .font(OrbitTypography.meta(.regular))
+                                    .monospacedDigit()
                                     .foregroundStyle(palette.fgMuted)
                             }
                             Spacer(minLength: 8)
                             if sched.status != .completed {
-                                Toggle("", isOn: Binding(
+                                Toggle(OrbitL10n.fmt("Enable schedule %@", sched.name), isOn: Binding(
                                     get: { pendingActive ?? (sched.status == .active) },
                                     set: { next in toggleActive(sched, active: next) }
                                 ))
@@ -1398,7 +1821,7 @@ private struct OrbitScheduleDetailPage: View {
                                 }
                             } else {
                                 Text(OrbitL10n.tr("Completed"))
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(OrbitTypography.meta(.semibold))
                                     .foregroundStyle(palette.fgSecondary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
@@ -1417,14 +1840,18 @@ private struct OrbitScheduleDetailPage: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "play.fill")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(OrbitTypography.iconMicro)
+                                    .accessibilityHidden(true)
                                 Text(OrbitL10n.tr("Run Now"))
                                     .font(OrbitTypography.subhead(.semibold))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(palette.onPrimary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 40)
                             .background(palette.primary, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
@@ -1434,26 +1861,34 @@ private struct OrbitScheduleDetailPage: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "pencil")
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(OrbitTypography.iconMicro)
+                                    .accessibilityHidden(true)
                                 Text(OrbitL10n.tr("Edit"))
                                     .font(OrbitTypography.subhead(.semibold))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(palette.fgPrimary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 40)
                             .background(palette.elevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                                     .strokeBorder(palette.hairline, lineWidth: 0.5)
                             )
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
 
                     // Configuration Details
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Schedule Details"))
+                        OrbitAutomationSectionHeader(title: OrbitL10n.tr("Schedule Details"))
                         VStack(spacing: 0) {
+                            if let compactHost {
+                                detailRow(OrbitL10n.tr("Host"), value: compactHost, truncateMiddle: true)
+                                OrbitHairline().padding(.leading, OrbitSpacing.lg)
+                            }
                             detailRow(OrbitL10n.tr("Cron"), value: sched.cronExpr, monospaced: true)
                             if let tz = sched.timezone, !tz.isEmpty {
                                 OrbitHairline().padding(.leading, OrbitSpacing.lg)
@@ -1461,7 +1896,7 @@ private struct OrbitScheduleDetailPage: View {
                             }
                             if let cwd = sched.cwd, !cwd.isEmpty {
                                 OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                                detailRow(OrbitL10n.tr("Directory"), value: cwd, monospaced: true)
+                                detailRow(OrbitL10n.tr("Directory"), value: cwd, monospaced: true, truncateMiddle: true)
                             }
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             let runsValue = sched.maxRuns.map { "\(sched.runCount) / \($0)" } ?? "\(sched.runCount)"
@@ -1480,7 +1915,7 @@ private struct OrbitScheduleDetailPage: View {
 
                     // Prompt Card
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Prompt"))
+                        OrbitAutomationSectionHeader(title: OrbitL10n.tr("Prompt"))
                         Text(sched.prompt)
                             .font(OrbitTypography.subhead(.regular))
                             .foregroundStyle(palette.fgPrimary)
@@ -1491,16 +1926,23 @@ private struct OrbitScheduleDetailPage: View {
 
                     // Run History Card
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Run History"))
+                        OrbitAutomationSectionHeader(title: OrbitL10n.tr("Run History"))
                         if isLoadingRuns {
                             OrbitSettingsLoadingCard(message: OrbitL10n.tr("Loading run history…"))
                         } else if let error = runsError {
                             OrbitSettingsErrorCard(message: error)
-                            Button(OrbitL10n.tr("Retry")) {
+                            Button {
+                                OrbitHaptics.trigger(.selection)
                                 Task { await reloadRuns() }
+                            } label: {
+                                Text(OrbitL10n.tr("Retry"))
+                                    .font(OrbitTypography.subhead(.semibold))
+                                    .foregroundStyle(palette.accentSky)
+                                    .padding(.horizontal, OrbitSpacing.md)
+                                    .frame(minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
                             }
-                            .font(OrbitTypography.subhead(.semibold))
-                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .buttonStyle(.plain)
                         } else if runsVerified && runs.isEmpty {
                             OrbitSettingsEmptyCard(
                                 icon: "clock",
@@ -1509,7 +1951,7 @@ private struct OrbitScheduleDetailPage: View {
                             )
                         }
                         if !runs.isEmpty {
-                            VStack(spacing: 0) {
+                            LazyVStack(spacing: 0) {
                                 ForEach(Array(runs.enumerated()), id: \.element.runId) { idx, run in
                                     if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
                                     runRow(run)
@@ -1528,8 +1970,8 @@ private struct OrbitScheduleDetailPage: View {
                             Text(OrbitL10n.tr("Delete Schedule"))
                                 .font(OrbitTypography.subhead(.semibold))
                                 .foregroundStyle(palette.danger)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 13)
+                                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                                .padding(.vertical, 11)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1547,6 +1989,7 @@ private struct OrbitScheduleDetailPage: View {
             .padding(.top, OrbitSpacing.md)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .orbitSoftScrollEdgeEffect()
         .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Schedule"))
         .navigationBarTitleDisplayMode(.inline)
@@ -1580,7 +2023,12 @@ private struct OrbitScheduleDetailPage: View {
         }
     }
 
-    private func detailRow(_ label: String, value: String, monospaced: Bool = false) -> some View {
+    private func detailRow(
+        _ label: String,
+        value: String,
+        monospaced: Bool = false,
+        truncateMiddle: Bool = false
+    ) -> some View {
         HStack(alignment: .top, spacing: OrbitSpacing.md) {
             Text(label)
                 .font(OrbitTypography.subhead(.regular))
@@ -1588,11 +2036,15 @@ private struct OrbitScheduleDetailPage: View {
             Spacer(minLength: OrbitSpacing.sm)
             Text(value)
                 .font(monospaced ? OrbitTypography.code() : OrbitTypography.subhead(.medium))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgPrimary)
+                .lineLimit(truncateMiddle ? 1 : nil)
+                .truncationMode(truncateMiddle ? .middle : .tail)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
     }
 
     private func runRow(_ run: FfiScheduleRunRecord) -> some View {
@@ -1606,13 +2058,17 @@ private struct OrbitScheduleDetailPage: View {
         }()
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Circle().fill(tone).frame(width: 7, height: 7)
+                Circle()
+                    .fill(tone)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
                 Text(label)
                     .font(OrbitTypography.subhead(.medium))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer(minLength: 4)
                 Text(run.startedAtRfc3339)
                     .font(OrbitTypography.meta(.regular))
+                    .monospacedDigit()
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
             }
@@ -1631,6 +2087,7 @@ private struct OrbitScheduleDetailPage: View {
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
     }
 
     private func reloadRuns() async {
@@ -1766,7 +2223,7 @@ private struct OrbitEditSchedulePage: View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                 VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                    OrbitSettingsSectionHeader(title: OrbitL10n.tr("Identity & Cadence"))
+                    OrbitAutomationSectionHeader(title: OrbitL10n.tr("Identity & Cadence"))
                     VStack(spacing: 0) {
                         fieldRow(label: OrbitL10n.tr("Name")) {
                             TextField(OrbitL10n.tr("Schedule name"), text: $name)
@@ -1776,6 +2233,7 @@ private struct OrbitEditSchedulePage: View {
                         fieldRow(label: OrbitL10n.tr("Cron Expression")) {
                             TextField(OrbitL10n.tr("0 9 * * 1-5"), text: $cronExpr)
                                 .font(OrbitTypography.code())
+                                .monospacedDigit()
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
@@ -1798,6 +2256,7 @@ private struct OrbitEditSchedulePage: View {
                         fieldRow(label: OrbitL10n.tr("Max Runs (optional)")) {
                             TextField(OrbitL10n.tr("Unlimited"), text: $maxRunsText)
                                 .font(OrbitTypography.subhead(.regular))
+                                .monospacedDigit()
                                 .keyboardType(.numberPad)
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
@@ -1808,13 +2267,14 @@ private struct OrbitEditSchedulePage: View {
                         }
                         .tint(palette.direct)
                         .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 11)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
                     }
                     .orbitGroupedInsetCard()
                 }
 
                 VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                    OrbitSettingsSectionHeader(title: OrbitL10n.tr("Prompt"))
+                    OrbitAutomationSectionHeader(title: OrbitL10n.tr("Prompt"))
                     TextEditor(text: $prompt)
                         .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.fgPrimary)
@@ -1825,6 +2285,7 @@ private struct OrbitEditSchedulePage: View {
                 }
 
                 Button {
+                    dismissAutomationsKeyboard()
                     Task { await saveChanges() }
                 } label: {
                     HStack(spacing: 8) {
@@ -1834,10 +2295,14 @@ private struct OrbitEditSchedulePage: View {
                         Text(OrbitL10n.tr("Save Changes"))
                             .font(OrbitTypography.subhead(.semibold))
                     }
-                    .foregroundStyle(palette.onPrimary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(canSubmit ? palette.primary : palette.fgFaint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(canSubmit ? palette.onPrimary : palette.fgMuted)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                    .background(
+                        canSubmit ? palette.primary : palette.subtleFill,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSubmit)
@@ -1846,12 +2311,24 @@ private struct OrbitEditSchedulePage: View {
             .padding(.top, OrbitSpacing.md)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .orbitSoftScrollEdgeEffect()
         .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Edit Schedule"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button(OrbitL10n.tr("Done")) {
+                    dismissAutomationsKeyboard()
+                }
+                .font(OrbitTypography.subhead(.semibold))
+                .foregroundStyle(palette.primary)
+            }
+        }
         .onAppear {
             guard !hasHydrated else { return }
-            if let sched = store.hostDetailsByHostId[hostId]?.schedules.first(where: { $0.scheduleId == scheduleId }) {
+            if let sched = store.detail(forHostId: hostId)?.schedules.first(where: { $0.scheduleId == scheduleId }) {
                 name = sched.name
                 cronExpr = sched.cronExpr
                 timezone = sched.timezone ?? TimeZone.current.identifier
@@ -1918,22 +2395,34 @@ private struct OrbitGoalDetailPage: View {
     @State private var busyAction: String? = nil
 
     var body: some View {
+        let compactHost = store.hosts.count > 1 ? automationsCompactHostLabel(for: hostId, in: store) : nil
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                 if let goal {
                     // Objective + Progress Card
                     VStack(alignment: .leading, spacing: OrbitSpacing.md) {
                         HStack(alignment: .top, spacing: OrbitSpacing.sm) {
-                            Text(goal.objective)
-                                .font(OrbitTypography.body(.semibold))
-                                .foregroundStyle(palette.fgPrimary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(goal.objective)
+                                    .font(OrbitTypography.body(.semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                                if let compactHost {
+                                    Text(compactHost)
+                                        .font(OrbitTypography.meta(.regular))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             Text(OrbitAutomationFormatters.goalStatusLabel(goal.status))
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(OrbitTypography.meta(.semibold))
                                 .foregroundStyle(palette.accentSky)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(palette.accentSky.opacity(0.14), in: Capsule())
+                                .background(palette.accentSky.opacity(palette.isDark ? 0.18 : 0.14), in: Capsule())
                         }
 
                         let progress = goal.maxIterations > 0
@@ -1951,16 +2440,10 @@ private struct OrbitGoalDetailPage: View {
                                     .foregroundStyle(palette.fgMuted)
                                     .monospacedDigit()
                             }
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(palette.subtleFill)
-                                    Capsule()
-                                        .fill(palette.accentSky)
-                                        .frame(width: max(4, geo.size.width * progress))
-                                }
-                            }
-                            .frame(height: 6)
+                            ProgressView(value: progress)
+                                .tint(palette.accentSky)
                         }
+                        .accessibilityElement(children: .combine)
                     }
                     .padding(OrbitSpacing.lg)
                     .orbitGroupedInsetCard()
@@ -1987,14 +2470,15 @@ private struct OrbitGoalDetailPage: View {
 
                     if !goal.criteria.isEmpty {
                         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Success Criteria"))
-                            VStack(spacing: 0) {
+                            OrbitAutomationSectionHeader(title: OrbitL10n.tr("Success Criteria"))
+                            LazyVStack(spacing: 0) {
                                 ForEach(Array(goal.criteria.enumerated()), id: \.element.id) { idx, c in
                                     if idx > 0 { OrbitHairline().padding(.leading, 44) }
                                     HStack(spacing: OrbitSpacing.md) {
                                         Image(systemName: c.passed ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: 15, weight: .medium))
+                                            .font(OrbitTypography.icon)
                                             .foregroundStyle(c.passed ? palette.direct : palette.fgMuted)
+                                            .accessibilityHidden(true)
                                         Text(c.label)
                                             .font(OrbitTypography.subhead(.regular))
                                             .foregroundStyle(palette.fgPrimary)
@@ -2002,6 +2486,8 @@ private struct OrbitGoalDetailPage: View {
                                     }
                                     .padding(.horizontal, OrbitSpacing.lg)
                                     .padding(.vertical, 11)
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityValue(c.passed ? OrbitL10n.tr("Passed") : OrbitL10n.tr("Pending"))
                                 }
                             }
                             .orbitGroupedInsetCard()
@@ -2010,7 +2496,7 @@ private struct OrbitGoalDetailPage: View {
 
                     if let cmd = goal.verifyCommand, !cmd.isEmpty {
                         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Verification Command"))
+                            OrbitAutomationSectionHeader(title: OrbitL10n.tr("Verification Command"))
                             Text(cmd)
                                 .font(OrbitTypography.code())
                                 .foregroundStyle(palette.fgPrimary)
@@ -2022,7 +2508,7 @@ private struct OrbitGoalDetailPage: View {
 
                     if let reason = goal.pauseReason, !reason.isEmpty {
                         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Pause Reason"))
+                            OrbitAutomationSectionHeader(title: OrbitL10n.tr("Pause Reason"))
                             Text(reason)
                                 .font(OrbitTypography.subhead(.regular))
                                 .foregroundStyle(palette.warning)
@@ -2034,7 +2520,7 @@ private struct OrbitGoalDetailPage: View {
 
                     if let out = goal.lastVerifyOutput, !out.isEmpty {
                         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Last Verification Output"))
+                            OrbitAutomationSectionHeader(title: OrbitL10n.tr("Last Verification Output"))
                             Text(out)
                                 .font(OrbitTypography.code())
                                 .foregroundStyle(palette.fgSecondary)
@@ -2051,6 +2537,7 @@ private struct OrbitGoalDetailPage: View {
             .padding(.top, OrbitSpacing.md)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .orbitSoftScrollEdgeEffect()
         .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Goal"))
         .navigationBarTitleDisplayMode(.inline)
@@ -2060,14 +2547,19 @@ private struct OrbitGoalDetailPage: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(OrbitTypography.iconMicro)
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(OrbitTypography.meta(.semibold))
+                    .lineLimit(1)
             }
             .foregroundStyle(tone)
-            .frame(maxWidth: .infinity)
-            .frame(height: 38)
-            .background(tone.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .padding(.horizontal, OrbitSpacing.xs)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background(tone.opacity(palette.isDark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .frame(minHeight: OrbitSpacing.hitTarget)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(busyAction != nil)
@@ -2101,9 +2593,11 @@ private struct OrbitTimerDetailPage: View {
     let onUpdated: (FfiConditionalTimerRecord) -> Void
 
     @Environment(\.orbitPalette) private var palette
+    @ScaledMetric(relativeTo: .largeTitle) private var heroCountdownSize: CGFloat = 36
     @State private var isBusy = false
 
     var body: some View {
+        let compactHost = store.hosts.count > 1 ? automationsCompactHostLabel(for: hostId, in: store) : nil
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                 if let timer {
@@ -2111,9 +2605,11 @@ private struct OrbitTimerDetailPage: View {
                         if timer.state == .armed {
                             OrbitTimerCountdownText(
                                 fireAtMs: timer.fireAtMs,
-                                font: .system(size: 36, weight: .semibold, design: .rounded),
+                                font: .system(size: heroCountdownSize, weight: .semibold, design: .rounded),
                                 color: palette.accentSky
                             )
+                            .minimumScaleFactor(0.6)
+                            .lineLimit(1)
                             Text(OrbitL10n.tr("Armed Countdown"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgMuted)
@@ -2124,8 +2620,10 @@ private struct OrbitTimerDetailPage: View {
                         }
                     }
                     .frame(maxWidth: .infinity)
+                    .padding(.horizontal, OrbitSpacing.md)
                     .padding(.vertical, OrbitSpacing.xl)
                     .orbitGroupedInsetCard()
+                    .accessibilityElement(children: .combine)
 
                     if timer.state == .armed {
                         HStack(spacing: OrbitSpacing.sm) {
@@ -2134,10 +2632,13 @@ private struct OrbitTimerDetailPage: View {
                             } label: {
                                 Text(OrbitL10n.tr("Fire Now"))
                                     .font(OrbitTypography.subhead(.semibold))
+                                    .lineLimit(1)
                                     .foregroundStyle(palette.onPrimary)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 40)
+                                    .padding(.vertical, 10)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
                                     .background(palette.primary, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .frame(minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .disabled(isBusy)
@@ -2147,10 +2648,16 @@ private struct OrbitTimerDetailPage: View {
                             } label: {
                                 Text(OrbitL10n.tr("Cancel Timer"))
                                     .font(OrbitTypography.subhead(.semibold))
+                                    .lineLimit(1)
                                     .foregroundStyle(palette.danger)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 40)
-                                    .background(palette.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .padding(.vertical, 10)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(
+                                        palette.danger.opacity(palette.isDark ? 0.18 : 0.12),
+                                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    )
+                                    .frame(minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .disabled(isBusy)
@@ -2158,8 +2665,12 @@ private struct OrbitTimerDetailPage: View {
                     }
 
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Timer Details"))
+                        OrbitAutomationSectionHeader(title: OrbitL10n.tr("Timer Details"))
                         VStack(spacing: 0) {
+                            if let compactHost {
+                                row(OrbitL10n.tr("Host"), value: compactHost, truncateMiddle: true)
+                                OrbitHairline().padding(.leading, OrbitSpacing.lg)
+                            }
                             row(OrbitL10n.tr("State"), value: OrbitAutomationFormatters.timerStateLabel(timer.state))
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             row(OrbitL10n.tr("Duration"), value: OrbitAutomationFormatters.durationLabel(timer.durationSeconds))
@@ -2174,7 +2685,7 @@ private struct OrbitTimerDetailPage: View {
                     }
 
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Wakeup Prompt"))
+                        OrbitAutomationSectionHeader(title: OrbitL10n.tr("Wakeup Prompt"))
                         Text(timer.prompt)
                             .font(OrbitTypography.subhead(.regular))
                             .foregroundStyle(palette.fgPrimary)
@@ -2190,24 +2701,29 @@ private struct OrbitTimerDetailPage: View {
             .padding(.top, OrbitSpacing.md)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .orbitSoftScrollEdgeEffect()
         .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Timer"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func row(_ label: String, value: String) -> some View {
+    private func row(_ label: String, value: String, truncateMiddle: Bool = false) -> some View {
         HStack {
             Text(label)
                 .font(OrbitTypography.subhead(.regular))
                 .foregroundStyle(palette.fgMuted)
-            Spacer()
+            Spacer(minLength: OrbitSpacing.sm)
             Text(value)
                 .font(OrbitTypography.subhead(.medium))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgPrimary)
+                .lineLimit(truncateMiddle ? 1 : nil)
+                .truncationMode(truncateMiddle ? .middle : .tail)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
     }
 
     private func fireNow() async {
@@ -2260,26 +2776,31 @@ private struct OrbitMonitorDetailPage: View {
     @State private var isBusy = false
 
     var body: some View {
+        let compactHost = store.hosts.count > 1 ? automationsCompactHostLabel(for: hostId, in: store) : nil
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                 if let mon = monitor {
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Monitor Overview"))
+                        OrbitAutomationSectionHeader(title: OrbitL10n.tr("Monitor Overview"))
                         VStack(spacing: 0) {
+                            if let compactHost {
+                                row(OrbitL10n.tr("Host"), value: compactHost, lineLimit: 1, truncateMiddle: true)
+                                OrbitHairline().padding(.leading, OrbitSpacing.lg)
+                            }
                             row(OrbitL10n.tr("Name"), value: mon.name)
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             row(OrbitL10n.tr("Status"), value: OrbitAutomationFormatters.monitorStatusLabel(mon.status))
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             row(OrbitL10n.tr("Matches"), value: "\(mon.matchCount)")
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                            row(OrbitL10n.tr("Target"), value: monitorKindDescription(mon.kind), monospaced: true)
+                            row(OrbitL10n.tr("Target"), value: monitorKindDescription(mon.kind), monospaced: true, lineLimit: 2, truncateMiddle: true)
                         }
                         .orbitGroupedInsetCard()
                     }
 
                     if let preview = mon.lastEventPreview, !preview.isEmpty {
                         VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Last Matched Event"))
+                            OrbitAutomationSectionHeader(title: OrbitL10n.tr("Last Matched Event"))
                             Text(preview)
                                 .font(OrbitTypography.code())
                                 .foregroundStyle(palette.fgSecondary)
@@ -2296,9 +2817,13 @@ private struct OrbitMonitorDetailPage: View {
                             Text(OrbitL10n.tr("Stop Monitor"))
                                 .font(OrbitTypography.subhead(.semibold))
                                 .foregroundStyle(palette.danger)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 44)
-                                .background(palette.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .padding(.vertical, 11)
+                                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                                .background(
+                                    palette.danger.opacity(palette.isDark ? 0.18 : 0.12),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(isBusy)
@@ -2311,12 +2836,19 @@ private struct OrbitMonitorDetailPage: View {
             .padding(.top, OrbitSpacing.md)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .orbitSoftScrollEdgeEffect()
         .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Monitor"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func row(_ label: String, value: String, monospaced: Bool = false) -> some View {
+    private func row(
+        _ label: String,
+        value: String,
+        monospaced: Bool = false,
+        lineLimit: Int? = nil,
+        truncateMiddle: Bool = false
+    ) -> some View {
         HStack(alignment: .top, spacing: OrbitSpacing.md) {
             Text(label)
                 .font(OrbitTypography.subhead(.regular))
@@ -2324,11 +2856,15 @@ private struct OrbitMonitorDetailPage: View {
             Spacer(minLength: OrbitSpacing.sm)
             Text(value)
                 .font(monospaced ? OrbitTypography.code() : OrbitTypography.subhead(.medium))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgPrimary)
+                .lineLimit(lineLimit)
+                .truncationMode(truncateMiddle ? .middle : .tail)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
     }
 
     private func monitorKindDescription(_ kind: FfiMonitorKind) -> String {
@@ -2375,19 +2911,24 @@ private struct OrbitWorkflowDetailPage: View {
     @State private var isBusy = false
 
     var body: some View {
+        let compactHost = store.hosts.count > 1 ? automationsCompactHostLabel(for: hostId, in: store) : nil
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                 if let run = workflow {
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Workflow Overview"))
+                        OrbitAutomationSectionHeader(title: OrbitL10n.tr("Workflow Overview"))
                         VStack(spacing: 0) {
+                            if let compactHost {
+                                row(OrbitL10n.tr("Host"), value: compactHost, truncateMiddle: true)
+                                OrbitHairline().padding(.leading, OrbitSpacing.lg)
+                            }
                             row(OrbitL10n.tr("Name"), value: run.name)
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             row(OrbitL10n.tr("Status"), value: OrbitAutomationFormatters.workflowStatusLabel(run.status))
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             row(OrbitL10n.tr("Kind"), value: workflowKindLabel(run.kind))
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                            row(OrbitL10n.tr("Workspace"), value: run.workspaceCwd, monospaced: true)
+                            row(OrbitL10n.tr("Workspace"), value: run.workspaceCwd, monospaced: true, truncateMiddle: true)
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             row(OrbitL10n.tr("Concurrency"), value: "\(run.maxConcurrency)")
                         }
@@ -2395,8 +2936,8 @@ private struct OrbitWorkflowDetailPage: View {
                     }
 
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.fmt("%d Steps", run.steps.count))
-                        VStack(spacing: 0) {
+                        OrbitAutomationSectionHeader(title: OrbitL10n.fmt("%d Steps", run.steps.count))
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(run.steps.enumerated()), id: \.element.stepId) { idx, step in
                                 if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
                                 stepRow(step)
@@ -2412,9 +2953,13 @@ private struct OrbitWorkflowDetailPage: View {
                             Text(OrbitL10n.tr("Cancel Workflow"))
                                 .font(OrbitTypography.subhead(.semibold))
                                 .foregroundStyle(palette.danger)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 44)
-                                .background(palette.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .padding(.vertical, 11)
+                                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                                .background(
+                                    palette.danger.opacity(palette.isDark ? 0.18 : 0.12),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(isBusy)
@@ -2427,12 +2972,18 @@ private struct OrbitWorkflowDetailPage: View {
             .padding(.top, OrbitSpacing.md)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .orbitSoftScrollEdgeEffect()
         .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Workflow"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func row(_ label: String, value: String, monospaced: Bool = false) -> some View {
+    private func row(
+        _ label: String,
+        value: String,
+        monospaced: Bool = false,
+        truncateMiddle: Bool = false
+    ) -> some View {
         HStack(alignment: .top, spacing: OrbitSpacing.md) {
             Text(label)
                 .font(OrbitTypography.subhead(.regular))
@@ -2440,11 +2991,15 @@ private struct OrbitWorkflowDetailPage: View {
             Spacer(minLength: OrbitSpacing.sm)
             Text(value)
                 .font(monospaced ? OrbitTypography.code() : OrbitTypography.subhead(.medium))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgPrimary)
+                .lineLimit(truncateMiddle ? 1 : nil)
+                .truncationMode(truncateMiddle ? .middle : .tail)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
     }
 
     private func stepRow(_ step: FfiWorkflowStepRecord) -> some View {
@@ -2459,28 +3014,35 @@ private struct OrbitWorkflowDetailPage: View {
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Circle().fill(tone).frame(width: 7, height: 7)
+                Circle()
+                    .fill(tone)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
                 Text(step.name)
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                 if step.isWinner {
                     Image(systemName: "star.fill")
-                        .font(.system(size: 10.5))
+                        .font(OrbitTypography.iconMicro)
                         .foregroundStyle(palette.warning)
+                        .accessibilityLabel(OrbitL10n.tr("Winner"))
                 }
                 Spacer(minLength: 4)
                 Text(OrbitAutomationFormatters.stepStatusLabel(step.status))
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(tone)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(tone.opacity(0.14), in: Capsule())
+                    .background(tone.opacity(palette.isDark ? 0.18 : 0.14), in: Capsule())
             }
 
             if step.diffFiles > 0 || step.diffAdditions > 0 || step.diffDeletions > 0 {
                 Text(OrbitL10n.fmt("+%d -%d · %d files", step.diffAdditions, step.diffDeletions, step.diffFiles))
                     .font(OrbitTypography.code())
+                    .monospacedDigit()
                     .foregroundStyle(palette.fgMuted)
             }
 
@@ -2493,6 +3055,7 @@ private struct OrbitWorkflowDetailPage: View {
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
     }
 
     private func workflowKindLabel(_ kind: FfiWorkflowKind) -> String {
@@ -2626,19 +3189,26 @@ private struct OrbitCreateAutomationPage: View {
     @State private var wfMode: FfiSessionMode = .auto
     @State private var wfConcurrency = 2
     @State private var wfSteps: [OrbitWorkflowStepDraft] = [
-        OrbitWorkflowStepDraft(name: "Analyze", prompt: "", isolatedWorktree: false, dependsOnPrevious: false),
-        OrbitWorkflowStepDraft(name: "Implement", prompt: "", isolatedWorktree: true, dependsOnPrevious: true)
+        OrbitWorkflowStepDraft(name: OrbitL10n.tr("Analyze"), prompt: "", isolatedWorktree: false, dependsOnPrevious: false),
+        OrbitWorkflowStepDraft(name: OrbitL10n.tr("Implement"), prompt: "", isolatedWorktree: true, dependsOnPrevious: true)
     ]
 
     private var hostCwds: [String] {
         orbitCollectHostProjectCwds(store: store, hostId: hostId)
     }
 
+    private var availableProviders: [FfiProviderKind] {
+        let live = store.detail(forHostId: hostId)?.host.availableProviders
+            ?? store.hosts.first(where: { $0.hostId == hostId })?.availableProviders
+            ?? []
+        return live.isEmpty ? [.antigravity, .claudeCode, .codex, .pi] : live
+    }
+
     private var targetAgentId: String? {
         if hostId == store.selectedHostId, let aid = store.selectedAgentId, !aid.isEmpty {
             return aid
         }
-        return store.hostDetailsByHostId[hostId]?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
+        return store.detail(forHostId: hostId)?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
     }
 
     private var canSubmit: Bool {
@@ -2677,8 +3247,28 @@ private struct OrbitCreateAutomationPage: View {
     }
 
     var body: some View {
+        let compactHost = store.hosts.count > 1 ? automationsCompactHostLabel(for: hostId, in: store) : nil
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
+                if let compactHost {
+                    HStack(spacing: OrbitSpacing.xs) {
+                        Text(OrbitL10n.tr("Target Host"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                        Text("·")
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgFaint)
+                            .accessibilityHidden(true)
+                        Text(compactHost)
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.fgSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, OrbitSpacing.xs)
+                    .accessibilityElement(children: .combine)
+                }
+
                 // 5-Kind Pill Switcher
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -2690,22 +3280,27 @@ private struct OrbitCreateAutomationPage: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: kind.systemImage)
-                                        .font(.system(size: 11.5, weight: .medium))
+                                        .font(OrbitTypography.iconMicro)
+                                        .accessibilityHidden(true)
                                     Text(kind.label)
                                         .font(OrbitTypography.meta(selected ? .semibold : .medium))
+                                        .lineLimit(1)
                                 }
                                 .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
                                 .padding(.horizontal, 12)
-                                .frame(height: 32)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 32)
                                 .background(selected ? palette.primary : palette.elevated, in: Capsule())
                                 .overlay(
                                     Capsule().strokeBorder(selected ? Color.clear : palette.hairline, lineWidth: 0.5)
                                 )
+                                .frame(minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
                     }
-                    .padding(.vertical, 2)
                 }
 
                 switch selectedKind {
@@ -2717,6 +3312,7 @@ private struct OrbitCreateAutomationPage: View {
                 }
 
                 Button {
+                    dismissAutomationsKeyboard()
                     Task { await submit() }
                 } label: {
                     HStack(spacing: 8) {
@@ -2726,10 +3322,14 @@ private struct OrbitCreateAutomationPage: View {
                         Text(submitLabel)
                             .font(OrbitTypography.subhead(.semibold))
                     }
-                    .foregroundStyle(palette.onPrimary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(canSubmit ? palette.primary : palette.fgFaint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(canSubmit ? palette.onPrimary : palette.fgMuted)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                    .background(
+                        canSubmit ? palette.primary : palette.subtleFill,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSubmit)
@@ -2738,9 +3338,21 @@ private struct OrbitCreateAutomationPage: View {
             .padding(.top, OrbitSpacing.md)
             .padding(.bottom, OrbitSpacing.xxl)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .orbitSoftScrollEdgeEffect()
         .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("New Automation"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button(OrbitL10n.tr("Done")) {
+                    dismissAutomationsKeyboard()
+                }
+                .font(OrbitTypography.subhead(.semibold))
+                .foregroundStyle(palette.primary)
+            }
+        }
         .onAppear {
             guard !hasHydrated else { return }
             selectedKind = initialKind
@@ -2750,8 +3362,12 @@ private struct OrbitCreateAutomationPage: View {
             let defaultCwd = hostCwds.first ?? "~"
             schedCwd = defaultCwd
             wfCwd = defaultCwd
-            schedProvider = store.selectedProvider
-            wfProvider = store.selectedProvider
+            let providers = availableProviders
+            let resolvedProvider = providers.contains(store.selectedProvider)
+                ? store.selectedProvider
+                : (providers.first ?? .antigravity)
+            schedProvider = resolvedProvider
+            wfProvider = resolvedProvider
             let inheritedMode = store.defaultPermissionMode
             schedMode = inheritedMode
             wfMode = inheritedMode
@@ -2774,7 +3390,7 @@ private struct OrbitCreateAutomationPage: View {
     private var scheduleForm: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Quick Templates"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Quick Templates"))
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(OrbitAutomationTemplates.all) { tpl in
@@ -2786,11 +3402,15 @@ private struct OrbitCreateAutomationPage: View {
                             } label: {
                                 Text(tpl.title)
                                     .font(OrbitTypography.meta(.medium))
+                                    .lineLimit(1)
                                     .foregroundStyle(palette.fgPrimary)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .frame(minHeight: 32)
                                     .background(palette.elevated, in: Capsule())
                                     .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                                    .frame(minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -2799,7 +3419,7 @@ private struct OrbitCreateAutomationPage: View {
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Schedule Configuration"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Schedule Configuration"))
                 VStack(spacing: 0) {
                     formField(OrbitL10n.tr("Name")) {
                         TextField(OrbitL10n.tr("e.g. Morning Repo Digest"), text: $schedName)
@@ -2807,9 +3427,10 @@ private struct OrbitCreateAutomationPage: View {
                     }
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
                     formField(OrbitL10n.tr("Cron Expression")) {
-                        VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
                             TextField(OrbitL10n.tr("0 9 * * 1-5"), text: $schedCron)
                                 .font(OrbitTypography.code())
+                                .monospacedDigit()
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -2848,6 +3469,7 @@ private struct OrbitCreateAutomationPage: View {
                     .tint(palette.direct)
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, 11)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
                     Toggle(isOn: $schedArchiveOnFinish) {
                         Text(OrbitL10n.tr("Archive session after run"))
@@ -2857,12 +3479,13 @@ private struct OrbitCreateAutomationPage: View {
                     .tint(palette.direct)
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, 11)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                 }
                 .orbitGroupedInsetCard()
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Prompt"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Prompt"))
                 TextEditor(text: $schedPrompt)
                     .font(OrbitTypography.subhead(.regular))
                     .foregroundStyle(palette.fgPrimary)
@@ -2881,13 +3504,19 @@ private struct OrbitCreateAutomationPage: View {
             schedCron = expr
         } label: {
             Text(title)
-                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                .font(OrbitTypography.meta(selected ? .semibold : .medium))
+                .monospacedDigit()
+                .lineLimit(1)
                 .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 5)
+                .frame(minHeight: 28)
                 .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                .frame(minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - 2. Goal Form
@@ -2899,7 +3528,7 @@ private struct OrbitCreateAutomationPage: View {
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Autonomous Goal"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Autonomous Goal"))
                 VStack(spacing: 0) {
                     formField(OrbitL10n.tr("Objective")) {
                         TextField(OrbitL10n.tr("e.g. Fix all failing unit tests"), text: $goalObjective)
@@ -2934,32 +3563,42 @@ private struct OrbitCreateAutomationPage: View {
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, 11)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                    HStack {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(OrbitL10n.tr("Max Duration"))
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer()
-                        HStack(spacing: 6) {
-                            ForEach([15, 30, 60, 120], id: \.self) { mins in
-                                let selected = goalDurationMins == mins
-                                Button {
-                                    OrbitHaptics.trigger(.selection)
-                                    goalDurationMins = mins
-                                } label: {
-                                    Text(mins >= 60 ? "\(mins / 60)h" : "\(mins)m")
-                                        .font(OrbitTypography.meta(selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach([15, 30, 60, 120], id: \.self) { mins in
+                                    let selected = goalDurationMins == mins
+                                    let label = mins >= 60 ? "\(mins / 60)h" : "\(mins)m"
+                                    Button {
+                                        OrbitHaptics.trigger(.selection)
+                                        goalDurationMins = mins
+                                    } label: {
+                                        Text(label)
+                                            .font(OrbitTypography.meta(selected ? .semibold : .medium))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .frame(minWidth: 44, minHeight: 28)
+                                            .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                                            .frame(minHeight: OrbitSpacing.hitTarget)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("\(OrbitL10n.tr("Max Duration")), \(label)")
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 11)
+                    .padding(.vertical, 8)
                 }
                 .orbitGroupedInsetCard()
             }
@@ -2975,32 +3614,42 @@ private struct OrbitCreateAutomationPage: View {
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Conditional Timer"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Conditional Timer"))
                 VStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(OrbitL10n.tr("Duration"))
                             .font(OrbitTypography.meta(.medium))
                             .foregroundStyle(palette.fgMuted)
-                        HStack(spacing: 6) {
-                            ForEach([1, 5, 15, 30, 60], id: \.self) { mins in
-                                let selected = timerMinutes == mins
-                                Button {
-                                    OrbitHaptics.trigger(.selection)
-                                    timerMinutes = mins
-                                } label: {
-                                    Text(mins >= 60 ? "\(mins / 60)h" : "\(mins)m")
-                                        .font(OrbitTypography.meta(selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach([1, 5, 15, 30, 60], id: \.self) { mins in
+                                    let selected = timerMinutes == mins
+                                    let label = mins >= 60 ? "\(mins / 60)h" : "\(mins)m"
+                                    Button {
+                                        OrbitHaptics.trigger(.selection)
+                                        timerMinutes = mins
+                                    } label: {
+                                        Text(label)
+                                            .font(OrbitTypography.meta(selected ? .semibold : .medium))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .frame(minWidth: 44, minHeight: 28)
+                                            .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                                            .frame(minHeight: OrbitSpacing.hitTarget)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("\(OrbitL10n.tr("Duration")), \(label)")
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 11)
+                    .padding(.vertical, 8)
 
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
 
@@ -3008,17 +3657,19 @@ private struct OrbitCreateAutomationPage: View {
                         Text(OrbitL10n.tr("Cancel Early If"))
                             .font(OrbitTypography.subhead(.medium))
                             .foregroundStyle(palette.fgPrimary)
-                        Spacer()
-                        Picker("", selection: $timerCondition) {
+                        Spacer(minLength: OrbitSpacing.sm)
+                        Picker(OrbitL10n.tr("Cancel Early If"), selection: $timerCondition) {
                             ForEach(OrbitTimerConditionChoice.allCases) { choice in
                                 Text(choice.label).tag(choice)
                             }
                         }
+                        .labelsHidden()
                         .pickerStyle(.menu)
                         .tint(palette.accentSky)
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
 
                     if timerCondition == .fileChanged {
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
@@ -3034,7 +3685,7 @@ private struct OrbitCreateAutomationPage: View {
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Wakeup Prompt"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Wakeup Prompt"))
                 TextEditor(text: $timerPrompt)
                     .font(OrbitTypography.subhead(.regular))
                     .foregroundStyle(palette.fgPrimary)
@@ -3055,7 +3706,7 @@ private struct OrbitCreateAutomationPage: View {
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("Monitor Watch"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("Monitor Watch"))
                 VStack(spacing: 0) {
                     formField(OrbitL10n.tr("Name")) {
                         TextField(OrbitL10n.tr("e.g. Production Error Log"), text: $monName)
@@ -3066,24 +3717,16 @@ private struct OrbitCreateAutomationPage: View {
                         Text(OrbitL10n.tr("Watch Type"))
                             .font(OrbitTypography.meta(.medium))
                             .foregroundStyle(palette.fgMuted)
-                        HStack(spacing: 4) {
+                        Picker(OrbitL10n.tr("Watch Type"), selection: $monKind) {
                             ForEach(OrbitMonitorKindChoice.allCases) { kind in
-                                let selected = monKind == kind
-                                Button {
-                                    OrbitHaptics.trigger(.selection)
-                                    monKind = kind
-                                } label: {
-                                    Text(kind.label)
-                                        .font(OrbitTypography.meta(selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? palette.fgPrimary : palette.fgSecondary)
-                                        .frame(maxWidth: .infinity, minHeight: 30)
-                                        .background(selected ? palette.elevated : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
+                                Text(kind.label).tag(kind)
                             }
                         }
-                        .padding(3)
-                        .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .onChange(of: monKind) { _ in
+                            OrbitHaptics.trigger(.selection)
+                        }
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, 11)
@@ -3137,42 +3780,53 @@ private struct OrbitCreateAutomationPage: View {
                         formField(OrbitL10n.tr("Expected HTTP Status")) {
                             TextField(OrbitL10n.tr("200"), text: $monExpectStatus)
                                 .font(OrbitTypography.code())
+                                .monospacedDigit()
                                 .keyboardType(.numberPad)
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         formField(OrbitL10n.tr("Poll Interval (seconds)")) {
                             TextField(OrbitL10n.tr("30"), text: $monIntervalSecs)
                                 .font(OrbitTypography.code())
+                                .monospacedDigit()
                                 .keyboardType(.numberPad)
                         }
                     }
 
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                    HStack {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(OrbitL10n.tr("Expires After"))
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer()
-                        HStack(spacing: 6) {
-                            ForEach([0, 1, 6, 24], id: \.self) { hours in
-                                let selected = monExpiryHours == hours
-                                Button {
-                                    OrbitHaptics.trigger(.selection)
-                                    monExpiryHours = hours
-                                } label: {
-                                    Text(hours == 0 ? OrbitL10n.tr("Never") : "\(hours)h")
-                                        .font(OrbitTypography.meta(selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach([0, 1, 6, 24], id: \.self) { hours in
+                                    let selected = monExpiryHours == hours
+                                    let label = hours == 0 ? OrbitL10n.tr("Never") : "\(hours)h"
+                                    Button {
+                                        OrbitHaptics.trigger(.selection)
+                                        monExpiryHours = hours
+                                    } label: {
+                                        Text(label)
+                                            .font(OrbitTypography.meta(selected ? .semibold : .medium))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .frame(minWidth: 44, minHeight: 28)
+                                            .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                                            .frame(minHeight: OrbitSpacing.hitTarget)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("\(OrbitL10n.tr("Expires After")), \(label)")
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 11)
+                    .padding(.vertical, 8)
                 }
                 .orbitGroupedInsetCard()
             }
@@ -3181,10 +3835,24 @@ private struct OrbitCreateAutomationPage: View {
 
     // MARK: - 5. Workflow Form
 
+    private func stepBinding<Value>(
+        for stepId: UUID,
+        _ keyPath: WritableKeyPath<OrbitWorkflowStepDraft, Value>,
+        fallback: Value
+    ) -> Binding<Value> {
+        Binding(
+            get: { wfSteps.first(where: { $0.id == stepId })?[keyPath: keyPath] ?? fallback },
+            set: { newValue in
+                guard let i = wfSteps.firstIndex(where: { $0.id == stepId }) else { return }
+                wfSteps[i][keyPath: keyPath] = newValue
+            }
+        )
+    }
+
     private var workflowForm: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(title: OrbitL10n.tr("DAG Workflow"))
+                OrbitAutomationSectionHeader(title: OrbitL10n.tr("DAG Workflow"))
                 VStack(spacing: 0) {
                     formField(OrbitL10n.tr("Workflow Name")) {
                         TextField(OrbitL10n.tr("e.g. Refactor & Verify"), text: $wfName)
@@ -3216,19 +3884,20 @@ private struct OrbitCreateAutomationPage: View {
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, 11)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                 }
                 .orbitGroupedInsetCard()
             }
 
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                OrbitSettingsSectionHeader(
+                OrbitAutomationSectionHeader(
                     title: OrbitL10n.tr("Workflow Steps"),
                     trailingTitle: OrbitL10n.tr("Add Step")
                 ) {
                     OrbitHaptics.trigger(.selection)
                     wfSteps.append(
                         OrbitWorkflowStepDraft(
-                            name: "Step \(wfSteps.count + 1)",
+                            name: OrbitL10n.fmt("Step %d", wfSteps.count + 1),
                             prompt: "",
                             isolatedWorktree: true,
                             dependsOnPrevious: true
@@ -3237,41 +3906,51 @@ private struct OrbitCreateAutomationPage: View {
                 }
 
                 VStack(spacing: OrbitSpacing.md) {
-                    ForEach($wfSteps) { $step in
-                        let idx = wfSteps.firstIndex(where: { $0.id == step.id }) ?? 0
+                    ForEach(Array(wfSteps.enumerated()), id: \.element.id) { idx, step in
                         let stepId = step.id
                         VStack(spacing: 0) {
                             HStack {
                                 Text(OrbitL10n.fmt("Step %d", idx + 1))
                                     .font(OrbitTypography.meta(.semibold))
+                                    .monospacedDigit()
                                     .foregroundStyle(palette.fgMuted)
+                                    .accessibilityAddTraits(.isHeader)
                                 Spacer()
                                 if wfSteps.count > 1 {
-                                    Button {
+                                    Button(role: .destructive) {
                                         OrbitHaptics.trigger(.warning)
                                         wfSteps.removeAll { $0.id == stepId }
                                     } label: {
                                         Image(systemName: "trash")
-                                            .font(.system(size: 12, weight: .medium))
+                                            .font(OrbitTypography.iconSmall)
                                             .foregroundStyle(palette.danger)
+                                            .orbitHitTarget()
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel(OrbitL10n.fmt("Delete Step %d", idx + 1))
                                 }
                             }
-                            .padding(.horizontal, OrbitSpacing.lg)
-                            .padding(.top, 10)
+                            .padding(.leading, OrbitSpacing.lg)
+                            .padding(.trailing, OrbitSpacing.xs)
+                            .padding(.vertical, wfSteps.count > 1 ? 0 : 10)
 
                             formField(OrbitL10n.tr("Step Name")) {
-                                TextField(OrbitL10n.tr("Step name"), text: $step.name)
-                                    .font(OrbitTypography.subhead(.regular))
+                                TextField(
+                                    OrbitL10n.tr("Step name"),
+                                    text: stepBinding(for: stepId, \.name, fallback: step.name)
+                                )
+                                .font(OrbitTypography.subhead(.regular))
                             }
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
                             formField(OrbitL10n.tr("Prompt Template")) {
-                                TextField(OrbitL10n.tr("Describe what this step should accomplish"), text: $step.prompt)
-                                    .font(OrbitTypography.subhead(.regular))
+                                TextField(
+                                    OrbitL10n.tr("Describe what this step should accomplish"),
+                                    text: stepBinding(for: stepId, \.prompt, fallback: step.prompt)
+                                )
+                                .font(OrbitTypography.subhead(.regular))
                             }
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                            Toggle(isOn: $step.isolatedWorktree) {
+                            Toggle(isOn: stepBinding(for: stepId, \.isolatedWorktree, fallback: step.isolatedWorktree)) {
                                 Text(OrbitL10n.tr("Isolated worktree"))
                                     .font(OrbitTypography.meta(.medium))
                                     .foregroundStyle(palette.fgPrimary)
@@ -3279,10 +3958,11 @@ private struct OrbitCreateAutomationPage: View {
                             .tint(palette.direct)
                             .padding(.horizontal, OrbitSpacing.lg)
                             .padding(.vertical, 9)
+                            .frame(minHeight: OrbitSpacing.hitTarget)
 
                             if idx > 0 {
                                 OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                                Toggle(isOn: $step.dependsOnPrevious) {
+                                Toggle(isOn: stepBinding(for: stepId, \.dependsOnPrevious, fallback: step.dependsOnPrevious)) {
                                     Text(OrbitL10n.tr("Wait for previous step"))
                                         .font(OrbitTypography.meta(.medium))
                                         .foregroundStyle(palette.fgPrimary)
@@ -3290,6 +3970,7 @@ private struct OrbitCreateAutomationPage: View {
                                 .tint(palette.direct)
                                 .padding(.horizontal, OrbitSpacing.lg)
                                 .padding(.vertical, 9)
+                                .frame(minHeight: OrbitSpacing.hitTarget)
                             }
                         }
                         .orbitGroupedInsetCard()
@@ -3304,9 +3985,10 @@ private struct OrbitCreateAutomationPage: View {
     private var sessionRequiredNotice: some View {
         HStack(alignment: .top, spacing: OrbitSpacing.sm) {
             Image(systemName: "info.circle.fill")
-                .font(.system(size: 14, weight: .medium))
+                .font(OrbitTypography.iconSmall)
                 .foregroundStyle(palette.warning)
                 .padding(.top, 1)
+                .accessibilityHidden(true)
             Text(OrbitL10n.tr("Start or select an active session on this host first to bind this automation."))
                 .font(OrbitTypography.meta(.regular))
                 .foregroundStyle(palette.fgSecondary)
@@ -3314,6 +3996,7 @@ private struct OrbitCreateAutomationPage: View {
         }
         .padding(OrbitSpacing.md)
         .orbitGroupedInsetCard(cornerRadius: 12)
+        .accessibilityElement(children: .combine)
     }
 
     private func formField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
@@ -3329,22 +4012,25 @@ private struct OrbitCreateAutomationPage: View {
     }
 
     private func providerPickerRow(selection: Binding<FfiProviderKind>) -> some View {
-        HStack {
+        let base = availableProviders
+        let options = base.contains(selection.wrappedValue) ? base : [selection.wrappedValue] + base
+        return HStack {
             Text(OrbitL10n.tr("Provider"))
                 .font(OrbitTypography.subhead(.medium))
                 .foregroundStyle(palette.fgPrimary)
-            Spacer()
-            Picker("", selection: selection) {
-                Text("Antigravity").tag(FfiProviderKind.antigravity)
-                Text("Claude Code").tag(FfiProviderKind.claudeCode)
-                Text("Codex").tag(FfiProviderKind.codex)
-                Text("Pi").tag(FfiProviderKind.pi)
+            Spacer(minLength: OrbitSpacing.sm)
+            Picker(OrbitL10n.tr("Provider"), selection: selection) {
+                ForEach(options, id: \.self) { provider in
+                    Text(OrbitFormatters.providerLabel(provider)).tag(provider)
+                }
             }
+            .labelsHidden()
             .pickerStyle(.menu)
             .tint(palette.accentSky)
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 10)
+        .padding(.vertical, 6)
+        .frame(minHeight: OrbitSpacing.hitTarget)
     }
 
     private func modePickerRow(selection: Binding<FfiSessionMode>) -> some View {
@@ -3352,19 +4038,24 @@ private struct OrbitCreateAutomationPage: View {
             Text(OrbitL10n.tr("Mode"))
                 .font(OrbitTypography.subhead(.medium))
                 .foregroundStyle(palette.fgPrimary)
-            Spacer()
-            Picker("", selection: selection) {
-                Text(OrbitL10n.tr("Accept Edits")).tag(FfiSessionMode.acceptEdits)
-                Text(OrbitL10n.tr("Auto")).tag(FfiSessionMode.auto)
-                Text(OrbitL10n.tr("Default")).tag(FfiSessionMode.default)
-                Text(OrbitL10n.tr("Plan")).tag(FfiSessionMode.plan)
-                Text(OrbitL10n.tr("Full Access")).tag(FfiSessionMode.fullAccess)
+            Spacer(minLength: OrbitSpacing.sm)
+            Picker(OrbitL10n.tr("Mode"), selection: selection) {
+                Text(OrbitFormatters.sessionModeLabel(.acceptEdits)).tag(FfiSessionMode.acceptEdits)
+                Text(OrbitFormatters.sessionModeLabel(.auto)).tag(FfiSessionMode.auto)
+                Text(OrbitFormatters.sessionModeLabel(.default)).tag(FfiSessionMode.default)
+                Text(OrbitFormatters.sessionModeLabel(.plan)).tag(FfiSessionMode.plan)
+                Text(OrbitFormatters.sessionModeLabel(.fullAccess)).tag(FfiSessionMode.fullAccess)
+                if case let .custom(name) = selection.wrappedValue {
+                    Text(name).tag(selection.wrappedValue)
+                }
             }
+            .labelsHidden()
             .pickerStyle(.menu)
             .tint(palette.accentSky)
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 10)
+        .padding(.vertical, 6)
+        .frame(minHeight: OrbitSpacing.hitTarget)
     }
 
     // MARK: - Submit Dispatch
@@ -3376,18 +4067,20 @@ private struct OrbitCreateAutomationPage: View {
 
         switch selectedKind {
         case .schedules:
+            let inheritsActiveModel = hostId == store.selectedHostId && schedProvider == store.selectedProvider
+            let cleanCwd = schedCwd.trimmingCharacters(in: .whitespacesAndNewlines)
             let req = FfiCreateScheduleRequest(
                 hostId: hostId,
                 name: schedName.trimmingCharacters(in: .whitespacesAndNewlines),
                 cronExpr: schedCron.trimmingCharacters(in: .whitespacesAndNewlines),
                 timezone: TimeZone.current.identifier,
                 prompt: schedPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
-                cwd: schedCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "~" : schedCwd.trimmingCharacters(in: .whitespacesAndNewlines),
+                cwd: cleanCwd.isEmpty ? "~" : cleanCwd,
                 workspaceId: hostId == store.selectedHostId ? store.activeWorkspace?.workspaceId : nil,
                 provider: schedProvider,
                 acpAgentId: nil,
-                model: store.selectedModel,
-                effort: store.selectedEffort,
+                model: inheritsActiveModel ? store.selectedModel : nil,
+                effort: inheritsActiveModel ? store.selectedEffort : nil,
                 fastMode: false,
                 mode: schedMode,
                 worktree: schedWorktree,

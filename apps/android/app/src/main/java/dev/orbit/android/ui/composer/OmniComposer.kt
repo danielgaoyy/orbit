@@ -18,6 +18,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,7 +28,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -35,8 +36,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -46,11 +49,14 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -64,7 +70,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -72,12 +77,14 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,19 +109,28 @@ import dev.orbit.android.store.sendPromptWithBehavior
 import dev.orbit.android.ui.sheets.KEY_ACTIVE_TURN_SEND_BEHAVIOR
 import dev.orbit.android.ui.sheets.ORBIT_SETTINGS_PREFS_NAME
 import dev.orbit.android.ui.sheets.loadSavedSendBehaviorSlug
+import dev.orbit.android.ui.theme.OrbitChromeTokens
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
+import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMenuActionRow
 import dev.orbit.android.ui.theme.OrbitMenuOptionRow
 import dev.orbit.android.ui.theme.OrbitMenuSectionHeader
+import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitProviderIcon
 import dev.orbit.android.ui.theme.OrbitRadius
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
 import dev.orbit.android.ui.theme.orbitSemanticFileLucideIcon
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -123,13 +139,16 @@ import uniffi.orbit_ffi_uniffi.FfiComposePromptRequest
 import uniffi.orbit_ffi_uniffi.FfiComposedPrompt
 import uniffi.orbit_ffi_uniffi.FfiComposerContextInput
 import uniffi.orbit_ffi_uniffi.FfiComposerQuoteInput
+import uniffi.orbit_ffi_uniffi.FfiGoalRunRecord
 import uniffi.orbit_ffi_uniffi.FfiHostDetail
 import uniffi.orbit_ffi_uniffi.FfiMentionCandidate
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiSlashCommand
 import uniffi.orbit_ffi_uniffi.FfiSlashDirective
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -139,6 +158,65 @@ private const val LOCAL_DRAFT_SAVE_DEBOUNCE_MS = 350L
 private const val LOCAL_DRAFT_TTL_MS = 30L * 24L * 60L * 60L * 1000L
 private const val LOCAL_DRAFT_MAX_TEXT_BYTES = 64 * 1024
 private const val MAX_QUEUED_IMAGE_THUMBS = 3
+// Matches `orbit-daemon/src/attachments.rs` (`MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024`).
+private const val MAX_ATTACHMENT_MB = 25
+private const val MAX_ATTACHMENT_BYTES = MAX_ATTACHMENT_MB * 1024 * 1024
+private const val ATTACHMENT_READ_BUFFER_BYTES = 8 * 1024
+
+@Immutable
+private data class ComposerStoreSlice(
+    val selectedHostId: String? = null,
+    val selectedAgentId: String? = null,
+    val isPersonalRouter: Boolean = false,
+    val isAwaitingPermission: Boolean = false,
+    val supportsSafeQueueFlush: Boolean? = null,
+    val activeProvider: FfiProviderKind? = null,
+    val goalRuns: List<FfiGoalRunRecord>? = null,
+    val tailTurnKey: String = "",
+    val turnCount: Int = 0,
+    val dismissedGoalIds: List<String> = emptyList(),
+)
+
+private fun OrbitUiState.toComposerStoreSlice(): ComposerStoreSlice {
+    val host = selectedHost
+    val agent = activeAgent
+    val stage = agentStage
+    val turns = stage?.turns
+    return ComposerStoreSlice(
+        selectedHostId = selectedHostId,
+        selectedAgentId = selectedAgentId,
+        isPersonalRouter = agent?.isPersonalRouter == true,
+        isAwaitingPermission = agent?.isAwaitingPermission == true ||
+            stage?.pendingPermissions?.isNotEmpty() == true ||
+            stage?.pendingQuestions?.isNotEmpty() == true,
+        supportsSafeQueueFlush = host?.let { (!it.supportsServerQueue) || it.supportsSafeQueueFlush },
+        activeProvider = agent?.provider,
+        goalRuns = hostDetail?.goalRuns,
+        tailTurnKey = turns?.lastOrNull()?.key.orEmpty(),
+        turnCount = turns?.size ?: 0,
+        dismissedGoalIds = dismissedGoalIds,
+    )
+}
+
+private fun snapshotComposerStoreSlice(store: OrbitAndroidStore): ComposerStoreSlice =
+    store.state.value.toComposerStoreSlice()
+
+private fun composerStoreSliceFlow(store: OrbitAndroidStore): Flow<ComposerStoreSlice> =
+    store.state
+        .map { it.toComposerStoreSlice() }
+        .distinctUntilChanged()
+
+private fun snapshotStoreUi(store: OrbitAndroidStore): OrbitUiState =
+    store.state.value
+
+@Composable
+private fun localizedSessionModeLabel(mode: FfiSessionMode): String = when (mode) {
+    FfiSessionMode.Default, FfiSessionMode.Plan -> stringResource(R.string.composer_perm_always_ask)
+    FfiSessionMode.Auto -> stringResource(R.string.composer_perm_auto)
+    FfiSessionMode.AcceptEdits -> stringResource(R.string.composer_perm_accept_edits)
+    FfiSessionMode.FullAccess -> stringResource(R.string.composer_perm_full_access)
+    is FfiSessionMode.Custom -> mode.name
+}
 
 private inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
     Result.success(block())
@@ -459,37 +537,78 @@ private fun composePromptForBehavior(
     }.getOrNull()
 }
 
-private data class ReadUriResult(
-    val filename: String,
-    val mimeType: String?,
-    val bytes: ByteArray,
-)
+private sealed class ReadUriOutcome {
+    class Success(
+        val filename: String,
+        val mimeType: String?,
+        val bytes: ByteArray,
+    ) : ReadUriOutcome()
+
+    data object TooLarge : ReadUriOutcome()
+    data object Failed : ReadUriOutcome()
+}
+
+private fun readBoundedBytes(
+    stream: InputStream,
+    maxBytes: Int = MAX_ATTACHMENT_BYTES,
+): ByteArray? {
+    val buffer = ByteArray(ATTACHMENT_READ_BUFFER_BYTES)
+    val out = ByteArrayOutputStream()
+    var total = 0
+    while (true) {
+        val read = stream.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) {
+            return null
+        }
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
 
 private fun readAttachmentFromUri(
     context: Context,
     uri: Uri,
     fallbackName: String,
-): ReadUriResult? {
+): ReadUriOutcome {
     val cr = context.contentResolver
     var displayName: String? = null
+    var reportedSize: Long? = null
     runCatching {
-        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        cr.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
             if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    displayName = cursor.getString(idx)
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    displayName = cursor.getString(nameIdx)
+                }
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    reportedSize = cursor.getLong(sizeIdx)
                 }
             }
         }
     }
-    val bytes = runCatching {
-        cr.openInputStream(uri)?.use { it.readBytes() }
-    }.getOrNull() ?: return null
+    if ((reportedSize ?: 0L) > MAX_ATTACHMENT_BYTES.toLong()) {
+        return ReadUriOutcome.TooLarge
+    }
+    val stream = runCatching { cr.openInputStream(uri) }.getOrNull() ?: return ReadUriOutcome.Failed
+    val bytes = try {
+        stream.use { readBoundedBytes(it, MAX_ATTACHMENT_BYTES) }
+    } catch (_: Throwable) {
+        return ReadUriOutcome.Failed
+    } ?: return ReadUriOutcome.TooLarge
     val resolvedName = displayName?.takeIf { it.isNotBlank() }
         ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
         ?: fallbackName
     val mime = cr.getType(uri)
-    return ReadUriResult(filename = resolvedName, mimeType = mime, bytes = bytes)
+    return ReadUriOutcome.Success(filename = resolvedName, mimeType = mime, bytes = bytes)
 }
 
 @Composable
@@ -540,32 +659,35 @@ fun OmniComposer(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val resolvedStore = rememberOrbitStore(store)
-    val storeUi = if (resolvedStore != null) {
-        resolvedStore.state.collectAsStateWithLifecycle().value
+    val storeSlice = if (resolvedStore != null) {
+        val initialSlice = remember(resolvedStore) {
+            snapshotComposerStoreSlice(resolvedStore)
+        }
+        remember(resolvedStore) {
+            composerStoreSliceFlow(resolvedStore)
+        }.collectAsStateWithLifecycle(initialValue = initialSlice).value
     } else {
         null
     }
 
-    val activeHostId = storeUi?.selectedHostId ?: hostDetail?.host?.hostId
-    val activeAgentId = if (isNewSession) null else storeUi?.selectedAgentId
-    val activeHost = storeUi?.selectedHost ?: hostDetail?.host
-    val activeAgent = if (isNewSession) null else storeUi?.activeAgent
-    val isPersonalAgent = !isNewSession && (activeAgent?.isPersonalRouter == true)
-    val isAwaitingPermission = !isNewSession && (
-        activeAgent?.isAwaitingPermission == true ||
-            storeUi?.agentStage?.pendingPermissions?.isNotEmpty() == true ||
-            storeUi?.agentStage?.pendingQuestions?.isNotEmpty() == true
-        )
+    val fallbackHost = hostDetail?.host
+    val activeHostId = storeSlice?.selectedHostId ?: fallbackHost?.hostId
+    val activeAgentId = if (isNewSession) null else storeSlice?.selectedAgentId
+    val isPersonalAgent = !isNewSession && (storeSlice?.isPersonalRouter == true)
+    val isAwaitingPermission = !isNewSession && (storeSlice?.isAwaitingPermission == true)
     val isAgentBusy = !isNewSession && (isAgentRunning || isAwaitingPermission)
-    val supportsSafeQueueFlush = (activeHost?.supportsServerQueue != true) ||
-        (activeHost.supportsSafeQueueFlush == true)
-    val goalRuns = storeUi?.hostDetail?.goalRuns ?: hostDetail?.goalRuns.orEmpty()
-    val stageTurns = storeUi?.agentStage?.turns.orEmpty()
+    val supportsSafeQueueFlush = storeSlice?.supportsSafeQueueFlush
+        ?: fallbackHost?.let { (!it.supportsServerQueue) || it.supportsSafeQueueFlush }
+        ?: true
+    val goalRuns = storeSlice?.goalRuns ?: hostDetail?.goalRuns.orEmpty()
+    val tailTurnKey = storeSlice?.tailTurnKey.orEmpty()
+    val turnCount = storeSlice?.turnCount ?: 0
+    val dismissedGoalIds = storeSlice?.dismissedGoalIds.orEmpty()
 
     val draftKey = localComposerDraftKey(activeHostId, activeAgentId, isNewSession)
     val latestDraftText by rememberUpdatedState(draft.text)
@@ -670,11 +792,15 @@ fun OmniComposer(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                readAttachmentFromUri(context, uri, "photo.jpg")
-            }
-            if (res != null) {
-                onAttachImageBytes(res.filename, res.mimeType, res.bytes)
+            when (
+                val res = withContext(Dispatchers.IO) {
+                    readAttachmentFromUri(context, uri, "photo.jpg")
+                }
+            ) {
+                is ReadUriOutcome.Success -> onAttachImageBytes(res.filename, res.mimeType, res.bytes)
+                ReadUriOutcome.TooLarge ->
+                    resolvedStore?.showToast("Attachment exceeds $MAX_ATTACHMENT_MB MB limit")
+                ReadUriOutcome.Failed -> Unit
             }
         }
     }
@@ -689,11 +815,29 @@ fun OmniComposer(
             return@rememberLauncherForActivityResult
         }
         scope.launch {
-            val bytes = withContext(Dispatchers.IO) {
-                runCatching { file.readBytes() }.also { file.delete() }.getOrNull()
+            val outcome = withContext(Dispatchers.IO) {
+                try {
+                    if (file.length() > MAX_ATTACHMENT_BYTES.toLong()) {
+                        ReadUriOutcome.TooLarge
+                    } else {
+                        val bytes = file.inputStream().use { readBoundedBytes(it, MAX_ATTACHMENT_BYTES) }
+                        when {
+                            bytes == null -> ReadUriOutcome.TooLarge
+                            bytes.isEmpty() -> ReadUriOutcome.Failed
+                            else -> ReadUriOutcome.Success(file.name, "image/jpeg", bytes)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    ReadUriOutcome.Failed
+                } finally {
+                    file.delete()
+                }
             }
-            if (bytes != null && bytes.isNotEmpty()) {
-                onAttachImageBytes(file.name, "image/jpeg", bytes)
+            when (outcome) {
+                is ReadUriOutcome.Success -> onAttachImageBytes(outcome.filename, outcome.mimeType, outcome.bytes)
+                ReadUriOutcome.TooLarge ->
+                    resolvedStore?.showToast("Attachment exceeds $MAX_ATTACHMENT_MB MB limit")
+                ReadUriOutcome.Failed -> Unit
             }
         }
     }
@@ -703,16 +847,22 @@ fun OmniComposer(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                readAttachmentFromUri(context, uri, "attachment.txt")
-            }
-            if (res != null) {
-                val isImage = res.mimeType?.startsWith("image/") == true
-                if (isImage) {
-                    onAttachImageBytes(res.filename, res.mimeType, res.bytes)
-                } else {
-                    onAttachFileBytes(res.filename, res.mimeType, res.bytes)
+            when (
+                val res = withContext(Dispatchers.IO) {
+                    readAttachmentFromUri(context, uri, "attachment.txt")
                 }
+            ) {
+                is ReadUriOutcome.Success -> {
+                    val isImage = res.mimeType?.startsWith("image/") == true
+                    if (isImage) {
+                        onAttachImageBytes(res.filename, res.mimeType, res.bytes)
+                    } else {
+                        onAttachFileBytes(res.filename, res.mimeType, res.bytes)
+                    }
+                }
+                ReadUriOutcome.TooLarge ->
+                    resolvedStore?.showToast("Attachment exceeds $MAX_ATTACHMENT_MB MB limit")
+                ReadUriOutcome.Failed -> Unit
             }
         }
     }
@@ -804,8 +954,8 @@ fun OmniComposer(
 
         val draftSnapshot = draft
         val cwdSnapshot = activeCwd
-        val providerSnapshot = activeAgent?.provider ?: draft.provider
-        val uiSnapshot = storeUi
+        val providerSnapshot = (if (isNewSession) null else storeSlice?.activeProvider) ?: draft.provider
+        val uiSnapshot = snapshotStoreUi(s)
         val keySnapshot = draftKey
 
         scope.launch {
@@ -887,8 +1037,22 @@ fun OmniComposer(
             raw
         }
     }
-    val effortTag = draft.effort?.let { OrbitFormatters.compactEffortLabel(it) }
+    val effortTag = draft.effort?.let { localizedEffortLabel(it, compact = true) }
     val normalizedMode = OrbitFormatters.normalizeSessionMode(draft.mode)
+    val localizedModeLabel = localizedSessionModeLabel(normalizedMode)
+    val terminalLabel = stringResource(R.string.nav_terminal)
+    val uniqueStagedAttachments = remember(draft.stagedAttachments) {
+        draft.stagedAttachments.distinctBy { it.id }
+    }
+    val uniqueMentionedFiles = remember(draft.mentionedFiles) {
+        draft.mentionedFiles.distinct()
+    }
+    val uniqueQuotedSnippets = remember(draft.quotedSnippets) {
+        draft.quotedSnippets.distinctBy { it.id }
+    }
+    val toolbarScrollState = rememberScrollState()
+    val contextStripState = rememberLazyListState()
+    val boundedRipple = remember { ripple(bounded = true) }
 
     val containerShape = RoundedCornerShape(OrbitRadius.composer)
 
@@ -910,8 +1074,8 @@ fun OmniComposer(
 
         AnimatedVisibility(
             visible = trigger != null && hasAutocompleteItems,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(OrbitMotion.fastSpecCurrent()),
+            exit = fadeOut(OrbitMotion.exitSpecCurrent()),
         ) {
             val panelShape = RoundedCornerShape(14.dp)
             Surface(
@@ -930,22 +1094,28 @@ fun OmniComposer(
                 ) {
                     when (trigger) {
                         is AutocompleteTrigger.Slash -> {
-                            itemsIndexed(
+                            items(
                                 items = filteredSlashCommands,
-                                key = { idx, cmd -> "slash:${cmd.id}:$idx" },
-                            ) { _, cmd ->
+                                key = { cmd -> "slash:${cmd.id}" },
+                                contentType = { "slash" },
+                            ) { cmd ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        .heightIn(min = OrbitChromeTokens.MenuMinRowHeight)
+                                        .clickable(role = Role.Button) {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
                                             val updated = draft.text
                                                 .removeRange(trigger.range)
                                                 .trimStart()
                                             onTextChange(updated)
                                             onExecuteSlashCommand(cmd)
                                         }
-                                        .padding(horizontal = OrbitSpacing.md, vertical = 9.dp),
+                                        .semantics(mergeDescendants = true) {}
+                                        .padding(
+                                            horizontal = OrbitSpacing.md,
+                                            vertical = OrbitChromeTokens.MenuRowVerticalPadding,
+                                        ),
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -959,6 +1129,9 @@ fun OmniComposer(
                                         text = cmd.command,
                                         style = typography.codeMedium,
                                         color = colors.fgPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp),
                                     )
                                     Text(
                                         text = cmd.description,
@@ -973,10 +1146,11 @@ fun OmniComposer(
                         }
 
                         is AutocompleteTrigger.Mention -> {
-                            itemsIndexed(
+                            items(
                                 items = rankedMentionCandidates,
-                                key = { idx, candidate -> "mention:${candidate.key}:$idx" },
-                            ) { _, candidate ->
+                                key = { candidate -> "mention:${candidate.key}" },
+                                contentType = { "mention" },
+                            ) { candidate ->
                                 val displayTitle = if (candidate.kind == "file") {
                                     candidate.title
                                 } else {
@@ -1001,7 +1175,7 @@ fun OmniComposer(
                                     title = displayTitle,
                                     subtitle = displaySubtitle,
                                     onClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        haptics.perform(OrbitHapticTier.SELECTION)
                                         val token = candidate.tokenLabel.ifEmpty { "@${candidate.title}" }
                                         val replaced = draft.text.replaceRange(trigger.range, "$token ")
                                         onTextChange(replaced)
@@ -1025,7 +1199,7 @@ fun OmniComposer(
                                                 "terminal",
                                                 null,
                                                 false,
-                                                candidate.title.ifEmpty { "Terminal" },
+                                                candidate.title.ifEmpty { terminalLabel },
                                             )
                                             else -> {
                                                 val rawPath = candidate.filePath.ifEmpty { candidate.key }
@@ -1042,7 +1216,7 @@ fun OmniComposer(
                                 )
                             }
                             if (rankedMentionCandidates.isEmpty()) {
-                                item(key = "mention:empty") {
+                                item(key = "mention:empty", contentType = "empty") {
                                     Text(
                                         text = stringResource(R.string.composer_mentions_empty),
                                         style = typography.meta,
@@ -1068,10 +1242,10 @@ fun OmniComposer(
                 hostId = activeHostId,
                 agentId = activeAgentId,
                 goalRuns = goalRuns,
-                tailTurnKey = stageTurns.lastOrNull()?.key.orEmpty(),
-                turnCount = stageTurns.size,
+                tailTurnKey = tailTurnKey,
+                turnCount = turnCount,
                 onControlGoal = { goalId, action -> resolvedStore.controlGoalRun(goalId, action) },
-                syncedDismissedGoalIds = storeUi?.dismissedGoalIds.orEmpty(),
+                syncedDismissedGoalIds = dismissedGoalIds,
                 onDismissGoal = { goalId -> resolvedStore.dismissGoalInShelf(goalId) },
             )
         }
@@ -1085,15 +1259,15 @@ fun OmniComposer(
                 supportsSafeQueueFlush = supportsSafeQueueFlush,
                 isPersonalAgent = isPersonalAgent,
                 onSendOrSteer = { id ->
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptics.perform(OrbitHapticTier.SELECTION)
                     onSendQueuedPromptNow(id)
                 },
                 onEdit = { id ->
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptics.perform(OrbitHapticTier.SELECTION)
                     onEditQueuedPrompt(id)
                 },
                 onRemove = { id ->
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptics.perform(OrbitHapticTier.SELECTION)
                     onRemoveQueuedPrompt(id)
                 },
             )
@@ -1122,16 +1296,20 @@ fun OmniComposer(
 
                 if (showContextStrip) {
                     LazyRow(
-                        modifier = Modifier.padding(
-                            start = OrbitSpacing.md,
-                            end = OrbitSpacing.md,
-                            top = OrbitSpacing.sm,
-                        ),
+                        state = contextStripState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .orbitHorizontalScrollDrawerArbitration(contextStripState)
+                            .padding(
+                                start = OrbitSpacing.md,
+                                end = OrbitSpacing.md,
+                                top = OrbitSpacing.xs,
+                            ),
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (draft.isStagingAttachment) {
-                            item(key = "staging_spinner") {
+                            item(key = "staging_spinner", contentType = "spinner") {
                                 Box(
                                     modifier = Modifier
                                         .size(32.dp)
@@ -1148,98 +1326,126 @@ fun OmniComposer(
                             }
                         }
 
-                        itemsIndexed(
-                            items = draft.stagedAttachments,
-                            key = { idx, att -> "staged:${att.id}:$idx" },
-                        ) { _, att ->
+                        items(
+                            items = uniqueStagedAttachments,
+                            key = { att -> "staged:${att.id}" },
+                            contentType = { att ->
+                                if (att.isImage && att.previewBytes != null) "image_thumb" else "chip"
+                            },
+                        ) { att ->
                             if (att.isImage && att.previewBytes != null) {
                                 StagedImageThumbnailChip(
                                     item = att,
-                                    onRemove = { onRemoveStagedAttachment(att.id) },
+                                    onRemove = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        onRemoveStagedAttachment(att.id)
+                                    },
                                 )
                             } else {
                                 RemovableComposerLucideChip(
                                     iconRes = orbitSemanticFileLucideIcon(att.filename),
                                     label = att.filename,
-                                    onRemove = { onRemoveStagedAttachment(att.id) },
+                                    onRemove = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        onRemoveStagedAttachment(att.id)
+                                    },
                                 )
                             }
                         }
 
-                        itemsIndexed(
-                            items = draft.mentionedFiles,
-                            key = { idx, path -> "ref:$path:$idx" },
-                        ) { _, path ->
+                        items(
+                            items = uniqueMentionedFiles,
+                            key = { path -> "ref:$path" },
+                            contentType = { "chip" },
+                        ) { path ->
                             val short = OrbitFormatters.shortPath(path)
                             RemovableComposerLucideChip(
                                 iconRes = orbitSemanticFileLucideIcon(short),
                                 label = short,
-                                onRemove = { onRemoveFileMention(path) },
+                                onRemove = {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    onRemoveFileMention(path)
+                                },
                             )
                         }
 
                         if (draft.includeGitDiff) {
-                            item(key = "ctx:diff") {
+                            item(key = "ctx:diff", contentType = "chip") {
                                 RemovableComposerLucideChip(
                                     iconRes = OrbitLucideIcons.FileDiff,
                                     label = "Working Diff",
-                                    onRemove = onToggleGitDiff,
+                                    onRemove = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        onToggleGitDiff()
+                                    },
                                 )
                             }
                         }
 
                         if (draft.includeStagedDiff) {
-                            item(key = "ctx:staged") {
+                            item(key = "ctx:staged", contentType = "chip") {
                                 RemovableComposerLucideChip(
                                     iconRes = OrbitLucideIcons.GitCompareArrows,
                                     label = "Staged Diff",
-                                    onRemove = onToggleStagedDiff,
+                                    onRemove = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        onToggleStagedDiff()
+                                    },
                                 )
                             }
                         }
 
                         if (draft.includeTerminal) {
-                            item(key = "ctx:term") {
+                            item(key = "ctx:term", contentType = "chip") {
                                 RemovableComposerLucideChip(
                                     iconRes = OrbitLucideIcons.SquareTerminal,
-                                    label = "Terminal",
-                                    onRemove = onToggleTerminal,
+                                    label = terminalLabel,
+                                    onRemove = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        onToggleTerminal()
+                                    },
                                 )
                             }
                         }
 
-                        itemsIndexed(
-                            items = draft.quotedSnippets,
-                            key = { idx, snippet -> "quote:${snippet.id}:$idx" },
-                        ) { _, snippet ->
+                        items(
+                            items = uniqueQuotedSnippets,
+                            key = { snippet -> "quote:${snippet.id}" },
+                            contentType = { "chip" },
+                        ) { snippet ->
                             RemovableComposerLucideChip(
                                 iconRes = OrbitLucideIcons.Quote,
                                 label = snippet.badgeLabel,
-                                onRemove = { onRemoveQuotedSnippet(snippet.id) },
+                                onRemove = {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    onRemoveQuotedSnippet(snippet.id)
+                                },
                             )
                         }
                     }
                 }
 
-                // Inline Input Row (`/` directive prefix lives INSIDE the input row)
+                // Inline Input Row (`/` directive prefix lives INSIDE the input row; scales naturally with maxLines = 5)
                 val placeholderText = stringResource(R.string.composer_placeholder)
 
                 if (listening) {
                     Text(
                         text = stringResource(R.string.composer_voice_listening),
-                        style = typography.meta,
+                        style = typography.meta.copy(fontFeatureSettings = "tnum"),
                         color = colors.fgSecondary,
-                        modifier = Modifier.padding(horizontal = OrbitSpacing.lg, vertical = 2.dp),
+                        modifier = Modifier
+                            .padding(horizontal = OrbitSpacing.lg, vertical = 2.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 34.dp, max = 132.dp)
+                        .heightIn(min = 36.dp)
                         .padding(
                             start = OrbitSpacing.lg,
                             end = OrbitSpacing.lg,
-                            top = if (showContextStrip) 6.dp else 10.dp,
+                            top = if (showContextStrip) 2.dp else 10.dp,
                             bottom = 2.dp,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1247,32 +1453,54 @@ fun OmniComposer(
                 ) {
                     if (!draft.activeSlashCommand.isNullOrBlank()) {
                         val slashChipShape = RoundedCornerShape(8.dp)
-                        Row(
+                        val slashInteraction = remember { MutableInteractionSource() }
+                        val clearSlashDesc = "Clear ${draft.activeSlashCommand}"
+                        Box(
                             modifier = Modifier
-                                .clip(slashChipShape)
-                                .background(colors.subtleFill, slashChipShape)
-                                .border(OrbitSpacing.hairline, colors.hairline, slashChipShape)
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = OrbitSpacing.touchTarget)
+                                .widthIn(min = OrbitSpacing.touchTarget)
+                                .clickable(
+                                    interactionSource = slashInteraction,
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClickLabel = clearSlashDesc,
+                                ) {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
                                     onClearSlash()
                                 }
-                                .padding(horizontal = OrbitSpacing.sm, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = clearSlashDesc
+                                },
+                            contentAlignment = Alignment.CenterStart,
                         ) {
-                            OrbitLucideIcon(
-                                iconRes = slashCommandLucideIcon(
-                                    draft.activeSlashCommand.removePrefix("/").lowercase()
-                                ),
-                                contentDescription = null,
-                                tint = colors.fgSecondary,
-                                size = 12.dp,
-                            )
-                            Text(
-                                text = draft.activeSlashCommand,
-                                style = typography.codeMedium,
-                                color = colors.fgPrimary,
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(max = 144.dp)
+                                    .clip(slashChipShape)
+                                    .background(colors.subtleFill, slashChipShape)
+                                    .border(OrbitSpacing.hairline, colors.hairline, slashChipShape)
+                                    .indication(slashInteraction, boundedRipple)
+                                    .padding(horizontal = OrbitSpacing.sm, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                OrbitLucideIcon(
+                                    iconRes = slashCommandLucideIcon(
+                                        draft.activeSlashCommand.removePrefix("/").lowercase()
+                                    ),
+                                    contentDescription = null,
+                                    tint = colors.fgSecondary,
+                                    size = 12.dp,
+                                )
+                                Text(
+                                    text = draft.activeSlashCommand,
+                                    style = typography.codeMedium,
+                                    color = colors.fgPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
 
@@ -1329,33 +1557,44 @@ fun OmniComposer(
                     }
                 }
 
-                // Bottom Control Bar (unified 32.dp visual controls centered inside 48.dp touch hitboxes, H-31)
+                // Bottom Control Bar (unified compact visual controls centered inside 48.dp touch hitboxes, H-31)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 4.dp, end = 4.dp, bottom = 2.dp)
-                        .height(48.dp),
+                        .heightIn(min = OrbitSpacing.touchTarget),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Left Cluster: `+` Attach, Model Pill, Context Occupancy Pill, Fast Mode, Permissions Shield
+                    // Left Cluster: `+` Attach, Model Pill, Fast Mode, Permissions Shield (Context occupancy lives in header `•••` menu)
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .horizontalScroll(rememberScrollState()),
+                            .orbitHorizontalScrollDrawerArbitration(toolbarScrollState)
+                            .horizontalScroll(toolbarScrollState),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // `+` Attachment Menu Button (`OrbitCompactDropdownMenu` + Lucide icons, H-33)
                         Box {
+                            val addAttachmentDesc = stringResource(R.string.composer_add_attachment)
+                            val plusInteraction = remember { MutableInteractionSource() }
                             Box(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = hasHost) {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    .size(OrbitSpacing.touchTarget)
+                                    .clickable(
+                                        interactionSource = plusInteraction,
+                                        indication = null,
+                                        enabled = hasHost,
+                                        role = Role.Button,
+                                        onClickLabel = addAttachmentDesc,
+                                    ) {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
                                         plusMenuExpanded = true
+                                    }
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = addAttachmentDesc
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -1364,12 +1603,13 @@ fun OmniComposer(
                                         .size(32.dp)
                                         .clip(CircleShape)
                                         .background(colors.subtleFill, CircleShape)
-                                        .border(OrbitSpacing.hairline, colors.hairline, CircleShape),
+                                        .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
+                                        .indication(plusInteraction, boundedRipple),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     OrbitLucideIcon(
                                         iconRes = OrbitLucideIcons.Plus,
-                                        contentDescription = stringResource(R.string.composer_add_attachment),
+                                        contentDescription = null,
                                         tint = if (hasHost) colors.fgPrimary else colors.fgMuted,
                                         size = 15.dp,
                                     )
@@ -1384,17 +1624,9 @@ fun OmniComposer(
                                 OrbitMenuSectionHeader(
                                     title = stringResource(R.string.composer_attach_header),
                                 )
-                                OrbitMenuOptionRow(
+                                OrbitMenuActionRow(
                                     title = stringResource(R.string.composer_photos),
-                                    selected = false,
-                                    leading = {
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.Image,
-                                            contentDescription = null,
-                                            tint = colors.fgSecondary,
-                                            size = 15.dp,
-                                        )
-                                    },
+                                    lucideIconRes = OrbitLucideIcons.Image,
                                     onClick = {
                                         plusMenuExpanded = false
                                         photoPickerLauncher.launch(
@@ -1402,17 +1634,9 @@ fun OmniComposer(
                                         )
                                     },
                                 )
-                                OrbitMenuOptionRow(
+                                OrbitMenuActionRow(
                                     title = stringResource(R.string.composer_camera),
-                                    selected = false,
-                                    leading = {
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.Camera,
-                                            contentDescription = null,
-                                            tint = colors.fgSecondary,
-                                            size = 15.dp,
-                                        )
-                                    },
+                                    lucideIconRes = OrbitLucideIcons.Camera,
                                     onClick = {
                                         plusMenuExpanded = false
                                         runCatching {
@@ -1428,17 +1652,9 @@ fun OmniComposer(
                                         }
                                     },
                                 )
-                                OrbitMenuOptionRow(
+                                OrbitMenuActionRow(
                                     title = stringResource(R.string.composer_files),
-                                    selected = false,
-                                    leading = {
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.Paperclip,
-                                            contentDescription = null,
-                                            tint = colors.fgSecondary,
-                                            size = 15.dp,
-                                        )
-                                    },
+                                    lucideIconRes = OrbitLucideIcons.Paperclip,
                                     onClick = {
                                         plusMenuExpanded = false
                                         filePickerLauncher.launch(arrayOf("*/*"))
@@ -1447,27 +1663,42 @@ fun OmniComposer(
                             }
                         }
 
-                        // Model Pill with OrbitProviderIcon (`32.dp` visual pill inside `48.dp` touch target)
+                        // Model Pill with OrbitProviderIcon (min 32.dp visual pill inside 48.dp touch target)
                         val pillShape = RoundedCornerShape(10.dp)
+                        val modelInteraction = remember { MutableInteractionSource() }
+                        val providerDisplay = OrbitFormatters.providerLabel(draft.provider)
+                        val modelSelectorDesc = if (effortTag != null) {
+                            "$providerDisplay, $modelLabel, $effortTag"
+                        } else {
+                            "$providerDisplay, $modelLabel"
+                        }
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .height(48.dp)
-                                .clip(pillShape)
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                .heightIn(min = OrbitSpacing.touchTarget)
+                                .clickable(
+                                    interactionSource = modelInteraction,
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClickLabel = modelSelectorDesc,
+                                ) {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
                                     onOpenModelSelector()
+                                }
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = modelSelectorDesc
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .height(32.dp)
-                                    .widthIn(min = 48.dp, max = 216.dp)
+                                    .heightIn(min = 32.dp)
+                                    .widthIn(min = 48.dp, max = 236.dp)
                                     .clip(pillShape)
                                     .background(colors.subtleFill, pillShape)
                                     .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                                    .padding(horizontal = OrbitSpacing.sm),
+                                    .indication(modelInteraction, boundedRipple)
+                                    .padding(horizontal = OrbitSpacing.sm, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
@@ -1489,6 +1720,8 @@ fun OmniComposer(
                                         style = typography.meta,
                                         color = colors.fgMuted,
                                         maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                                 OrbitLucideIcon(
@@ -1500,20 +1733,11 @@ fun OmniComposer(
                             }
                         }
 
-                        // Context Occupancy Ring / % Pill (H-29)
-                        ContextOccupancyPill(
-                            store = resolvedStore,
-                            hostId = activeHostId,
-                            agentId = activeAgentId,
-                            model = draft.model,
-                            isBusy = isAgentBusy,
-                            isNewSession = isNewSession,
-                            isPersonalAgent = isPersonalAgent,
-                        )
-
                         // Fast Mode Toggle Pill — strictly gated on supportsFastMode (hidden for Gemini/Antigravity, H-27)
                         if (supportsFastMode) {
                             val fastPillShape = RoundedCornerShape(10.dp)
+                            val fastInteraction = remember { MutableInteractionSource() }
+                            val fastLabel = stringResource(R.string.composer_fast_mode_label)
                             val fastDesc = stringResource(
                                 if (draft.fastMode) R.string.composer_fast_mode_on_a11y
                                 else R.string.composer_fast_mode_off_a11y
@@ -1521,18 +1745,27 @@ fun OmniComposer(
                             Box(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .height(48.dp)
-                                    .widthIn(min = 48.dp)
-                                    .clip(fastPillShape)
-                                    .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onToggleFastMode()
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .widthIn(min = OrbitSpacing.touchTarget)
+                                    .toggleable(
+                                        value = draft.fastMode,
+                                        interactionSource = fastInteraction,
+                                        indication = null,
+                                        role = Role.Switch,
+                                        onValueChange = {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            onToggleFastMode()
+                                        },
+                                    )
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = fastLabel
+                                        stateDescription = fastDesc
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .height(32.dp)
+                                        .heightIn(min = 32.dp)
                                         .clip(fastPillShape)
                                         .background(
                                             if (draft.fastMode) colors.warning.copy(alpha = 0.16f) else Color.Transparent,
@@ -1543,13 +1776,17 @@ fun OmniComposer(
                                             if (draft.fastMode) colors.warning.copy(alpha = 0.45f) else Color.Transparent,
                                             fastPillShape,
                                         )
-                                        .padding(horizontal = if (draft.fastMode) 8.dp else 7.dp),
+                                        .indication(fastInteraction, boundedRipple)
+                                        .padding(
+                                            horizontal = if (draft.fastMode) 8.dp else 7.dp,
+                                            vertical = 5.dp,
+                                        ),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     OrbitLucideIcon(
                                         iconRes = OrbitLucideIcons.Zap,
-                                        contentDescription = fastDesc,
+                                        contentDescription = null,
                                         tint = if (draft.fastMode) colors.warning else colors.fgMuted,
                                         size = 14.dp,
                                     )
@@ -1559,6 +1796,7 @@ fun OmniComposer(
                                             style = typography.metaSemiBold,
                                             color = colors.warning,
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
@@ -1575,26 +1813,36 @@ fun OmniComposer(
                                     else -> colors.fgSecondary
                                 }
                                 val permPrefix = stringResource(R.string.composer_access_permissions)
+                                val permA11y = "$permPrefix: $localizedModeLabel"
+                                val permInteraction = remember { MutableInteractionSource() }
                                 Box(
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
-                                        .size(48.dp)
-                                        .clip(CircleShape)
-                                        .clickable {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        .size(OrbitSpacing.touchTarget)
+                                        .clickable(
+                                            interactionSource = permInteraction,
+                                            indication = null,
+                                            role = Role.Button,
+                                            onClickLabel = permA11y,
+                                        ) {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
                                             modeMenuExpanded = true
+                                        }
+                                        .semantics(mergeDescendants = true) {
+                                            contentDescription = permA11y
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Box(
                                         modifier = Modifier
                                             .size(32.dp)
-                                            .clip(CircleShape),
+                                            .clip(CircleShape)
+                                            .indication(permInteraction, boundedRipple),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         OrbitLucideIcon(
                                             iconRes = modeIconRes,
-                                            contentDescription = "$permPrefix: ${OrbitFormatters.sessionModeLabel(normalizedMode)}",
+                                            contentDescription = null,
                                             tint = modeTint,
                                             size = 15.dp,
                                         )
@@ -1742,6 +1990,7 @@ private fun QueuedPromptsDock(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val queueShape = RoundedCornerShape(OrbitRadius.lg + 2.dp)
+    val actionRipple = remember { ripple(bounded = true) }
 
     Surface(
         shape = queueShape,
@@ -1754,175 +2003,230 @@ private fun QueuedPromptsDock(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs + 2.dp),
+                .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (queuedPrompts.size > 1) {
                 Text(
                     text = stringResource(R.string.composer_queue_header, queuedPrompts.size),
-                    style = typography.metaMedium,
+                    style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.fgMuted,
-                    modifier = Modifier.padding(horizontal = OrbitSpacing.xs, vertical = 2.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .padding(horizontal = OrbitSpacing.xs, vertical = OrbitSpacing.xs)
+                        .semantics { heading() },
                 )
             }
 
             queuedPrompts.forEach { item ->
-                val imageAttachments = remember(item.stagedAttachments) {
-                    item.stagedAttachments.filter { it.isImage }
-                }
-                val visibleImages = remember(imageAttachments) {
-                    imageAttachments.take(MAX_QUEUED_IMAGE_THUMBS)
-                }
-                val extraImageCount = (imageAttachments.size - MAX_QUEUED_IMAGE_THUMBS).coerceAtLeast(0)
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 34.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .padding(start = OrbitSpacing.xs, end = 2.dp, top = 2.dp, bottom = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.CornerDownRight,
-                        contentDescription = null,
-                        tint = colors.fgMuted,
-                        size = 13.dp,
-                    )
-
-                    if (visibleImages.isNotEmpty()) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            visibleImages.forEachIndexed { idx, img ->
-                                val overflow = if (idx == visibleImages.lastIndex) extraImageCount else 0
-                                QueuedImageMiniThumb(item = img, overflowCount = overflow)
-                            }
-                        }
+                key(item.id) {
+                    val imageAttachments = remember(item.stagedAttachments) {
+                        item.stagedAttachments.filter { it.isImage }
                     }
-
-                    if (!item.activeSlashCommand.isNullOrBlank()) {
-                        Text(
-                            text = item.activeSlashCommand,
-                            style = typography.codeMedium,
-                            color = colors.fgPrimary,
-                            maxLines = 1,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(colors.subtleFill, RoundedCornerShape(5.dp))
-                                .padding(horizontal = 5.dp, vertical = 1.dp),
-                        )
+                    val visibleImages = remember(imageAttachments) {
+                        imageAttachments.take(MAX_QUEUED_IMAGE_THUMBS)
                     }
+                    val extraImageCount = (imageAttachments.size - MAX_QUEUED_IMAGE_THUMBS).coerceAtLeast(0)
 
-                    Text(
-                        text = item.previewText,
-                        style = typography.meta,
-                        color = colors.fgPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-
-                    // Flat Desktop-parity right-side actions with strict H-30 safety gate
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = OrbitSpacing.touchTarget)
+                            .clip(RoundedCornerShape(8.dp))
+                            .padding(start = OrbitSpacing.xs, end = 0.dp, top = 2.dp, bottom = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (!isPersonalAgent) {
-                            when {
-                                isAwaitingPermission -> {
-                                    Text(
-                                        text = stringResource(R.string.composer_queue_waiting),
-                                        style = typography.metaMedium,
-                                        color = colors.fgMuted,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 6.dp),
-                                    )
-                                }
-                                !supportsSafeQueueFlush -> {
-                                    Text(
-                                        text = stringResource(R.string.stage_delivery_queued),
-                                        style = typography.metaMedium,
-                                        color = colors.fgMuted,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 6.dp),
-                                    )
-                                }
-                                else -> {
-                                    val sendActionLabel = stringResource(
-                                        if (isAgentRunning) R.string.composer_queue_steer
-                                        else R.string.composer_queue_send
-                                    )
-                                    Row(
-                                        modifier = Modifier
-                                            .height(28.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable { onSendOrSteer(item.id) }
-                                            .padding(horizontal = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    ) {
-                                        OrbitLucideIcon(
-                                            iconRes = if (isAgentRunning) {
-                                                OrbitLucideIcons.ArrowRight
-                                            } else {
-                                                OrbitLucideIcons.Send
-                                            },
-                                            contentDescription = null,
-                                            tint = colors.fgSecondary,
-                                            size = 12.dp,
-                                        )
-                                        Text(
-                                            text = sendActionLabel,
-                                            style = typography.metaMedium,
-                                            color = colors.fgSecondary,
-                                            maxLines = 1,
-                                        )
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.CornerDownRight,
+                            contentDescription = null,
+                            tint = colors.fgMuted,
+                            size = 13.dp,
+                        )
+
+                        if (visibleImages.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                visibleImages.forEachIndexed { idx, img ->
+                                    key(img.id) {
+                                        val overflow = if (idx == visibleImages.lastIndex) extraImageCount else 0
+                                        QueuedImageMiniThumb(item = img, overflowCount = overflow)
                                     }
                                 }
                             }
                         }
 
-                        val editDesc = stringResource(R.string.composer_queue_edit_a11y)
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { onEdit(item.id) }
-                                .semantics {
-                                    contentDescription = editDesc
-                                    role = Role.Button
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.Pencil,
-                                contentDescription = null,
-                                tint = colors.fgMuted,
-                                size = 13.dp,
+                        if (!item.activeSlashCommand.isNullOrBlank()) {
+                            Text(
+                                text = item.activeSlashCommand,
+                                style = typography.codeMedium,
+                                color = colors.fgPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .widthIn(max = 108.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(colors.subtleFill, RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
                             )
                         }
 
-                        val removeDesc = stringResource(R.string.composer_queue_remove_a11y)
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { onRemove(item.id) }
-                                .semantics {
-                                    contentDescription = removeDesc
-                                    role = Role.Button
-                                },
-                            contentAlignment = Alignment.Center,
+                        Text(
+                            text = item.previewText,
+                            style = typography.meta,
+                            color = colors.fgPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+
+                        // Flat Desktop-parity right-side actions with 48.dp M3 hitboxes & strict H-30 safety gate
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(0.dp),
                         ) {
-                            OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.X,
-                                contentDescription = null,
-                                tint = colors.fgMuted,
-                                size = 13.dp,
-                            )
+                            if (!isPersonalAgent) {
+                                when {
+                                    isAwaitingPermission -> {
+                                        Text(
+                                            text = stringResource(R.string.composer_queue_waiting),
+                                            style = typography.metaMedium,
+                                            color = colors.fgMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 6.dp),
+                                        )
+                                    }
+                                    !supportsSafeQueueFlush -> {
+                                        Text(
+                                            text = stringResource(R.string.stage_delivery_queued),
+                                            style = typography.metaMedium,
+                                            color = colors.fgMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 6.dp),
+                                        )
+                                    }
+                                    else -> {
+                                        val sendActionLabel = stringResource(
+                                            if (isAgentRunning) R.string.composer_queue_steer
+                                            else R.string.composer_queue_send
+                                        )
+                                        val sendInteraction = remember { MutableInteractionSource() }
+                                        Box(
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .heightIn(min = OrbitSpacing.touchTarget)
+                                                .widthIn(min = OrbitSpacing.touchTarget)
+                                                .clickable(
+                                                    interactionSource = sendInteraction,
+                                                    indication = null,
+                                                    role = Role.Button,
+                                                    onClickLabel = sendActionLabel,
+                                                ) { onSendOrSteer(item.id) }
+                                                .semantics(mergeDescendants = true) {},
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .heightIn(min = 30.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .indication(sendInteraction, actionRipple)
+                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            ) {
+                                                OrbitLucideIcon(
+                                                    iconRes = if (isAgentRunning) {
+                                                        OrbitLucideIcons.ArrowRight
+                                                    } else {
+                                                        OrbitLucideIcons.Send
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = colors.fgSecondary,
+                                                    size = 12.dp,
+                                                )
+                                                Text(
+                                                    text = sendActionLabel,
+                                                    style = typography.metaMedium,
+                                                    color = colors.fgSecondary,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            val editDesc = stringResource(R.string.composer_queue_edit_a11y)
+                            val editInteraction = remember { MutableInteractionSource() }
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(OrbitSpacing.touchTarget)
+                                    .clickable(
+                                        interactionSource = editInteraction,
+                                        indication = null,
+                                        role = Role.Button,
+                                        onClickLabel = editDesc,
+                                    ) { onEdit(item.id) }
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = editDesc
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .indication(editInteraction, actionRipple),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.Pencil,
+                                        contentDescription = null,
+                                        tint = colors.fgMuted,
+                                        size = 13.dp,
+                                    )
+                                }
+                            }
+
+                            val removeDesc = stringResource(R.string.composer_queue_remove_a11y)
+                            val removeInteraction = remember { MutableInteractionSource() }
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(OrbitSpacing.touchTarget)
+                                    .clickable(
+                                        interactionSource = removeInteraction,
+                                        indication = null,
+                                        role = Role.Button,
+                                        onClickLabel = removeDesc,
+                                    ) { onRemove(item.id) }
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = removeDesc
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .indication(removeInteraction, actionRipple),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.X,
+                                        contentDescription = null,
+                                        tint = colors.fgMuted,
+                                        size = 13.dp,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1944,9 +2248,15 @@ private fun QueuedImageMiniThumb(
         targetPx = 96,
     )
     val shape = RoundedCornerShape(5.dp)
+    val baseSizeModifier = if (overflowCount > 0) {
+        Modifier
+            .widthIn(min = 20.dp)
+            .heightIn(min = 20.dp)
+    } else {
+        Modifier.size(20.dp)
+    }
     Box(
-        modifier = Modifier
-            .size(20.dp)
+        modifier = baseSizeModifier
             .clip(shape)
             .background(colors.surfaceRecessed, shape)
             .border(OrbitSpacing.hairline, colors.borderDefault, shape),
@@ -1957,7 +2267,7 @@ private fun QueuedImageMiniThumb(
                 bitmap = bitmap,
                 contentDescription = item.filename,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.matchParentSize(),
             )
         } else {
             OrbitLucideIcon(
@@ -1970,17 +2280,17 @@ private fun QueuedImageMiniThumb(
         if (overflowCount > 0) {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.58f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "+$overflowCount",
-                    style = typography.metaMedium,
-                    color = Color.White,
-                    maxLines = 1,
-                )
-            }
+                    .matchParentSize()
+                    .background(Color.Black.copy(alpha = 0.62f)),
+            )
+            Text(
+                text = "+$overflowCount",
+                style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
+                color = Color.White,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 3.dp, vertical = 1.dp),
+            )
         }
     }
 }
@@ -1998,8 +2308,13 @@ private fun MentionAutocompleteRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = OrbitSpacing.md, vertical = 9.dp),
+            .heightIn(min = OrbitChromeTokens.MenuMinRowHeight)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {}
+            .padding(
+                horizontal = OrbitSpacing.md,
+                vertical = OrbitChromeTokens.MenuRowVerticalPadding,
+            ),
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2034,15 +2349,23 @@ private fun MentionAutocompleteRow(
             style = typography.codeMedium,
             color = colors.fgPrimary,
             maxLines = 1,
-        )
-        Text(
-            text = subtitle,
-            style = typography.meta,
-            color = colors.fgMuted,
-            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            modifier = if (subtitle.isNotEmpty()) {
+                Modifier.widthIn(max = 200.dp)
+            } else {
+                Modifier.weight(1f)
+            },
         )
+        if (subtitle.isNotEmpty()) {
+            Text(
+                text = subtitle,
+                style = typography.meta,
+                color = colors.fgMuted,
+                maxLines = 1,
+                overflow = if (kind == "file") TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
@@ -2058,29 +2381,41 @@ private fun StagedImageThumbnailChip(
         targetPx = 192,
     )
     val thumbShape = RoundedCornerShape(10.dp)
-    Box(modifier = Modifier.size(48.dp)) {
+    val removeDesc = "Remove ${item.filename}"
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(OrbitSpacing.touchTarget)
+            .clip(thumbShape)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = removeDesc,
+                onClick = onRemove,
+            )
+            .semantics(mergeDescendants = true) {
+                contentDescription = removeDesc
+            },
+    ) {
         if (bitmap != null) {
             Image(
                 bitmap = bitmap,
-                contentDescription = item.filename,
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(thumbShape)
                     .border(OrbitSpacing.hairline, colors.hairline, thumbShape),
             )
         } else {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(thumbShape)
                     .background(colors.subtleFill, thumbShape)
                     .border(OrbitSpacing.hairline, colors.hairline, thumbShape),
                 contentAlignment = Alignment.Center,
             ) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.Image,
-                    contentDescription = item.filename,
+                    contentDescription = null,
                     tint = colors.fgSecondary,
                     size = 18.dp,
                 )
@@ -2090,15 +2425,14 @@ private fun StagedImageThumbnailChip(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(2.dp)
-                .size(16.dp)
+                .size(18.dp)
                 .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.68f), CircleShape)
-                .clickable(onClick = onRemove),
+                .background(Color.Black.copy(alpha = 0.72f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             OrbitLucideIcon(
                 iconRes = OrbitLucideIcons.X,
-                contentDescription = "Remove ${item.filename}",
+                contentDescription = null,
                 tint = Color.White,
                 size = 10.dp,
             )
@@ -2115,41 +2449,55 @@ private fun RemovableComposerLucideChip(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val shape = RoundedCornerShape(8.dp)
-    Row(
+    val removeDesc = "Remove $label"
+    val interactionSource = remember { MutableInteractionSource() }
+    val chipRipple = remember { ripple(bounded = true) }
+    Box(
         modifier = Modifier
-            .heightIn(min = 28.dp)
-            .clip(shape)
-            .background(colors.subtleFill, shape)
-            .border(OrbitSpacing.hairline, colors.hairline, shape)
-            .padding(start = OrbitSpacing.sm, end = 6.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .minimumInteractiveComponentSize()
+            .heightIn(min = OrbitSpacing.touchTarget)
+            .widthIn(min = OrbitSpacing.touchTarget)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = removeDesc,
+                onClick = onRemove,
+            )
+            .semantics(mergeDescendants = true) {
+                contentDescription = removeDesc
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        OrbitLucideIcon(
-            iconRes = iconRes,
-            contentDescription = null,
-            tint = colors.fgSecondary,
-            size = 13.dp,
-        )
-        Text(
-            text = label,
-            style = typography.metaMedium,
-            color = colors.fgPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 140.dp),
-        )
-        Spacer(modifier = Modifier.size(1.dp))
-        Box(
+        Row(
             modifier = Modifier
-                .size(16.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onRemove),
-            contentAlignment = Alignment.Center,
+                .heightIn(min = 30.dp)
+                .clip(shape)
+                .background(colors.subtleFill, shape)
+                .border(OrbitSpacing.hairline, colors.hairline, shape)
+                .indication(interactionSource, chipRipple)
+                .padding(start = OrbitSpacing.sm, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             OrbitLucideIcon(
+                iconRes = iconRes,
+                contentDescription = null,
+                tint = colors.fgSecondary,
+                size = 13.dp,
+            )
+            Text(
+                text = label,
+                style = typography.metaMedium,
+                color = colors.fgPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 148.dp),
+            )
+            Spacer(modifier = Modifier.size(1.dp))
+            OrbitLucideIcon(
                 iconRes = OrbitLucideIcons.X,
-                contentDescription = "Remove $label",
+                contentDescription = null,
                 tint = colors.fgMuted,
                 size = 12.dp,
             )

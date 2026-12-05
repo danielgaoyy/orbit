@@ -10,23 +10,38 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitSurfaceModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitCompactMenu,
   orbitMenuCustomItem,
+  orbitNativeMenuOptions,
   orbitTextBody,
   orbitTextMeta,
   orbitTextMono,
-  orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
+  OrbitHeaderIconButton,
   OrbitIcon,
   OrbitMenuActionParams,
-  OrbitMenuActionRow
+  OrbitMenuActionRow,
+  OrbitSheetHeader,
+  OrbitSpinner,
+  dismissHarmonyKeyboard
 } from '../common/OrbitCommonControls';
+
+interface WorkspaceScriptRowVm {
+  script: WorkspaceScriptInfoDto;
+  normalizedStatus: string;
+  isRunning: boolean;
+  summary: string;
+  hasError: boolean;
+  proxyUrl: string;
+}
 
 /**
  * Scoped Workspace Dev Scripts Panel Sheet (PR-5).
@@ -40,8 +55,8 @@ export struct WorkspaceScriptsSheet {
   @Param title: string = '';
   @Event onClose: () => void = () => {};
 
-  @Local private store: OrbitHarmonyStore = orbitRuntime();
-  @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+  private readonly fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   private lastTargetSig: string = '';
 
   private targetSig(): string {
@@ -73,32 +88,68 @@ export struct WorkspaceScriptsSheet {
   }
 
   @Computed
-  get scripts(): WorkspaceScriptInfoDto[] {
+  get cardSurfaceMod(): OrbitSurfaceModifier {
+    return OrbitTheme.raisedCard(this.store.palette);
+  }
+
+  @Computed
+  get isLoadingScripts(): boolean {
+    const _rev = this.fleetStore.hostDetailRevision;
+    const _panelRev = this.store.panelDataRevision;
+    if (_rev < 0 || _panelRev < 0) {
+      return true;
+    }
+    const cleanHost = this.hostId.trim();
+    const cleanWs = this.workspaceId.trim();
+    if (cleanHost.length === 0 || cleanWs.length === 0) {
+      return false;
+    }
+    const detail = this.store.getScopedHostDetail(cleanHost);
+    if (detail === null || detail.workspace_scripts === undefined || detail.workspace_scripts === null) {
+      return true;
+    }
+    return !Array.isArray(detail.workspace_scripts[cleanWs]);
+  }
+
+  @Computed
+  get scriptRows(): WorkspaceScriptRowVm[] {
     const _rev = this.fleetStore.hostDetailRevision;
     const _panelRev = this.store.panelDataRevision;
     if (_rev < 0 || _panelRev < 0) {
       // Keep reactive V2 dependency on hostDetailRevision and panelDataRevision
     }
-    return this.store.getWorkspaceScripts(this.hostId, this.workspaceId);
+    const list = this.store.getWorkspaceScripts(this.hostId, this.workspaceId);
+    const out: WorkspaceScriptRowVm[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const script = list[i];
+      const normalizedStatus = script.status.toLowerCase();
+      out.push({
+        script: script,
+        normalizedStatus: normalizedStatus,
+        isRunning: normalizedStatus === 'running',
+        summary: formatWorkspaceScriptStatusSummary(script),
+        hasError: (script.last_error ?? '').length > 0,
+        proxyUrl: (script.proxy_url ?? '').trim()
+      });
+    }
+    return out;
   }
 
-  private statusDotColor(status: string): ResourceColor {
-    const lower = status.toLowerCase();
-    if (lower === 'running') {
+  private statusDotColor(normalizedStatus: string): ResourceColor {
+    if (normalizedStatus === 'running') {
       return this.store.palette.statusDirect;
     }
-    if (lower === 'failed') {
+    if (normalizedStatus === 'failed') {
       return this.store.palette.statusDanger;
     }
     return this.store.palette.fgMuted;
   }
 
-  private statusLabelResource(status: string): Resource {
-    const lower = status.toLowerCase();
-    if (lower === 'running') {
+  private statusLabelResource(normalizedStatus: string): Resource {
+    if (normalizedStatus === 'running') {
       return $r('app.string.scripts_status_running');
     }
-    if (lower === 'failed') {
+    if (normalizedStatus === 'failed') {
       return $r('app.string.scripts_status_failed');
     }
     return $r('app.string.scripts_status_stopped');
@@ -119,6 +170,21 @@ export struct WorkspaceScriptsSheet {
   }
 
   @Builder
+  private renderHeaderRefreshAction(): void {
+    OrbitHeaderIconButton({
+      symbol: $r('sys.symbol.arrow_clockwise'),
+      iconSize: 18,
+      iconColor: ORBIT_COLOR.iconPrimary,
+      accessibilityLabel: $r('app.string.action_refresh'),
+      buttonSize: OrbitTokens.HIT_COMPACT,
+      showFallbackBorder: false,
+      onAction: (): void => {
+        this.refreshScripts();
+      }
+    })
+  }
+
+  @Builder
   private renderMenuAction(params: OrbitMenuActionParams): void {
     OrbitMenuActionRow({
       icon: params.icon,
@@ -132,10 +198,10 @@ export struct WorkspaceScriptsSheet {
   }
 
   @Builder
-  private renderProxyLinkMenu(proxyUrl: string) {
+  private renderProxyLinkMenu(proxyUrl: string): void {
     Menu() {
       MenuItemGroup() {
-        MenuItem(() => {
+        MenuItem((): void => {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_arrow_up_right'),
             iconColor: this.store.palette.iconPrimary,
@@ -143,11 +209,11 @@ export struct WorkspaceScriptsSheet {
           });
         })
           .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
+          .onClick((): void => {
             openExternalWebUrl(this.getUIContext().getHostContext(), proxyUrl);
           })
 
-        MenuItem(() => {
+        MenuItem((): void => {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_copy'),
             iconColor: this.store.palette.iconPrimary,
@@ -155,7 +221,7 @@ export struct WorkspaceScriptsSheet {
           });
         })
           .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
+          .onClick((): void => {
             this.store.copyToClipboard(proxyUrl, $r('app.string.stage_copied_link'));
           })
       }
@@ -164,105 +230,110 @@ export struct WorkspaceScriptsSheet {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_MD }) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: 2 }) {
-          Text($r('app.string.scripts_title'))
-            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-          Text(this.title.length > 0 ? this.title : this.workspaceId)
-            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_refresh_cw'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_refresh'))
-        .onClick(() => {
-          this.refreshScripts();
-        })
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_close'))
-        .onClick(() => {
+    Column({ space: 0 }) {
+      OrbitSheetHeader({
+        title: $r('app.string.scripts_title'),
+        subtitle: this.title.length > 0 ? this.title : this.workspaceId,
+        subtitleMono: true,
+        trailingActions: (): void => {
+          this.renderHeaderRefreshAction();
+        },
+        onClose: (): void => {
+          dismissHarmonyKeyboard(this.getUIContext());
           this.onClose();
-        })
-      }
-      .width('100%')
-      .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: OrbitTokens.SPACE_MD })
-      .alignItems(VerticalAlign.Center)
+        }
+      })
 
-      if (this.scripts.length === 0) {
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          Blank()
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_square_terminal'),
-            iconSize: 26,
-            iconColor: this.store.palette.fgMuted
+      if (this.isLoadingScripts) {
+        Scroll() {
+          Column({ space: OrbitTokens.SPACE_SM }) {
+            OrbitSpinner({
+              spinnerSize: 18,
+              tone: 'secondary'
+            })
+            Text($r('app.string.common_loading'))
+              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+              .textAlign(TextAlign.Center)
+          }
+          .width('100%')
+          .constraintSize({ minHeight: '100%' })
+          .padding({
+            left: OrbitTokens.SPACE_LG,
+            right: OrbitTokens.SPACE_LG,
+            top: OrbitTokens.SPACE_LG,
+            bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
           })
-          Text($r('app.string.scripts_empty'))
-            .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
-            .textAlign(TextAlign.Center)
-            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-          Blank()
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
         }
         .width('100%')
         .layoutWeight(1)
-        .alignItems(HorizontalAlign.Center)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      } else if (this.scriptRows.length === 0) {
+        Scroll() {
+          Column({ space: OrbitTokens.SPACE_SM }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_square_terminal'),
+              iconSize: 26,
+              iconColor: this.store.palette.fgMuted
+            })
+            Text($r('app.string.scripts_empty'))
+              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+              .textAlign(TextAlign.Center)
+              .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+          }
+          .width('100%')
+          .constraintSize({ minHeight: '100%' })
+          .padding({
+            left: OrbitTokens.SPACE_LG,
+            right: OrbitTokens.SPACE_LG,
+            top: OrbitTokens.SPACE_LG,
+            bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
+          })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       } else {
         List({ space: OrbitTokens.SPACE_SM }) {
-          ForEach(
-            this.scripts,
-            (script: WorkspaceScriptInfoDto) => {
+          Repeat<WorkspaceScriptRowVm>(this.scriptRows)
+            .each((ri: RepeatItem<WorkspaceScriptRowVm>): void => {
               ListItem() {
                 Row({ space: OrbitTokens.SPACE_SM }) {
                   Row()
                     .width(9)
                     .height(9)
                     .borderRadius(4.5)
-                    .backgroundColor(this.statusDotColor(script.status))
+                    .backgroundColor(this.statusDotColor(ri.item.normalizedStatus))
                     .flexShrink(0)
 
                   Column({ space: 2 }) {
                     Row({ space: OrbitTokens.SPACE_XS }) {
-                      Text(script.name)
+                      Text(ri.item.script.name)
                         .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .flexShrink(1)
-                      Text(this.statusLabelResource(script.status))
-                        .attributeModifier(orbitTextMeta(this.statusDotColor(script.status), FontWeight.Medium))
+                      Text(this.statusLabelResource(ri.item.normalizedStatus))
+                        .attributeModifier(
+                          orbitTextMeta(this.statusDotColor(ri.item.normalizedStatus), FontWeight.Medium)
+                        )
                         .maxLines(1)
+                        .flexShrink(0)
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
 
-                    Text(formatWorkspaceScriptStatusSummary(script))
+                    Text(ri.item.summary)
                       .attributeModifier(
                         orbitTextMono(
-                          (script.last_error ?? '').length > 0
+                          ri.item.hasError
                             ? this.store.palette.statusDanger
                             : this.store.palette.fgMuted
                         )
@@ -272,16 +343,18 @@ export struct WorkspaceScriptsSheet {
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .width('100%')
 
-                    if ((script.proxy_url ?? '').trim().length > 0) {
+                    if (ri.item.proxyUrl.length > 0) {
                       Row({ space: OrbitTokens.SPACE_XS }) {
                         Button({ type: ButtonType.Normal, stateEffect: true }) {
-                          Row({ space: 4 }) {
-                            OrbitIcon({
-                              icon: $r('app.media.ic_lucide_arrow_up_right'),
-                              iconSize: 12,
-                              iconColor: this.store.palette.accentPrimary
-                            })
-                            Text((script.proxy_url ?? '').trim())
+                          Row({ space: OrbitTokens.SPACE_XS }) {
+                            SymbolGlyph($r('sys.symbol.arrow_up_right'))
+                              .fontSize(12)
+                              .minFontScale(1)
+                              .maxFontScale(1)
+                              .fontColor([this.store.palette.accentPrimary])
+                              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                              .flexShrink(0)
+                            Text(ri.item.proxyUrl)
                               .attributeModifier(orbitTextMono(this.store.palette.accentPrimary, FontWeight.Medium))
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -289,26 +362,38 @@ export struct WorkspaceScriptsSheet {
                           }
                           .alignItems(VerticalAlign.Center)
                         }
-                        .padding({ left: 0, right: 4, top: 2, bottom: 2 })
+                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .padding({
+                          left: 0,
+                          right: OrbitTokens.SPACE_XS,
+                          top: OrbitTokens.SPACE_SM,
+                          bottom: OrbitTokens.SPACE_SM
+                        })
+                        .borderRadius(OrbitTokens.RADIUS_SM)
                         .backgroundColor(Color.Transparent)
                         .flexShrink(1)
-                        .onClick(() => {
-                          this.openScriptProxyUrl(script.proxy_url ?? '');
+                        .onClick((): void => {
+                          this.openScriptProxyUrl(ri.item.proxyUrl);
                         })
 
                         Button({ type: ButtonType.Circle, stateEffect: true }) {
-                          OrbitIcon({
-                            icon: $r('app.media.ic_lucide_ellipsis'),
-                            iconSize: 13,
-                            iconColor: this.store.palette.iconSecondary
-                          })
+                          SymbolGlyph($r('sys.symbol.more'))
+                            .fontSize(18)
+                            .minFontScale(1)
+                            .maxFontScale(1)
+                            .fontColor([this.store.palette.iconSecondary])
+                            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                         }
-                        .width(24)
-                        .height(24)
+                        .width(OrbitTokens.HIT_COMPACT)
+                        .height(OrbitTokens.HIT_COMPACT)
                         .padding(0)
                         .backgroundColor(Color.Transparent)
+                        .flexShrink(0)
                         .accessibilityText($r('app.string.browser_more_a11y'))
-                        .bindMenu(this.renderProxyLinkMenu((script.proxy_url ?? '').trim()))
+                        .bindMenu(
+                          this.renderProxyLinkMenu(ri.item.proxyUrl),
+                          orbitNativeMenuOptions(Placement.BottomRight)
+                        )
                       }
                       .width('100%')
                       .alignItems(VerticalAlign.Center)
@@ -317,44 +402,59 @@ export struct WorkspaceScriptsSheet {
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
 
-                  if (script.status.toLowerCase() === 'running') {
+                  if (ri.item.isRunning) {
                     Button($r('app.string.scripts_stop'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(
                         orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
                       )
-                      .height(30)
-                      .padding({ left: 12, right: 12 })
-                      .onClick(() => {
-                        this.store.stopWorkspaceScript(this.hostId, this.workspaceId, script.name);
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({
+                        left: OrbitTokens.SPACE_MD,
+                        right: OrbitTokens.SPACE_MD,
+                        top: OrbitTokens.SPACE_SM,
+                        bottom: OrbitTokens.SPACE_SM
+                      })
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                      .flexShrink(0)
+                      .onClick((): void => {
+                        this.store.stopWorkspaceScript(this.hostId, this.workspaceId, ri.item.script.name);
                       })
                   } else {
                     Button($r('app.string.scripts_start'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(
                         orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
                       )
-                      .height(30)
-                      .padding({ left: 12, right: 12 })
-                      .onClick(() => {
-                        this.store.startWorkspaceScript(this.hostId, this.workspaceId, script.name);
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({
+                        left: OrbitTokens.SPACE_MD,
+                        right: OrbitTokens.SPACE_MD,
+                        top: OrbitTokens.SPACE_SM,
+                        bottom: OrbitTokens.SPACE_SM
+                      })
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                      .flexShrink(0)
+                      .onClick((): void => {
+                        this.store.startWorkspaceScript(this.hostId, this.workspaceId, ri.item.script.name);
                       })
                   }
                 }
                 .width('100%')
                 .padding(OrbitTokens.SPACE_MD)
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                .attributeModifier(this.cardSurfaceMod)
                 .alignItems(VerticalAlign.Center)
               }
-            },
-            (script: WorkspaceScriptInfoDto): string =>
-              `ws_script_${this.workspaceId}_${script.name}_${script.status}_${script.last_error ?? ''}`
-          )
+            })
+            .key((row: WorkspaceScriptRowVm): string => `ws_script_${this.workspaceId}_${row.script.name}`)
+            .virtualScroll({ totalCount: this.scriptRows.length })
         }
         .width('100%')
         .layoutWeight(1)
+        .cachedCount(6)
         .padding({
           left: OrbitTokens.SPACE_LG,
           right: OrbitTokens.SPACE_LG,
+          top: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
         })
         .edgeEffect(EdgeEffect.None)

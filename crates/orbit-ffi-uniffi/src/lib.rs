@@ -8956,6 +8956,7 @@ mod tests {
         let offer = orbit_crypto::PairingOffer {
             host_id: "host_1".into(),
             hostname: "orbit-dev".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,

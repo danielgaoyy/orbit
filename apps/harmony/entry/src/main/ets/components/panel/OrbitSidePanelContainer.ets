@@ -7,6 +7,7 @@ import {
 import {
   OrbitSerializedSheetHost,
   OrbitShellStore,
+  clampSidePanelWidthForBreakpoint,
   syncCompactSidePanelSheetHost
 } from '../../model/stores/OrbitShellStore';
 import { OrbitTokens } from '../../theme/OrbitTokens';
@@ -24,7 +25,7 @@ export function resolveCompactSidePanelTitle(
   inPlaceFilePreview: boolean = false
 ): ResourceStr {
   if (tab === null) {
-    return $r('app.string.sidepanel_tile_files');
+    return $r('app.string.side_panel_launchpad_title');
   }
   if (tab.kind === 'file' || (tab.kind === 'files' && inPlaceFilePreview)) {
     return $r('app.string.sidepanel_tile_file_preview');
@@ -120,14 +121,18 @@ struct OrbitCompactSheetPanelContent {
           OrbitSidePanelLaunchpad({
             boundHostId: this.launchpadHostId,
             boundAgentId: this.launchpadAgentId,
-            boundCwd: this.launchpadCwd
+            boundCwd: this.launchpadCwd,
+            compactSheetMode: true
           })
         }
       }
       .width('100%')
       .layoutWeight(1)
 
-      if (this.store.keyboardHeightVp > 0) {
+      if (
+        this.store.keyboardHeightVp > 0 &&
+        this.store.windowWidthVp < OrbitTokens.BP_FOLDABLE_MIN
+      ) {
         Column()
           .width('100%')
           .height(this.store.keyboardHeightVp)
@@ -159,6 +164,7 @@ export struct OrbitSidePanelContainer {
   @Local private smSheetOpen: boolean = false;
   @Local private smSheetPresentationId: number = 0;
   @Local private isDraggingWidth: boolean = false;
+  @Local private dragPreviewWidthVp: number = 360;
   @Local private sidePanelStore: OrbitSidePanelStore = orbitRuntime().sidePanelStore;
   @Local private shellStore: OrbitShellStore = orbitRuntime().shellStore;
   private dragStartWidthVp: number = 360;
@@ -168,6 +174,23 @@ export struct OrbitSidePanelContainer {
 
   aboutToAppear(): void {
     this.syncSmSheetBinding();
+  }
+
+  aboutToDisappear(): void {
+    this.isDraggingWidth = false;
+  }
+
+  private clampDragWidthVp(targetW: number): number {
+    const bp = this.shellStore.breakpoint;
+    const sidebarW = bp === 'lg' && !this.shellStore.isSidebarCollapsed
+      ? this.shellStore.sidebarWidthLgVp
+      : 0;
+    return clampSidePanelWidthForBreakpoint(
+      targetW,
+      bp === 'sm' ? 'lg' : bp,
+      this.shellStore.windowWidthVp,
+      sidebarW
+    );
   }
 
   @Monitor(
@@ -366,23 +389,25 @@ export struct OrbitSidePanelContainer {
         .accessibilityText($r('app.string.side_panel_resize_a11y'))
         .gesture(
           PanGesture({ direction: PanDirection.Horizontal, distance: 2 })
-            .onActionStart(() => {
+            .onActionStart((): void => {
               this.isDraggingWidth = true;
               this.dragStartWidthVp = this.inlineWidthVp;
+              this.dragPreviewWidthVp = this.inlineWidthVp;
             })
-            .onActionUpdate((event: GestureEvent) => {
+            .onActionUpdate((event: GestureEvent): void => {
               // Dragging left (negative offsetX) expands the right panel.
               const targetW = this.dragStartWidthVp - event.offsetX;
-              this.store.shellStore.setSidePanelWidthVp(targetW, false);
-              this.store.sidePanelStore.setWidthVp(this.store.shellStore.sidePanelWidthVp);
+              this.dragPreviewWidthVp = this.clampDragWidthVp(targetW);
             })
-            .onActionEnd(() => {
+            .onActionEnd((): void => {
+              const finalW = this.dragPreviewWidthVp;
               this.isDraggingWidth = false;
-              this.store.shellStore.setSidePanelWidthVp(this.store.shellStore.sidePanelWidthVp, true);
-              this.store.sidePanelStore.setWidthVp(this.store.shellStore.sidePanelWidthVp);
+              this.store.shellStore.setSidePanelWidthVp(finalW, true);
+              this.store.sidePanelStore.setWidthVp(this.store.shellStore.sidePanelWidthVp, true);
             })
-            .onActionCancel(() => {
+            .onActionCancel((): void => {
               this.isDraggingWidth = false;
+              this.dragPreviewWidthVp = this.dragStartWidthVp;
             })
         )
 
@@ -392,7 +417,7 @@ export struct OrbitSidePanelContainer {
         .layoutWeight(1)
         .height('100%')
       }
-      .width(this.inlineWidthVp)
+      .width(this.isDraggingWidth ? this.dragPreviewWidthVp : this.inlineWidthVp)
       .height('100%')
       .backgroundColor(this.store.palette.canvas)
     }

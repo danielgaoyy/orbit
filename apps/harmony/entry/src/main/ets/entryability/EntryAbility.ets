@@ -75,20 +75,49 @@ function extractAvoidInsetsPx(
   screenWidthPx: number,
   screenHeightPx: number
 ): OrbitEdgeInsetsPx {
+  let bottomPx: number = 0;
+  if (area.bottomRect.height > 0) {
+    bottomPx = area.bottomRect.height;
+    if (screenHeightPx > 0 && area.bottomRect.top > 0) {
+      const fromBottom = screenHeightPx - area.bottomRect.top;
+      if (fromBottom > bottomPx && fromBottom <= Math.round(screenHeightPx * 0.35)) {
+        bottomPx = fromBottom;
+      }
+    }
+  }
+  let rightPx: number = 0;
+  if (area.rightRect.width > 0) {
+    rightPx = area.rightRect.width;
+    if (screenWidthPx > 0 && area.rightRect.left > 0) {
+      const fromRight = screenWidthPx - area.rightRect.left;
+      if (fromRight > rightPx && fromRight <= Math.round(screenWidthPx * 0.35)) {
+        rightPx = fromRight;
+      }
+    }
+  }
   return {
     top: area.topRect.height > 0 ? area.topRect.top + area.topRect.height : 0,
-    bottom: area.bottomRect.height > 0
-      ? (screenHeightPx > 0
-        ? Math.max(area.bottomRect.height, screenHeightPx - area.bottomRect.top)
-        : area.bottomRect.height)
-      : 0,
+    bottom: bottomPx,
     left: area.leftRect.width > 0 ? area.leftRect.left + area.leftRect.width : 0,
-    right: area.rightRect.width > 0
-      ? (screenWidthPx > 0
-        ? Math.max(area.rightRect.width, screenWidthPx - area.rightRect.left)
-        : area.rightRect.width)
-      : 0
+    right: rightPx
   };
+}
+
+function resolveKeyboardAvoidAreaHeightPx(
+  area: window.AvoidArea,
+  windowHeightPx: number
+): number {
+  const rect = area.bottomRect;
+  if (rect.height <= 0) {
+    return 0;
+  }
+  if (windowHeightPx <= 0) {
+    return rect.height;
+  }
+  const raw = rect.top > 0 && rect.top < windowHeightPx
+    ? Math.max(rect.height, windowHeightPx - rect.top)
+    : rect.height;
+  return Math.min(raw, Math.round(windowHeightPx * 0.78));
 }
 
 function resolveKeyboardAnimateParam(
@@ -805,10 +834,28 @@ export default class EntryAbility extends UIAbility {
         this.floatNavInsets = zeroInsets();
       }
       const kbArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD);
-      this.keyboardVp = kbArea.bottomRect.height > 0 ? uiCtx.px2vp(kbArea.bottomRect.height) : 0;
+      const kbPx = resolveKeyboardAvoidAreaHeightPx(kbArea, windowH);
+      const nextKbVp = kbPx > 0 ? Math.max(0, Math.round(uiCtx.px2vp(kbPx))) : 0;
+      if (!(nextKbVp > 0 && this.keyboardVp === 0 && (Date.now() - this.lastWillHideAtMs) < 180)) {
+        this.keyboardVp = nextKbVp;
+      }
       this.publishMergedSafeArea(uiCtx);
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'Failed to query avoid areas', err as Object);
+    }
+  }
+
+  private publishWindowRectSize(mainWin: window.Window, uiCtx: UIContext): void {
+    try {
+      const props = mainWin.getWindowProperties();
+      if (props.windowRect.width > 0 || props.windowRect.height > 0) {
+        OrbitHarmonyStore.getInstance().updateWindowSize(
+          uiCtx.px2vp(props.windowRect.width),
+          uiCtx.px2vp(props.windowRect.height)
+        );
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'WindowRect query failed', err as Object);
     }
   }
 
@@ -828,6 +875,7 @@ export default class EntryAbility extends UIAbility {
 
   private async setupImmersiveWindow(windowStage: window.WindowStage): Promise<void> {
     try {
+      this.unregisterWindowListeners();
       const mainWin = windowStage.getMainWindowSync();
       this.mainWin = mainWin;
       orbitBindThemeWindow(mainWin);
@@ -838,6 +886,10 @@ export default class EntryAbility extends UIAbility {
       // abrupt un-animated snap on show vs animated hide while keeping TopBar pinned at top).
       // Modal bindSheets keep their own independent SheetKeyboardAvoidMode.
       uiCtx.setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
+      // Publish initial window dimensions and avoid areas synchronously before IPC awaits
+      // so frame 1 paints at the real breakpoint and safe-area insets with zero flash.
+      this.publishWindowRectSize(mainWin, uiCtx);
+      this.queryAndPublishAllAvoidAreas(mainWin, uiCtx);
 
       this.avoidAreaHandler = (opts: window.AvoidAreaOptions): void => {
         try {
@@ -858,13 +910,8 @@ export default class EntryAbility extends UIAbility {
             this.floatNavInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
             this.publishMergedSafeArea(uiCtx);
           } else if (opts.type === window.AvoidAreaType.TYPE_KEYBOARD) {
-            const nextKbVp = opts.area.bottomRect.height > 0
-              ? Math.max(0, Math.round(uiCtx.px2vp(opts.area.bottomRect.height)))
-              : 0;
-            orbitLogInfo(
-              'OrbitEntry',
-              `avoidAreaChange(TYPE_KEYBOARD) bottomPx=${opts.area.bottomRect.height} nextKbVp=${nextKbVp} prevKbVp=${this.keyboardVp}`
-            );
+            const kbPx = resolveKeyboardAvoidAreaHeightPx(opts.area, windowH);
+            const nextKbVp = kbPx > 0 ? Math.max(0, Math.round(uiCtx.px2vp(kbPx))) : 0;
             // Ignore stale non-zero avoidArea notifications immediately after keyboardWillHide.
             if (nextKbVp > 0 && this.keyboardVp === 0 && (Date.now() - this.lastWillHideAtMs) < 180) {
               return;
@@ -894,10 +941,6 @@ export default class EntryAbility extends UIAbility {
               const winRect = this.resolveWindowPixelRect(mainWin);
               const kbPx = resolveKeyboardEndHeightPx(info, winRect[0], winRect[2]);
               const nextKbVp = kbPx > 0 ? Math.max(0, Math.round(uiCtx.px2vp(kbPx))) : 0;
-              orbitLogInfo(
-                'OrbitEntry',
-                `keyboardWillShow animated=${String(info.animated)} cfg=${JSON.stringify(info.config ?? null)} endRect=${JSON.stringify(info.endRect)} winTop=${winRect[0]} winH=${winRect[2]} nextKbVp=${nextKbVp}`
-              );
               this.keyboardVp = nextKbVp;
               const store = OrbitHarmonyStore.getInstance();
               const animParam = resolveKeyboardAnimateParam(info, store.reducedMotion);
@@ -911,10 +954,6 @@ export default class EntryAbility extends UIAbility {
           this.keyboardWillHideHandler = (info: window.KeyboardInfo): void => {
             try {
               this.lastWillHideAtMs = Date.now();
-              orbitLogInfo(
-                'OrbitEntry',
-                `keyboardWillHide animated=${String(info.animated)} cfg=${JSON.stringify(info.config ?? null)} endRect=${JSON.stringify(info.endRect)}`
-              );
               this.keyboardVp = 0;
               const store = OrbitHarmonyStore.getInstance();
               const animParam = resolveKeyboardAnimateParam(info, store.reducedMotion);
@@ -950,6 +989,9 @@ export default class EntryAbility extends UIAbility {
         } catch (err) {
           orbitLogWarn('OrbitEntry', 'setWindowLayoutFullScreen not applied', err as Object);
         }
+        if (this.mainWin !== mainWin) {
+          return;
+        }
       }
 
       orbitApplyWindowSystemBars(OrbitHarmonyStore.getInstance().palette.isDark);
@@ -961,21 +1003,13 @@ export default class EntryAbility extends UIAbility {
         } catch (err) {
           orbitLogWarn('OrbitEntry', 'setFloatNavigationAvoidAreaEnabled unavailable', err as Object);
         }
+        if (this.mainWin !== mainWin) {
+          return;
+        }
       }
 
       this.queryAndPublishAllAvoidAreas(mainWin, uiCtx);
-
-      try {
-        const props = mainWin.getWindowProperties();
-        if (props.windowRect.width > 0 || props.windowRect.height > 0) {
-          OrbitHarmonyStore.getInstance().updateWindowSize(
-            uiCtx.px2vp(props.windowRect.width),
-            uiCtx.px2vp(props.windowRect.height)
-          );
-        }
-      } catch (err) {
-        orbitLogWarn('OrbitEntry', 'Initial windowRect query failed', err as Object);
-      }
+      this.publishWindowRectSize(mainWin, uiCtx);
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'Immersive window setup failed', err as Object);
     }

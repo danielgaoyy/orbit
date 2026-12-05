@@ -60,6 +60,278 @@ export interface TopBarDisplayModel {
   readonly isCwdUnset: boolean;
 }
 
+export interface TopBarSubtitleParts {
+  readonly isSplit: boolean;
+  readonly leadingText: string;
+  readonly separator: string;
+  readonly trailingText: string;
+  readonly trailingIsSelectProject: boolean;
+}
+
+export interface SidebarProjectRowShrinkSpec {
+  readonly titleFlexShrink: number;
+  readonly titleMinWidthVp: number;
+  readonly hostFlexShrink: number;
+  readonly hostMinWidthVp: number;
+}
+
+const COMPACT_HOST_MAX_FULL_LEN: number = 18;
+const IPV4_PATTERN: RegExp = /^\d{1,3}(\.\d{1,3}){3}$/;
+const LOCAL_MDNS_SUFFIX: string = '.local';
+const SIDEBAR_TITLE_PROTECT_MAX_UNITS: number = 6;
+const SIDEBAR_TITLE_FLOOR_MIN_UNITS: number = 8;
+const SIDEBAR_HOST_SHORT_MAX_UNITS: number = 4;
+const SIDEBAR_HOST_FLOOR_MIN_UNITS: number = 8;
+const SIDEBAR_ROW_SEGMENT_MIN_WIDTH_VP: number = 44;
+
+/**
+ * Compacts long FQDN hostnames (e.g. `ip-172-31-10-220.ap-southeast-1.compute.internal` ->
+ * `ip-172-31-10-220`) for narrow mobile header subtitle rows while keeping short names,
+ * human-friendly custom names containing spaces, and raw IPv4/IPv6 addresses intact.
+ * The full untruncated hostname remains visible inside the header workspace popover menu.
+ */
+export function formatCompactHeaderHostLabel(rawHostName: string): string {
+  const clean = rawHostName.trim();
+  if (clean.length <= COMPACT_HOST_MAX_FULL_LEN) {
+    return clean;
+  }
+  if (clean.indexOf(' ') >= 0 || clean.indexOf(':') >= 0 || IPV4_PATTERN.test(clean)) {
+    return clean;
+  }
+  const dotIdx = clean.indexOf('.');
+  if (dotIdx >= 2) {
+    return clean.slice(0, dotIdx);
+  }
+  return clean;
+}
+
+function compactSingleSidebarHostLabel(clean: string): string {
+  const base = formatCompactHeaderHostLabel(clean);
+  if (base.indexOf(' ') >= 0 || base.indexOf(':') >= 0 || IPV4_PATTERN.test(base)) {
+    return base;
+  }
+  if (
+    base.length - LOCAL_MDNS_SUFFIX.length >= 2 &&
+    base.toLowerCase().endsWith(LOCAL_MDNS_SUFFIX)
+  ) {
+    return base.slice(0, base.length - LOCAL_MDNS_SUFFIX.length);
+  }
+  return base;
+}
+
+function stripSharedTrailingDomainLabels(target: string, peers: string[]): string {
+  const targetParts = target.split('.');
+  if (targetParts.length <= 1) {
+    return target;
+  }
+  let sharedSuffixCount = targetParts.length - 1;
+  for (let i = 0; i < peers.length; i += 1) {
+    const peerParts = peers[i].split('.');
+    const maxComparable = Math.min(sharedSuffixCount, peerParts.length - 1);
+    let matched = 0;
+    while (
+      matched < maxComparable &&
+      targetParts[targetParts.length - 1 - matched].toLowerCase() ===
+        peerParts[peerParts.length - 1 - matched].toLowerCase()
+    ) {
+      matched += 1;
+    }
+    sharedSuffixCount = matched;
+    if (sharedSuffixCount === 0) {
+      return target;
+    }
+  }
+  const kept = targetParts.slice(0, targetParts.length - sharedSuffixCount).join('.');
+  return kept.length >= 2 ? kept : target;
+}
+
+/**
+ * Compacts host display names for narrow sidebar rows while preserving distinguishability
+ * across paired hosts:
+ * - Reuses `formatCompactHeaderHostLabel` for long FQDN trimming (> 18 chars).
+ * - Additionally strips a trailing case-insensitive `.local` mDNS suffix when prefix length >= 2
+ *   (e.g. `MacBook-Pro.local` -> `MacBook-Pro`), leaving short non-`.local` domains, names with
+ *   spaces, and IPv4/IPv6 addresses intact.
+ * - When distinct entries in `peerHostNames` would collapse to the same compacted label
+ *   (e.g. `dev.us-east.internal.corp` and `dev.eu-west.internal.corp`), strips only their shared
+ *   trailing DNS labels (`dev.us-east` / `dev.eu-west`) or falls back to the raw trimmed name if
+ *   a collision would remain.
+ */
+export function formatCompactSidebarHostLabel(
+  rawHostName: string,
+  peerHostNames: string[] = []
+): string {
+  const clean = rawHostName.trim();
+  if (clean.length === 0) {
+    return '';
+  }
+  const candidate = compactSingleSidebarHostLabel(clean);
+  if (candidate === clean || peerHostNames.length <= 1) {
+    return candidate;
+  }
+  const cleanLower = clean.toLowerCase();
+  const candidateLower = candidate.toLowerCase();
+  const collidingPeers: string[] = [];
+  for (let i = 0; i < peerHostNames.length; i += 1) {
+    const peerClean = peerHostNames[i].trim();
+    if (peerClean.length === 0) {
+      continue;
+    }
+    const peerLower = peerClean.toLowerCase();
+    if (peerLower === cleanLower) {
+      continue;
+    }
+    if (compactSingleSidebarHostLabel(peerClean).toLowerCase() === candidateLower) {
+      collidingPeers.push(peerClean);
+    }
+  }
+  if (collidingPeers.length === 0) {
+    return candidate;
+  }
+  const trimmed = stripSharedTrailingDomainLabels(clean, collidingPeers);
+  if (trimmed === clean) {
+    return clean;
+  }
+  const trimmedLower = trimmed.toLowerCase();
+  for (let i = 0; i < peerHostNames.length; i += 1) {
+    const peerClean = peerHostNames[i].trim();
+    if (peerClean.length === 0) {
+      continue;
+    }
+    const peerLower = peerClean.toLowerCase();
+    if (peerLower === cleanLower) {
+      continue;
+    }
+    if (
+      peerLower === trimmedLower ||
+      compactSingleSidebarHostLabel(peerClean).toLowerCase() === trimmedLower
+    ) {
+      return clean;
+    }
+  }
+  return trimmed;
+}
+
+function estimateCompactDisplayUnits(text: string): number {
+  const clean = text.trim();
+  let units = 0;
+  for (let i = 0; i < clean.length; i += 1) {
+    const code = clean.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < clean.length) {
+      const next = clean.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        units += 2;
+        i += 1;
+        continue;
+      }
+    }
+    units += code <= 0x7F ? 1 : 2;
+  }
+  return units;
+}
+
+/**
+ * Balances `flexShrink` weights and minimum-width floors between the project name and adjacent
+ * compact host label inside `OrbitSidebarProjectRow`:
+ * - Protects short project names (<= 6 display units, e.g. `Orbit`, `Agent`, `鸿蒙`) from
+ *   truncating next to an ultra-long dotless host name.
+ * - Assigns higher shrink weight (`2` vs `1`) to longer host labels so long project titles keep
+ *   primary legibility.
+ * - Avoids inflating short labels with artificial `minWidth` whitespace while keeping long labels
+ *   (>= 8 display units) legible (`44 vp` floor; combined floor `110 vp` fits the narrowest
+ *   `240 vp` collapsed sidebar without overflowing).
+ */
+export function resolveSidebarProjectRowShrink(
+  projectName: string,
+  hostLabel: string
+): SidebarProjectRowShrinkSpec {
+  const titleUnits = estimateCompactDisplayUnits(projectName);
+  const hostUnits = estimateCompactDisplayUnits(hostLabel);
+  if (hostUnits === 0) {
+    return {
+      titleFlexShrink: 1,
+      titleMinWidthVp: 0,
+      hostFlexShrink: 0,
+      hostMinWidthVp: 0
+    };
+  }
+  return {
+    titleFlexShrink: titleUnits <= SIDEBAR_TITLE_PROTECT_MAX_UNITS ? 0 : 1,
+    titleMinWidthVp: titleUnits >= SIDEBAR_TITLE_FLOOR_MIN_UNITS ? SIDEBAR_ROW_SEGMENT_MIN_WIDTH_VP : 0,
+    hostFlexShrink: hostUnits <= SIDEBAR_HOST_SHORT_MAX_UNITS ? 1 : 2,
+    hostMinWidthVp: hostUnits >= SIDEBAR_HOST_FLOOR_MIN_UNITS ? SIDEBAR_ROW_SEGMENT_MIN_WIDTH_VP : 0
+  };
+}
+
+/**
+ * Splits multi-segment subtitle kinds (`host_worktree`, `host_repo`, `repo_branch`,
+ * `host_select_project`) so the UI can allocate higher shrink priority to the leading host/repo
+ * segment and keep the git branch / project name legible beside the trailing dropdown chevron.
+ */
+export function resolveTopBarSubtitleParts(model: TopBarDisplayModel): TopBarSubtitleParts {
+  if (model.subtitleKind === 'host_worktree') {
+    const host = formatCompactHeaderHostLabel(model.subtitleHostName);
+    const branch = model.subtitleTarget.trim();
+    if (host.length > 0 && branch.length > 0) {
+      return {
+        isSplit: true,
+        leadingText: host,
+        separator: '·',
+        trailingText: branch,
+        trailingIsSelectProject: false
+      };
+    }
+  }
+  if (model.subtitleKind === 'host_repo') {
+    const host = formatCompactHeaderHostLabel(model.subtitleHostName);
+    const repo = model.subtitleTarget.trim();
+    if (host.length > 0 && repo.length > 0) {
+      return {
+        isSplit: true,
+        leadingText: host,
+        separator: '/',
+        trailingText: repo,
+        trailingIsSelectProject: false
+      };
+    }
+  }
+  if (model.subtitleKind === 'repo_branch') {
+    const branch = model.subtitleTarget.trim();
+    const suffix = ` · ${branch}`;
+    if (branch.length > 0 && model.subtitleText.endsWith(suffix)) {
+      const repo = model.subtitleText.slice(0, model.subtitleText.length - suffix.length).trim();
+      if (repo.length > 0) {
+        return {
+          isSplit: true,
+          leadingText: repo,
+          separator: '·',
+          trailingText: branch,
+          trailingIsSelectProject: false
+        };
+      }
+    }
+  }
+  if (model.subtitleKind === 'host_select_project') {
+    const host = formatCompactHeaderHostLabel(model.subtitleHostName);
+    if (host.length > 0) {
+      return {
+        isSplit: true,
+        leadingText: host,
+        separator: '·',
+        trailingText: '',
+        trailingIsSelectProject: true
+      };
+    }
+  }
+  return {
+    isSplit: false,
+    leadingText: '',
+    separator: '',
+    trailingText: model.subtitleText,
+    trailingIsSelectProject: false
+  };
+}
+
 export function isWorkspaceCwdUnset(activeCwd: string): boolean {
   const clean = activeCwd.trim();
   return clean.length === 0 || clean === '~';

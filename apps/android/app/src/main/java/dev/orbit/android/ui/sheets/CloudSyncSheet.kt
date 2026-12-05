@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.PersistableBundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,24 +20,26 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -53,12 +56,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.orbit.android.R
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -128,22 +139,14 @@ fun CloudSyncSheet(
                     text = stringResource(R.string.w2_settings_item_cloud_sync),
                     style = typography.title,
                     color = colors.fgPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .clickable { onDismiss() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.w2_settings_close),
-                        tint = colors.fgSecondary,
-                        size = 18.dp,
-                    )
-                }
+                OrbitSheetCloseButton(
+                    onClick = onDismiss,
+                    contentDescription = stringResource(R.string.w2_settings_close),
+                )
             }
 
             HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
@@ -243,7 +246,7 @@ internal fun CloudSyncContent(
     if (confirmDisconnect) {
         AlertDialog(
             onDismissRequest = { confirmDisconnect = false },
-            containerColor = colors.elevated,
+            containerColor = colors.surfaceOverlay,
             titleContentColor = colors.fgPrimary,
             textContentColor = colors.fgSecondary,
             title = {
@@ -331,6 +334,7 @@ internal fun CloudSyncContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .semantics(mergeDescendants = true) {}
                     .padding(horizontal = OrbitSpacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -376,39 +380,45 @@ internal fun CloudSyncContent(
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(colors.subtleFill)
-                                        .padding(OrbitSpacing.md),
+                                        .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = 6.dp, bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
                                     Text(
                                         text = deviceFlow.userCode,
-                                        style = typography.title,
+                                        style = typography.title.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontFeatureSettings = "tnum",
+                                            letterSpacing = 1.sp,
+                                        ),
                                         color = colors.fgPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
                                     )
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { copyText("Device code", deviceFlow.userCode) }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    TextButton(
+                                        onClick = { copyText("Device code", deviceFlow.userCode) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     ) {
                                         OrbitLucideIcon(
                                             iconRes = OrbitLucideIcons.Copy,
-                                            contentDescription = stringResource(R.string.w2_settings_action_copy),
+                                            contentDescription = null,
                                             tint = colors.primary,
                                             size = 14.dp,
                                         )
+                                        Spacer(modifier = Modifier.size(4.dp))
                                         Text(
                                             text = stringResource(R.string.w2_settings_action_copy),
                                             style = typography.metaSemiBold,
                                             color = colors.primary,
+                                            maxLines = 1,
                                         )
                                     }
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     PrimaryCloudButton(
                                         label = stringResource(R.string.w2_settings_sync_copy_open_github),
@@ -421,17 +431,21 @@ internal fun CloudSyncContent(
                                     )
                                     Box(
                                         modifier = Modifier
-                                            .heightIn(min = 42.dp)
+                                            .heightIn(min = OrbitSpacing.touchTarget)
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(colors.subtleFill)
-                                            .clickable { onCancelDeviceFlow() }
-                                            .padding(horizontal = OrbitSpacing.md),
+                                            .clickable(role = Role.Button) {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                onCancelDeviceFlow()
+                                            }
+                                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
                                             text = stringResource(R.string.w2_settings_action_cancel),
                                             style = typography.subheadMedium,
                                             color = colors.fgSecondary,
+                                            maxLines = 1,
                                         )
                                     }
                                 }
@@ -487,38 +501,42 @@ internal fun CloudSyncContent(
                                             },
                                             modifier = Modifier.weight(1f),
                                         )
-                                        Text(
-                                            text = stringResource(R.string.w2_settings_sync_create_pat),
-                                            style = typography.metaSemiBold,
-                                            color = colors.primary,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable {
-                                                    openUrl(
-                                                        "https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync"
-                                                    )
-                                                }
-                                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                                        )
+                                        TextButton(
+                                            onClick = {
+                                                openUrl(
+                                                    "https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync"
+                                                )
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.w2_settings_sync_create_pat),
+                                                style = typography.metaSemiBold,
+                                                color = colors.primary,
+                                                maxLines = 1,
+                                            )
+                                        }
                                     }
                                 }
 
-                                Text(
-                                    text = if (useTokenAuth) {
-                                        stringResource(R.string.w2_settings_sync_use_device)
-                                    } else {
-                                        stringResource(R.string.w2_settings_sync_use_token)
+                                TextButton(
+                                    onClick = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        useTokenAuth = !useTokenAuth
+                                        localValidationError = null
                                     },
-                                    style = typography.metaMedium,
-                                    color = colors.fgMuted,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            useTokenAuth = !useTokenAuth
-                                            localValidationError = null
-                                        }
-                                        .padding(vertical = 4.dp),
-                                )
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = if (useTokenAuth) {
+                                            stringResource(R.string.w2_settings_sync_use_device)
+                                        } else {
+                                            stringResource(R.string.w2_settings_sync_use_token)
+                                        },
+                                        style = typography.metaMedium,
+                                        color = colors.fgMuted,
+                                    )
+                                }
                             }
                         }
 
@@ -546,15 +564,17 @@ internal fun CloudSyncContent(
                                         color = colors.fgSecondary,
                                     )
                                 }
-                                Text(
-                                    text = stringResource(R.string.w2_settings_sync_disconnect),
-                                    style = typography.metaSemiBold,
-                                    color = colors.dangerRemoved,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { confirmDisconnect = true }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
+                                TextButton(
+                                    onClick = { confirmDisconnect = true },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.w2_settings_sync_disconnect),
+                                        style = typography.metaSemiBold,
+                                        color = colors.dangerRemoved,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
 
                             generatedRecoveryKey?.let { key ->
@@ -563,7 +583,7 @@ internal fun CloudSyncContent(
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(colors.subtleFill)
-                                        .padding(OrbitSpacing.sm),
+                                        .padding(start = OrbitSpacing.sm, end = OrbitSpacing.xs, top = 4.dp, bottom = OrbitSpacing.sm),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Row(
@@ -575,17 +595,26 @@ internal fun CloudSyncContent(
                                             text = stringResource(R.string.w2_settings_sync_recovery_key),
                                             style = typography.metaSemiBold,
                                             color = colors.directAdded,
+                                            modifier = Modifier.weight(1f),
                                         )
-                                        Text(
-                                            text = stringResource(R.string.w2_settings_action_copy),
-                                            style = typography.metaSemiBold,
-                                            color = colors.primary,
-                                            modifier = Modifier.clickable {
-                                                copyText("Recovery Key", key, sensitive = true)
-                                            },
-                                        )
+                                        TextButton(
+                                            onClick = { copyText("Recovery Key", key, sensitive = true) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.w2_settings_action_copy),
+                                                style = typography.metaSemiBold,
+                                                color = colors.primary,
+                                                maxLines = 1,
+                                            )
+                                        }
                                     }
-                                    Text(text = key, style = typography.code, color = colors.fgPrimary)
+                                    Text(
+                                        text = key,
+                                        style = typography.code,
+                                        color = colors.fgPrimary,
+                                        modifier = Modifier.padding(end = OrbitSpacing.xs),
+                                    )
                                 }
                             }
 
@@ -645,10 +674,12 @@ internal fun CloudSyncContent(
                                 if (status?.remoteVaultExists != true) {
                                     Row(
                                         modifier = Modifier
-                                            .heightIn(min = 42.dp)
+                                            .heightIn(min = OrbitSpacing.touchTarget)
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(colors.subtleFill)
-                                            .clickable {
+                                            .semantics(mergeDescendants = true) {}
+                                            .clickable(role = Role.Button) {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
                                                 scope.launch {
                                                     val rec = onGeneratePassphrase()
                                                     if (rec.isNotBlank()) {
@@ -658,7 +689,7 @@ internal fun CloudSyncContent(
                                                     }
                                                 }
                                             }
-                                            .padding(horizontal = OrbitSpacing.md),
+                                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
@@ -672,6 +703,7 @@ internal fun CloudSyncContent(
                                             text = stringResource(R.string.w2_settings_sync_generate),
                                             style = typography.metaSemiBold,
                                             color = colors.fgPrimary,
+                                            maxLines = 1,
                                         )
                                     }
                                 }
@@ -698,49 +730,71 @@ internal fun CloudSyncContent(
                                         text = "${status?.syncedHostCount ?: 0u} hosts · ${status?.syncedProjectCount ?: 0u} projects · rev #${status?.lastVaultRevision ?: 0uL}",
                                         style = typography.meta,
                                         color = colors.fgMuted,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
 
-                                Row(
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.primary)
-                                        .clickable(enabled = !isBusy) {
-                                            haptics.perform(OrbitHapticTier.ACTION)
-                                            onSyncNow()
-                                        }
-                                        .padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                val syncContentColor = if (!isBusy) colors.onPrimary else colors.fgMuted
+                                Button(
+                                    onClick = {
+                                        haptics.perform(OrbitHapticTier.ACTION)
+                                        onSyncNow()
+                                    },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.primary,
+                                        contentColor = colors.onPrimary,
+                                        disabledContainerColor = colors.subtleFill,
+                                        disabledContentColor = colors.fgMuted,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.heightIn(min = 40.dp),
                                 ) {
                                     if (isBusy) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(13.dp),
                                             strokeWidth = 1.8.dp,
-                                            color = colors.onPrimary,
+                                            color = syncContentColor,
                                         )
                                     } else {
                                         OrbitLucideIcon(
                                             iconRes = OrbitLucideIcons.RefreshCw,
                                             contentDescription = null,
-                                            tint = colors.onPrimary,
+                                            tint = syncContentColor,
                                             size = 14.dp,
                                         )
                                     }
+                                    Spacer(modifier = Modifier.size(6.dp))
                                     Text(
                                         text = stringResource(R.string.w2_settings_sync_now),
                                         style = typography.metaSemiBold,
-                                        color = colors.onPrimary,
+                                        color = syncContentColor,
+                                        maxLines = 1,
                                     )
                                 }
                             }
 
                             HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
 
+                            val autoSyncOn = status?.autoSyncEnabled == true
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .toggleable(
+                                        value = autoSyncOn,
+                                        role = Role.Switch,
+                                        onValueChange = { next ->
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            onSetAutoSync(next)
+                                        },
+                                    )
+                                    .padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -755,12 +809,9 @@ internal fun CloudSyncContent(
                                     )
                                 }
                                 Switch(
-                                    checked = status?.autoSyncEnabled == true,
-                                    onCheckedChange = {
-                                        haptics.perform(OrbitHapticTier.SELECTION)
-                                        onSetAutoSync(it)
-                                    },
-                                    colors = SwitchDefaults.colors(checkedTrackColor = colors.directAdded),
+                                    checked = autoSyncOn,
+                                    onCheckedChange = null,
+                                    colors = orbitSwitchColors(),
                                 )
                             }
 
@@ -772,13 +823,9 @@ internal fun CloudSyncContent(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 status?.gistHtmlUrl?.takeIf { it.isNotBlank() }?.let { url ->
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { openUrl(url) }
-                                            .padding(vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    TextButton(
+                                        onClick = { openUrl(url) },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                                     ) {
                                         OrbitLucideIcon(
                                             iconRes = OrbitLucideIcons.ArrowUpRight,
@@ -786,23 +833,27 @@ internal fun CloudSyncContent(
                                             tint = colors.fgSecondary,
                                             size = 14.dp,
                                         )
+                                        Spacer(modifier = Modifier.size(4.dp))
                                         Text(
                                             text = stringResource(R.string.w2_settings_sync_view_gist),
                                             style = typography.metaMedium,
                                             color = colors.fgSecondary,
+                                            maxLines = 1,
                                         )
                                     }
                                 } ?: Spacer(modifier = Modifier.size(1.dp))
 
-                                Text(
-                                    text = stringResource(R.string.w2_settings_sync_disconnect),
-                                    style = typography.metaSemiBold,
-                                    color = colors.dangerRemoved,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { confirmDisconnect = true }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
+                                TextButton(
+                                    onClick = { confirmDisconnect = true },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.w2_settings_sync_disconnect),
+                                        style = typography.metaSemiBold,
+                                        color = colors.dangerRemoved,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }
@@ -827,20 +878,36 @@ private fun CloudTextField(
     onValueChange: (String) -> Unit,
     placeholder: String,
     secret: Boolean,
+    imeAction: ImeAction = ImeAction.Done,
+    onImeAction: (() -> Unit)? = null,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val focusRequester = remember { FocusRequester() }
+    val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 44.dp)
+            .heightIn(min = OrbitSpacing.touchTarget)
             .clip(RoundedCornerShape(10.dp))
             .background(colors.subtleFill)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+            ) {
+                focusRequester.requestFocus()
+            }
+            .padding(horizontal = 12.dp, vertical = 12.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         if (value.isEmpty()) {
-            Text(text = placeholder, style = typography.subhead, color = colors.fgMuted)
+            Text(
+                text = placeholder,
+                style = typography.subhead,
+                color = colors.fgMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         BasicTextField(
             value = value,
@@ -849,7 +916,18 @@ private fun CloudTextField(
             visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
             textStyle = typography.code.copy(color = colors.fgPrimary),
             cursorBrush = SolidColor(colors.primary),
-            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(
+                autoCorrectEnabled = false,
+                imeAction = imeAction,
+            ),
+            keyboardActions = if (onImeAction != null) {
+                KeyboardActions(onDone = { onImeAction() })
+            } else {
+                KeyboardActions.Default
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester),
         )
     }
 }
@@ -864,14 +942,16 @@ private fun PrimaryCloudButton(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val containerColor = if (enabled) colors.primary else colors.subtleFill
+    val contentColor = if (enabled) colors.onPrimary else colors.fgMuted
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 42.dp)
+            .heightIn(min = OrbitSpacing.touchTarget)
             .clip(RoundedCornerShape(10.dp))
-            .background(if (enabled) colors.primary else colors.fgMuted.copy(alpha = 0.25f))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = OrbitSpacing.md),
+            .background(containerColor)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -879,14 +959,16 @@ private fun PrimaryCloudButton(
             CircularProgressIndicator(
                 modifier = Modifier.size(15.dp),
                 strokeWidth = 2.dp,
-                color = colors.onPrimary,
+                color = contentColor,
             )
             Spacer(modifier = Modifier.size(8.dp))
         }
         Text(
             text = label,
             style = typography.subheadSemiBold,
-            color = colors.onPrimary,
+            color = contentColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

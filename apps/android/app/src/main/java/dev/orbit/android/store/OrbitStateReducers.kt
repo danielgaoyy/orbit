@@ -1,5 +1,6 @@
 package dev.orbit.android.store
 
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -195,19 +196,39 @@ object StageDeltaReducer {
         val sameStage = prevStage != null &&
             prevStage.hostId == hostId &&
             (prevStage.agent?.agentId ?: agentId) == agentId
-        val incremental = sameStage && !delta.reset && delta.replaceFromTurnIndex <= prevStage!!.turns.size.toUInt()
-        val previous = prevStage.takeIf { incremental }
-        val aux = previous.takeIf { delta.auxUnchanged }
+        val incremental = prevStage != null &&
+            sameStage &&
+            !delta.reset &&
+            delta.replaceFromTurnIndex <= prevStage.turns.size.toUInt()
+        val previous = if (incremental) prevStage else null
+        val aux = if (delta.auxUnchanged) previous else null
+        val resolvedPlanApproval = if (aux != null) aux.pendingPlanApproval else delta.pendingPlanApproval
+        val mergedTurns = if (previous == null) {
+            delta.changedTurns
+        } else {
+            val prevTurns = previous.turns
+            val keepPrefix = delta.replaceFromTurnIndex.coerceAtMost(prevTurns.size.toUInt()).toInt()
+            val changed = delta.changedTurns
+            when {
+                keepPrefix == prevTurns.size && changed.isEmpty() -> prevTurns
+                keepPrefix == 0 -> changed
+                else -> ArrayList<FfiStageTurn>(keepPrefix + changed.size).apply {
+                    addAll(prevTurns.subList(0, keepPrefix))
+                    addAll(changed)
+                }
+            }
+        }
         val mergedStage = FfiAgentStage(
             revision = delta.revision,
             hostId = delta.hostId,
             agent = delta.agent ?: previous?.agent,
-            turns = previous?.let { it.turns.take(delta.replaceFromTurnIndex.toInt()) + delta.changedTurns } ?: delta.changedTurns,
+            turns = mergedTurns,
             pendingPermissions = aux?.pendingPermissions ?: delta.pendingPermissions,
             pendingQuestions = aux?.pendingQuestions ?: delta.pendingQuestions,
             sessionTurnDiffs = aux?.sessionTurnDiffs ?: delta.sessionTurnDiffs,
             insights = aux?.insights ?: delta.insights,
             latestSeq = delta.latestSeq,
+            pendingPlanApproval = resolvedPlanApproval,
         )
         val outlineOlder = outlineProvesOlder(mergedStage, delta.oldestLoadedSeq)
         val effectiveOlderHistory = hasOlderHistory(delta.hasOlderTurns, delta.hasOlderHistory, outlineOlder)
@@ -218,7 +239,7 @@ object StageDeltaReducer {
             auxRevision = delta.auxRevision,
             hasOlderHistory = effectiveOlderHistory,
             activeTurnKey = delta.activeTurnKey,
-            pendingPlanApproval = delta.pendingPlanApproval,
+            pendingPlanApproval = resolvedPlanApproval,
         )
     }
 
@@ -237,36 +258,65 @@ object StageDeltaReducer {
         val sameStage = prevStage != null &&
             prevStage.hostId == hostId &&
             (prevStage.agent?.agentId ?: agentId) == agentId
-        val baseTurns = if (sameStage) prevStage!!.turns else emptyList()
-        val replaceHead = delta.replaceHeadCount.toInt().coerceIn(0, baseTurns.size)
-        val afterHead = if (delta.prependedTurns.isNotEmpty() || replaceHead > 0) {
-            delta.prependedTurns + baseTurns.drop(replaceHead)
-        } else {
-            baseTurns
+        val samePrev = if (sameStage) prevStage else null
+        val baseTurns = samePrev?.turns ?: emptyList()
+        val baseSize = baseTurns.size
+        val prepended = delta.prependedTurns
+        val prependedSize = prepended.size
+        val replaceHead = delta.replaceHeadCount.coerceAtMost(baseSize.toUInt()).toInt()
+        val keptBaseCount = baseSize - replaceHead
+        val tailChanged = delta.tailChangedTurns
+        val mergedTurns = when {
+            prependedSize == 0 && replaceHead == 0 && tailChanged.isEmpty() -> baseTurns
+            tailChanged.isEmpty() -> {
+                if (keptBaseCount == 0) {
+                    prepended
+                } else {
+                    ArrayList<FfiStageTurn>(prependedSize + keptBaseCount).apply {
+                        if (prependedSize > 0) addAll(prepended)
+                        addAll(baseTurns.subList(replaceHead, baseSize))
+                    }
+                }
+            }
+            else -> {
+                val afterHeadSize = prependedSize + keptBaseCount
+                val tailFrom = delta.tailReplaceFromTurnIndex.coerceAtMost(afterHeadSize.toUInt()).toInt()
+                if (tailFrom == 0) {
+                    tailChanged
+                } else {
+                    val prependedKeep = minOf(tailFrom, prependedSize)
+                    val baseKeep = (tailFrom - prependedKeep).coerceAtLeast(0)
+                    ArrayList<FfiStageTurn>(tailFrom + tailChanged.size).apply {
+                        if (prependedKeep > 0) {
+                            addAll(if (prependedKeep == prependedSize) prepended else prepended.subList(0, prependedKeep))
+                        }
+                        if (baseKeep > 0) {
+                            addAll(baseTurns.subList(replaceHead, replaceHead + baseKeep))
+                        }
+                        addAll(tailChanged)
+                    }
+                }
+            }
         }
-        val mergedTurns = if (delta.tailChangedTurns.isNotEmpty()) {
-            val tailFrom = delta.tailReplaceFromTurnIndex.toInt().coerceIn(0, afterHead.size)
-            afterHead.take(tailFrom) + delta.tailChangedTurns
-        } else {
-            afterHead
-        }
-        val aux = prevStage.takeIf { sameStage && delta.auxUnchanged }
+        val aux = if (delta.auxUnchanged) samePrev else null
+        val resolvedPlanApproval = if (aux != null) aux.pendingPlanApproval else delta.pendingPlanApproval
         val preservedSessionDiffs = when {
             aux != null -> aux.sessionTurnDiffs
             delta.sessionTurnDiffs.isNotEmpty() -> delta.sessionTurnDiffs
-            sameStage -> prevStage!!.sessionTurnDiffs
+            samePrev != null -> samePrev.sessionTurnDiffs
             else -> emptyList()
         }
         val mergedStage = FfiAgentStage(
             revision = delta.revision,
             hostId = delta.hostId,
-            agent = delta.agent ?: prevStage?.takeIf { sameStage }?.agent,
+            agent = delta.agent ?: samePrev?.agent,
             turns = mergedTurns,
             pendingPermissions = aux?.pendingPermissions ?: delta.pendingPermissions,
             pendingQuestions = aux?.pendingQuestions ?: delta.pendingQuestions,
             sessionTurnDiffs = preservedSessionDiffs,
             insights = aux?.insights ?: delta.insights,
             latestSeq = delta.latestSeq,
+            pendingPlanApproval = resolvedPlanApproval,
         )
         val outlineOlder = outlineProvesOlder(mergedStage, delta.oldestLoadedSeq)
         val effectiveOlder = hasOlderHistory(delta.hasOlderTurns, delta.hasOlderHistory, outlineOlder)
@@ -276,10 +326,10 @@ object StageDeltaReducer {
             hasOlderHistory = effectiveOlder,
             oldestLoadedSeq = delta.oldestLoadedSeq,
             auxRevision = delta.auxRevision,
-            prependedTurnCount = delta.prependedTurns.size,
+            prependedTurnCount = prependedSize,
             replacedHeadCount = replaceHead,
             activeTurnKey = delta.activeTurnKey,
-            pendingPlanApproval = delta.pendingPlanApproval,
+            pendingPlanApproval = resolvedPlanApproval,
         )
     }
 
@@ -313,60 +363,77 @@ suspend fun OrbitAndroidStore.loadOlderStagePrependParity(
     sinceAuxRevision: ULong?,
     limitEvents: UInt = 48u,
 ): StageLoadOlderParityResult {
-    val activeCore = core ?: coreReady.await()
-        ?: return StageLoadOlderParityResult(
-            outcome = null,
-            requestedRemoteLoad = false,
-            usedFallbackFull = false,
-        )
-    val requestedRemote = try {
-        withContext(Dispatchers.IO) {
+    val emptyResult = StageLoadOlderParityResult(
+        outcome = null,
+        requestedRemoteLoad = false,
+        usedFallbackFull = false,
+    )
+    val scope = captureHostScope(hostId) ?: return emptyResult
+    val activeCore = core ?: coreReady.await() ?: return emptyResult
+    fun isTargetStillCurrent(): Boolean {
+        if (!isScopeCurrent(scope)) return false
+        val snap = state.value
+        return snap.selectedHostId?.trim() == scope.hostId &&
+            snap.selectedAgentId == agentId &&
+            !snap.isNewSessionMode
+    }
+    if (!isTargetStillCurrent()) return emptyResult
+
+    return withContext(Dispatchers.IO) {
+        val requestedRemote = try {
             activeCore.loadOlderAgentTimeline(hostId, agentId, limitEvents)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
         }
-    } catch (ce: CancellationException) {
-        throw ce
-    } catch (_: Throwable) {
-        false
-    }
-    val turns = currentStage.turns
-    val req = FfiAgentStagePrependRequest(
-        hostId = hostId,
-        agentId = agentId,
-        sinceRevision = currentStage.revision,
-        sinceAuxRevision = sinceAuxRevision?.takeIf { it > 0uL },
-        knownFirstTurnKey = turns.firstOrNull()?.key.orEmpty(),
-        knownSecondTurnKey = turns.getOrNull(1)?.key.orEmpty(),
-        knownTailTurnKey = turns.lastOrNull()?.key.orEmpty(),
-        knownTurnCount = turns.size.toUInt(),
-        knownLatestSeq = currentStage.latestSeq.takeIf { it > 0uL },
-        omitSessionDiffs = true,
-    )
-    val delta = try {
-        fetchStagePrependDelta(req)
-    } catch (ce: CancellationException) {
-        throw ce
-    } catch (_: Throwable) {
-        null
-    }
-    if (delta == null) {
-        return StageLoadOlderParityResult(
-            outcome = null,
-            requestedRemoteLoad = requestedRemote,
-            usedFallbackFull = true,
+        if (!isTargetStillCurrent()) return@withContext emptyResult
+
+        val turns = currentStage.turns
+        val req = FfiAgentStagePrependRequest(
+            hostId = hostId,
+            agentId = agentId,
+            sinceRevision = currentStage.revision,
+            sinceAuxRevision = sinceAuxRevision?.takeIf { it > 0uL },
+            knownFirstTurnKey = turns.firstOrNull()?.key.orEmpty(),
+            knownSecondTurnKey = turns.getOrNull(1)?.key.orEmpty(),
+            knownTailTurnKey = turns.lastOrNull()?.key.orEmpty(),
+            knownTurnCount = turns.size.toUInt(),
+            knownLatestSeq = currentStage.latestSeq.takeIf { it > 0uL },
+            omitSessionDiffs = true,
         )
+        val delta = try {
+            activeCore.agentStagePrependDelta(req = req)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        if (!isTargetStillCurrent()) return@withContext emptyResult
+
+        if (delta == null) {
+            if (requestedRemote) {
+                markAwaitingRemoteOlderPrepend(hostId, agentId)
+            }
+            return@withContext StageLoadOlderParityResult(
+                outcome = null,
+                requestedRemoteLoad = requestedRemote,
+                usedFallbackFull = true,
+            )
+        }
+        val applied = StageDeltaReducer.applyStagePrependDelta(currentStage, hostId, agentId, delta)
+        val result = StageLoadOlderParityResult(
+            outcome = applied,
+            requestedRemoteLoad = requestedRemote,
+            usedFallbackFull = delta.fallbackFull,
+        )
+        if (result.isAwaitingRemoteTimeline) {
+            markAwaitingRemoteOlderPrepend(hostId, agentId)
+        } else if (applied != null && applied.madeHeadProgress) {
+            clearAwaitingRemoteOlderPrepend(hostId, agentId)
+        }
+        result
     }
-    val applied = StageDeltaReducer.applyStagePrependDelta(currentStage, hostId, agentId, delta)
-    val result = StageLoadOlderParityResult(
-        outcome = applied,
-        requestedRemoteLoad = requestedRemote,
-        usedFallbackFull = delta.fallbackFull,
-    )
-    if (result.isAwaitingRemoteTimeline) {
-        markAwaitingRemoteOlderPrepend(hostId, agentId)
-    } else if (applied != null && applied.madeHeadProgress) {
-        clearAwaitingRemoteOlderPrepend(hostId, agentId)
-    }
-    return result
 }
 
 /** Convenience parity alias for windowed turn slice retrieval (`H-10`). */
@@ -436,28 +503,49 @@ object PlanApprovalReducer {
         "approve tool execution",
     )
 
-    fun detectPlanApproval(permission: FfiTimelineItem.PermissionRequest): PlanApprovalSpec? {
-        val titleLower = permission.title.trim().lowercase()
-        val detailToolLower = (permission.detail as? FfiToolCallDetail.Generic)?.toolName?.trim()?.lowercase().orEmpty()
-        val decisionsLower = permission.allowedDecisions.map { it.trim().lowercase() }
+    fun isPlanApproval(permission: FfiTimelineItem.PermissionRequest): Boolean {
+        val titleLower = permission.title.trim().lowercase(Locale.ROOT)
+        return isPlanApprovalGate(permission, titleLower)
+    }
 
-        val isPlanGate = titleLower.contains("exitplanmode") ||
+    private fun isPlanApprovalGate(
+        permission: FfiTimelineItem.PermissionRequest,
+        titleLower: String,
+    ): Boolean {
+        if (titleLower.contains("exitplanmode") ||
             titleLower.contains("exit_plan_mode") ||
             titleLower.contains("plan approval") ||
-            titleLower.contains("implementation plan") ||
-            detailToolLower == "exitplanmode" ||
-            detailToolLower == "exit_plan_mode" ||
-            decisionsLower.any { it == "approve_and_build" || it == "request_changes" }
+            titleLower.contains("implementation plan")
+        ) {
+            return true
+        }
+        val detailTool = (permission.detail as? FfiToolCallDetail.Generic)?.toolName?.trim()
+        if (detailTool != null &&
+            (detailTool.equals("exitplanmode", ignoreCase = true) ||
+                detailTool.equals("exit_plan_mode", ignoreCase = true))
+        ) {
+            return true
+        }
+        return permission.allowedDecisions.any { raw ->
+            val trimmed = raw.trim()
+            trimmed.equals("approve_and_build", ignoreCase = true) ||
+                trimmed.equals("request_changes", ignoreCase = true)
+        }
+    }
 
-        if (!isPlanGate) return null
+    fun detectPlanApproval(permission: FfiTimelineItem.PermissionRequest): PlanApprovalSpec? {
+        val rawTitle = permission.title.trim()
+        val titleLower = rawTitle.lowercase(Locale.ROOT)
+        if (!isPlanApprovalGate(permission, titleLower)) return null
 
         val extractedMarkdown = extractPlanMarkdown(permission)
-        val headerTitle = permission.title.trim().let { raw ->
-            if (raw.isEmpty() || raw.lowercase() in GENERIC_PLAN_TITLES || raw.lowercase().startsWith("claude wants to use exitplanmode")) {
-                "Implementation Plan"
-            } else {
-                raw
-            }
+        val headerTitle = if (rawTitle.isEmpty() ||
+            titleLower in GENERIC_PLAN_TITLES ||
+            titleLower.startsWith("claude wants to use exitplanmode")
+        ) {
+            "Implementation Plan"
+        } else {
+            rawTitle
         }
         return PlanApprovalSpec(
             requestId = permission.requestId,
@@ -469,14 +557,75 @@ object PlanApprovalReducer {
     private fun extractPlanMarkdown(permission: FfiTimelineItem.PermissionRequest): String {
         val generic = permission.detail as? FfiToolCallDetail.Generic
         if (generic != null && generic.argumentsJson.isNotBlank()) {
-            val rawJson = generic.argumentsJson
-            val match = Regex("\"plan\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(rawJson)
-            if (match != null) {
-                return unescapeJsonString(match.groupValues[1])
-            }
+            extractJsonStringField(generic.argumentsJson, "plan")?.let { return it }
         }
         return permission.commandOrPath.ifBlank { permission.title }
     }
+
+    /**
+     * Linear, non-recursive JSON string-field extractor avoiding Java/ART Regex backtracking
+     * `StackOverflowError` on multi-KB plan payloads and skipping quoted string bodies cleanly.
+     */
+    internal fun extractJsonStringField(json: String, fieldName: String): String? {
+        val len = json.length
+        var i = 0
+        while (i < len) {
+            if (json[i] == '"') {
+                val strStart = i + 1
+                var j = strStart
+                var keyHasEscape = false
+                while (j < len) {
+                    val c = json[j]
+                    if (c == '\\') {
+                        keyHasEscape = true
+                        j += 2
+                    } else if (c == '"') {
+                        break
+                    } else {
+                        j++
+                    }
+                }
+                if (j >= len) return null
+                val isTargetKey = if (!keyHasEscape) {
+                    (j - strStart) == fieldName.length &&
+                        json.regionMatches(strStart, fieldName, 0, fieldName.length)
+                } else {
+                    unescapeJsonString(json.substring(strStart, j)) == fieldName
+                }
+                var k = j + 1
+                while (k < len && isJsonWhitespace(json[k])) k++
+                if (isTargetKey && k < len && json[k] == ':') {
+                    k++
+                    while (k < len && isJsonWhitespace(json[k])) k++
+                    if (k < len && json[k] == '"') {
+                        val valStart = k + 1
+                        var v = valStart
+                        var valHasEscape = false
+                        while (v < len) {
+                            val vc = json[v]
+                            if (vc == '\\') {
+                                valHasEscape = true
+                                v += 2
+                            } else if (vc == '"') {
+                                val rawVal = json.substring(valStart, v)
+                                return if (valHasEscape) unescapeJsonString(rawVal) else rawVal
+                            } else {
+                                v++
+                            }
+                        }
+                        return null
+                    }
+                }
+                i = j + 1
+            } else {
+                i++
+            }
+        }
+        return null
+    }
+
+    private fun isJsonWhitespace(ch: Char): Boolean =
+        ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
 
     internal fun unescapeJsonString(escaped: String): String {
         val out = StringBuilder(escaped.length)
@@ -587,9 +736,9 @@ object OverviewSafetyReducer {
         assessment?.riskLevel == GuardianRiskLevel.LOW &&
             assessment.decision != GuardianDecision.AUTO_DENY &&
             permission.resolvedDecision == null &&
+            (permission.detail is FfiToolCallDetail.FileRead || permission.detail is FfiToolCallDetail.Search) &&
             "allow" in permission.allowedDecisions &&
-            PlanApprovalReducer.detectPlanApproval(permission) == null &&
-            (permission.detail is FfiToolCallDetail.FileRead || permission.detail is FfiToolCallDetail.Search)
+            !PlanApprovalReducer.isPlanApproval(permission)
 
     fun summarizeFleet(
         hosts: List<FfiHostCard>,

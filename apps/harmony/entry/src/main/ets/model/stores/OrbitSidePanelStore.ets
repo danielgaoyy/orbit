@@ -649,6 +649,7 @@ export class OrbitSidePanelStore {
   private visibilityListener: OrbitSidePanelVisibilityListener | null = null;
   private persistTimerId: number = -1;
   private dirtyPersist: boolean = false;
+  private widthDirtyUnpersisted: boolean = false;
   private flushSeq: number = 0;
   private readonly debounceMs: number;
 
@@ -679,7 +680,9 @@ export class OrbitSidePanelStore {
     this.preferredWidthVp = clampSidePanelWidth(widthVp);
     if (this.activeSnapshot.widthVp !== this.preferredWidthVp) {
       this.activeSnapshot.widthVp = this.preferredWidthVp;
-      this.touchAndPersist(this.activeScopeKey, this.activeSnapshot);
+      if (this.activeScopeKey.length > 0 && !this.activeSnapshot.isEmptyDefault()) {
+        this.touchAndPersist(this.activeScopeKey, this.activeSnapshot);
+      }
     }
   }
 
@@ -761,10 +764,17 @@ export class OrbitSidePanelStore {
     if (prevKey.length > 0) {
       if (this.activeSnapshot.isEmptyDefault()) {
         this.snapshotsByScope.delete(prevKey);
+        this.widthDirtyUnpersisted = false;
       } else {
         this.snapshotsByScope.set(prevKey, this.activeSnapshot);
         this.touchScope(prevKey, this.activeSnapshot, nowMs);
+        if (this.widthDirtyUnpersisted) {
+          this.widthDirtyUnpersisted = false;
+          this.schedulePersist();
+        }
       }
+    } else {
+      this.widthDirtyUnpersisted = false;
     }
 
     if (nextKey.length === 0 || isForbiddenScopeKey(nextKey)) {
@@ -864,7 +874,6 @@ export class OrbitSidePanelStore {
     }
     this.applyOpenTabToSnapshot(snap, incoming, opts);
     this.touchAndPersist(cleanScopeKey, snap);
-    this.stateRevision += 1;
   }
 
   private applyOpenTabToSnapshot(
@@ -1035,7 +1044,9 @@ export class OrbitSidePanelStore {
     }
     snap.tabs = nextTabs;
     this.touchAndPersist(cleanScope, snap);
-    this.stateRevision += 1;
+    if (cleanScope === this.activeScopeKey) {
+      this.stateRevision += 1;
+    }
   }
 
   public updateActiveTabTerminalSlot(hostId: string, tabId: string, slot: number): void {
@@ -1069,7 +1080,9 @@ export class OrbitSidePanelStore {
     }
     snap.tabs = nextTabs;
     this.touchAndPersist(cleanScope, snap);
-    this.stateRevision += 1;
+    if (cleanScope === this.activeScopeKey) {
+      this.stateRevision += 1;
+    }
   }
 
   /**
@@ -1115,7 +1128,6 @@ export class OrbitSidePanelStore {
       snap.clearUnseen(snap.activeTabId);
     }
     this.touchAndPersist(cleanScope, snap);
-    this.stateRevision += 1;
     if (this.visibilityListener !== null && this.visibilityListener.onSidePanelTabClosed !== undefined) {
       this.visibilityListener.onSidePanelTabClosed(cleanScope, target);
     }
@@ -1125,6 +1137,9 @@ export class OrbitSidePanelStore {
     const snap = this.activeSnapshot;
     const idx = snap.findTabIndex(tabId);
     if (idx < 0) {
+      return;
+    }
+    if (snap.open && !snap.userDismissed && snap.activeTabId === tabId && !snap.hasUnseen(tabId)) {
       return;
     }
     const prevOpen = snap.open;
@@ -1215,14 +1230,19 @@ export class OrbitSidePanelStore {
 
   public openPanel(): void {
     const snap = this.activeSnapshot;
+    const nextActiveTabId = (snap.activeTabId.length === 0 && snap.tabs.length > 0)
+      ? snap.tabs[snap.tabs.length - 1].tabId
+      : snap.activeTabId;
+    const needsClearUnseen = nextActiveTabId.length > 0 && snap.hasUnseen(nextActiveTabId);
+    if (snap.open && !snap.userDismissed && snap.activeTabId === nextActiveTabId && !needsClearUnseen) {
+      return;
+    }
     const prevOpen = snap.open;
     snap.open = true;
     snap.userDismissed = false;
-    if (snap.activeTabId.length === 0 && snap.tabs.length > 0) {
-      snap.activeTabId = snap.tabs[snap.tabs.length - 1].tabId;
-    }
-    if (snap.activeTabId.length > 0) {
-      snap.clearUnseen(snap.activeTabId);
+    snap.activeTabId = nextActiveTabId;
+    if (needsClearUnseen) {
+      snap.clearUnseen(nextActiveTabId);
     }
     this.touchAndPersist(this.activeScopeKey, snap);
     this.stateRevision += 1;
@@ -1231,6 +1251,9 @@ export class OrbitSidePanelStore {
 
   public openLaunchpad(): void {
     const snap = this.activeSnapshot;
+    if (snap.open && !snap.userDismissed && snap.activeTabId.length === 0) {
+      return;
+    }
     const prevOpen = snap.open;
     snap.open = true;
     snap.userDismissed = false;
@@ -1242,6 +1265,9 @@ export class OrbitSidePanelStore {
 
   public dismissPanel(): void {
     const snap = this.activeSnapshot;
+    if (!snap.open && snap.userDismissed) {
+      return;
+    }
     const prevOpen = snap.open;
     snap.open = false;
     snap.userDismissed = true;
@@ -1258,15 +1284,22 @@ export class OrbitSidePanelStore {
     }
   }
 
-  public setWidthVp(widthVp: number): void {
+  public setWidthVp(widthVp: number, persist: boolean = true): void {
     const clamped = clampSidePanelWidth(widthVp);
     this.preferredWidthVp = clamped;
-    if (this.activeSnapshot.widthVp === clamped) {
+    const widthChanged = this.activeSnapshot.widthVp !== clamped;
+    if (!widthChanged && !persist) {
       return;
     }
-    this.activeSnapshot.widthVp = clamped;
-    this.touchAndPersist(this.activeScopeKey, this.activeSnapshot);
-    this.stateRevision += 1;
+    if (widthChanged) {
+      this.activeSnapshot.widthVp = clamped;
+    }
+    if (persist && (widthChanged || this.widthDirtyUnpersisted)) {
+      this.widthDirtyUnpersisted = false;
+      this.touchAndPersist(this.activeScopeKey, this.activeSnapshot);
+    } else if (!persist && widthChanged) {
+      this.widthDirtyUnpersisted = true;
+    }
   }
 
   public rebindDraftCwd(
@@ -1330,7 +1363,9 @@ export class OrbitSidePanelStore {
     snap.tabs = nextTabs;
     snap.closedTabs = nextClosed;
     this.touchAndPersist(draftKey, snap);
-    this.stateRevision += 1;
+    if (draftKey === this.activeScopeKey) {
+      this.stateRevision += 1;
+    }
   }
 
   private mergeSnapshots(target: OrbitSidePanelSnapshot, incoming: OrbitSidePanelSnapshot): void {
@@ -1513,12 +1548,15 @@ export class OrbitSidePanelStore {
     } else if (!draftSnap.isEmptyDefault()) {
       this.snapshotsByScope.set(targetKey, draftSnap);
     }
+    const affectedActive = this.activeScopeKey === draftKey || this.activeScopeKey === targetKey;
     if (this.activeScopeKey === draftKey) {
       this.activeScopeKey = targetKey;
       this.activeSnapshot = finalSnap;
     }
     this.touchAndPersist(targetKey, finalSnap);
-    this.stateRevision += 1;
+    if (affectedActive) {
+      this.stateRevision += 1;
+    }
   }
 
   public remapOptimisticScopes(hostId: string, optId: string, realId: string): void {
@@ -2007,6 +2045,7 @@ export class OrbitSidePanelStore {
 
       this.snapshotsByScope.clear();
       this.lruClock = 0;
+      this.widthDirtyUnpersisted = false;
       const scopeMap = rawByScope as Record<string, Object | null | undefined>;
       const scopeKeys = Object.keys(scopeMap);
       let maxOrder = 0;
@@ -2049,29 +2088,20 @@ export class OrbitSidePanelStore {
 
   public serializeState(): string {
     const byScope: Record<string, PersistedSnapshotRecord> = {};
-    this.pruneLruScopes();
-
     if (this.activeScopeKey.length > 0 && !this.activeSnapshot.isEmptyDefault()) {
       this.snapshotsByScope.set(this.activeScopeKey, this.activeSnapshot);
-      this.pruneLruScopes();
     }
+    this.pruneLruScopes();
 
     this.snapshotsByScope.forEach((snap: OrbitSidePanelSnapshot, key: string): void => {
       if (key.length === 0 || isForbiddenScopeKey(key) || snap.isEmptyDefault()) {
         return;
       }
-      const tabsCopy: OrbitSidePanelTab[] = [];
-      for (let i = 0; i < snap.tabs.length; i++) {
-        tabsCopy.push(cloneTab(snap.tabs[i]));
-      }
-      const closedCopy: OrbitSidePanelTab[] = [];
-      for (let i = 0; i < snap.closedTabs.length && i < ORBIT_SIDE_PANEL_MAX_CLOSED_TABS; i++) {
-        closedCopy.push(cloneTab(snap.closedTabs[i]));
-      }
-      const unseenCopy: string[] = [];
-      for (let i = 0; i < snap.unseenTabIds.length; i++) {
-        unseenCopy.push(snap.unseenTabIds[i]);
-      }
+      const tabsCopy: OrbitSidePanelTab[] = snap.tabs.slice();
+      const closedCopy: OrbitSidePanelTab[] = snap.closedTabs.length <= ORBIT_SIDE_PANEL_MAX_CLOSED_TABS
+        ? snap.closedTabs
+        : snap.closedTabs.slice(0, ORBIT_SIDE_PANEL_MAX_CLOSED_TABS);
+      const unseenCopy: string[] = snap.unseenTabIds.slice();
       byScope[key] = {
         open: snap.open,
         tabs: tabsCopy,
@@ -2092,6 +2122,13 @@ export class OrbitSidePanelStore {
     return JSON.stringify(envelope);
   }
 
+  public flushIfDirty(): boolean {
+    if (!this.dirtyPersist && this.persistTimerId === -1 && !this.widthDirtyUnpersisted) {
+      return true;
+    }
+    return this.flushNow();
+  }
+
   public flushNow(): boolean {
     if (this.persistTimerId !== -1) {
       clearTimeout(this.persistTimerId);
@@ -2107,6 +2144,7 @@ export class OrbitSidePanelStore {
     // Clear dirty BEFORE invoking storage so whether onAsyncFailure fires synchronously
     // inside `setSidePanelStateJson` OR asynchronously in a later microtask, dirty stays `true` (N-A).
     this.dirtyPersist = false;
+    this.widthDirtyUnpersisted = false;
     try {
       const payload = this.serializeState();
       const persisted = this.storage.setSidePanelStateJson(payload, (): void => {
@@ -2128,14 +2166,13 @@ export class OrbitSidePanelStore {
   }
 
   public dispose(): void {
-    if (this.dirtyPersist || this.persistTimerId !== -1) {
-      this.flushNow();
-    }
+    this.flushIfDirty();
   }
 
   private resetToEmpty(): void {
     this.snapshotsByScope.clear();
     this.lruClock = 0;
+    this.widthDirtyUnpersisted = false;
     this.activeSnapshot = new OrbitSidePanelSnapshot(this.preferredWidthVp);
     this.stateRevision += 1;
   }

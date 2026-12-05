@@ -427,6 +427,7 @@ pub fn discover_local_daemon_pairing_uri() -> Option<String> {
     let offer = orbit_crypto::PairingOffer {
         host_id,
         hostname,
+        label: None,
         daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: vec![format!("ws://127.0.0.1:{port}/ws")],
         relay_url,

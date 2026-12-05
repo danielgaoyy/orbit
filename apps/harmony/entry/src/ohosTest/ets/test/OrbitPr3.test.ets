@@ -766,9 +766,11 @@ export default function orbitPr3Test(): void {
     });
 
     it('resolvePromptDispatchModeAndOccupancy', 0, () => {
-      // Legacy status_label fallback for background tasks (P1-6)
+      // Legacy status_label fallback for non-timer background tasks (desktop `agent-status.ts` parity).
+      // Timer-only waits (`Waiting for timer`) deliberately return `false` here so they stay calm.
       expect(isAgentBackgroundWaiting(undefined, 'Running (2 background tasks)')).assertTrue();
-      expect(isAgentBackgroundWaiting(undefined, 'Waiting for timer')).assertTrue();
+      expect(isAgentBackgroundWaiting(undefined, 'Waiting for subagent')).assertTrue();
+      expect(isAgentBackgroundWaiting(undefined, 'Waiting for timer')).assertFalse();
       expect(isAgentBackgroundWaiting(false, 'Running (2 background tasks)')).assertFalse();
 
       expect(resolvePromptDispatchMode({

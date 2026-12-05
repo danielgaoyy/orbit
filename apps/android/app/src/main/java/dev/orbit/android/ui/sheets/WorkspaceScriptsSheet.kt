@@ -6,31 +6,39 @@ import android.content.Context
 import android.os.SystemClock
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -50,6 +58,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,6 +70,7 @@ import dev.orbit.android.store.requestWorkspaceScripts
 import dev.orbit.android.store.startWorkspaceScript
 import dev.orbit.android.store.stopWorkspaceScript
 import dev.orbit.android.store.workspaceScripts
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
 import dev.orbit.android.ui.stage.LocalExternalLinkOpener
 import dev.orbit.android.ui.stage.OrbitExternalLinkMode
 import dev.orbit.android.ui.stage.openExternalLink
@@ -74,6 +84,8 @@ import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceScriptInfo
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceScriptKind
@@ -97,7 +109,7 @@ private fun formatWorkspaceScriptSummary(script: FfiWorkspaceScriptInfo): String
  * kind, port/proxy endpoint, errors, Start/Stop controls, and bounded PullToRefreshBox backed
  * by `OrbitHostRequestScope`.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun WorkspaceScriptsSheet(
     hostId: String?,
@@ -109,26 +121,69 @@ fun WorkspaceScriptsSheet(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
+    val composeHaptics = LocalHapticFeedback.current
+    val externalOpener = LocalExternalLinkOpener.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val pullRefreshState = rememberPullToRefreshState()
+    val toolbarArgb = colors.canvas.toArgb()
 
-    val ui by store.state.collectAsStateWithLifecycle()
     val cleanHost = hostId?.trim().orEmpty()
     val cleanWs = workspaceId?.trim().orEmpty()
 
-    val scripts = remember(ui.hostDetail?.revision, ui.hostDetail?.host?.hostId, cleanHost, cleanWs) {
+    val initialScripts = remember(store, cleanHost, cleanWs) {
         if (cleanHost.isNotEmpty() && cleanWs.isNotEmpty()) {
             store.workspaceScripts(cleanWs, hostId = cleanHost)
         } else {
             emptyList()
         }
     }
+    val scriptsFlow = remember(store, cleanHost, cleanWs) {
+        store.state
+            .map { snap ->
+                if (cleanHost.isEmpty() || cleanWs.isEmpty()) {
+                    emptyList()
+                } else {
+                    snap.detailForHost(cleanHost)?.workspaceScripts?.get(cleanWs).orEmpty()
+                }
+            }
+            .distinctUntilChanged()
+    }
+    val scripts by scriptsFlow.collectAsStateWithLifecycle(initialValue = initialScripts)
+    val scriptKeys = remember(scripts) {
+        assignStableUniqueKeys(scripts) { script -> "script:${script.workspaceId}:${script.name}" }
+    }
+
+    val compactHostLabelFlow = remember(store, cleanHost) {
+        store.state
+            .map { snap ->
+                if (cleanHost.isEmpty() || snap.hosts.size <= 1) {
+                    null
+                } else {
+                    snap.hosts.firstOrNull { it.hostId == cleanHost }
+                        ?.let { formatCompactHostCardLabel(it, snap.hosts) }
+                        ?.takeIf { it.isNotBlank() }
+                }
+            }
+            .distinctUntilChanged()
+    }
+    val compactHostLabel by compactHostLabelFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    val baseSubtitle = workspaceTitle.trim().ifBlank { cleanWs }
+    val headerSubtitle = remember(compactHostLabel, baseSubtitle) {
+        when {
+            !compactHostLabel.isNullOrBlank() && baseSubtitle.isNotBlank() -> "$compactHostLabel · $baseSubtitle"
+            baseSubtitle.isNotBlank() -> baseSubtitle
+            else -> compactHostLabel
+        }
+    }
 
     var isRefreshing by remember(cleanHost, cleanWs) { mutableStateOf(false) }
     var busyScripts by remember(cleanHost, cleanWs) { mutableStateOf<Set<String>>(emptySet()) }
     val proxyCopiedToast = stringResource(R.string.w2_tools_scripts_proxy_copied)
+    val openLinkLabel = stringResource(R.string.wave1_shell_link_open)
+    val moreActionsLabel = stringResource(R.string.nav_more_actions)
 
     LaunchedEffect(cleanHost, cleanWs) {
         if (cleanHost.isNotEmpty() && cleanWs.isNotEmpty()) {
@@ -201,64 +256,22 @@ fun WorkspaceScriptsSheet(
         sheetState = sheetState,
         containerColor = colors.groupedCanvas,
         contentColor = colors.fgPrimary,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.90f)
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding()
+                .fillMaxHeight(ORBIT_TOOL_SHEET_HEIGHT_FRACTION),
         ) {
-            // Single-Bar Header: Title + Subtitle + Close
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = OrbitSpacing.lg)
-                    .padding(bottom = OrbitSpacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.w2_tools_scripts_title),
-                        style = typography.title,
-                        color = colors.fgPrimary,
-                        maxLines = 1,
-                    )
-                    val subtitle = workspaceTitle.ifBlank { cleanWs }
-                    if (subtitle.isNotBlank()) {
-                        Text(
-                            text = subtitle,
-                            style = typography.code,
-                            color = colors.fgMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onDismiss()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.nav_close),
-                        tint = colors.fgSecondary,
-                        size = 16.dp,
-                    )
-                }
-            }
-
-            HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
+            OrbitToolSheetHeader(
+                title = stringResource(R.string.w2_tools_scripts_title),
+                subtitle = headerSubtitle,
+                subtitleIsCode = true,
+                subtitleOverflow = TextOverflow.MiddleEllipsis,
+                onClose = onDismiss,
+            )
 
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
@@ -321,12 +334,18 @@ fun WorkspaceScriptsSheet(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(OrbitSpacing.lg),
+                        contentPadding = PaddingValues(
+                            start = OrbitSpacing.lg,
+                            end = OrbitSpacing.lg,
+                            top = OrbitSpacing.md,
+                            bottom = OrbitSpacing.xl,
+                        ),
                         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                     ) {
                         itemsIndexed(
                             items = scripts,
-                            key = { idx, script -> "script:${script.workspaceId}:${script.name}:$idx" },
+                            key = { idx, _ -> scriptKeys[idx] },
+                            contentType = { _, _ -> "workspace_script" },
                         ) { _, script ->
                             val running = script.status == FfiWorkspaceScriptStatus.RUNNING
                             val busy = script.name in busyScripts
@@ -355,11 +374,12 @@ fun WorkspaceScriptsSheet(
                             OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    verticalAlignment = Alignment.Top,
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
                                     Box(
                                         modifier = Modifier
+                                            .padding(top = 5.dp)
                                             .size(9.dp)
                                             .clip(CircleShape)
                                             .background(statusColor),
@@ -367,31 +387,33 @@ fun WorkspaceScriptsSheet(
 
                                     Column(
                                         modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
+                                        Text(
+                                            text = script.name,
+                                            style = typography.subheadSemiBold,
+                                            color = colors.fgPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+
+                                        FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            itemVerticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text(
-                                                text = script.name,
-                                                style = typography.subheadSemiBold,
-                                                color = colors.fgPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
                                             Box(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(6.dp))
                                                     .background(colors.subtleFill)
-                                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
                                             ) {
                                                 Text(
                                                     text = kindLabel,
                                                     style = typography.meta,
                                                     color = colors.fgMuted,
                                                     maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
                                             Text(
@@ -399,21 +421,19 @@ fun WorkspaceScriptsSheet(
                                                 style = typography.metaMedium,
                                                 color = statusColor,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
 
                                         Text(
                                             text = summary,
-                                            style = typography.code,
+                                            style = typography.code.copy(fontFeatureSettings = "tnum"),
                                             color = if (hasError) colors.dangerRemoved else colors.fgMuted,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
 
                                         if (proxyUrl != null) {
-                                            val externalOpener = LocalExternalLinkOpener.current
-                                            val composeHaptics = LocalHapticFeedback.current
-                                            val toolbarArgb = colors.canvas.toArgb()
                                             var proxyMenuExpanded by remember(proxyUrl) { mutableStateOf(false) }
 
                                             fun copyProxyUrl() {
@@ -439,17 +459,21 @@ fun WorkspaceScriptsSheet(
                                             Box {
                                                 Row(
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .minimumInteractiveComponentSize()
+                                                        .clip(RoundedCornerShape(8.dp))
                                                         .combinedClickable(
+                                                            onClickLabel = openLinkLabel,
+                                                            role = Role.Button,
+                                                            onLongClickLabel = moreActionsLabel,
                                                             onClick = { openProxyUrl(OrbitExternalLinkMode.SMART) },
                                                             onLongClick = {
                                                                 composeHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                                 proxyMenuExpanded = true
                                                             },
                                                         )
-                                                        .padding(vertical = 2.dp),
+                                                        .padding(horizontal = 6.dp, vertical = 6.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                                 ) {
                                                     OrbitLucideIcon(
                                                         iconRes = OrbitLucideIcons.Globe,
@@ -459,16 +483,16 @@ fun WorkspaceScriptsSheet(
                                                     )
                                                     Text(
                                                         text = proxyUrl,
-                                                        style = typography.metaMedium,
+                                                        style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
                                                         color = colors.info,
                                                         maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
+                                                        overflow = TextOverflow.MiddleEllipsis,
                                                     )
                                                 }
                                                 OrbitCompactDropdownMenu(
                                                     expanded = proxyMenuExpanded,
                                                     onDismissRequest = { proxyMenuExpanded = false },
-                                                    width = 212.dp,
+                                                    width = 252.dp,
                                                 ) {
                                                     OrbitMenuActionRow(
                                                         title = stringResource(R.string.wave1_shell_link_open_in_browser),
@@ -491,22 +515,29 @@ fun WorkspaceScriptsSheet(
                                         }
                                     }
 
-                                    Row(
-                                        modifier = Modifier
-                                            .height(34.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (running) {
-                                                    colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.18f else 0.12f)
-                                                } else {
-                                                    colors.primary
-                                                },
-                                                CircleShape,
+                                    Button(
+                                        onClick = { toggleScript(script) },
+                                        enabled = !busy,
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                        colors = if (running) {
+                                            ButtonDefaults.buttonColors(
+                                                containerColor = colors.dangerBg,
+                                                contentColor = colors.dangerRemoved,
+                                                disabledContainerColor = colors.dangerBg.copy(alpha = 0.6f),
+                                                disabledContentColor = colors.dangerRemoved.copy(alpha = 0.6f),
                                             )
-                                            .clickable(enabled = !busy) { toggleScript(script) }
-                                            .padding(horizontal = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        } else {
+                                            ButtonDefaults.buttonColors(
+                                                containerColor = colors.primary,
+                                                contentColor = colors.onPrimary,
+                                                disabledContainerColor = colors.primary.copy(alpha = 0.55f),
+                                                disabledContentColor = colors.onPrimary.copy(alpha = 0.8f),
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .defaultMinSize(minWidth = 1.dp, minHeight = 36.dp)
+                                            .heightIn(min = 36.dp),
                                     ) {
                                         if (busy) {
                                             CircularProgressIndicator(
@@ -518,17 +549,18 @@ fun WorkspaceScriptsSheet(
                                             OrbitLucideIcon(
                                                 iconRes = if (running) OrbitLucideIcons.Square else OrbitLucideIcons.Play,
                                                 contentDescription = null,
-                                                tint = if (running) colors.dangerRemoved else colors.onPrimary,
                                                 size = 12.dp,
                                             )
                                         }
+                                        Spacer(modifier = Modifier.width(5.dp))
                                         Text(
                                             text = stringResource(
                                                 if (running) R.string.w2_tools_scripts_stop
                                                 else R.string.w2_tools_scripts_start,
                                             ),
                                             style = typography.metaSemiBold,
-                                            color = if (running) colors.dangerRemoved else colors.onPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }

@@ -4,17 +4,21 @@ import UIKit
 
 struct QrPairSheet: View {
     @ObservedObject var store: OrbitIosStore
+    var presentedFromSettings: Bool? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
 
     @State private var manualUri = ""
-    @State private var detectedClipboardPairUri: String?
     @State private var inlineErrorMessage: String?
     @State private var cameraState: QrCameraState = .checking
     @State private var scanGeneration: Int = 0
     @State private var submissionMessage: String?
+    @State private var isTorchAvailable = false
+    @State private var isTorchOn = false
+    @State private var scrollToSubmitTask: Task<Void, Never>?
 
     private var isSubmitting: Bool { submissionMessage != nil }
+    private var isPresentedFromSettings: Bool { presentedFromSettings ?? (store.activeSheet == .settings) }
     @State private var rejectedScan: String?
     @FocusState private var isUriFieldFocused: Bool
 
@@ -28,92 +32,143 @@ struct QrPairSheet: View {
         manualUri.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var hasValidManualUri: Bool {
+        Self.isValidPairingOrDeviceLinkUri(trimmedManualUri)
+    }
+
+    nonisolated static func isValidPairingOrDeviceLinkUri(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "orbit",
+              let host = components.host?.lowercased() else {
+            return false
+        }
+        let trimmedPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let hasQuery = !(components.query ?? "").isEmpty
+        switch host {
+        case "pair":
+            return !trimmedPath.isEmpty || hasQuery
+        case "sync-login":
+            return hasQuery || !trimmedPath.isEmpty
+        default:
+            return false
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            sheetHeader
-            OrbitHairline()
+        let showLocalDiscovery = store.localDaemonUri != nil
+        let showCloudSync = store.cloudSyncStatus?.state != .ready && !isPresentedFromSettings
 
-            if let bannerError = inlineErrorMessage ?? store.lastError, !bannerError.isEmpty {
-                HStack(spacing: OrbitSpacing.sm) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(OrbitTypography.iconSmall)
-                        .foregroundStyle(palette.danger)
-                    Text(bannerError)
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let bannerError = inlineErrorMessage ?? store.lastError, !bannerError.isEmpty {
+                    HStack(spacing: OrbitSpacing.sm) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(OrbitTypography.iconSmall)
+                            .foregroundStyle(palette.danger)
+                            .accessibilityHidden(true)
+                        Text(bannerError)
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(3)
+                        Spacer()
+                        Button {
+                            OrbitHaptics.trigger(.selection)
+                            inlineErrorMessage = nil
+                            store.clearError()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(OrbitTypography.iconMicro)
+                                .foregroundStyle(palette.fgMuted)
+                                .orbitHitTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(OrbitL10n.tr("Dismiss Error"))
+                    }
+                    .padding(.horizontal, OrbitSpacing.lg)
+                    .padding(.vertical, OrbitSpacing.xs)
+                    .background(palette.danger.opacity(0.12))
+                }
+
+                if let submissionMessage {
+                    ProgressView(submissionMessage)
                         .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(3)
-                    Spacer()
-                    Button {
-                        inlineErrorMessage = nil
-                        store.clearError()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(OrbitTypography.iconMicro)
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.tr("Dismiss Error"))
+                        .padding(.vertical, OrbitSpacing.sm)
                 }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.vertical, OrbitSpacing.xs)
-                .background(palette.danger.opacity(0.12))
-            }
 
-            if let submissionMessage {
-                ProgressView(submissionMessage)
-                    .font(OrbitTypography.meta(.medium))
-                    .padding(.vertical, OrbitSpacing.sm)
-            }
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
+                            cameraScannerSection
 
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
-                        if store.cloudSyncStatus?.state != .ready {
-                            cloudSyncQuickCard
+                            manualUriSection
+                                .id("manual-uri-section")
+
+                            pairHostSubmitButton
+                                .id("pair-submit-cta")
+
+                            if showLocalDiscovery || showCloudSync {
+                                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                                    if showLocalDiscovery {
+                                        localSimulatorDiscoveryCard
+                                    }
+                                    if showCloudSync {
+                                        cloudSyncQuickCard
+                                    }
+                                }
+                                .padding(.top, OrbitSpacing.xs)
+                            }
                         }
-
-                        if let clipUri = detectedClipboardPairUri {
-                            clipboardPairBannerCard(clipUri)
-                        }
-
-                        if store.localDaemonUri != nil {
-                            localSimulatorDiscoveryCard
-                        }
-
-                        cameraScannerSection
-                        manualUriSection
-                            .id("manual-uri-section")
-
-                        pairHostSubmitButton
-                            .id("pair-submit-cta")
+                        .padding(.horizontal, OrbitSpacing.lg)
+                        .padding(.vertical, OrbitSpacing.md)
                     }
-                    .padding(OrbitSpacing.lg)
-                }
-                .disabled(isSubmitting)
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: isUriFieldFocused) { focused in
-                    if focused {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                            withAnimation(.easeOut(duration: 0.2)) {
+                    .disabled(isSubmitting)
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: isUriFieldFocused) { focused in
+                        scrollToSubmitTask?.cancel()
+                        scrollToSubmitTask = nil
+                        guard focused else { return }
+                        scrollToSubmitTask = Task { @MainActor in
+                            do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                            guard !Task.isCancelled else { return }
+                            OrbitMotion.withResolvedAnimation(.easeOut(duration: 0.2)) {
                                 proxy.scrollTo("pair-submit-cta", anchor: .bottom)
                             }
                         }
                     }
                 }
             }
+            .background(palette.groupedCanvas.ignoresSafeArea())
+            .navigationTitle(OrbitL10n.tr("Pair Host"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(OrbitL10n.tr("Cancel")) {
+                        OrbitHaptics.trigger(.selection)
+                        dismiss()
+                    }
+                    .foregroundStyle(palette.fgSecondary)
+                    .disabled(isSubmitting)
+                }
+            }
         }
-        .background(palette.canvas.ignoresSafeArea())
         .interactiveDismissDisabled(isSubmitting)
         .onAppear {
             inlineErrorMessage = nil
             evaluateCameraAvailability()
         }
+        .onDisappear {
+            scrollToSubmitTask?.cancel()
+            scrollToSubmitTask = nil
+            isTorchOn = false
+        }
     }
 
     private var pairHostSubmitButton: some View {
-        Button {
+        let canSubmit = !trimmedManualUri.isEmpty && !isSubmitting
+        return Button {
             submitManualUri()
         } label: {
             Text(OrbitL10n.tr("Pair Host"))
@@ -123,18 +178,17 @@ struct QrPairSheet: View {
                 .background(
                     trimmedManualUri.isEmpty
                         ? palette.elevated
-                        : palette.primary
+                        : palette.primary,
+                    in: Capsule()
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    Capsule()
                         .strokeBorder(trimmedManualUri.isEmpty ? palette.hairline : Color.clear, lineWidth: 0.8)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(trimmedManualUri.isEmpty || isSubmitting)
-        .padding(.top, OrbitSpacing.xs)
+        .disabled(!canSubmit)
     }
 
     private func handlePastedUriString(_ raw: String) {
@@ -148,31 +202,24 @@ struct QrPairSheet: View {
         if let range = trimmed.range(of: "orbit://(pair|sync-login)[^\\s\"']+", options: [.regularExpression, .caseInsensitive]) {
             let extracted = String(trimmed[range])
             manualUri = extracted
-            detectedClipboardPairUri = extracted
-            inlineErrorMessage = nil
-            store.hapticLight()
+            if Self.isValidPairingOrDeviceLinkUri(extracted) {
+                inlineErrorMessage = nil
+                OrbitHaptics.trigger(.selection)
+                return
+            }
+            inlineErrorMessage = OrbitL10n.tr("Enter a valid orbit://pair or orbit://sync-login URI.")
             return
         }
         manualUri = trimmed
         inlineErrorMessage = OrbitL10n.tr("Clipboard text does not start with orbit://pair or orbit://sync-login.")
     }
 
-    private func readValidOrRawClipboardUri() -> String? {
-        if let verified = store.readPairingUriFromClipboard() {
-            return verified
-        }
-        if let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-           raw.lowercased().hasPrefix("orbit://") {
-            return raw
-        }
-        return nil
-    }
-
     private func submitManualUri() {
         let uri = trimmedManualUri
         guard !uri.isEmpty else { return }
-        guard uri.lowercased().hasPrefix("orbit://pair") || uri.lowercased().hasPrefix("orbit://sync-login") else {
+        guard Self.isValidPairingOrDeviceLinkUri(uri) else {
             inlineErrorMessage = OrbitL10n.tr("Enter a valid orbit://pair or orbit://sync-login URI.")
+            OrbitHaptics.trigger(.warning)
             return
         }
         submitUri(uri)
@@ -180,23 +227,29 @@ struct QrPairSheet: View {
 
     private func submitUri(_ uri: String, fromCamera: Bool = false) {
         guard !isSubmitting else { return }
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidPairingOrDeviceLinkUri(trimmed) else {
+            inlineErrorMessage = OrbitL10n.tr("Enter a valid orbit://pair or orbit://sync-login URI.")
+            return
+        }
         store.clearError()
         inlineErrorMessage = nil
-        if !fromCamera { manualUri = uri }
-        let isDeviceLink = uri.lowercased().hasPrefix("orbit://sync-login")
+        isTorchOn = false
+        if !fromCamera { manualUri = trimmed }
+        let isDeviceLink = trimmed.lowercased().hasPrefix("orbit://sync-login")
         submissionMessage = isDeviceLink ? OrbitL10n.tr("Importing device link…") : OrbitL10n.tr("Pair Host")
         isUriFieldFocused = false
 
         if isDeviceLink {
             Task { @MainActor in
-                let result = await store.importCloudSyncDeviceLinkAsync(uri: uri)
+                let result = await store.importCloudSyncDeviceLinkAsync(uri: trimmed)
                 completePairing(ok: result.ok, error: result.error ?? OrbitL10n.tr("Could not import the device link."),
-                                uri: uri, fromCamera: fromCamera)
+                                uri: trimmed, fromCamera: fromCamera)
             }
         } else {
-            store.pairHostAsync(uri: uri) { ok in
+            store.pairHostAsync(uri: trimmed) { ok in
                 completePairing(ok: ok, error: store.lastError ?? OrbitL10n.tr("Could not pair with this URI. Check host reachability and secret."),
-                                uri: uri, fromCamera: fromCamera)
+                                uri: trimmed, fromCamera: fromCamera)
             }
         }
     }
@@ -212,7 +265,7 @@ struct QrPairSheet: View {
 
     private func finishPairing() {
         manualUri = ""
-        detectedClipboardPairUri = nil
+        isTorchOn = false
         dismiss()
     }
 
@@ -225,33 +278,7 @@ struct QrPairSheet: View {
         scanGeneration &+= 1
     }
 
-    // MARK: - Header
-
-    private var sheetHeader: some View {
-        HStack {
-            Text(OrbitL10n.tr("Pair Host"))
-                .font(OrbitTypography.title)
-                .foregroundStyle(palette.fgPrimary)
-
-            Spacer()
-
-            Button {
-                dismiss()
-            } label: {
-                Text(OrbitL10n.tr("Cancel"))
-                    .font(OrbitTypography.subhead(.semibold))
-                    .foregroundStyle(palette.fgSecondary)
-                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isSubmitting)
-        }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .frame(height: 52)
-    }
-
-    // MARK: - 1-Tap GitHub E2EE Cloud Sync Banner
+    // MARK: - Secondary Options (Demoted Below Primary Scanner & URI Input)
 
     private var cloudSyncQuickCard: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
@@ -259,10 +286,11 @@ struct QrPairSheet: View {
                 Image(systemName: "icloud.and.arrow.down")
                     .font(OrbitTypography.icon)
                     .foregroundStyle(palette.accentSky)
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(OrbitL10n.tr("One-Scan Device Link / GitHub Sync"))
-                        .font(OrbitTypography.body(.semibold))
+                        .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                     Text(OrbitL10n.tr("Scan a Device Link QR from Orbit Desktop — logs in, unlocks, and imports all machines + relays in 1 step."))
                         .font(OrbitTypography.meta(.regular))
@@ -271,77 +299,22 @@ struct QrPairSheet: View {
             }
 
             Button {
+                OrbitHaptics.trigger(.selection)
                 dismiss()
                 store.presentSheetSafely(.settings)
             } label: {
                 Text(OrbitL10n.tr("Open Cloud Sync in Settings"))
-                    .font(OrbitTypography.subhead(.semibold))
+                    .font(OrbitTypography.subhead(.medium))
                     .foregroundStyle(palette.fgPrimary)
                     .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                    .background(palette.subtleFill)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .orbitGroupedInsetCard(cornerRadius: 14)
     }
-
-    // MARK: - 1-Tap Clipboard Pairing Banner
-
-    private func clipboardPairBannerCard(_ uri: String) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            HStack(spacing: OrbitSpacing.sm) {
-                Image(systemName: "doc.on.clipboard.fill")
-                    .font(OrbitTypography.icon)
-                    .foregroundStyle(palette.primary)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(OrbitL10n.tr("Pairing URI on Clipboard"))
-                        .font(OrbitTypography.body(.semibold))
-                        .foregroundStyle(palette.fgPrimary)
-                    Text(uri)
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgMuted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-
-            Button {
-                submitUri(uri)
-            } label: {
-                HStack(spacing: OrbitSpacing.xs) {
-                    Image(systemName: "link.badge.plus")
-                        .font(OrbitTypography.iconSmall)
-                    Text(OrbitL10n.tr("Pair / Link from Clipboard"))
-                        .font(OrbitTypography.subhead(.semibold))
-                }
-                .foregroundStyle(palette.onPrimary)
-                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                .background(palette.primary)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(OrbitL10n.tr("Pair or Link from Clipboard"))
-        }
-        .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.primary.opacity(0.4), lineWidth: 0.5)
-        )
-    }
-
-    // MARK: - 1-Tap Local Simulator Host Discovery
 
     private var localSimulatorDiscoveryCard: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
@@ -349,10 +322,11 @@ struct QrPairSheet: View {
                 Image(systemName: "bolt.horizontal.circle.fill")
                     .font(OrbitTypography.icon)
                     .foregroundStyle(palette.direct)
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(OrbitL10n.tr("Local Daemon Detected"))
-                        .font(OrbitTypography.body(.semibold))
+                        .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                     Text(OrbitL10n.tr("An Orbit daemon is running on this Mac (127.0.0.1:6868)."))
                         .font(OrbitTypography.meta(.regular))
@@ -361,27 +335,22 @@ struct QrPairSheet: View {
             }
 
             Button {
+                OrbitHaptics.trigger(.selection)
                 if let uri = store.localDaemonUri {
                     submitUri(uri)
                 }
             } label: {
                 Text(OrbitL10n.tr("Connect Local Simulator Host"))
-                    .font(OrbitTypography.subhead(.semibold))
-                    .foregroundStyle(palette.onPrimary)
+                    .font(OrbitTypography.subhead(.medium))
+                    .foregroundStyle(palette.fgPrimary)
                     .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                    .background(palette.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.primary.opacity(0.35), lineWidth: 0.5)
-        )
+        .orbitGroupedInsetCard(cornerRadius: 14)
     }
 
     // MARK: - Camera QR Scanner
@@ -391,6 +360,7 @@ struct QrPairSheet: View {
             Text(OrbitL10n.tr("SCAN QR CODE"))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
+                .accessibilityAddTraits(.isHeader)
 
             ZStack {
                 switch cameraState {
@@ -406,17 +376,73 @@ struct QrPairSheet: View {
                     .background(palette.code)
 
                 case .ready:
-                    ZStack {
-                        QrScannerRepresentable(scanGeneration: scanGeneration, rejectedCode: rejectedScan) { scannedCode in
-                            submitUri(scannedCode, fromCamera: true)
-                        } onFailure: { reason in
-                            cameraState = .unavailable(reason: reason)
+                    ZStack(alignment: .bottomTrailing) {
+                        ZStack {
+                            QrScannerRepresentable(
+                                scanGeneration: scanGeneration,
+                                rejectedCode: rejectedScan,
+                                isTorchOn: isTorchOn,
+                                onCodeScanned: { scannedCode in
+                                    OrbitHaptics.trigger(.success)
+                                    submitUri(scannedCode, fromCamera: true)
+                                },
+                                onInvalidCodeScanned: {
+                                    inlineErrorMessage = OrbitL10n.tr("Enter a valid orbit://pair or orbit://sync-login URI.")
+                                    OrbitHaptics.trigger(.warning)
+                                },
+                                onTorchAvailabilityChanged: { available in
+                                    isTorchAvailable = available
+                                    if !available { isTorchOn = false }
+                                },
+                                onTorchStateChanged: { active in
+                                    if isTorchOn != active {
+                                        isTorchOn = active
+                                    }
+                                },
+                                onFailure: { reason in
+                                    isTorchAvailable = false
+                                    isTorchOn = false
+                                    cameraState = .unavailable(reason: reason)
+                                }
+                            )
+                            .accessibilityLabel(OrbitL10n.tr("Scan QR Code"))
+
+                            // Subtle viewfinder reticle
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.65), lineWidth: 1.5)
+                                .frame(width: 156, height: 156)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
 
-                        // Subtle viewfinder reticle
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.65), lineWidth: 1.5)
-                            .frame(width: 156, height: 156)
+                        if isTorchAvailable {
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                isTorchOn.toggle()
+                            } label: {
+                                Image(systemName: isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(isTorchOn ? Color.black : Color.white)
+                                    .frame(width: 36, height: 36)
+                                    .background(
+                                        isTorchOn ? Color.white.opacity(0.92) : Color.black.opacity(0.55),
+                                        in: Circle()
+                                    )
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                                    )
+                                    .orbitHitTarget()
+                            }
+                            .buttonStyle(.plain)
+                            .padding(OrbitSpacing.xs)
+                            .accessibilityLabel(
+                                isTorchOn
+                                    ? OrbitL10n.tr("Turn off flashlight")
+                                    : OrbitL10n.tr("Turn on flashlight")
+                            )
+                            .accessibilityAddTraits(isTorchOn ? .isSelected : [])
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 240)
@@ -426,6 +452,7 @@ struct QrPairSheet: View {
                         Image(systemName: "qrcode.viewfinder")
                             .font(OrbitTypography.title)
                             .foregroundStyle(palette.fgMuted)
+                            .accessibilityHidden(true)
 
                         Text(reason)
                             .orbitSubheadStyle()
@@ -456,12 +483,13 @@ struct QrPairSheet: View {
 
     private var manualUriSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            HStack {
+            HStack(spacing: OrbitSpacing.sm) {
                 Text(OrbitL10n.tr("PAIRING OR DEVICE LINK URI"))
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.fgMuted)
+                    .accessibilityAddTraits(.isHeader)
 
-                Spacer()
+                Spacer(minLength: OrbitSpacing.xs)
 
                 PasteButton(payloadType: String.self) { strings in
                     let raw = strings.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -472,27 +500,61 @@ struct QrPairSheet: View {
                 .labelStyle(.titleAndIcon)
                 .buttonBorderShape(.capsule)
                 .tint(palette.primary)
+                .foregroundStyle(palette.onPrimary)
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                 .accessibilityLabel(OrbitL10n.tr("Paste Pairing or Link URI from Clipboard"))
             }
 
-            TextField(OrbitL10n.tr("orbit://pair/… or orbit://sync-login?…"), text: $manualUri)
-                .font(OrbitTypography.code(.regular))
-                .foregroundStyle(palette.fgPrimary)
-                .focused($isUriFieldFocused)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.go)
-                .onSubmit {
-                    submitManualUri()
+            HStack(spacing: OrbitSpacing.xs) {
+                TextField(OrbitL10n.tr("orbit://pair/… or orbit://sync-login?…"), text: $manualUri)
+                    .font(OrbitTypography.code(.regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .focused($isUriFieldFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .onSubmit {
+                        submitManualUri()
+                    }
+                    .padding(.vertical, 10)
+
+                if !manualUri.isEmpty {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        manualUri = ""
+                        inlineErrorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(OrbitTypography.iconSmall)
+                            .foregroundStyle(palette.fgMuted)
+                            .orbitHitTarget()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Clear URI"))
                 }
-                .padding(.horizontal, OrbitSpacing.md)
-                .frame(minHeight: OrbitSpacing.hitTarget)
-                .background(palette.elevated)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+            }
+            .padding(.leading, OrbitSpacing.md)
+            .padding(.trailing, manualUri.isEmpty ? OrbitSpacing.md : 0)
+            .frame(minHeight: OrbitSpacing.hitTarget)
+            .orbitGroupedInsetCard(cornerRadius: 12)
+
+            if hasValidManualUri {
+                let isDeviceLink = trimmedManualUri.lowercased().hasPrefix("orbit://sync-login")
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.direct)
+                        .accessibilityHidden(true)
+                    Text(
+                        isDeviceLink
+                            ? OrbitL10n.tr("Device link ready")
+                            : OrbitL10n.tr("Pairing URI ready")
+                    )
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgSecondary)
+                }
+                .padding(.horizontal, 2)
+            }
         }
     }
 
@@ -528,10 +590,40 @@ struct QrPairSheet: View {
 
 // MARK: - Native AVCaptureSession QR Scanner Representable
 
+private final class QrNotificationObserverBag {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func add(_ token: NSObjectProtocol) {
+        lock.lock()
+        tokens.append(token)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        let current = tokens
+        tokens.removeAll()
+        lock.unlock()
+        let center = NotificationCenter.default
+        for token in current {
+            center.removeObserver(token)
+        }
+    }
+
+    deinit {
+        removeAll()
+    }
+}
+
 private struct QrScannerRepresentable: UIViewControllerRepresentable {
     let scanGeneration: Int
     let rejectedCode: String?
+    let isTorchOn: Bool
     let onCodeScanned: (String) -> Void
+    let onInvalidCodeScanned: () -> Void
+    let onTorchAvailabilityChanged: (Bool) -> Void
+    let onTorchStateChanged: (Bool) -> Void
     let onFailure: (String) -> Void
 
     func makeUIViewController(context: Context) -> QrScannerViewController {
@@ -539,38 +631,112 @@ private struct QrScannerRepresentable: UIViewControllerRepresentable {
         controller.lastScanGeneration = scanGeneration
         controller.rejectedCode = rejectedCode
         controller.onCodeScanned = onCodeScanned
+        controller.onInvalidCodeScanned = onInvalidCodeScanned
+        controller.onTorchAvailabilityChanged = onTorchAvailabilityChanged
+        controller.onTorchStateChanged = onTorchStateChanged
         controller.onFailure = onFailure
+        controller.setTorchEnabled(isTorchOn)
         return controller
     }
 
     func updateUIViewController(_ uiViewController: QrScannerViewController, context: Context) {
         uiViewController.onCodeScanned = onCodeScanned
+        uiViewController.onInvalidCodeScanned = onInvalidCodeScanned
+        uiViewController.onTorchAvailabilityChanged = onTorchAvailabilityChanged
+        uiViewController.onTorchStateChanged = onTorchStateChanged
         uiViewController.onFailure = onFailure
         uiViewController.rejectedCode = rejectedCode
         uiViewController.resumeScanningIfNeeded(generation: scanGeneration)
+        uiViewController.setTorchEnabled(isTorchOn)
+    }
+
+    static func dismantleUIViewController(_ uiViewController: QrScannerViewController, coordinator: ()) {
+        uiViewController.tearDown()
     }
 }
 
 private final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCodeScanned: ((String) -> Void)?
+    var onInvalidCodeScanned: (() -> Void)?
+    var onTorchAvailabilityChanged: ((Bool) -> Void)?
+    var onTorchStateChanged: ((Bool) -> Void)?
     var onFailure: ((String) -> Void)?
     var rejectedCode: String?
     var lastScanGeneration: Int = 0
 
     private let captureSession = AVCaptureSession()
+    private let metadataOutput = AVCaptureMetadataOutput()
     private let sessionQueue = DispatchQueue(label: "dev.orbit.ios.qrscanner", qos: .userInitiated)
+    private let observerBag = QrNotificationObserverBag()
     private var previewLayer: AVCaptureVideoPreviewLayer?
+
+    // Main-thread scan delivery state
     private var hasDeliveredScan = false
+    private var lastInvalidCode: String?
+    private var lastInvalidCodeAt: Date = .distantPast
+
+    // Serial `sessionQueue`-confined capture lifecycle state
+    private var isConfigured = false
+    private var isViewVisible = false
+    private var isTornDown = false
+    private var isScanPaused = false
+    private var desiredTorchOn = false
+
+    deinit {
+        observerBag.removeAll()
+        let session = captureSession
+        let output = metadataOutput
+        sessionQueue.async {
+            Self.stopAndCleanSessionOnQueue(session, metadataOutput: output)
+        }
+    }
+
+    func tearDown() {
+        onCodeScanned = nil
+        onInvalidCodeScanned = nil
+        onTorchAvailabilityChanged = nil
+        onTorchStateChanged = nil
+        onFailure = nil
+        observerBag.removeAll()
+        previewLayer?.session = nil
+        previewLayer?.removeFromSuperlayer()
+        previewLayer = nil
+
+        let session = captureSession
+        let output = metadataOutput
+        sessionQueue.async { [weak self] in
+            if let self {
+                self.isTornDown = true
+                self.isViewVisible = false
+                self.isConfigured = false
+                self.isScanPaused = true
+                self.desiredTorchOn = false
+            }
+            Self.stopAndCleanSessionOnQueue(session, metadataOutput: output)
+        }
+    }
 
     func resumeScanningIfNeeded(generation: Int) {
         guard generation != lastScanGeneration else { return }
         lastScanGeneration = generation
         hasDeliveredScan = false
+        lastInvalidCode = nil
+        let session = captureSession
         sessionQueue.async { [weak self] in
-            guard let self else { return }
-            if !self.captureSession.isRunning {
-                self.captureSession.startRunning()
-            }
+            guard let self, !self.isTornDown else { return }
+            self.isScanPaused = false
+            self.startSessionIfReadyOnQueue(session)
+        }
+    }
+
+    func setTorchEnabled(_ enabled: Bool) {
+        let session = captureSession
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            guard self.desiredTorchOn != enabled else { return }
+            self.desiredTorchOn = enabled
+            guard self.isConfigured else { return }
+            self.applyTorchOnQueue(enabled: enabled, session: session)
         }
     }
 
@@ -583,48 +749,290 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         view.layer.addSublayer(layer)
         self.previewLayer = layer
 
+        installLifecycleObservers()
+
+        let session = captureSession
+        let output = metadataOutput
         sessionQueue.async { [weak self] in
-            self?.configureSession()
+            self?.configureSessionOnQueue(session, metadataOutput: output)
+        }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        let session = captureSession
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            self.isViewVisible = true
+            self.startSessionIfReadyOnQueue(session)
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        updateVideoOrientation()
+        // Restart cleanly after a cancelled interactive swipe-dismiss so the preview never freezes.
+        let session = captureSession
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            self.isViewVisible = true
+            self.startSessionIfReadyOnQueue(session)
         }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updateVideoOrientation()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            guard let self else { return }
+            self.previewLayer?.frame = self.view.bounds
+            self.updateVideoOrientation()
+        })
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        let session = captureSession
         sessionQueue.async { [weak self] in
-            if self?.captureSession.isRunning == true {
-                self?.captureSession.stopRunning()
+            if let self {
+                self.isViewVisible = false
+                if self.desiredTorchOn {
+                    self.desiredTorchOn = false
+                    Self.disableTorchOnQueue(session)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onTorchStateChanged?(false)
+                    }
+                }
+            }
+            if session.isRunning {
+                session.stopRunning()
             }
         }
     }
 
-    private func configureSession() {
+    private func installLifecycleObservers() {
+        let center = NotificationCenter.default
+        let interruptedToken = center.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: captureSession,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async { [weak self] in
+                guard let self, !self.isTornDown else { return }
+                if self.desiredTorchOn {
+                    self.desiredTorchOn = false
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onTorchStateChanged?(false)
+                    }
+                }
+            }
+        }
+        observerBag.add(interruptedToken)
+
+        let resumedToken = center.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification,
+            object: captureSession,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let session = self.captureSession
+            self.sessionQueue.async { [weak self] in
+                guard let self, !self.isTornDown else { return }
+                self.startSessionIfReadyOnQueue(session)
+            }
+        }
+        observerBag.add(resumedToken)
+
+        let foregroundToken = center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let session = self.captureSession
+            self.sessionQueue.async { [weak self] in
+                guard let self, !self.isTornDown else { return }
+                self.startSessionIfReadyOnQueue(session)
+            }
+        }
+        observerBag.add(foregroundToken)
+
+        let backgroundToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let session = self.captureSession
+            self.sessionQueue.async { [weak self] in
+                guard let self, !self.isTornDown else { return }
+                if self.desiredTorchOn {
+                    self.desiredTorchOn = false
+                    Self.disableTorchOnQueue(session)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onTorchStateChanged?(false)
+                    }
+                }
+                if session.isRunning {
+                    session.stopRunning()
+                }
+            }
+        }
+        observerBag.add(backgroundToken)
+    }
+
+    private func updateVideoOrientation() {
+        guard let connection = previewLayer?.connection else { return }
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        if #available(iOS 17.0, *) {
+            let angle: CGFloat
+            switch orientation {
+            case .landscapeRight:
+                angle = 0
+            case .portrait:
+                angle = 90
+            case .landscapeLeft:
+                angle = 180
+            case .portraitUpsideDown:
+                angle = 270
+            default:
+                angle = 90
+            }
+            if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
+                connection.videoRotationAngle = angle
+            }
+        } else {
+            guard connection.isVideoOrientationSupported else { return }
+            let videoOrientation: AVCaptureVideoOrientation
+            switch orientation {
+            case .landscapeLeft:
+                videoOrientation = .landscapeLeft
+            case .landscapeRight:
+                videoOrientation = .landscapeRight
+            case .portraitUpsideDown:
+                videoOrientation = .portraitUpsideDown
+            default:
+                videoOrientation = .portrait
+            }
+            if connection.videoOrientation != videoOrientation {
+                connection.videoOrientation = videoOrientation
+            }
+        }
+    }
+
+    private func configureSessionOnQueue(_ session: AVCaptureSession, metadataOutput: AVCaptureMetadataOutput) {
+        guard !isTornDown, !isConfigured else { return }
         guard let videoDevice = AVCaptureDevice.default(for: .video),
               let videoInput = try? AVCaptureDeviceInput(device: videoDevice),
-              captureSession.canAddInput(videoInput) else {
+              session.canAddInput(videoInput) else {
             DispatchQueue.main.async { [weak self] in
                 self?.onFailure?(OrbitL10n.tr("Unable to initialize camera input"))
             }
             return
         }
 
-        captureSession.beginConfiguration()
-        captureSession.addInput(videoInput)
+        session.beginConfiguration()
+        session.addInput(videoInput)
 
-        let metadataOutput = AVCaptureMetadataOutput()
-        if captureSession.canAddOutput(metadataOutput) {
-            captureSession.addOutput(metadataOutput)
+        if session.canAddOutput(metadataOutput) {
+            session.addOutput(metadataOutput)
             metadataOutput.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
             if metadataOutput.availableMetadataObjectTypes.contains(.qr) {
                 metadataOutput.metadataObjectTypes = [.qr]
             }
         }
-        captureSession.commitConfiguration()
-        captureSession.startRunning()
+        session.commitConfiguration()
+
+        if isTornDown {
+            Self.stopAndCleanSessionOnQueue(session, metadataOutput: metadataOutput)
+            return
+        }
+
+        isConfigured = true
+        let torchAvailable = videoDevice.hasTorch && videoDevice.isTorchAvailable
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onTorchAvailabilityChanged?(torchAvailable)
+            self.updateVideoOrientation()
+        }
+        startSessionIfReadyOnQueue(session)
+    }
+
+    private func startSessionIfReadyOnQueue(_ session: AVCaptureSession) {
+        guard !isTornDown, isConfigured, isViewVisible, !isScanPaused else { return }
+        if !session.isRunning {
+            session.startRunning()
+        }
+        if desiredTorchOn {
+            applyTorchOnQueue(enabled: true, session: session)
+        }
+    }
+
+    private func applyTorchOnQueue(enabled: Bool, session: AVCaptureSession) {
+        guard let deviceInput = session.inputs.first as? AVCaptureDeviceInput else { return }
+        let device = deviceInput.device
+        guard device.hasTorch, device.isTorchAvailable else {
+            desiredTorchOn = false
+            DispatchQueue.main.async { [weak self] in
+                self?.onTorchAvailabilityChanged?(false)
+                self?.onTorchStateChanged?(false)
+            }
+            return
+        }
+        let targetMode: AVCaptureDevice.TorchMode = enabled ? .on : .off
+        guard device.torchMode != targetMode else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if enabled {
+                try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+            } else {
+                device.torchMode = .off
+            }
+        } catch {
+            let actual = device.torchMode == .on
+            desiredTorchOn = actual
+            DispatchQueue.main.async { [weak self] in
+                self?.onTorchStateChanged?(actual)
+            }
+        }
+    }
+
+    nonisolated private static func disableTorchOnQueue(_ session: AVCaptureSession) {
+        for case let input as AVCaptureDeviceInput in session.inputs {
+            let device = input.device
+            guard device.hasTorch, device.torchMode != .off else { continue }
+            if (try? device.lockForConfiguration()) != nil {
+                device.torchMode = .off
+                device.unlockForConfiguration()
+            }
+        }
+    }
+
+    nonisolated private static func stopAndCleanSessionOnQueue(
+        _ session: AVCaptureSession,
+        metadataOutput: AVCaptureMetadataOutput
+    ) {
+        metadataOutput.setMetadataObjectsDelegate(nil, queue: nil)
+        disableTorchOnQueue(session)
+        if session.isRunning {
+            session.stopRunning()
+        }
+        guard !session.inputs.isEmpty || !session.outputs.isEmpty else { return }
+        session.beginConfiguration()
+        for input in session.inputs {
+            session.removeInput(input)
+        }
+        for output in session.outputs {
+            session.removeOutput(output)
+        }
+        session.commitConfiguration()
     }
 
     func metadataOutput(
@@ -634,17 +1042,35 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     ) {
         guard !hasDeliveredScan else { return }
         for obj in metadataObjects {
-            if let readable = obj as? AVMetadataMachineReadableCodeObject,
-               readable.type == .qr,
-               let stringValue = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-               stringValue.lowercased().hasPrefix("orbit://"),
-               stringValue != rejectedCode {
+            guard let readable = obj as? AVMetadataMachineReadableCodeObject,
+                  readable.type == .qr,
+                  let stringValue = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !stringValue.isEmpty,
+                  stringValue != rejectedCode else {
+                continue
+            }
+            if QrPairSheet.isValidPairingOrDeviceLinkUri(stringValue) {
                 hasDeliveredScan = true
+                lastInvalidCode = nil
+                let session = captureSession
                 sessionQueue.async { [weak self] in
-                    self?.captureSession.stopRunning()
+                    self?.isScanPaused = true
+                    self?.desiredTorchOn = false
+                    Self.disableTorchOnQueue(session)
+                    if session.isRunning {
+                        session.stopRunning()
+                    }
                 }
+                onTorchStateChanged?(false)
                 onCodeScanned?(stringValue)
                 break
+            } else {
+                let now = Date()
+                if stringValue != lastInvalidCode || now.timeIntervalSince(lastInvalidCodeAt) > 2.5 {
+                    lastInvalidCode = stringValue
+                    lastInvalidCodeAt = now
+                    onInvalidCodeScanned?()
+                }
             }
         }
     }

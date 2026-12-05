@@ -260,6 +260,7 @@ impl ConnectedHostsManager {
         let clean_ssh_alias = ssh_alias
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let offer_label = offer.normalized_label();
         let endpoints = clean_endpoints(offer.direct_endpoints);
         // Check if already registered INSIDE this mesh -> update idempotently without leaking across users
         let existing = self
@@ -281,6 +282,15 @@ impl ConnectedHostsManager {
         let record = if let Some(mut ex) = existing {
             if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
                 ex.label = l;
+            } else if let Some(ol) = offer_label
+                && (ex.label.trim().is_empty()
+                    || ex.label.trim().eq_ignore_ascii_case(offer.hostname.trim())
+                    || ex
+                        .cached_hostname
+                        .as_deref()
+                        .is_some_and(|ch| ex.label.trim().eq_ignore_ascii_case(ch.trim())))
+            {
+                ex.label = ol;
             }
             ex.host_id = Some(offer.host_id);
             ex.daemon_pubkey_b64 = offer.daemon_pubkey_b64;
@@ -310,6 +320,7 @@ impl ConnectedHostsManager {
                 host_id: Some(offer.host_id),
                 label: label
                     .filter(|s| !s.trim().is_empty())
+                    .or(offer_label)
                     .unwrap_or(offer.hostname),
                 daemon_pubkey_b64: offer.daemon_pubkey_b64,
                 direct_endpoints: endpoints,

@@ -65,7 +65,7 @@ export function stripDuplicatedLeadingDirective(bodyText: string, slashDirective
   if (trimmedBody.length > normalizedDir.length) {
     const prefix = trimmedBody.substring(0, normalizedDir.length);
     const nextChar = trimmedBody.charAt(normalizedDir.length);
-    if (prefix.toLowerCase() === normalizedDir.toLowerCase() && /\s/.test(nextChar)) {
+    if (prefix.toLowerCase() === normalizedDir.toLowerCase() && nextChar.trim().length === 0) {
       return trimmedBody.substring(normalizedDir.length).trim();
     }
   }

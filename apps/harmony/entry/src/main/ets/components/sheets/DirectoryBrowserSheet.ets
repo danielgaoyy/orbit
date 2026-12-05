@@ -13,7 +13,9 @@ import {
   resolveDirectoryBrowserCurrentPath
 } from '../../model/OrbitDiffInspectorModel';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitSearchIconModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -38,6 +40,15 @@ interface WorkspaceBreadcrumbItem {
   label: string;
   targetPath: string;
   isEllipsis: boolean;
+  hasLeadingSlash: boolean;
+  isLast: boolean;
+}
+
+interface DirectoryRepoRowVm {
+  repo: DiscoveredProjectDto;
+  compactRepoPath: string;
+  isCurrent: boolean;
+  branchLabel: string;
 }
 
 @ComponentV2
@@ -47,19 +58,42 @@ export struct DirectoryBrowserSheet {
   @Local manualPathInput: string = '';
 
   private breadcrumbScroller: Scroller = new Scroller();
-  private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private breadcrumbScrollTimerId: number = -1;
+  private readonly searchIconsMod: OrbitSearchIconModifier = orbitSearchIcons(ORBIT_COLOR);
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  private cancelBreadcrumbScrollTimer(): void {
+    if (this.breadcrumbScrollTimerId !== -1) {
+      clearTimeout(this.breadcrumbScrollTimerId);
+      this.breadcrumbScrollTimerId = -1;
+    }
+  }
+
+  private scheduleBreadcrumbScroll(delayMs: number): void {
+    this.cancelBreadcrumbScrollTimer();
+    if (this.isEditingPath) {
+      return;
+    }
+    this.breadcrumbScrollTimerId = setTimeout((): void => {
+      this.breadcrumbScrollTimerId = -1;
+      if (!this.isEditingPath) {
+        this.breadcrumbScroller.scrollEdge(Edge.End);
+      }
+    }, delayMs);
+  }
 
   aboutToAppear(): void {
-    setTimeout(() => {
-      this.breadcrumbScroller.scrollEdge(Edge.End);
-    }, 60);
+    this.scheduleBreadcrumbScroll(60);
+  }
+
+  aboutToDisappear(): void {
+    this.cancelBreadcrumbScrollTimer();
+    this.store.shellStore.setTextInputFocused(false);
   }
 
   @Monitor('currentPath')
   onCurrentPathChanged(_mon: IMonitor): void {
-    setTimeout(() => {
-      this.breadcrumbScroller.scrollEdge(Edge.End);
-    }, 40);
+    this.scheduleBreadcrumbScroll(40);
   }
 
   @Computed
@@ -131,10 +165,16 @@ export struct DirectoryBrowserSheet {
   }
 
   @Computed
-  get filteredRepos(): DiscoveredProjectDto[] {
+  get compactCurrentPath(): string {
+    return compactPath(this.currentPath);
+  }
+
+  @Computed
+  get filteredRepoRows(): DirectoryRepoRowVm[] {
     const repos = this.targetHostDetail?.discovered_projects ?? [];
     const q = this.normalizedFilter;
-    const out: DiscoveredProjectDto[] = [];
+    const curPath = this.currentPath;
+    const out: DirectoryRepoRowVm[] = [];
     for (let i = 0; i < repos.length; i++) {
       const r = repos[i];
       if (
@@ -142,7 +182,12 @@ export struct DirectoryBrowserSheet {
         r.name.toLowerCase().indexOf(q) >= 0 ||
         r.path.toLowerCase().indexOf(q) >= 0
       ) {
-        out.push(r);
+        out.push({
+          repo: r,
+          compactRepoPath: compactPath(r.path),
+          isCurrent: cwdPathsEquivalent(r.path, curPath),
+          branchLabel: r.git_branch !== null ? r.git_branch.trim() : ''
+        });
       }
     }
     return out;
@@ -152,15 +197,29 @@ export struct DirectoryBrowserSheet {
   get breadcrumbs(): WorkspaceBreadcrumbItem[] {
     const raw = this.currentPath;
     if (raw === '~' || raw === '/') {
-      return [{ id: 'root', label: raw, targetPath: raw, isEllipsis: false }];
+      return [{
+        id: 'root',
+        label: raw,
+        targetPath: raw,
+        isEllipsis: false,
+        hasLeadingSlash: false,
+        isLast: true
+      }];
     }
     const items: WorkspaceBreadcrumbItem[] = [];
     const homeMatch = /^(\/(?:Users|home)\/[^/]+)(?:\/(.*))?$/.exec(raw);
     if (homeMatch !== null) {
       const homeRoot = homeMatch[1];
       const remainder = homeMatch[2] ?? '';
-      items.push({ id: 'home', label: '~', targetPath: homeRoot, isEllipsis: false });
-      const parts = remainder.split('/').filter((s: string) => s.length > 0);
+      items.push({
+        id: 'home',
+        label: '~',
+        targetPath: homeRoot,
+        isEllipsis: false,
+        hasLeadingSlash: false,
+        isLast: false
+      });
+      const parts = remainder.split('/').filter((s: string): boolean => s.length > 0);
       let accum = homeRoot;
       for (let i = 0; i < parts.length; i++) {
         const seg = parts[i];
@@ -169,14 +228,23 @@ export struct DirectoryBrowserSheet {
           id: `seg_${i}_${accum}`,
           label: seg,
           targetPath: accum,
-          isEllipsis: false
+          isEllipsis: false,
+          hasLeadingSlash: false,
+          isLast: false
         });
       }
     } else {
       const isAbs = raw.startsWith('/');
-      const parts = raw.split('/').filter((s: string) => s.length > 0);
+      const parts = raw.split('/').filter((s: string): boolean => s.length > 0);
       if (isAbs) {
-        items.push({ id: 'root', label: '/', targetPath: '/', isEllipsis: false });
+        items.push({
+          id: 'root',
+          label: '/',
+          targetPath: '/',
+          isEllipsis: false,
+          hasLeadingSlash: false,
+          isLast: false
+        });
       }
       let accum = '';
       for (let i = 0; i < parts.length; i++) {
@@ -186,19 +254,40 @@ export struct DirectoryBrowserSheet {
           id: `seg_${i}_${accum}`,
           label: seg,
           targetPath: accum,
-          isEllipsis: false
+          isEllipsis: false,
+          hasLeadingSlash: false,
+          isLast: false
         });
       }
     }
-    if (items.length > 4) {
-      return [
+    const visible: WorkspaceBreadcrumbItem[] = items.length > 4
+      ? [
         items[0],
-        { id: 'ellipsis', label: '…', targetPath: '', isEllipsis: true },
+        {
+          id: 'ellipsis',
+          label: '…',
+          targetPath: '',
+          isEllipsis: true,
+          hasLeadingSlash: false,
+          isLast: false
+        },
         items[items.length - 2],
         items[items.length - 1]
-      ];
+      ]
+      : items;
+    const finalized: WorkspaceBreadcrumbItem[] = [];
+    for (let i = 0; i < visible.length; i++) {
+      const cur = visible[i];
+      finalized.push({
+        id: cur.id,
+        label: cur.label,
+        targetPath: cur.targetPath,
+        isEllipsis: cur.isEllipsis,
+        hasLeadingSlash: i > 0 && visible[i - 1].label !== '/',
+        isLast: i === visible.length - 1
+      });
     }
-    return items;
+    return finalized;
   }
 
   @Computed
@@ -231,6 +320,7 @@ export struct DirectoryBrowserSheet {
 
   private submitManualPath(): void {
     const target = this.manualPathInput;
+    this.store.shellStore.setTextInputFocused(false);
     this.isEditingPath = false;
     dismissHarmonyKeyboard(this.getUIContext());
     if (target.trim().length > 0) {
@@ -238,6 +328,7 @@ export struct DirectoryBrowserSheet {
       this.store.browseDirectory(target, this.targetHostId);
       this.store.triggerHapticPreset('selection');
     }
+    this.scheduleBreadcrumbScroll(40);
   }
 
   build() {
@@ -247,7 +338,8 @@ export struct DirectoryBrowserSheet {
         subtitle: this.store.hosts.length > 1 && this.activeHostCard !== null
           ? this.activeHostCard.display_name
           : '',
-        onClose: () => {
+        onClose: (): void => {
+          this.store.shellStore.setTextInputFocused(false);
           dismissHarmonyKeyboard(this.getUIContext());
           this.store.showDirBrowser = false;
         }
@@ -275,13 +367,19 @@ export struct DirectoryBrowserSheet {
                 )
               )
               .layoutWeight(1)
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .constraintSize({ minHeight: 44 })
               .borderRadius(0)
               .padding({ left: 2, right: 2, top: 0, bottom: 0 })
-              .onChange((val: string) => {
+              .onFocus((): void => {
+                this.store.shellStore.setTextInputFocused(true);
+              })
+              .onBlur((): void => {
+                this.store.shellStore.setTextInputFocused(false);
+              })
+              .onChange((val: string): void => {
                 this.manualPathInput = val;
               })
-              .onSubmit(() => {
+              .onSubmit((): void => {
                 this.submitManualPath();
               })
 
@@ -289,27 +387,35 @@ export struct DirectoryBrowserSheet {
               .attributeModifier(
                 orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
               )
-              .height(32)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .onClick(() => {
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
+              .onClick((): void => {
                 this.submitManualPath();
               })
 
             Button({ type: ButtonType.Circle, stateEffect: true }) {
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_x'),
-                iconSize: 14,
-                iconColor: this.store.palette.iconSecondary
-              })
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(14)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([this.store.palette.iconSecondary])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             }
-            .width(32)
-            .height(32)
+            .width(OrbitTokens.CONTROL_SM)
+            .height(OrbitTokens.CONTROL_SM)
             .padding(0)
             .backgroundColor(Color.Transparent)
             .accessibilityText($r('app.string.dir_cancel_path_a11y'))
-            .onClick(() => {
+            .onClick((): void => {
+              this.store.shellStore.setTextInputFocused(false);
               dismissHarmonyKeyboard(this.getUIContext());
               this.isEditingPath = false;
+              this.scheduleBreadcrumbScroll(40);
             })
           }
           .width('100%')
@@ -325,43 +431,41 @@ export struct DirectoryBrowserSheet {
             Stack({ alignContent: Alignment.End }) {
               Scroll(this.breadcrumbScroller) {
                 Row({ space: 4 }) {
-                  ForEach(
-                    this.breadcrumbs,
-                    (seg: WorkspaceBreadcrumbItem, idx: number) => {
+                  Repeat<WorkspaceBreadcrumbItem>(this.breadcrumbs)
+                    .each((ri: RepeatItem<WorkspaceBreadcrumbItem>): void => {
                       Row({ space: 4 }) {
-                        if (idx > 0 && this.breadcrumbs[idx - 1].label !== '/') {
+                        if (ri.item.hasLeadingSlash) {
                           Text('/')
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                             .opacity(0.55)
                         }
-                        if (seg.isEllipsis) {
-                          Text(seg.label)
+                        if (ri.item.isEllipsis) {
+                          Text(ri.item.label)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                             .padding({ left: 2, right: 2 })
-                        } else if (idx === this.breadcrumbs.length - 1) {
-                          Text(seg.label)
+                        } else if (ri.item.isLast) {
+                          Text(ri.item.label)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
                             .maxLines(1)
                             .padding({ left: 2, right: 2 })
                         } else {
-                          Button(seg.label, { type: ButtonType.Normal, stateEffect: true })
+                          Button(ri.item.label, { type: ButtonType.Normal, stateEffect: true })
                             .attributeModifier(
                               orbitButtonMeta(this.store.palette.fgSecondary, Color.Transparent)
                             )
-                            .height(32)
-                            .padding({ left: 4, right: 4 })
+                            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                            .padding({ left: 4, right: 4, top: 4, bottom: 4 })
                             .borderRadius(OrbitTokens.RADIUS_SM)
-                            .onClick(() => {
+                            .onClick((): void => {
                               this.filterQuery = '';
-                              this.store.browseDirectory(seg.targetPath, this.targetHostId);
+                              this.store.browseDirectory(ri.item.targetPath, this.targetHostId);
                               this.store.triggerHapticPreset('selection');
                             })
                         }
                       }
                       .alignItems(VerticalAlign.Center)
-                    },
-                    (seg: WorkspaceBreadcrumbItem) => seg.id
-                  )
+                    })
+                    .key((seg: WorkspaceBreadcrumbItem): string => seg.id)
                 }
                 .padding({ right: OrbitTokens.SPACE_MD })
                 .alignItems(VerticalAlign.Center)
@@ -370,8 +474,10 @@ export struct DirectoryBrowserSheet {
               .scrollable(ScrollDirection.Horizontal)
               .scrollBar(BarState.Off)
               .width('100%')
-              .onAreaChange(() => {
-                this.breadcrumbScroller.scrollEdge(Edge.End);
+              .onAreaChange((oldArea: Area, newArea: Area): void => {
+                if (!this.isEditingPath && oldArea.width !== newArea.width) {
+                  this.breadcrumbScroller.scrollEdge(Edge.End);
+                }
               })
 
               Row()
@@ -395,26 +501,27 @@ export struct DirectoryBrowserSheet {
                 iconColor: this.store.palette.iconSecondary
               })
             }
-            .width(34)
-            .height(34)
+            .width(OrbitTokens.HIT_COMPACT)
+            .height(OrbitTokens.HIT_COMPACT)
             .padding(0)
             .backgroundColor(Color.Transparent)
             .accessibilityText($r('app.string.dir_enter_path_a11y'))
-            .onClick(() => {
+            .onClick((): void => {
+              this.cancelBreadcrumbScrollTimer();
               this.manualPathInput = this.currentPath;
               this.isEditingPath = true;
               this.store.triggerHapticPreset('selection');
             })
           }
           .width('100%')
-          .constraintSize({ minHeight: 34 })
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .alignItems(VerticalAlign.Center)
         }
 
         Search({ value: this.filterQuery, placeholder: $r('app.string.dir_filter_placeholder') })
-          .attributeModifier(orbitSearchIcons(this.store.palette))
+          .attributeModifier(this.searchIconsMod)
           .width('100%')
-          .height(OrbitTokens.HIT_COMPACT)
+          .constraintSize({ minHeight: 44 })
           .backgroundColor(this.store.palette.listCard)
           .borderRadius(OrbitTokens.RADIUS_XL)
           .placeholderColor(this.store.palette.fgMuted)
@@ -422,8 +529,17 @@ export struct DirectoryBrowserSheet {
           .textFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
           .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-          .onChange((val: string) => {
+          .onFocus((): void => {
+            this.store.shellStore.setTextInputFocused(true);
+          })
+          .onBlur((): void => {
+            this.store.shellStore.setTextInputFocused(false);
+          })
+          .onChange((val: string): void => {
             this.filterQuery = val;
+          })
+          .onSubmit((): void => {
+            dismissHarmonyKeyboard(this.getUIContext());
           })
       }
       .width('100%')
@@ -473,7 +589,7 @@ export struct DirectoryBrowserSheet {
               }
             } else {
               Repeat<DirectoryEntryDto>(this.filteredEntries)
-                .each((ri: RepeatItem<DirectoryEntryDto>) => {
+                .each((ri: RepeatItem<DirectoryEntryDto>): void => {
                   ListItem() {
                     Button({ type: ButtonType.Normal, stateEffect: true }) {
                       Row({ space: 10 }) {
@@ -520,7 +636,8 @@ export struct DirectoryBrowserSheet {
                     .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                     .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
                     .backgroundColor(Color.Transparent)
-                    .onClick(() => {
+                    .onClick((): void => {
+                      this.store.shellStore.setTextInputFocused(false);
                       dismissHarmonyKeyboard(this.getUIContext());
                       this.filterQuery = '';
                       this.store.browseDirectory(ri.item.path, this.targetHostId);
@@ -528,8 +645,8 @@ export struct DirectoryBrowserSheet {
                     })
                   }
                 })
-                .key((entry: DirectoryEntryDto) => entry.path)
-                .virtualScroll()
+                .key((entry: DirectoryEntryDto): string => entry.path)
+                .virtualScroll({ totalCount: this.filteredEntries.length })
             }
           }
           .backgroundColor(this.store.palette.listCard)
@@ -542,14 +659,14 @@ export struct DirectoryBrowserSheet {
             endMargin: OrbitTokens.SPACE_LG
           })
 
-          if (this.filteredRepos.length > 0) {
+          if (this.filteredRepoRows.length > 0) {
             ListItem() {
               OrbitSectionHeader({ title: $r('app.string.dir_repos_section') })
             }
 
             ListItemGroup() {
-              Repeat<DiscoveredProjectDto>(this.filteredRepos)
-                .each((ri: RepeatItem<DiscoveredProjectDto>) => {
+              Repeat<DirectoryRepoRowVm>(this.filteredRepoRows)
+                .each((ri: RepeatItem<DirectoryRepoRowVm>): void => {
                   ListItem() {
                     Button({ type: ButtonType.Normal, stateEffect: true }) {
                       Row({ space: 10 }) {
@@ -564,18 +681,18 @@ export struct DirectoryBrowserSheet {
                         .justifyContent(FlexAlign.Center)
 
                         Column({ space: 2 }) {
-                          Text(ri.item.name)
+                          Text(ri.item.repo.name)
                             .attributeModifier(
                               orbitTextSubhead(
                                 this.store.palette.fgPrimary,
-                                cwdPathsEquivalent(ri.item.path, this.currentPath)
+                                ri.item.isCurrent
                                   ? FontWeight.Bold
                                   : FontWeight.Normal
                               )
                             )
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(compactPath(ri.item.path))
+                          Text(ri.item.compactRepoPath)
                             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -583,8 +700,8 @@ export struct DirectoryBrowserSheet {
                         .alignItems(HorizontalAlign.Start)
                         .layoutWeight(1)
 
-                        if (ri.item.git_branch !== null && ri.item.git_branch.trim().length > 0) {
-                          Text(ri.item.git_branch.trim())
+                        if (ri.item.branchLabel.length > 0) {
+                          Text(ri.item.branchLabel)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -595,24 +712,25 @@ export struct DirectoryBrowserSheet {
                       .alignItems(VerticalAlign.Center)
                     }
                     .width('100%')
-                    .constraintSize({ minHeight: 54 })
+                    .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
                     .padding({
                       left: OrbitTokens.SPACE_LG,
                       right: OrbitTokens.SPACE_LG,
-                      top: 8,
-                      bottom: 8
+                      top: OrbitTokens.SPACE_SM,
+                      bottom: OrbitTokens.SPACE_SM
                     })
                     .backgroundColor(Color.Transparent)
-                    .onClick(() => {
+                    .onClick((): void => {
+                      this.store.shellStore.setTextInputFocused(false);
                       dismissHarmonyKeyboard(this.getUIContext());
                       const targetHost = this.targetHostId;
                       this.store.showDirBrowser = false;
-                      this.store.startNewSessionDraft(ri.item.path, targetHost);
+                      this.store.startNewSessionDraft(ri.item.repo.path, targetHost);
                     })
                   }
                 })
-                .key((repo: DiscoveredProjectDto) => repo.path)
-                .virtualScroll()
+                .key((row: DirectoryRepoRowVm): string => row.repo.path)
+                .virtualScroll({ totalCount: this.filteredRepoRows.length })
             }
             .backgroundColor(this.store.palette.listCard)
             .borderRadius(OrbitTokens.RADIUS_LG)
@@ -634,6 +752,7 @@ export struct DirectoryBrowserSheet {
           bottom: OrbitTokens.SPACE_LG
         })
         .scrollBar(BarState.Auto)
+        .cachedCount(8)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .onWillScroll(
@@ -656,7 +775,7 @@ export struct DirectoryBrowserSheet {
               iconSize: 13,
               iconColor: this.store.palette.fgMuted
             })
-            Text(compactPath(this.currentPath))
+            Text(this.compactCurrentPath)
               .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -688,14 +807,19 @@ export struct DirectoryBrowserSheet {
                   )
               }
             }
-            .height(OrbitTokens.HIT_MIN)
-            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .padding({
+              left: OrbitTokens.SPACE_LG,
+              right: OrbitTokens.SPACE_LG,
+              top: OrbitTokens.SPACE_SM,
+              bottom: OrbitTokens.SPACE_SM
+            })
             .backgroundColor(
               this.isCurrentPinned
                 ? this.store.palette.accentPrimarySoft
                 : this.store.palette.subtleSurface
             )
-            .onClick(() => {
+            .onClick((): void => {
               const path = this.currentPath;
               const targetHost = this.targetHostId;
               if (this.isCurrentPinned) {
@@ -713,8 +837,16 @@ export struct DirectoryBrowserSheet {
                 orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
               )
               .layoutWeight(1)
-              .height(OrbitTokens.HIT_MIN)
-              .onClick(() => {
+              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_SM,
+                bottom: OrbitTokens.SPACE_SM
+              })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .onClick((): void => {
+                this.store.shellStore.setTextInputFocused(false);
                 dismissHarmonyKeyboard(this.getUIContext());
                 const targetHost = this.targetHostId;
                 const chosenPath = this.currentPath;

@@ -17,134 +17,75 @@ struct ArchivedThreadsSheet: View {
         var id: String { "\(host.hostId)::\(agent.agentId)" }
     }
 
-    private var allArchived: [ScopedArchivedItem] {
-        store.allArchivedAgentsAcrossHosts.map { ScopedArchivedItem(host: $0.host, agent: $0.agent) }
-    }
-
-    private var archivedItems: [ScopedArchivedItem] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return allArchived }
-        return allArchived.filter { item in
-            item.agent.title.lowercased().contains(q)
+    private func filterArchived(
+        _ allItems: [ScopedArchivedItem],
+        query: String,
+        hostLabels: [String: String]
+    ) -> [ScopedArchivedItem] {
+        let q = query.lowercased()
+        guard !q.isEmpty else { return allItems }
+        return allItems.filter { item in
+            let compactHost = hostLabels[item.host.hostId] ?? item.host.displayName
+            return item.agent.title.lowercased().contains(q)
                 || item.agent.cwd.lowercased().contains(q)
                 || (item.agent.handle?.lowercased().contains(q) ?? false)
                 || (item.agent.model?.lowercased().contains(q) ?? false)
                 || OrbitFormatters.providerLabel(item.agent.provider).lowercased().contains(q)
+                || compactHost.lowercased().contains(q)
                 || item.host.displayName.lowercased().contains(q)
+                || item.host.hostname.lowercased().contains(q)
         }
     }
 
-    private var avatarAssignments: [String: OrbitSubagentAvatarAsset] {
-        OrbitSubagentAvatarRoster.assign(seeds: archivedItems.map(\.id))
-    }
-
     var body: some View {
+        let hosts = store.hosts
+        let showHostMeta = hosts.count > 1
+        let compactHostLabels = Dictionary(
+            hosts.map { ($0.hostId, OrbitFormatters.compactHostLabel(for: $0, in: hosts)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let allItems = store.allArchivedAgentsAcrossHosts.map {
+            ScopedArchivedItem(host: $0.host, agent: $0.agent)
+        }
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = filterArchived(allItems, query: trimmedQuery, hostLabels: compactHostLabels)
+        let avatars = items.isEmpty ? [:] : OrbitSubagentAvatarRoster.assign(seeds: items.map(\.id))
+        let catalogsByHostId = Dictionary(
+            hosts.map { ($0.hostId, store.detail(forHostId: $0.hostId)?.providerCatalogs ?? []) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         NavigationStack {
-            VStack(spacing: 0) {
-                if !allArchived.isEmpty {
-                    HStack(spacing: OrbitSpacing.sm) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-
-                        TextField(
-                            "",
-                            text: $searchQuery,
-                            prompt: Text(OrbitL10n.tr("Search archived conversations…"))
-                                .foregroundColor(palette.fgMuted.opacity(0.70))
-                        )
-                        .font(OrbitTypography.subhead(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.search)
-
-                        if !searchQuery.isEmpty {
-                            Button {
-                                OrbitHaptics.trigger(.selection)
-                                searchQuery = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(OrbitL10n.tr("Clear Search"))
-                        }
-                    }
-                    .padding(.leading, 12)
-                    .padding(.trailing, searchQuery.isEmpty ? 12 : 4)
-                    .frame(height: 38)
-                    .background(palette.elevated, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.top, OrbitSpacing.sm)
-                    .padding(.bottom, OrbitSpacing.sm)
-                }
-
-                if archivedItems.isEmpty {
-                    VStack(spacing: OrbitSpacing.sm) {
-                        Image(systemName: "archivebox")
-                            .font(.system(size: 26, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-
-                        Text(
-                            searchQuery.isEmpty
-                                ? OrbitL10n.tr("No Archived Conversations")
-                                : OrbitL10n.tr("No Matching Archived Conversations")
-                        )
-                        .font(OrbitTypography.subhead(.medium))
-                        .foregroundStyle(palette.fgPrimary)
-
-                        if searchQuery.isEmpty {
-                            Text(OrbitL10n.tr("Archived sessions can be restored here or deleted permanently."))
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                                .multilineTextAlignment(.center)
-                        } else {
-                            Button {
-                                OrbitHaptics.trigger(.selection)
-                                searchQuery = ""
-                            } label: {
-                                Text(OrbitL10n.tr("Clear search"))
-                                    .font(OrbitTypography.meta(.semibold))
-                                    .foregroundStyle(palette.primary)
-                                    .padding(.top, 2)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(OrbitSpacing.xl)
-                    .frame(maxWidth: .infinity)
-                    .orbitGroupedInsetCard()
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.top, OrbitSpacing.lg)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            Group {
+                if items.isEmpty {
+                    emptyStateView(hasQuery: !trimmedQuery.isEmpty)
                 } else {
-                    let avatars = avatarAssignments
                     ScrollView(.vertical, showsIndicators: true) {
                         LazyVStack(spacing: OrbitSpacing.sm) {
                             HStack {
-                                Text(OrbitL10n.fmt("%d archived", archivedItems.count))
+                                Text(OrbitL10n.fmt("%d archived", items.count))
                                     .font(OrbitTypography.meta(.medium))
                                     .foregroundStyle(palette.fgMuted)
+                                    .monospacedDigit()
                                 Spacer()
                             }
                             .padding(.horizontal, 4)
 
-                            ForEach(archivedItems) { item in
+                            ForEach(items) { item in
+                                let hostLabel = compactHostLabels[item.host.hostId]
+                                    ?? OrbitFormatters.compactHostLabel(for: item.host, in: hosts)
                                 archivedCard(
                                     host: item.host,
+                                    hostLabel: hostLabel,
+                                    showHostMeta: showHostMeta,
+                                    catalogs: catalogsByHostId[item.host.hostId] ?? [],
                                     agent: item.agent,
                                     avatar: avatars[item.id]
                                 )
                             }
                         }
                         .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.top, OrbitSpacing.xs)
-                        .padding(.bottom, OrbitSpacing.lg)
+                        .padding(.vertical, OrbitSpacing.md)
                     }
                     .scrollDismissesKeyboard(.interactively)
                 }
@@ -152,8 +93,13 @@ struct ArchivedThreadsSheet: View {
             .background(palette.groupedCanvas.ignoresSafeArea())
             .navigationTitle(OrbitL10n.tr("Archived Conversations"))
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $searchQuery,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: Text(OrbitL10n.tr("Search archived conversations…"))
+            )
             .toolbar {
-                if !allArchived.isEmpty {
+                if !allItems.isEmpty {
                     ToolbarItem(placement: .topBarLeading) {
                         Button(role: .destructive) {
                             OrbitHaptics.trigger(.warning)
@@ -167,6 +113,7 @@ struct ArchivedThreadsSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(OrbitL10n.tr("Done")) {
+                        OrbitHaptics.trigger(.selection)
                         dismiss()
                     }
                     .font(OrbitTypography.subhead(.semibold))
@@ -216,16 +163,94 @@ struct ArchivedThreadsSheet: View {
         }
     }
 
+    private func emptyStateView(hasQuery: Bool) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            Group {
+                if #available(iOS 17.0, *) {
+                    if hasQuery {
+                        ContentUnavailableView {
+                            Label(
+                                OrbitL10n.tr("No Matching Archived Conversations"),
+                                systemImage: "archivebox"
+                            )
+                        } actions: {
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                searchQuery = ""
+                            } label: {
+                                Text(OrbitL10n.tr("Clear search"))
+                                    .font(OrbitTypography.subhead(.semibold))
+                                    .foregroundStyle(palette.primary)
+                                    .padding(.horizontal, OrbitSpacing.md)
+                                    .orbitHitTarget()
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        ContentUnavailableView(
+                            OrbitL10n.tr("No Archived Conversations"),
+                            systemImage: "archivebox",
+                            description: Text(OrbitL10n.tr("Archived sessions can be restored here or deleted permanently."))
+                        )
+                    }
+                } else {
+                    VStack(spacing: OrbitSpacing.sm) {
+                        Image(systemName: "archivebox")
+                            .font(.system(size: 26, weight: .medium))
+                            .foregroundStyle(palette.fgMuted)
+                            .accessibilityHidden(true)
+
+                        Text(
+                            hasQuery
+                                ? OrbitL10n.tr("No Matching Archived Conversations")
+                                : OrbitL10n.tr("No Archived Conversations")
+                        )
+                        .font(OrbitTypography.subhead(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .multilineTextAlignment(.center)
+
+                        if !hasQuery {
+                            Text(OrbitL10n.tr("Archived sessions can be restored here or deleted permanently."))
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .multilineTextAlignment(.center)
+                        } else {
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                searchQuery = ""
+                            } label: {
+                                Text(OrbitL10n.tr("Clear search"))
+                                    .font(OrbitTypography.meta(.semibold))
+                                    .foregroundStyle(palette.primary)
+                                    .padding(.horizontal, OrbitSpacing.md)
+                                    .orbitHitTarget()
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(OrbitSpacing.xl)
+                    .frame(maxWidth: .infinity)
+                    .orbitGroupedInsetCard()
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, OrbitSpacing.lg)
+            .padding(.top, 56)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
     private func archivedCard(
         host: FfiHostCard,
+        hostLabel: String,
+        showHostMeta: Bool,
+        catalogs: [FfiProviderModelCatalog],
         agent: FfiAgentCard,
         avatar: OrbitSubagentAvatarAsset?
     ) -> some View {
-        let catalogs = store.detail(forHostId: host.hostId)?.providerCatalogs ?? []
         let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: agent, catalogs: catalogs)
         let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
         let repo = OrbitFormatters.shortPath(agent.cwd)
-        let locationMeta = store.hosts.count > 1 ? "\(host.displayName) · \(repo)" : repo
         let relativeTime = OrbitFormatters.relativeUpdatedTime(
             rfc3339: agent.archivedAtRfc3339 ?? agent.updatedAtRfc3339
         )
@@ -238,9 +263,9 @@ struct ArchivedThreadsSheet: View {
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.onPrimary)
                 .padding(.horizontal, 12)
-                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                .contentShape(Rectangle())
+                .frame(height: 34)
                 .background(palette.primary, in: Capsule())
+                .orbitHitTarget()
         }
         .buttonStyle(.plain)
 
@@ -255,9 +280,9 @@ struct ArchivedThreadsSheet: View {
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.primary)
                 .padding(.horizontal, 10)
-                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                .contentShape(Rectangle())
+                .frame(height: 34)
                 .background(palette.subtleFill, in: Capsule())
+                .orbitHitTarget()
         }
         .buttonStyle(.plain)
 
@@ -269,15 +294,15 @@ struct ArchivedThreadsSheet: View {
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.danger)
                 .padding(.horizontal, 10)
-                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                .contentShape(Rectangle())
+                .frame(height: 34)
                 .background(palette.danger.opacity(0.10), in: Capsule())
+                .orbitHitTarget()
         }
         .buttonStyle(.plain)
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: OrbitSpacing.sm + 2) {
-                OrbitSubagentAvatarView(
+                CachedSubagentAvatarView(
                     seed: agent.agentId,
                     size: 28,
                     assetOverride: avatar
@@ -296,17 +321,46 @@ struct ArchivedThreadsSheet: View {
                             Text(relativeTime)
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.fgFaint)
+                                .monospacedDigit()
                                 .fixedSize()
                         }
                     }
 
-                    OrbitAgentMetaLineView(
-                        provider: agent.provider,
-                        modelLabel: modelLabel,
-                        effortLabel: effortLabel,
-                        fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
-                        secondaryMeta: locationMeta
-                    )
+                    HStack(spacing: 4) {
+                        OrbitAgentMetaLineView(
+                            provider: agent.provider,
+                            modelLabel: modelLabel,
+                            effortLabel: effortLabel,
+                            fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
+                            secondaryMeta: showHostMeta ? nil : repo
+                        )
+
+                        if showHostMeta {
+                            Text("·")
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgFaint)
+                                .accessibilityHidden(true)
+
+                            Text(hostLabel)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            if !repo.isEmpty {
+                                Text("·")
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgFaint)
+                                    .accessibilityHidden(true)
+
+                                Text(repo)
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
                 }
             }
             .padding(.horizontal, OrbitSpacing.md)
@@ -322,7 +376,7 @@ struct ArchivedThreadsSheet: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
 
-                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                     restore
                     restoreAndOpen
                     delete
@@ -330,7 +384,7 @@ struct ArchivedThreadsSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, OrbitSpacing.md)
-            .padding(.vertical, OrbitSpacing.sm)
+            .padding(.vertical, OrbitSpacing.xs)
         }
         .orbitGroupedInsetCard()
     }

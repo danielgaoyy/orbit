@@ -7,6 +7,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,32 +17,46 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -52,12 +68,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.orbit.android.R
@@ -68,12 +109,20 @@ import dev.orbit.android.store.fetchGitReviewForMode
 import dev.orbit.android.store.gitDiscardFiles
 import dev.orbit.android.store.gitPush
 import dev.orbit.android.store.runScopedCoreRpc
+import dev.orbit.android.ui.shell.OrbitDrawerGestureArbitration
+import dev.orbit.android.ui.shell.OrbitDrawerPanLock
+import dev.orbit.android.ui.theme.LocalOrbitDrawerGestureLock
+import dev.orbit.android.ui.theme.OrbitDrawerGestureLockState
 import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import kotlin.math.abs
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import uniffi.orbit_ffi_uniffi.FfiDiffFile
 import uniffi.orbit_ffi_uniffi.FfiDiffLine
@@ -81,6 +130,147 @@ import uniffi.orbit_ffi_uniffi.FfiDiffLineKind
 import uniffi.orbit_ffi_uniffi.FfiGitReview
 
 private const val INITIAL_DIFF_LINE_LIMIT = 120
+
+/**
+ * Coordinates [OrbitSyncedHorizontalPanState] containers with `ModalNavigationDrawer` gestures
+ * at [PointerEventPass.Initial] without consuming pointer events (`A22`, safe no-op inside modal sheets).
+ */
+internal fun Modifier.orbitSyncedPanDrawerArbitration(
+    panState: OrbitSyncedHorizontalPanState,
+): Modifier = this.then(OrbitSyncedPanArbitrationElement(panState))
+
+private data class OrbitSyncedPanArbitrationElement(
+    val panState: OrbitSyncedHorizontalPanState,
+) : ModifierNodeElement<OrbitSyncedPanArbitrationNode>() {
+    override fun create(): OrbitSyncedPanArbitrationNode = OrbitSyncedPanArbitrationNode(panState)
+
+    override fun update(node: OrbitSyncedPanArbitrationNode) {
+        if (node.panState !== panState) {
+            node.panState = panState
+            node.resetGesture()
+        }
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "orbitSyncedPanDrawerArbitration"
+    }
+}
+
+private class OrbitSyncedPanArbitrationNode(
+    var panState: OrbitSyncedHorizontalPanState,
+) : Modifier.Node(), PointerInputModifierNode, CompositionLocalConsumerModifierNode {
+    private var activeLockOwner: OrbitDrawerGestureLockState? = null
+    private var activeLockToken: Int = 0
+    private var trackingGesture: Boolean = false
+    private var primaryPointerId: Long = -1L
+    private var startX: Float = 0f
+    private var startY: Float = 0f
+    private var decision: OrbitDrawerPanLock = OrbitDrawerPanLock.UNDECIDED
+
+    private fun acquireLock(lockState: OrbitDrawerGestureLockState) {
+        if (activeLockOwner === lockState && activeLockToken > 0) return
+        releaseActiveLock()
+        activeLockOwner = lockState
+        activeLockToken = lockState.acquireLock()
+    }
+
+    private fun releaseActiveLock() {
+        val owner = activeLockOwner
+        val token = activeLockToken
+        activeLockOwner = null
+        activeLockToken = 0
+        if (owner != null && token > 0) {
+            owner.releaseLock(token)
+        }
+    }
+
+    fun resetGesture() {
+        trackingGesture = false
+        primaryPointerId = -1L
+        decision = OrbitDrawerPanLock.UNDECIDED
+        releaseActiveLock()
+    }
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (pass != PointerEventPass.Initial) return
+        val lockState = currentValueOf(LocalOrbitDrawerGestureLock)
+        if (lockState == null) {
+            if (trackingGesture || activeLockToken > 0) resetGesture()
+            return
+        }
+
+        val changes = pointerEvent.changes
+        var firstPressed: PointerInputChange? = null
+        var primaryChange: PointerInputChange? = null
+        for (i in changes.indices) {
+            val change = changes[i]
+            if (change.pressed) {
+                if (firstPressed == null) firstPressed = change
+                if (trackingGesture && change.id.value == primaryPointerId) primaryChange = change
+            }
+        }
+
+        if (firstPressed == null) {
+            if (trackingGesture || activeLockToken > 0) resetGesture()
+            return
+        }
+
+        if (!trackingGesture) {
+            trackingGesture = true
+            primaryPointerId = firstPressed.id.value
+            startX = firstPressed.position.x
+            startY = firstPressed.position.y
+            if (panState.clampedOffsetPx() > OrbitDrawerGestureArbitration.LEFT_EDGE_EPSILON_PX) {
+                decision = OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL
+                acquireLock(lockState)
+            } else {
+                decision = OrbitDrawerPanLock.UNDECIDED
+            }
+            return
+        }
+
+        if (decision != OrbitDrawerPanLock.UNDECIDED) {
+            if (decision == OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL) {
+                acquireLock(lockState)
+            }
+            return
+        }
+
+        val active = primaryChange ?: firstPressed.also {
+            primaryPointerId = it.id.value
+            startX = it.position.x
+            startY = it.position.y
+        }
+        val dx = active.position.x - startX
+        val dy = active.position.y - startY
+        val slopPx = (currentValueOf(LocalViewConfiguration).touchSlop * 0.5f).coerceAtLeast(1f)
+        if (abs(dx) < slopPx && abs(dy) < slopPx) return
+
+        val isRtl = currentValueOf(LocalLayoutDirection) == LayoutDirection.Rtl
+        decision = OrbitDrawerGestureArbitration.evaluateOpenStart(
+            hasHorizontalScrollRange = true,
+            leadingScrollOffsetPx = panState.clampedOffsetPx(),
+            dx = dx,
+            dy = dy,
+            isRtl = isRtl,
+        )
+        if (decision == OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL) {
+            acquireLock(lockState)
+        }
+    }
+
+    override fun onCancelPointerInput() {
+        resetGesture()
+    }
+
+    override fun onDetach() {
+        resetGesture()
+    }
+}
 
 private val AutoCollapsedLockfileNames = setOf(
     "cargo.lock",
@@ -155,9 +345,11 @@ fun GitDiffBottomSheet(
             onQuoteLine = onQuoteLine,
             onClose = onDismiss,
             store = resolvedStore,
+            isInlinePane = false,
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.92f)
+                .imePadding()
                 .navigationBarsPadding(),
         )
     }
@@ -213,11 +405,13 @@ fun GitDiffInspectorPane(
             onQuoteLine = onQuoteLine,
             onClose = onClose,
             store = resolvedStore,
+            isInlinePane = true,
             modifier = Modifier
                 .width(360.dp)
                 .fillMaxHeight()
                 .background(colors.groupedCanvas)
                 .statusBarsPadding()
+                .imePadding()
                 .navigationBarsPadding(),
         )
     }
@@ -239,17 +433,40 @@ private fun DiffInspectorBody(
     onQuoteLine: (path: String, lineLabel: String, content: String) -> Unit,
     onClose: (() -> Unit)?,
     store: OrbitAndroidStore?,
+    isInlinePane: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val textMeasurer = rememberTextMeasurer()
     val scope = rememberCoroutineScope()
     val pullRefreshState = rememberPullToRefreshState()
 
-    val storeState = store?.state?.collectAsStateWithLifecycle()?.value
-    val activeHostId = storeState?.selectedHostId ?: gitReview?.hostId
+    val isHighFontScale = density.fontScale >= 1.35f
+    val isNarrowViewport = isInlinePane || configuration.screenWidthDp <= 390
+    val useCompactGutter = isNarrowViewport || isHighFontScale
+
+    // Project ONLY consumed store fields so 20–40 Hz streaming chat tokens never recompose the diff inspector (`A22-01`).
+    val storeSnapshot = if (store != null) {
+        val snapshotFlow = remember(store) {
+            store.state
+                .map { it.selectedHostId to it.gitMutationBusy }
+                .distinctUntilChanged()
+        }
+        val initialSnapshot = remember(store) {
+            store.state.value.let { it.selectedHostId to it.gitMutationBusy }
+        }
+        snapshotFlow.collectAsStateWithLifecycle(initialValue = initialSnapshot).value
+    } else {
+        null
+    }
+    val activeHostId = storeSnapshot?.first ?: gitReview?.hostId
+    val storeGitMutationBusy = storeSnapshot?.second == true
 
     var fileSearchQuery by rememberSaveable(cwd, stagedMode) { mutableStateOf("") }
     val normalizedFileQuery = remember(fileSearchQuery) { fileSearchQuery.trim().lowercase() }
@@ -340,6 +557,40 @@ private fun DiffInspectorBody(
             queryMatchedFiles
         }
     }
+    val untrackedPaths = remember(effectiveReview?.changedFiles) {
+        effectiveReview?.changedFiles
+            ?.asSequence()
+            ?.filter { it.untracked }
+            ?.mapTo(HashSet()) { it.path }
+            ?: emptySet()
+    }
+    val autoCollapsedByPath = remember(effectiveFiles) {
+        HashMap<String, Boolean>(effectiveFiles.size).apply {
+            for (f in effectiveFiles) {
+                put(f.path, shouldAutoCollapseDiffFile(f.path))
+            }
+        }
+    }
+    val lineDigitsByPath = remember(visibleFiles) {
+        HashMap<String, Int>(visibleFiles.size).apply {
+            for (f in visibleFiles) {
+                var maxLineNum = 0u
+                for (ln in f.lines) {
+                    val o = ln.oldLine ?: 0u
+                    val n = ln.newLine ?: 0u
+                    if (o > maxLineNum) maxLineNum = o
+                    if (n > maxLineNum) maxLineNum = n
+                }
+                put(f.path, maxOf(3, maxLineNum.coerceAtLeast(1u).toString().length))
+            }
+        }
+    }
+    val queryMatchedChipKeys = remember(queryMatchedFiles) {
+        buildStableUniqueKeys(queryMatchedFiles.size) { "chip:${queryMatchedFiles[it].path}" }
+    }
+    val visibleFileKeys = remember(visibleFiles) {
+        buildStableUniqueKeys(visibleFiles.size) { visibleFiles[it].path }
+    }
 
     // Per-file manual collapse overrides (defaults to shouldAutoCollapseDiffFile)
     val collapsedOverrides = remember(cwd, stagedMode) { mutableStateMapOf<String, Boolean>() }
@@ -363,6 +614,7 @@ private fun DiffInspectorBody(
         val unstage = stagedMode
         scope.launch {
             try {
+                // Pending centralized i18n keys (`A22-12`): w2_tools_git_unstage_failed, w2_tools_git_stage_failed
                 val outcome = activeStore.runScopedCoreRpc(
                     hostId = hid,
                     fallbackError = if (unstage) "Failed to unstage files" else "Failed to stage files",
@@ -375,6 +627,8 @@ private fun DiffInspectorBody(
                 }
                 when (outcome) {
                     is OrbitScopedOutcome.Success -> {
+                        // Pending centralized i18n keys (`A22-12`): w2_tools_git_unstaged_all,
+                        // w2_tools_git_unstaged_files, w2_tools_git_staged_all, w2_tools_git_staged_files
                         val toastMsg = when {
                             unstage && all -> "Unstaged all changes"
                             unstage -> "Unstaged ${paths.size} file(s)"
@@ -397,15 +651,19 @@ private fun DiffInspectorBody(
         }
     }
 
-    val anyVisibleExpanded = visibleFiles.any { f ->
-        !(collapsedOverrides[f.path] ?: shouldAutoCollapseDiffFile(f.path))
+    val anyVisibleExpanded by remember(visibleFiles, autoCollapsedByPath) {
+        derivedStateOf {
+            visibleFiles.any { f ->
+                !(collapsedOverrides[f.path] ?: (autoCollapsedByPath[f.path] == true))
+            }
+        }
     }
 
     val canMutate = store != null &&
         activeHostId != null &&
         effectiveReview?.isGitRepo == true &&
         !localMutationBusy &&
-        storeState?.gitMutationBusy != true
+        !storeGitMutationBusy
 
     // Typed-filename destructive discard confirmation dialog (`H-41`)
     discardTarget?.let { (targetPath, isUntracked) ->
@@ -484,8 +742,9 @@ private fun DiffInspectorBody(
                             Text(
                                 text = stringResource(R.string.w2_tools_git_push_remote_placeholder),
                                 style = typography.code,
-                                color = colors.fgMuted,
+                                color = colors.fgTertiary,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         BasicTextField(
@@ -493,6 +752,7 @@ private fun DiffInspectorBody(
                             onValueChange = { remoteDraft = it },
                             singleLine = true,
                             enabled = !pushing,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                             textStyle = typography.code.copy(color = colors.fgPrimary),
                             cursorBrush = SolidColor(colors.primary),
                             modifier = Modifier.fillMaxWidth(),
@@ -513,8 +773,9 @@ private fun DiffInspectorBody(
                                 text = effectiveReview?.branch?.takeIf { it.isNotBlank() }
                                     ?: stringResource(R.string.w2_tools_git_push_branch_placeholder),
                                 style = typography.code,
-                                color = colors.fgMuted,
+                                color = colors.fgTertiary,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         BasicTextField(
@@ -522,13 +783,30 @@ private fun DiffInspectorBody(
                             onValueChange = { branchDraft = it },
                             singleLine = true,
                             enabled = !pushing,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = { keyboardController?.hide() },
+                            ),
                             textStyle = typography.code.copy(color = colors.fgPrimary),
                             cursorBrush = SolidColor(colors.primary),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = OrbitSpacing.touchTarget)
+                            .clip(RoundedCornerShape(8.dp))
+                            .toggleable(
+                                value = setUpstream,
+                                enabled = !pushing,
+                                role = Role.Switch,
+                                onValueChange = { next ->
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    setUpstream = next
+                                },
+                            )
+                            .padding(vertical = OrbitSpacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -539,7 +817,7 @@ private fun DiffInspectorBody(
                         )
                         Switch(
                             checked = setUpstream,
-                            onCheckedChange = { setUpstream = it },
+                            onCheckedChange = null,
                             enabled = !pushing,
                         )
                     }
@@ -634,8 +912,10 @@ private fun DiffInspectorBody(
                         style = typography.title,
                         color = colors.fgPrimary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        overflow = TextOverflow.MiddleEllipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .semantics { heading() },
                     )
                     if (effectiveReview != null && (effectiveReview.ahead > 0u || effectiveReview.behind > 0u)) {
                         Text(
@@ -650,74 +930,70 @@ private fun DiffInspectorBody(
                 Text(
                     text = stringResource(R.string.w2_tools_git_quote_hint),
                     style = typography.meta,
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
             if (onClose != null) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onClose()
-                        },
-                    contentAlignment = Alignment.Center,
+                FilledTonalIconButton(
+                    onClick = {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        onClose()
+                    },
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = colors.subtleFill,
+                        contentColor = colors.fgSecondary,
+                    ),
                 ) {
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.X,
                         contentDescription = stringResource(R.string.nav_close),
-                        tint = colors.fgSecondary,
-                        size = 16.dp,
+                        size = OrbitSpacing.iconSm,
                     )
                 }
             }
         }
 
-        // Unstaged / Staged Segmented Track
-        val trackShape = RoundedCornerShape(OrbitSpacing.md)
-        Row(
+        // Unstaged / Staged Native Material 3 Single-Choice Segmented Control (`A22-12`)
+        val activeSegContainer = if (colors.isDark) colors.tonalContainerHigh else colors.elevated
+        val stageSegments = listOf(
+            false to stringResource(R.string.git_unstaged),
+            true to stringResource(R.string.git_staged),
+        )
+        SingleChoiceSegmentedButtonRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs)
-                .background(colors.code, trackShape)
-                .border(OrbitSpacing.hairline, colors.hairline, trackShape)
-                .padding(OrbitSpacing.xs / 2),
-            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs),
         ) {
-            listOf(
-                false to stringResource(R.string.git_unstaged),
-                true to stringResource(R.string.git_staged),
-            ).forEach { (isStaged, label) ->
+            stageSegments.forEachIndexed { index, (isStaged, label) ->
                 val selected = stagedMode == isStaged
-                val segShape = RoundedCornerShape(OrbitSpacing.sm)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 36.dp)
-                        .clip(segShape)
-                        .background(if (selected) colors.elevated else Color.Transparent, segShape)
-                        .then(
-                            if (selected) Modifier.border(OrbitSpacing.hairline, colors.hairline, segShape)
-                            else Modifier,
-                        )
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onSetStagedMode(isStaged)
-                        }
-                        .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.xs),
-                    contentAlignment = Alignment.Center,
+                SegmentedButton(
+                    selected = selected,
+                    onClick = {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        onSetStagedMode(isStaged)
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = stageSegments.size),
+                    colors = SegmentedButtonDefaults.colors(
+                        activeContainerColor = activeSegContainer,
+                        activeContentColor = colors.fgPrimary,
+                        inactiveContainerColor = colors.code,
+                        inactiveContentColor = colors.fgSecondary,
+                        activeBorderColor = colors.borderStrong,
+                        inactiveBorderColor = colors.hairline,
+                    ),
+                    icon = {},
+                    modifier = Modifier.heightIn(min = OrbitSpacing.touchTarget),
                 ) {
                     Text(
                         text = label,
-                        style = typography.subheadSemiBold,
-                        color = if (selected) colors.fgPrimary else colors.fgSecondary,
+                        style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
                         maxLines = 1,
                         softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -725,12 +1001,14 @@ private fun DiffInspectorBody(
 
         // Compact Git Action Strip (Stage/Unstage All · Changes/Commit · Direct Push)
         if (effectiveReview?.isGitRepo == true) {
+            val actionStripScroll = rememberScrollState()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs),
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                    .orbitHorizontalScrollDrawerArbitration(actionStripScroll)
+                    .horizontalScroll(actionStripScroll)
+                    .padding(horizontal = OrbitSpacing.lg),
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 GitPillButton(
@@ -766,98 +1044,102 @@ private fun DiffInspectorBody(
             }
         }
 
-        // Instant File Filter Search + Collapse All / Expand Code Action + Horizontal File Jump Chips
+        // Instant File Filter Search + Collapse All / Expand Code Action + Virtualized File Jump Chips
         if (effectiveFiles.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-            ) {
-                val filterShape = RoundedCornerShape(10.dp)
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 40.dp)
-                        .clip(filterShape)
-                        .background(colors.elevated, filterShape)
-                        .border(OrbitSpacing.hairline, colors.hairline, filterShape)
-                        .padding(start = OrbitSpacing.sm),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            val filterShape = RoundedCornerShape(10.dp)
+            val searchBox: @Composable (Modifier) -> Unit = { boxModifier ->
+                Box(
+                    modifier = boxModifier.heightIn(min = OrbitSpacing.touchTarget),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.Search,
-                        contentDescription = null,
-                        tint = colors.fgMuted,
-                        size = 15.dp,
-                    )
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (fileSearchQuery.isEmpty()) {
-                            Text(
-                                text = stringResource(R.string.w2_tools_git_filter_placeholder),
-                                style = typography.subhead,
-                                color = colors.fgMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 40.dp)
+                            .clip(filterShape)
+                            .background(colors.elevated, filterShape)
+                            .border(OrbitSpacing.hairline, colors.hairline, filterShape)
+                            .padding(
+                                start = OrbitSpacing.md,
+                                end = if (fileSearchQuery.isNotEmpty()) 44.dp else OrbitSpacing.md,
+                                top = OrbitSpacing.sm,
+                                bottom = OrbitSpacing.sm,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Search,
+                            contentDescription = null,
+                            tint = colors.fgTertiary,
+                            size = 15.dp,
+                        )
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (fileSearchQuery.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.w2_tools_git_filter_placeholder),
+                                    style = typography.subhead,
+                                    color = colors.fgTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = fileSearchQuery,
+                                onValueChange = { fileSearchQuery = it },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = { keyboardController?.hide() },
+                                ),
+                                textStyle = typography.subhead.copy(color = colors.fgPrimary),
+                                cursorBrush = SolidColor(colors.primary),
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        BasicTextField(
-                            value = fileSearchQuery,
-                            onValueChange = { fileSearchQuery = it },
-                            singleLine = true,
-                            textStyle = typography.subhead.copy(color = colors.fgPrimary),
-                            cursorBrush = SolidColor(colors.primary),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
                     }
                     if (fileSearchQuery.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                    fileSearchQuery = ""
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.X,
-                                contentDescription = stringResource(R.string.w2_tools_files_clear_search_a11y),
-                                tint = colors.fgMuted,
-                                size = 14.dp,
-                            )
-                        }
-                    } else {
-                        Spacer(modifier = Modifier.width(OrbitSpacing.sm))
+                        OrbitCompactIconAction(
+                            iconRes = OrbitLucideIcons.X,
+                            contentDescription = stringResource(R.string.w2_tools_files_clear_search_a11y),
+                            tint = colors.fgTertiary,
+                            iconSize = 14.dp,
+                            onClick = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                fileSearchQuery = ""
+                            },
+                            modifier = Modifier.align(Alignment.CenterEnd),
+                        )
                     }
                 }
+            }
 
+            val collapseToggleButton: @Composable () -> Unit = {
                 val toggleActionShape = RoundedCornerShape(10.dp)
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .heightIn(min = 40.dp)
                         .clip(toggleActionShape)
                         .background(colors.elevated, toggleActionShape)
                         .border(OrbitSpacing.hairline, colors.hairline, toggleActionShape)
-                        .clickable {
+                        .clickable(role = Role.Button) {
                             haptics.perform(OrbitHapticTier.SELECTION)
                             if (anyVisibleExpanded) {
                                 visibleFiles.forEach { f -> collapsedOverrides[f.path] = true }
+                                codePanState.reset()
                             } else {
-                                val allAutoCollapsed = visibleFiles.all { shouldAutoCollapseDiffFile(it.path) }
+                                val allAutoCollapsed = visibleFiles.all { autoCollapsedByPath[it.path] == true }
                                 visibleFiles.forEach { f ->
                                     collapsedOverrides[f.path] = if (allAutoCollapsed) {
                                         false
                                     } else {
-                                        shouldAutoCollapseDiffFile(f.path)
+                                        autoCollapsedByPath[f.path] == true
                                     }
                                 }
                             }
                         }
-                        .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.xs),
+                        .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -869,32 +1151,69 @@ private fun DiffInspectorBody(
                         color = colors.fgSecondary,
                         maxLines = 1,
                         softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            if (queryMatchedFiles.isNotEmpty()) {
+            if (isHighFontScale) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                ) {
+                    searchBox(Modifier.fillMaxWidth())
+                    collapseToggleButton()
+                }
+            } else {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs),
-                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                        .padding(horizontal = OrbitSpacing.lg),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                 ) {
-                    FileFilterChip(
-                        label = stringResource(R.string.w2_tools_git_all_files, queryMatchedFiles.size),
-                        additions = 0u,
-                        deletions = 0u,
-                        selected = selectedPath == null,
-                        onClick = { onSelectPath(null) },
-                    )
-                    queryMatchedFiles.forEach { df ->
+                    searchBox(Modifier.weight(1f))
+                    collapseToggleButton()
+                }
+            }
+
+            if (queryMatchedFiles.isNotEmpty()) {
+                val chipListState = rememberLazyListState()
+                LazyRow(
+                    state = chipListState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .orbitHorizontalScrollDrawerArbitration(chipListState),
+                    contentPadding = PaddingValues(horizontal = OrbitSpacing.lg),
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    item(key = "chip:all", contentType = "filter_chip_all") {
+                        FileFilterChip(
+                            label = stringResource(R.string.w2_tools_git_all_files, queryMatchedFiles.size),
+                            additions = 0u,
+                            deletions = 0u,
+                            selected = selectedPath == null,
+                            onClick = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                onSelectPath(null)
+                            },
+                        )
+                    }
+                    itemsIndexed(
+                        items = queryMatchedFiles,
+                        key = { idx, _ -> queryMatchedChipKeys[idx] },
+                        contentType = { _, _ -> "filter_chip_file" },
+                    ) { _, df ->
                         FileFilterChip(
                             label = OrbitFormatters.shortPath(df.path),
                             additions = df.additions,
                             deletions = df.deletions,
                             selected = selectedPath == df.path,
                             onClick = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
                                 val nextPath = if (selectedPath == df.path) null else df.path
                                 if (nextPath != null) {
                                     collapsedOverrides[nextPath] = false
@@ -984,40 +1303,69 @@ private fun DiffInspectorBody(
                                 OrbitLucideIcon(
                                     iconRes = OrbitLucideIcons.Search,
                                     contentDescription = null,
-                                    tint = colors.fgMuted,
+                                    tint = colors.fgTertiary,
                                     size = 24.dp,
                                 )
                                 Text(
                                     text = stringResource(R.string.w2_tools_git_no_matching_files),
                                     style = typography.subhead,
-                                    color = colors.fgMuted,
+                                    color = colors.fgSecondary,
                                 )
                             }
                             else -> {
                                 OrbitLucideIcon(
                                     iconRes = OrbitLucideIcons.CircleCheck,
                                     contentDescription = null,
-                                    tint = colors.fgMuted,
+                                    tint = colors.fgTertiary,
                                     size = 24.dp,
                                 )
                                 Text(
                                     text = stringResource(R.string.w2_tools_git_working_tree_clean),
                                     style = typography.subhead,
-                                    color = colors.fgMuted,
+                                    color = colors.fgSecondary,
                                 )
                             }
                         }
                     }
                 }
             } else {
+                val codeStyle = typography.code
+                val signWidthDp = remember(codeStyle, density.density, density.fontScale) {
+                    val measuredPx = textMeasurer.measure(
+                        text = "+ ",
+                        style = codeStyle.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        softWrap = false,
+                    ).size.width
+                    with(density) { measuredPx.toDp() }
+                }
+                val gutterWidthByDigits = remember(lineDigitsByPath, useCompactGutter, codeStyle, density.density, density.fontScale) {
+                    val distinctDigits = HashSet<Int>(lineDigitsByPath.values)
+                    HashMap<Int, Dp>(distinctDigits.size).apply {
+                        for (digits in distinctDigits) {
+                            val d = "8".repeat(digits)
+                            val sample = if (useCompactGutter) "$d │ " else "$d $d │ "
+                            val measuredPx = textMeasurer.measure(
+                                text = sample,
+                                style = codeStyle,
+                                maxLines = 1,
+                                softWrap = false,
+                            ).size.width
+                            put(digits, with(density) { measuredPx.toDp() } + 2.dp)
+                        }
+                    }
+                }
+
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
+                        .orbitSyncedPanDrawerArbitration(codePanState)
                         .orbitSyncedHorizontalPanContainer(codePanState),
                     contentPadding = PaddingValues(OrbitSpacing.lg),
                 ) {
                     visibleFiles.forEachIndexed { fileIdx, file ->
-                        val autoCollapsed = shouldAutoCollapseDiffFile(file.path)
+                        val fileKey = visibleFileKeys[fileIdx]
+                        val autoCollapsed = autoCollapsedByPath[file.path] == true
                         val isCollapsed = collapsedOverrides[file.path] ?: autoCollapsed
                         val showAll = showAllLinesMap[file.path] == true
                         val totalLines = file.lines.size
@@ -1029,13 +1377,13 @@ private fun DiffInspectorBody(
                             file.lines.subList(0, INITIAL_DIFF_LINE_LIMIT)
                         }
                         val hasShowAllRow = !isCollapsed && !showAll && totalLines > INITIAL_DIFF_LINE_LIMIT
-                        val isUntracked = effectiveReview?.changedFiles?.firstOrNull {
-                            it.path == file.path
-                        }?.untracked == true
+                        val isUntracked = file.path in untrackedPaths
+                        val fileLineDigits = lineDigitsByPath[file.path] ?: 4
+                        val fileGutterNumbersWidth = gutterWidthByDigits[fileLineDigits] ?: 48.dp
 
                         // 1. Flattened File Header Item (sibling clickable areas, zero nested button-in-button)
                         item(
-                            key = "hdr:$fileIdx:${file.path}",
+                            key = "hdr:$fileKey",
                             contentType = "diff_header",
                         ) {
                             DiffFileHeaderRow(
@@ -1045,9 +1393,14 @@ private fun DiffInspectorBody(
                                 hasBodyBelow = displayedLines.isNotEmpty() || hasShowAllRow,
                                 stagedMode = stagedMode,
                                 showQuickActions = canMutate,
+                                compactLayout = useCompactGutter,
                                 onToggleCollapse = {
                                     haptics.perform(OrbitHapticTier.SELECTION)
-                                    collapsedOverrides[file.path] = !isCollapsed
+                                    val nextCollapsed = !isCollapsed
+                                    collapsedOverrides[file.path] = nextCollapsed
+                                    if (nextCollapsed) {
+                                        codePanState.reset()
+                                    }
                                 },
                                 onToggleStage = {
                                     haptics.perform(OrbitHapticTier.ACTION)
@@ -1064,12 +1417,16 @@ private fun DiffInspectorBody(
                         if (displayedLines.isNotEmpty()) {
                             itemsIndexed(
                                 items = displayedLines,
-                                key = { idx, _ -> "ln:$fileIdx:${file.path}:$idx" },
+                                key = { idx, _ -> "ln:$fileKey:$idx" },
                                 contentType = { _, _ -> "diff_line" },
                             ) { idx, ln ->
                                 val isLastItemInCard = !hasShowAllRow && idx == displayedLines.lastIndex
                                 VirtualizedDiffLineRow(
                                     line = ln,
+                                    lineDigits = fileLineDigits,
+                                    compactGutter = useCompactGutter,
+                                    gutterNumbersWidth = fileGutterNumbersWidth,
+                                    signWidth = signWidthDp,
                                     horizontalPanState = codePanState,
                                     isBottomRounded = isLastItemInCard,
                                     onTapQuote = {
@@ -1085,7 +1442,7 @@ private fun DiffInspectorBody(
                         // 3. Per-File 120-Line Expansion Row
                         if (hasShowAllRow) {
                             item(
-                                key = "more:$fileIdx:${file.path}",
+                                key = "more:$fileKey",
                                 contentType = "diff_show_all",
                             ) {
                                 ShowAllDiffLinesRow(
@@ -1100,7 +1457,7 @@ private fun DiffInspectorBody(
 
                         // 4. Inter-File Spacer
                         item(
-                            key = "sp:$fileIdx:${file.path}",
+                            key = "sp:$fileKey",
                             contentType = "diff_spacer",
                         ) {
                             Spacer(modifier = Modifier.height(OrbitSpacing.lg))
@@ -1126,7 +1483,8 @@ private fun FileFilterChip(
 
     Row(
         modifier = Modifier
-            .heightIn(min = 34.dp)
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 32.dp)
             .clip(shape)
             .background(if (selected) colors.elevated else Color.Transparent, shape)
             .border(
@@ -1134,8 +1492,13 @@ private fun FileFilterChip(
                 if (selected) colors.primary else colors.hairline,
                 shape,
             )
-            .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = OrbitSpacing.xs),
+            .semantics(mergeDescendants = true) {}
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
@@ -1145,16 +1508,18 @@ private fun FileFilterChip(
             color = if (selected) colors.fgPrimary else colors.fgSecondary,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.MiddleEllipsis,
         )
         if (additions > 0u) {
-            Text("+$additions", style = typography.metaMedium, color = colors.directAdded, maxLines = 1)
+            Text("+$additions", style = typography.metaMedium, color = colors.directAdded, maxLines = 1, softWrap = false)
         }
         if (deletions > 0u) {
-            Text("-$deletions", style = typography.metaMedium, color = colors.dangerRemoved, maxLines = 1)
+            Text("-$deletions", style = typography.metaMedium, color = colors.dangerRemoved, maxLines = 1, softWrap = false)
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DiffFileHeaderRow(
     file: FfiDiffFile,
@@ -1163,6 +1528,7 @@ private fun DiffFileHeaderRow(
     hasBodyBelow: Boolean,
     stagedMode: Boolean,
     showQuickActions: Boolean,
+    compactLayout: Boolean,
     onToggleCollapse: () -> Unit,
     onToggleStage: () -> Unit,
     onRequestDiscard: () -> Unit,
@@ -1174,6 +1540,8 @@ private fun DiffFileHeaderRow(
     } else {
         RoundedCornerShape(OrbitSpacing.md)
     }
+    val hasDiffCounts = file.additions > 0u || file.deletions > 0u
+    val discardBg = colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
 
     Column(
         modifier = Modifier
@@ -1182,37 +1550,31 @@ private fun DiffFileHeaderRow(
             .background(colors.elevated, shape)
             .border(OrbitSpacing.hairline, colors.hairline, shape),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = OrbitSpacing.touchTarget)
-                .padding(horizontal = OrbitSpacing.sm, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // Sibling clickable header collapse area (zero nested click targets!)
+        if (compactLayout && (showQuickActions || hasDiffCounts)) {
+            // Narrow-phone / 360dp inline pane / high-fontScale two-line layout so filenames stay readable (`A22-07`).
             Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onToggleCollapse() }
-                    .padding(horizontal = OrbitSpacing.xs, vertical = 4.dp),
+                    .fillMaxWidth()
+                    .heightIn(min = OrbitSpacing.touchTarget)
+                    .semantics(mergeDescendants = true) {}
+                    .clickable(role = Role.Button) { onToggleCollapse() }
+                    .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             ) {
                 OrbitLucideIcon(
                     iconRes = if (isCollapsed) OrbitLucideIcons.ChevronRight else OrbitLucideIcons.ChevronDown,
                     contentDescription = null,
-                    tint = colors.fgMuted,
+                    tint = colors.fgTertiary,
                     size = 14.dp,
                 )
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = file.path,
                         style = typography.codeMedium,
                         color = colors.fgPrimary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        overflow = TextOverflow.MiddleEllipsis,
                     )
                     if (isCollapsed) {
                         val collapsedHint = if (isAutoGenerated) {
@@ -1223,71 +1585,161 @@ private fun DiffFileHeaderRow(
                         Text(
                             text = collapsedHint,
                             style = typography.meta,
-                            color = colors.fgMuted,
+                            color = colors.fgTertiary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-                if (file.additions > 0u) {
-                    Text(
-                        text = "+${file.additions}",
-                        style = typography.metaMedium,
-                        color = colors.directAdded,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                if (file.deletions > 0u) {
-                    Text(
-                        text = "-${file.deletions}",
-                        style = typography.metaMedium,
-                        color = colors.dangerRemoved,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
             }
-
-            if (showQuickActions) {
-                if (!stagedMode) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(
-                                colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-                                CircleShape,
-                            )
-                            .clickable { onRequestDiscard() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.Trash2,
-                            contentDescription = stringResource(R.string.w2_tools_git_discard),
-                            tint = colors.dangerRemoved,
-                            size = 13.dp,
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = OrbitSpacing.md, end = OrbitSpacing.sm, bottom = OrbitSpacing.xs),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs, Alignment.CenterVertically),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = OrbitSpacing.xs),
+                ) {
+                    if (file.additions > 0u) {
+                        Text(
+                            text = "+${file.additions}",
+                            style = typography.metaMedium,
+                            color = colors.directAdded,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    if (file.deletions > 0u) {
+                        Text(
+                            text = "-${file.deletions}",
+                            style = typography.metaMedium,
+                            color = colors.dangerRemoved,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
-                Box(
+                if (showQuickActions) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    ) {
+                        if (!stagedMode) {
+                            OrbitCompactIconAction(
+                                iconRes = OrbitLucideIcons.Trash2,
+                                contentDescription = stringResource(R.string.w2_tools_git_discard),
+                                tint = colors.dangerRemoved,
+                                containerColor = discardBg,
+                                iconSize = 14.dp,
+                                onClick = onRequestDiscard,
+                            )
+                        }
+                        GitPillButton(
+                            label = stringResource(
+                                if (stagedMode) R.string.git_unstage_file else R.string.git_stage_file,
+                            ),
+                            onClick = onToggleStage,
+                        )
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = OrbitSpacing.touchTarget)
+                    .padding(horizontal = OrbitSpacing.sm, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Sibling clickable header collapse area (zero nested click targets!)
+                Row(
                     modifier = Modifier
-                        .heightIn(min = 30.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                        .clickable { onToggleStage() }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
+                        .weight(1f)
+                        .heightIn(min = OrbitSpacing.touchTarget)
+                        .clip(RoundedCornerShape(8.dp))
+                        .semantics(mergeDescendants = true) {}
+                        .clickable(role = Role.Button) { onToggleCollapse() }
+                        .padding(horizontal = OrbitSpacing.xs, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                 ) {
-                    Text(
-                        text = stringResource(
-                            if (stagedMode) R.string.git_unstage_file else R.string.git_stage_file,
-                        ),
-                        style = typography.metaSemiBold,
-                        color = colors.fgPrimary,
-                        maxLines = 1,
+                    OrbitLucideIcon(
+                        iconRes = if (isCollapsed) OrbitLucideIcons.ChevronRight else OrbitLucideIcons.ChevronDown,
+                        contentDescription = null,
+                        tint = colors.fgTertiary,
+                        size = 14.dp,
                     )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = file.path,
+                            style = typography.codeMedium,
+                            color = colors.fgPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.MiddleEllipsis,
+                        )
+                        if (isCollapsed) {
+                            val collapsedHint = if (isAutoGenerated) {
+                                stringResource(R.string.w2_tools_git_collapsed_generated, file.lines.size)
+                            } else {
+                                stringResource(R.string.w2_tools_git_collapsed_lines, file.lines.size)
+                            }
+                            Text(
+                                text = collapsedHint,
+                                style = typography.meta,
+                                color = colors.fgTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (file.additions > 0u) {
+                        Text(
+                            text = "+${file.additions}",
+                            style = typography.metaMedium,
+                            color = colors.directAdded,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    if (file.deletions > 0u) {
+                        Text(
+                            text = "-${file.deletions}",
+                            style = typography.metaMedium,
+                            color = colors.dangerRemoved,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                if (showQuickActions) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    ) {
+                        if (!stagedMode) {
+                            OrbitCompactIconAction(
+                                iconRes = OrbitLucideIcons.Trash2,
+                                contentDescription = stringResource(R.string.w2_tools_git_discard),
+                                tint = colors.dangerRemoved,
+                                containerColor = discardBg,
+                                iconSize = 14.dp,
+                                onClick = onRequestDiscard,
+                            )
+                        }
+                        GitPillButton(
+                            label = stringResource(
+                                if (stagedMode) R.string.git_unstage_file else R.string.git_stage_file,
+                            ),
+                            onClick = onToggleStage,
+                        )
+                    }
                 }
             }
         }
@@ -1300,6 +1752,10 @@ private fun DiffFileHeaderRow(
 @Composable
 private fun VirtualizedDiffLineRow(
     line: FfiDiffLine,
+    lineDigits: Int,
+    compactGutter: Boolean,
+    gutterNumbersWidth: Dp,
+    signWidth: Dp,
     horizontalPanState: OrbitSyncedHorizontalPanState,
     isBottomRounded: Boolean,
     onTapQuote: () -> Unit,
@@ -1313,11 +1769,23 @@ private fun VirtualizedDiffLineRow(
         FfiDiffLineKind.HUNK_HEADER -> colors.diffHunkBg
         else -> Color.Transparent
     }
-    val fg = when (line.kind) {
+    val indicatorColor = when (line.kind) {
         FfiDiffLineKind.ADDED -> colors.directAdded
         FfiDiffLineKind.REMOVED -> colors.dangerRemoved
         FfiDiffLineKind.HUNK_HEADER -> colors.info
-        FfiDiffLineKind.META -> colors.fgMuted
+        else -> Color.Transparent
+    }
+    val signColor = when (line.kind) {
+        FfiDiffLineKind.ADDED -> colors.directAdded
+        FfiDiffLineKind.REMOVED -> colors.dangerRemoved
+        else -> colors.fgTertiary
+    }
+    // High-contrast code text (>15:1) over subtle diff tint; reserve semantic ink for sign + 2dp indicator (`A22-10`).
+    val codeFg = when (line.kind) {
+        FfiDiffLineKind.HUNK_HEADER -> colors.info
+        FfiDiffLineKind.META -> colors.fgTertiary
+        FfiDiffLineKind.ADDED,
+        FfiDiffLineKind.REMOVED,
         FfiDiffLineKind.CONTEXT -> colors.fgPrimary
     }
 
@@ -1327,13 +1795,33 @@ private fun VirtualizedDiffLineRow(
         RoundedCornerShape(0.dp)
     }
 
-    val oldNumStr = line.oldLine?.toString()?.padStart(4, ' ') ?: "    "
-    val newNumStr = line.newLine?.toString()?.padStart(4, ' ') ?: "    "
+    val showGutter = line.kind != FfiDiffLineKind.META && line.kind != FfiDiffLineKind.HUNK_HEADER
+    val gutterNumbersText = remember(line.oldLine, line.newLine, line.kind, lineDigits, compactGutter) {
+        if (!showGutter) {
+            ""
+        } else if (compactGutter) {
+            val num = (line.newLine ?: line.oldLine)?.toString()?.padStart(lineDigits, ' ')
+                ?: " ".repeat(lineDigits)
+            "$num │ "
+        } else {
+            val blank = " ".repeat(lineDigits)
+            val oldNumStr = line.oldLine?.toString()?.padStart(lineDigits, ' ') ?: blank
+            val newNumStr = line.newLine?.toString()?.padStart(lineDigits, ' ') ?: blank
+            "$oldNumStr $newNumStr │ "
+        }
+    }
     val gutterSign = when (line.kind) {
-        FfiDiffLineKind.ADDED -> "+"
-        FfiDiffLineKind.REMOVED -> "-"
-        FfiDiffLineKind.CONTEXT -> " "
+        FfiDiffLineKind.ADDED -> "+ "
+        FfiDiffLineKind.REMOVED -> "- "
+        FfiDiffLineKind.CONTEXT -> "  "
         FfiDiffLineKind.HUNK_HEADER, FfiDiffLineKind.META -> ""
+    }
+    val displayContent = remember(line.content) {
+        if (line.content.length > CODE_MAX_DISPLAY_LINE_CHARS) {
+            clipSafeUtf16(line.content, CODE_MAX_DISPLAY_LINE_CHARS) + "…"
+        } else {
+            line.content
+        }
     }
 
     Row(
@@ -1342,18 +1830,38 @@ private fun VirtualizedDiffLineRow(
             .clip(shape)
             .background(colors.code, shape)
             .background(tintBg, shape)
+            .drawBehind {
+                if (indicatorColor != Color.Transparent) {
+                    drawRect(
+                        color = indicatorColor,
+                        topLeft = Offset.Zero,
+                        size = Size(2.dp.toPx(), size.height),
+                    )
+                }
+            }
             .border(OrbitSpacing.hairline, colors.hairline.copy(alpha = 0.4f), shape)
-            .clickable(enabled = line.kind != FfiDiffLineKind.META) { onTapQuote() }
-            .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs / 2),
+            .clickable(enabled = line.kind != FfiDiffLineKind.META, role = Role.Button) { onTapQuote() }
+            .padding(horizontal = OrbitSpacing.sm, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (line.kind != FfiDiffLineKind.META && line.kind != FfiDiffLineKind.HUNK_HEADER) {
+        if (showGutter) {
             Text(
-                text = "$oldNumStr $newNumStr │ $gutterSign ",
+                text = gutterNumbersText,
                 style = typography.code,
-                color = if (line.kind == FfiDiffLineKind.CONTEXT) colors.fgMuted else fg,
+                color = colors.fgTertiary,
                 maxLines = 1,
                 softWrap = false,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(gutterNumbersWidth),
+            )
+            Text(
+                text = gutterSign,
+                style = typography.code,
+                fontWeight = if (line.kind == FfiDiffLineKind.CONTEXT) FontWeight.Normal else FontWeight.SemiBold,
+                color = signColor,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.width(signWidth),
             )
         }
         Box(
@@ -1362,9 +1870,9 @@ private fun VirtualizedDiffLineRow(
                 .orbitSyncedHorizontalPanViewport(horizontalPanState),
         ) {
             Text(
-                text = line.content,
+                text = displayContent,
                 style = typography.code,
-                color = fg,
+                color = codeFg,
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier.padding(end = OrbitSpacing.sm),
@@ -1389,16 +1897,17 @@ private fun ShowAllDiffLinesRow(
             .clip(shape)
             .background(colors.code, shape)
             .border(OrbitSpacing.hairline, colors.hairline, shape)
-            .clickable { onExpandAll() }
+            .clickable(role = Role.Button) { onExpandAll() }
             .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = stringResource(R.string.w2_tools_git_show_all_lines, totalLines),
-            style = typography.subheadMedium,
+            style = typography.subheadTabular,
             color = colors.primary,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

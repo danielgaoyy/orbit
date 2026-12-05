@@ -3,6 +3,7 @@ package dev.orbit.android.ui.sheets
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,17 +14,26 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,15 +46,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitFormatters
+import dev.orbit.android.ui.shell.OrbitHostLabelInput
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
+import dev.orbit.android.ui.shell.formatCompactHostLabel
+import dev.orbit.android.ui.shell.resolveDisambiguatedHostLabels
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
@@ -54,6 +71,7 @@ import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
+import uniffi.orbit_ffi_uniffi.FfiHostCard
 
 data class ArchivedSessionEntry(
     val hostId: String,
@@ -69,25 +87,44 @@ fun ArchivedSessionsSheet(
     onUnarchive: (hostId: String, agentId: String) -> Unit,
     onDeletePermanently: (hostId: String, agentId: String) -> Unit,
     onDismiss: () -> Unit,
+    hosts: List<FfiHostCard> = emptyList(),
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val searchFocusRequester = remember { FocusRequester() }
+    val searchInteraction = remember { MutableInteractionSource() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var searchQuery by remember { mutableStateOf("") }
     var confirmDeleteEntry by remember { mutableStateOf<ArchivedSessionEntry?>(null) }
 
-    val filtered = remember(archivedEntries, searchQuery) {
+    val compactHostLabels = remember(hosts, archivedEntries) {
+        if (hosts.isNotEmpty()) {
+            hosts.associate { host -> host.hostId to formatCompactHostCardLabel(host, hosts) }
+        } else {
+            resolveDisambiguatedHostLabels(
+                archivedEntries.map { entry ->
+                    OrbitHostLabelInput(hostId = entry.hostId, displayName = entry.hostName)
+                },
+            )
+        }
+    }
+
+    val filtered = remember(archivedEntries, compactHostLabels, searchQuery) {
+        val unique = archivedEntries.distinctBy { "${it.hostId}::${it.agent.agentId}" }
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) {
-            archivedEntries
+            unique
         } else {
-            archivedEntries.filter { entry ->
+            unique.filter { entry ->
                 val ag = entry.agent
+                val compactHost = compactHostLabels[entry.hostId].orEmpty()
                 ag.title.lowercase().contains(q) ||
                     ag.cwd.lowercase().contains(q) ||
                     entry.hostName.lowercase().contains(q) ||
+                    compactHost.lowercase().contains(q) ||
                     OrbitFormatters.providerLabel(ag.provider).lowercase().contains(q) ||
                     (ag.handle?.lowercase()?.contains(q) == true)
             }
@@ -153,6 +190,7 @@ fun ArchivedSessionsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.92f)
+                .imePadding()
                 .navigationBarsPadding(),
         ) {
             Row(
@@ -184,24 +222,7 @@ fun ArchivedSessionsSheet(
                         maxLines = 1,
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onDismiss()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.nav_close),
-                        tint = colors.fgSecondary,
-                        size = 16.dp,
-                    )
-                }
+                OrbitSheetCloseButton(onClick = onDismiss)
             }
 
             // Search bar (inset card contrast over groupedCanvas)
@@ -210,11 +231,17 @@ fun ArchivedSessionsSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs)
-                        .heightIn(min = 42.dp)
+                        .heightIn(min = OrbitSpacing.touchTarget)
                         .clip(CircleShape)
                         .background(colors.elevated, CircleShape)
                         .border(OrbitSpacing.hairline, colors.borderDefault, CircleShape)
-                        .padding(horizontal = OrbitSpacing.md),
+                        .clickable(
+                            interactionSource = searchInteraction,
+                            indication = null,
+                        ) {
+                            searchFocusRequester.requestFocus()
+                        }
+                        .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                 ) {
@@ -224,7 +251,12 @@ fun ArchivedSessionsSheet(
                         tint = colors.fgMuted,
                         size = 16.dp,
                     )
-                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
                         if (searchQuery.isEmpty()) {
                             Text(
                                 text = stringResource(R.string.wave1_shell_archived_search_placeholder),
@@ -240,16 +272,19 @@ fun ArchivedSessionsSheet(
                             singleLine = true,
                             textStyle = typography.subhead.copy(color = colors.fgPrimary),
                             cursorBrush = SolidColor(colors.primary),
-                            modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = { keyboardController?.hide() },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(searchFocusRequester),
                         )
                     }
                     if (searchQuery.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable { searchQuery = "" },
-                            contentAlignment = Alignment.Center,
+                        IconButton(
+                            onClick = { searchQuery = "" },
+                            modifier = Modifier.size(40.dp),
                         ) {
                             OrbitLucideIcon(
                                 iconRes = OrbitLucideIcons.X,
@@ -258,6 +293,8 @@ fun ArchivedSessionsSheet(
                                 size = 14.dp,
                             )
                         }
+                    } else {
+                        Spacer(modifier = Modifier.size(OrbitSpacing.sm))
                     }
                 }
             }
@@ -317,15 +354,33 @@ fun ArchivedSessionsSheet(
                     ),
                     verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                 ) {
-                    items(filtered, key = { "${it.hostId}::${it.agent.agentId}" }) { entry ->
+                    items(
+                        items = filtered,
+                        key = { "${it.hostId}::${it.agent.agentId}" },
+                        contentType = { "archived_session" },
+                    ) { entry ->
                         val agent = entry.agent
+                        val compactHostLabel = compactHostLabels[entry.hostId]
+                            ?.takeIf { it.isNotBlank() }
+                            ?: formatCompactHostLabel(entry.hostName)
+                        val metaParts = remember(agent.model, agent.provider, agent.effort) {
+                            buildList {
+                                val modelClean = agent.model
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
+                                add(modelClean ?: OrbitFormatters.providerShortLabel(agent.provider))
+                                agent.effort?.let { add(OrbitFormatters.compactEffortLabel(it)) }
+                            }.joinToString(" ")
+                        }
+                        val cwdShort = remember(agent.cwd) { OrbitFormatters.shortPath(agent.cwd) }
                         OrbitGroupedInsetCard {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .semantics(mergeDescendants = true) {}
                                     .padding(
                                         horizontal = OrbitSpacing.md,
-                                        vertical = OrbitSpacing.sm + 2.dp,
+                                        vertical = 10.dp,
                                     ),
                                 verticalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
@@ -343,11 +398,7 @@ fun ArchivedSessionsSheet(
                                         text = agent.title.trim().ifEmpty {
                                             OrbitFormatters.providerLabel(agent.provider)
                                         },
-                                        style = typography.subheadMedium.copy(
-                                            fontSize = 14.sp,
-                                            lineHeight = 19.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        ),
+                                        style = typography.subheadMedium,
                                         color = colors.fgPrimary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -371,37 +422,30 @@ fun ArchivedSessionsSheet(
                                         provider = agent.provider,
                                         size = 11.dp,
                                     )
-                                    val metaParts = buildList {
-                                        val modelClean = agent.model
-                                            ?.trim()
-                                            ?.takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
-                                        add(modelClean ?: OrbitFormatters.providerShortLabel(agent.provider))
-                                        agent.effort?.let { add(OrbitFormatters.compactEffortLabel(it)) }
-                                    }.joinToString(" ")
                                     Text(
                                         text = metaParts,
-                                        style = typography.meta.copy(fontSize = 12.sp),
+                                        style = typography.meta,
                                         color = colors.fgSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (showHostBadge && entry.hostName.isNotBlank()) {
+                                    if (showHostBadge && compactHostLabel.isNotBlank()) {
                                         Box(
                                             modifier = Modifier
+                                                .widthIn(max = 120.dp)
                                                 .clip(RoundedCornerShape(4.dp))
                                                 .background(colors.subtleFill, RoundedCornerShape(4.dp))
                                                 .padding(horizontal = 5.dp, vertical = 1.dp),
                                         ) {
                                             Text(
-                                                text = entry.hostName,
-                                                style = typography.meta.copy(fontSize = 10.sp),
+                                                text = compactHostLabel,
+                                                style = typography.metaMedium,
                                                 color = colors.fgSecondary,
                                                 maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                overflow = TextOverflow.MiddleEllipsis,
                                             )
                                         }
                                     }
-                                    val cwdShort = OrbitFormatters.shortPath(agent.cwd)
                                     if (cwdShort.isNotEmpty()) {
                                         Text(
                                             text = "·",
@@ -410,10 +454,10 @@ fun ArchivedSessionsSheet(
                                         )
                                         Text(
                                             text = cwdShort,
-                                            style = typography.meta.copy(fontSize = 12.sp),
+                                            style = typography.meta,
                                             color = colors.fgMuted,
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                            overflow = TextOverflow.MiddleEllipsis,
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
                                     }
@@ -430,25 +474,25 @@ fun ArchivedSessionsSheet(
                                     .fillMaxWidth()
                                     .padding(
                                         horizontal = OrbitSpacing.md,
-                                        vertical = OrbitSpacing.xs + 2.dp,
+                                        vertical = OrbitSpacing.xs,
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                             ) {
                                 Spacer(modifier = Modifier.weight(1f))
-                                Row(
-                                    modifier = Modifier
-                                        .height(32.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.primary, CircleShape)
-                                        .clickable {
-                                            haptics.perform(OrbitHapticTier.SUCCESS)
-                                            onUnarchive(entry.hostId, agent.agentId)
-                                            onDismiss()
-                                        }
-                                        .padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                Button(
+                                    onClick = {
+                                        haptics.perform(OrbitHapticTier.SUCCESS)
+                                        onUnarchive(entry.hostId, agent.agentId)
+                                        onDismiss()
+                                    },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.primary,
+                                        contentColor = colors.onPrimary,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    modifier = Modifier.heightIn(min = 40.dp),
                                 ) {
                                     OrbitLucideIcon(
                                         iconRes = OrbitLucideIcons.RotateCcw,
@@ -456,23 +500,25 @@ fun ArchivedSessionsSheet(
                                         tint = colors.onPrimary,
                                         size = 13.dp,
                                     )
+                                    Spacer(modifier = Modifier.size(6.dp))
                                     Text(
                                         text = stringResource(R.string.wave1_shell_archived_restore),
                                         style = typography.metaSemiBold,
                                         color = colors.onPrimary,
+                                        maxLines = 1,
                                     )
                                 }
 
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.dangerRemoved.copy(alpha = 0.10f), CircleShape)
-                                        .clickable {
-                                            haptics.perform(OrbitHapticTier.WARNING)
-                                            confirmDeleteEntry = entry
-                                        },
-                                    contentAlignment = Alignment.Center,
+                                FilledTonalIconButton(
+                                    onClick = {
+                                        haptics.perform(OrbitHapticTier.WARNING)
+                                        confirmDeleteEntry = entry
+                                    },
+                                    shape = CircleShape,
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                        containerColor = colors.dangerBg,
+                                        contentColor = colors.dangerRemoved,
+                                    ),
                                 ) {
                                     OrbitLucideIcon(
                                         iconRes = OrbitLucideIcons.Trash2,

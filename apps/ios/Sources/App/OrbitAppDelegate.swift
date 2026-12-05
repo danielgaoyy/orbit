@@ -11,8 +11,11 @@ public final class OrbitAppDelegate: NSObject, UIApplicationDelegate, UNUserNoti
         }
     }
 
+    @MainActor
     private var pendingDeviceTokenHex: String?
-    private var pendingNotificationUserInfo: [AnyHashable: Any]?
+
+    @MainActor
+    private var pendingNotificationActions: [OrbitDeepLinkAction] = []
 
     public func application(
         _ application: UIApplication,
@@ -22,17 +25,28 @@ public final class OrbitAppDelegate: NSObject, UIApplicationDelegate, UNUserNoti
         center.delegate = self
 
         // Silently refresh APNs token if user already granted notification permission.
-        center.getNotificationSettings { settings in
+        refreshRemoteNotificationRegistrationIfAuthorized()
+        return true
+    }
+
+    /// Re-registers with APNs when notification authorization is already granted so rotated tokens stay fresh.
+    public func refreshRemoteNotificationRegistrationIfAuthorized() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
             guard settings.authorizationStatus == .authorized
                 || settings.authorizationStatus == .provisional
                 || settings.authorizationStatus == .ephemeral else {
                 return
             }
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 UIApplication.shared.registerForRemoteNotifications()
             }
         }
-        return true
+    }
+
+    /// Replays queued APNs token registration and push notification taps once `store.isCoreReady` is true.
+    @MainActor
+    public func flushIfReady() {
+        flushPendingEventsIfReady()
     }
 
     public func application(
@@ -64,7 +78,22 @@ public final class OrbitAppDelegate: NSObject, UIApplicationDelegate, UNUserNoti
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .list, .sound, .badge])
+        let action = OrbitPushDeepLinkLogic.parseNotificationUserInfo(notification.request.content.userInfo)
+        Task { @MainActor [weak self] in
+            if let store = self?.store,
+               UIApplication.shared.applicationState == .active,
+               !store.isDraftNewSession,
+               !store.isShellModalPresented,
+               case let .openSession(hostId, agentId) = action,
+               let agentId,
+               !agentId.isEmpty,
+               store.selectedHostId == hostId,
+               store.selectedAgentId == agentId {
+                completionHandler([])
+                return
+            }
+            completionHandler([.banner, .list, .sound, .badge])
+        }
     }
 
     public func userNotificationCenter(
@@ -72,25 +101,42 @@ public final class OrbitAppDelegate: NSObject, UIApplicationDelegate, UNUserNoti
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let userInfo = response.notification.request.content.userInfo
+        let action = OrbitPushDeepLinkLogic.parseNotificationUserInfo(response.notification.request.content.userInfo)
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.pendingNotificationUserInfo = userInfo
+            defer { completionHandler() }
+            guard let self, let action else { return }
+            if self.pendingNotificationActions.last != action {
+                self.pendingNotificationActions.append(action)
+            }
             self.flushPendingEventsIfReady()
         }
-        completionHandler()
     }
 
     @MainActor
     private func flushPendingEventsIfReady() {
-        guard let store else { return }
+        guard let store, store.isCoreReady else { return }
         if let token = pendingDeviceTokenHex {
             pendingDeviceTokenHex = nil
             store.handleApnsDeviceToken(token)
         }
-        if let userInfo = pendingNotificationUserInfo {
-            pendingNotificationUserInfo = nil
-            store.handlePushNotificationTap(userInfo: userInfo)
+        if !pendingNotificationActions.isEmpty {
+            let actions = pendingNotificationActions
+            pendingNotificationActions.removeAll()
+            for action in actions {
+                dispatchNotificationAction(action, to: store)
+            }
+        }
+    }
+
+    @MainActor
+    private func dispatchNotificationAction(_ action: OrbitDeepLinkAction, to store: OrbitIosStore) {
+        switch action {
+        case let .openSession(hostId, agentId):
+            store.navigateToSessionFromDeepLink(hostId: hostId, agentId: agentId)
+        case let .pairHost(uri):
+            _ = store.handleScannedOrPastedUri(uri)
+        case let .syncLogin(uri):
+            _ = store.handleScannedOrPastedUri(uri)
         }
     }
 }

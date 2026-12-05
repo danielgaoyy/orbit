@@ -361,21 +361,76 @@ interface RenderedPlainTextResult {
   mappings: RenderedQuoteRangeMapping[];
 }
 
+const EMPTY_QUOTE_MAPPINGS: RenderedQuoteRangeMapping[] = [];
+const ARRAY_PUSH_CHUNK_SIZE: number = 1024;
+
+function pushAllChunked<T>(target: T[], items: T[]): void {
+  const count = items.length;
+  if (count === 0) {
+    return;
+  }
+  if (count === 1) {
+    target.push(items[0]);
+    return;
+  }
+  if (count <= ARRAY_PUSH_CHUNK_SIZE) {
+    target.push(...items);
+    return;
+  }
+  for (let offset = 0; offset < count; offset += ARRAY_PUSH_CHUNK_SIZE) {
+    const end = Math.min(offset + ARRAY_PUSH_CHUNK_SIZE, count);
+    const chunk: T[] = items.slice(offset, end);
+    target.push(...chunk);
+  }
+}
+
 let stageResourceResolver: ((res: Resource) => string) | null = null;
+let cachedMathCapsulePiece: string | null = null;
 
 export function setStageResourceResolver(resolver: ((res: Resource) => string) | null): void {
   stageResourceResolver = resolver;
+  cachedMathCapsulePiece = null;
+}
+
+export function invalidateStageResourceCache(): void {
+  cachedMathCapsulePiece = null;
 }
 
 export function resolveInlineMathCapsulePiece(): string {
+  if (cachedMathCapsulePiece !== null) {
+    return cachedMathCapsulePiece;
+  }
   const res = $r('app.string.math_block_label');
   if (stageResourceResolver !== null) {
     const resolved = stageResourceResolver(res).trim();
     if (resolved.length > 0) {
-      return ` ${resolved} `;
+      cachedMathCapsulePiece = ` ${resolved} `;
+      return cachedMathCapsulePiece;
     }
   }
   return ' Formula '; // i18n-ignore
+}
+
+function quoteMappingsEqual(
+  a: RenderedQuoteRangeMapping[],
+  b: RenderedQuoteRangeMapping[]
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].displayStart !== b[i].displayStart ||
+      a[i].displayEnd !== b[i].displayEnd ||
+      a[i].sourceText !== b[i].sourceText
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function buildRenderedPlainTextWithMappings(
@@ -383,13 +438,13 @@ function buildRenderedPlainTextWithMappings(
   mathCapsulePiece: string
 ): RenderedPlainTextResult {
   const spans = dto.spans ?? [];
-  const mappings: RenderedQuoteRangeMapping[] = [];
   if (spans.length === 0) {
     return {
       text: dto.raw_code ?? dto.tex ?? '',
-      mappings: mappings
+      mappings: EMPTY_QUOTE_MAPPINGS
     };
   }
+  let mappings: RenderedQuoteRangeMapping[] | null = null;
   let out = '';
   for (let i = 0; i < spans.length; i++) {
     const sp = spans[i];
@@ -400,13 +455,17 @@ function buildRenderedPlainTextWithMappings(
     if (isMath) {
       if (sp.math_complex === true) {
         const displayStart = out.length;
-        const placeholder = mathCapsulePiece;
+        const placeholder =
+          mathCapsulePiece.length > 0 ? mathCapsulePiece : resolveInlineMathCapsulePiece();
         out += placeholder;
         const trimmedTex = sp.text.trim();
         const sourceText = trimmedTex.startsWith('$') && trimmedTex.endsWith('$')
           ? trimmedTex
           : (trimmedTex.length > 0 ? `$${trimmedTex}$` : '');
         if (sourceText.length > 0) {
+          if (mappings === null) {
+            mappings = [];
+          }
           mappings.push({
             displayStart: displayStart,
             displayEnd: out.length,
@@ -424,7 +483,7 @@ function buildRenderedPlainTextWithMappings(
   }
   return {
     text: out,
-    mappings: mappings
+    mappings: mappings !== null ? mappings : EMPTY_QUOTE_MAPPINGS
   };
 }
 
@@ -606,6 +665,192 @@ function buildPermissionDiffPreviewFromDto(dto: TimelineItemDto): PermissionDiff
   };
 }
 
+function stringArrayEqual(a: string[], b: string[]): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function promptBadgesEqual(a: PromptBadgeDto[], b: PromptBadgeDto[]): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].kind !== b[i].kind ||
+      a[i].label !== b[i].label ||
+      (a[i].path ?? null) !== (b[i].path ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function toolDetailEqual(a: ToolCallDetailDto | null, b: ToolCallDetailDto | null): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.kind === b.kind &&
+    a.command === b.command &&
+    (a.cwd ?? null) === (b.cwd ?? null) &&
+    (a.exit_code ?? null) === (b.exit_code ?? null) &&
+    (a.output_preview ?? null) === (b.output_preview ?? null) &&
+    a.path === b.path &&
+    (a.start_line ?? null) === (b.start_line ?? null) &&
+    (a.end_line ?? null) === (b.end_line ?? null) &&
+    (a.unified_diff ?? null) === (b.unified_diff ?? null) &&
+    a.query === b.query &&
+    (a.scope ?? null) === (b.scope ?? null) &&
+    (a.child_agent_id ?? null) === (b.child_agent_id ?? null) &&
+    a.role === b.role &&
+    a.prompt_preview === b.prompt_preview &&
+    a.tool_name === b.tool_name &&
+    a.arguments_json === b.arguments_json
+  );
+}
+
+function stepDescriptorEqual(
+  a: ToolStepDescriptorDto | null,
+  b: ToolStepDescriptorDto | null
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.kind === b.kind &&
+    a.icon_kind === b.icon_kind &&
+    a.verb === b.verb &&
+    a.target === b.target &&
+    a.secondary_meta === b.secondary_meta &&
+    a.open_path === b.open_path &&
+    a.additions === b.additions &&
+    a.deletions === b.deletions &&
+    a.exit_code === b.exit_code &&
+    a.is_running === b.is_running &&
+    a.is_failed === b.is_failed &&
+    a.is_denied === b.is_denied &&
+    a.has_expandable_detail === b.has_expandable_detail
+  );
+}
+
+function diffFilesEqual(a: DiffFileDto[], b: DiffFileDto[]): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const fa = a[i];
+    const fb = b[i];
+    if (
+      fa.path !== fb.path ||
+      fa.additions !== fb.additions ||
+      fa.deletions !== fb.deletions ||
+      fa.lines.length !== fb.lines.length
+    ) {
+      return false;
+    }
+    for (let j = 0; j < fa.lines.length; j++) {
+      const la = fa.lines[j];
+      const lb = fb.lines[j];
+      if (
+        la.kind !== lb.kind ||
+        la.old_line !== lb.old_line ||
+        la.new_line !== lb.new_line ||
+        la.content !== lb.content
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function questionsEqual(a: QuestionItemDto[], b: QuestionItemDto[]): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const qa = a[i];
+    const qb = b[i];
+    if (
+      qa.id !== qb.id ||
+      qa.header !== qb.header ||
+      qa.question !== qb.question ||
+      qa.is_multi_select !== qb.is_multi_select ||
+      !stringArrayEqual(qa.options, qb.options)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function permissionContextEqual(
+  a: PermissionCheckpointRefDto | null,
+  b: PermissionCheckpointRefDto | null
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.agent_id === b.agent_id &&
+    (a.host_id ?? null) === (b.host_id ?? null) &&
+    a.request_id === b.request_id &&
+    a.title === b.title &&
+    toolDetailEqual(a.detail, b.detail) &&
+    stringArrayEqual(a.allowed_decisions, b.allowed_decisions)
+  );
+}
+
+function guardianAssessmentEqual(
+  a: GuardianAssessmentDto | null,
+  b: GuardianAssessmentDto | null
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.risk_level === b.risk_level &&
+    a.decision === b.decision &&
+    a.confidence === b.confidence &&
+    a.classifier_tier === b.classifier_tier &&
+    a.reason === b.reason &&
+    a.latency_ms === b.latency_ms &&
+    stringArrayEqual(a.signals, b.signals)
+  );
+}
+
 function foldHintsEqual(a: TurnFoldHintDto | null, b: TurnFoldHintDto | null): boolean {
   if (a === null && b === null) {
     return true;
@@ -681,21 +926,43 @@ export class OrbitRichBlockModel {
       this.language = nextLang;
     }
     const incomingCodeLines = dto.lines ?? [];
+    const prevCode = this.rawCode;
     const nextCode = dto.raw_code ?? '';
-    if (this.rawCode !== nextCode) {
+    const needsRawCodeLines =
+      dto.kind === 'code_block' && incomingCodeLines.length === 0 && nextCode.length > 0;
+    if (prevCode !== nextCode) {
       this.rawCode = nextCode;
-      if (dto.kind === 'code_block' && incomingCodeLines.length === 0 && nextCode.length > 0) {
-        this.rawCodeLines = nextCode.split('\n');
+      if (needsRawCodeLines) {
+        if (
+          prevCode.length > 0 &&
+          this.rawCodeLines.length > 0 &&
+          nextCode.length > prevCode.length &&
+          nextCode.startsWith(prevCode)
+        ) {
+          // Incremental O(delta) append for streaming code blocks instead of O(L^2) full split.
+          const appended = nextCode.substring(prevCode.length);
+          const lastIdx = this.rawCodeLines.length - 1;
+          if (appended.indexOf('\n') < 0) {
+            this.rawCodeLines[lastIdx] = `${this.rawCodeLines[lastIdx]}${appended}`;
+          } else {
+            const appendedLines = appended.split('\n');
+            this.rawCodeLines[lastIdx] = `${this.rawCodeLines[lastIdx]}${appendedLines[0]}`;
+            if (appendedLines.length === 2) {
+              this.rawCodeLines.push(appendedLines[1]);
+            } else {
+              pushAllChunked<string>(this.rawCodeLines, appendedLines.slice(1));
+            }
+          }
+        } else {
+          this.rawCodeLines = nextCode.split('\n');
+        }
       } else if (this.rawCodeLines.length > 0) {
         this.rawCodeLines = [];
       }
-    } else if (
-      dto.kind === 'code_block' &&
-      incomingCodeLines.length === 0 &&
-      nextCode.length > 0 &&
-      this.rawCodeLines.length === 0
-    ) {
+    } else if (needsRawCodeLines && this.rawCodeLines.length === 0) {
       this.rawCodeLines = nextCode.split('\n');
+    } else if (!needsRawCodeLines && this.rawCodeLines.length > 0) {
+      this.rawCodeLines = [];
     }
     const nextDiagram = dto.diagram_kind ?? '';
     if (this.diagramKind !== nextDiagram) {
@@ -738,7 +1005,9 @@ export class OrbitRichBlockModel {
       this.tableRows = normalizeTableRows(dto.rows);
       this.tableHeaderTexts = tableHeadersToStrings(this.tableHeaders);
       this.tableRowTexts = tableRowsToStrings(this.tableRows);
-      let tableMutated = this.tableRowModels.length !== this.tableRowTexts.length;
+      const prevRowModelCount = this.tableRowModels.length;
+      let addedTableRows: OrbitTableRowModel[] | null = null;
+      let tableMutated = prevRowModelCount !== this.tableRowTexts.length;
       for (let r = 0; r < this.tableRowTexts.length; r++) {
         const rowCells = this.tableRowTexts[r];
         const rowCellSpans: InlineSpanDto[][] = [];
@@ -748,19 +1017,24 @@ export class OrbitRichBlockModel {
             rowCellSpans.push(dtoCells[c].spans);
           }
         }
-        if (r < this.tableRowModels.length) {
+        if (r < prevRowModelCount) {
           if (this.tableRowModels[r].patchCells(rowCells, rowCellSpans)) {
             tableMutated = true;
           }
         } else {
-          this.tableRowModels.push(new OrbitTableRowModel(`${this.blockKey}:tr_${r}`, rowCells, rowCellSpans));
+          if (addedTableRows === null) {
+            addedTableRows = [];
+          }
+          addedTableRows.push(new OrbitTableRowModel(`${this.blockKey}:tr_${r}`, rowCells, rowCellSpans));
           tableMutated = true;
         }
       }
-      if (this.tableRowModels.length > this.tableRowTexts.length) {
+      if (addedTableRows !== null) {
+        pushAllChunked<OrbitTableRowModel>(this.tableRowModels, addedTableRows);
+      } else if (prevRowModelCount > this.tableRowTexts.length) {
         this.tableRowModels.splice(
           this.tableRowTexts.length,
-          this.tableRowModels.length - this.tableRowTexts.length
+          prevRowModelCount - this.tableRowTexts.length
         );
         tableMutated = true;
       }
@@ -801,37 +1075,53 @@ export class OrbitRichBlockModel {
     if (this.isPlainSingleSpan !== nextIsPlainSingle) {
       this.isPlainSingleSpan = nextIsPlainSingle;
     }
-    if (nextIsPlainSingle) {
+    if (nextIsPlainSingle || incomingSpans.length === 0) {
       if (this.renderedPlainText !== nextPlain) {
         this.renderedPlainText = nextPlain;
       }
       if (this.renderedQuoteMappings.length > 0) {
         this.renderedQuoteMappings = [];
       }
-      // Plain single-span blocks render strictly via `renderedPlainText` (`OrbitPlainQuotableText`);
-      // avoid allocating unused `OrbitInlineSpanModel` objects.
+      // Plain single-span blocks and zero-span blocks (code/table/math_block/hr) do not use
+      // `OrbitInlineSpanModel` objects or inline math capsule resolution.
       if (this.spans.length > 0) {
         this.spans.splice(0, this.spans.length);
       }
     } else {
-      const mathCapsulePiece = resolveInlineMathCapsulePiece();
+      let mathCapsulePiece = '';
+      for (let i = 0; i < incomingSpans.length; i++) {
+        if (incomingSpans[i].math_complex === true) {
+          mathCapsulePiece = resolveInlineMathCapsulePiece();
+          break;
+        }
+      }
       const renderedRes = buildRenderedPlainTextWithMappings(dto, mathCapsulePiece);
       if (this.renderedPlainText !== renderedRes.text) {
         this.renderedPlainText = renderedRes.text;
       }
-      this.renderedQuoteMappings = renderedRes.mappings;
+      if (!quoteMappingsEqual(this.renderedQuoteMappings, renderedRes.mappings)) {
+        this.renderedQuoteMappings =
+          renderedRes.mappings.length === 0 ? [] : renderedRes.mappings;
+      }
+      const prevSpanCount = this.spans.length;
+      let addedSpans: OrbitInlineSpanModel[] | null = null;
       for (let i = 0; i < incomingSpans.length; i++) {
         const spDto = incomingSpans[i];
-        if (i < this.spans.length) {
+        if (i < prevSpanCount) {
           this.spans[i].patchFromDto(spDto, mathCapsulePiece);
         } else {
-          this.spans.push(
+          if (addedSpans === null) {
+            addedSpans = [];
+          }
+          addedSpans.push(
             new OrbitInlineSpanModel(`${this.blockKey}:sp#${i}`, spDto, mathCapsulePiece)
           );
         }
       }
-      if (this.spans.length > incomingSpans.length) {
-        this.spans.splice(incomingSpans.length, this.spans.length - incomingSpans.length);
+      if (addedSpans !== null) {
+        pushAllChunked<OrbitInlineSpanModel>(this.spans, addedSpans);
+      } else if (prevSpanCount > incomingSpans.length) {
+        this.spans.splice(incomingSpans.length, prevSpanCount - incomingSpans.length);
       }
     }
     this.blockVersion += 1;
@@ -917,6 +1207,7 @@ export class OrbitTimelineItemModel {
 
   public patchFromDto(dto: TimelineItemDto): void {
     this.rawDto = dto;
+    const prevItemType = this.itemType;
 
     if (this.itemType !== dto.item_type) {
       this.itemType = dto.item_type;
@@ -957,11 +1248,11 @@ export class OrbitTimelineItemModel {
       this.cleanText = nextCleanText;
     }
     const nextPermCtx = dto.permission_context ?? null;
-    if (this.permissionContext !== nextPermCtx) {
+    if (!permissionContextEqual(this.permissionContext, nextPermCtx)) {
       this.permissionContext = nextPermCtx;
     }
     const nextGuardian = dto.guardian_assessment ?? null;
-    if (this.guardianAssessment !== nextGuardian) {
+    if (!guardianAssessmentEqual(this.guardianAssessment, nextGuardian)) {
       this.guardianAssessment = nextGuardian;
     }
     const nextSourceAgentId = dto.source_agent_id ?? '';
@@ -1025,51 +1316,96 @@ export class OrbitTimelineItemModel {
       this.kind = nextKind;
     }
     if (dto.badges !== undefined) {
-      if (this.badges.length !== dto.badges.length || dto.badges.length > 0) {
+      if (!promptBadgesEqual(this.badges, dto.badges)) {
         this.badges = dto.badges;
       }
     } else if (this.badges.length > 0) {
       this.badges = [];
     }
     if (dto.inferred_badges !== undefined) {
-      if (this.inferredBadges.length !== dto.inferred_badges.length || dto.inferred_badges.length > 0) {
+      if (!promptBadgesEqual(this.inferredBadges, dto.inferred_badges)) {
         this.inferredBadges = dto.inferred_badges;
       }
     } else if (this.inferredBadges.length > 0) {
       this.inferredBadges = [];
     }
+    const prevDetailDiff = this.detail !== null ? (this.detail.unified_diff ?? null) : null;
+    const prevDetailPath = this.detail !== null ? (this.detail.path ?? '') : '';
     const nextDetail = dto.detail ?? null;
-    if (this.detail !== nextDetail) {
+    if (!toolDetailEqual(this.detail, nextDetail)) {
       this.detail = nextDetail;
     }
     const nextDesc = dto.step_descriptor ?? null;
-    if (this.stepDescriptor !== nextDesc) {
+    if (!stepDescriptorEqual(this.stepDescriptor, nextDesc)) {
       this.stepDescriptor = nextDesc;
     }
-    const nextDiffFiles = dto.diff_files ?? [];
-    if (this.diffFiles.length !== nextDiffFiles.length || nextDiffFiles.length > 0) {
-      this.diffFiles = nextDiffFiles;
+    let diffFilesChanged = false;
+    if (dto.diff_files !== undefined) {
+      if (!diffFilesEqual(this.diffFiles, dto.diff_files)) {
+        this.diffFiles = dto.diff_files;
+        diffFilesChanged = true;
+      }
+    } else if (this.diffFiles.length > 0) {
+      this.diffFiles = [];
+      diffFilesChanged = true;
     }
-    const nextAllowed = dto.allowed_decisions ?? [];
-    if (this.allowedDecisions.length !== nextAllowed.length || nextAllowed.length > 0) {
-      this.allowedDecisions = nextAllowed;
+    if (dto.allowed_decisions !== undefined) {
+      if (!stringArrayEqual(this.allowedDecisions, dto.allowed_decisions)) {
+        this.allowedDecisions = dto.allowed_decisions;
+      }
+    } else if (this.allowedDecisions.length > 0) {
+      this.allowedDecisions = [];
     }
-    const nextQuestions = dto.questions ?? [];
-    if (this.questions.length !== nextQuestions.length || nextQuestions.length > 0) {
-      this.questions = nextQuestions;
+    if (dto.questions !== undefined) {
+      if (!questionsEqual(this.questions, dto.questions)) {
+        this.questions = dto.questions;
+      }
+    } else if (this.questions.length > 0) {
+      this.questions = [];
     }
-    this.permissionDiffPreview = buildPermissionDiffPreviewFromDto(dto);
+    if (dto.item_type !== 'permission_request') {
+      if (this.permissionDiffPreview !== null) {
+        this.permissionDiffPreview = null;
+      }
+    } else {
+      const nextDetailDiff = nextDetail !== null ? (nextDetail.unified_diff ?? null) : null;
+      const nextDetailPath = nextDetail !== null ? (nextDetail.path ?? '') : '';
+      if (
+        prevItemType !== 'permission_request' ||
+        diffFilesChanged ||
+        prevDetailDiff !== nextDetailDiff ||
+        prevDetailPath !== nextDetailPath
+      ) {
+        const nextPreview = buildPermissionDiffPreviewFromDto(dto);
+        if (nextPreview !== null || this.permissionDiffPreview !== null) {
+          this.permissionDiffPreview = nextPreview;
+        }
+      }
+    }
 
     this.patchBlocks(dto.blocks ?? []);
   }
 
   private patchBlocks(incoming: RichBlockDto[]): void {
-    const nextKeys: Set<string> = new Set<string>();
+    if (incoming.length === 0) {
+      if (this.blocks.length > 0) {
+        this.blocks.splice(0, this.blocks.length);
+      }
+      if (this.blockByKey.size > 0) {
+        this.blockByKey.clear();
+      }
+      if (this.blocksCompositeSig.length > 0) {
+        this.blocksCompositeSig = '';
+        this.rawBlocks = [];
+      }
+      return;
+    }
+    const prevBlockCount = this.blocks.length;
+    let addedBlocks: OrbitRichBlockModel[] | null = null;
     let sigParts = '';
     for (let i = 0; i < incoming.length; i++) {
       const blkDto = incoming[i];
       const key = deriveRichBlockKey(blkDto, i);
-      nextKeys.add(key);
       let model = this.blockByKey.get(key);
       if (model !== undefined) {
         model.patchFromDto(blkDto);
@@ -1077,26 +1413,39 @@ export class OrbitTimelineItemModel {
         model = new OrbitRichBlockModel(key, blkDto);
         this.blockByKey.set(key, model);
       }
-      if (i < this.blocks.length) {
+      if (i < prevBlockCount) {
         if (this.blocks[i] !== model) {
           this.blocks[i] = model;
         }
       } else {
-        this.blocks.push(model);
+        if (addedBlocks === null) {
+          addedBlocks = [];
+        }
+        addedBlocks.push(model);
       }
       sigParts += `${model.contentSig}|`;
     }
-    if (this.blocks.length > incoming.length) {
-      this.blocks.splice(incoming.length, this.blocks.length - incoming.length);
+    if (addedBlocks !== null) {
+      pushAllChunked<OrbitRichBlockModel>(this.blocks, addedBlocks);
+    } else if (prevBlockCount > incoming.length) {
+      this.blocks.splice(incoming.length, prevBlockCount - incoming.length);
     }
-    const staleKeys: string[] = [];
-    this.blockByKey.forEach((_val: OrbitRichBlockModel, k: string): void => {
-      if (!nextKeys.has(k)) {
-        staleKeys.push(k);
+    // `deriveRichBlockKey(dto, i)` embeds `i`, so every slot key is strictly unique;
+    // stale entries exist iff `blockByKey.size > incoming.length`.
+    if (this.blockByKey.size > incoming.length) {
+      const nextKeys: Set<string> = new Set<string>();
+      for (let i = 0; i < incoming.length; i++) {
+        nextKeys.add(deriveRichBlockKey(incoming[i], i));
       }
-    });
-    for (let i = 0; i < staleKeys.length; i++) {
-      this.blockByKey.delete(staleKeys[i]);
+      const staleKeys: string[] = [];
+      this.blockByKey.forEach((_val: OrbitRichBlockModel, k: string): void => {
+        if (!nextKeys.has(k)) {
+          staleKeys.push(k);
+        }
+      });
+      for (let i = 0; i < staleKeys.length; i++) {
+        this.blockByKey.delete(staleKeys[i]);
+      }
     }
     if (sigParts !== this.blocksCompositeSig) {
       this.blocksCompositeSig = sigParts;
@@ -1229,29 +1578,44 @@ export class OrbitLiveSegmentModel {
     }
 
     const incomingItems = dto.items ?? [];
-    if (resolveItem !== undefined) {
+    if (incomingItems.length === 0) {
+      if (this.items.length > 0) {
+        this.items.splice(0, this.items.length);
+      }
+      if (this.itemByKey.size > 0) {
+        this.itemByKey.clear();
+      }
+    } else if (resolveItem !== undefined) {
+      const prevItemCount = this.items.length;
+      let addedItems: OrbitTimelineItemModel[] | null = null;
       for (let i = 0; i < incomingItems.length; i++) {
         const model = resolveItem(incomingItems[i]);
-        if (i < this.items.length) {
+        if (i < prevItemCount) {
           if (this.items[i] !== model) {
             this.items[i] = model;
           }
         } else {
-          this.items.push(model);
+          if (addedItems === null) {
+            addedItems = [];
+          }
+          addedItems.push(model);
         }
       }
-      if (this.items.length > incomingItems.length) {
-        this.items.splice(incomingItems.length, this.items.length - incomingItems.length);
+      if (addedItems !== null) {
+        pushAllChunked<OrbitTimelineItemModel>(this.items, addedItems);
+      } else if (prevItemCount > incomingItems.length) {
+        this.items.splice(incomingItems.length, prevItemCount - incomingItems.length);
       }
       if (this.itemByKey.size > 0) {
         this.itemByKey.clear();
       }
     } else {
-      const nextKeys: Set<string> = new Set<string>();
+      const prevItemCount = this.items.length;
+      let replacedOrRemoved = prevItemCount > incomingItems.length;
+      let addedItems: OrbitTimelineItemModel[] | null = null;
       for (let i = 0; i < incomingItems.length; i++) {
         const itemDto = incomingItems[i];
         const key = deriveTimelineItemKey(itemDto);
-        nextKeys.add(key);
         let model = this.itemByKey.get(key);
         if (model !== undefined) {
           model.patchFromDto(itemDto);
@@ -1259,25 +1623,39 @@ export class OrbitLiveSegmentModel {
           model = new OrbitTimelineItemModel(itemDto);
           this.itemByKey.set(key, model);
         }
-        if (i < this.items.length) {
+        if (i < prevItemCount) {
           if (this.items[i] !== model) {
             this.items[i] = model;
+            replacedOrRemoved = true;
           }
         } else {
-          this.items.push(model);
+          if (addedItems === null) {
+            addedItems = [];
+          }
+          addedItems.push(model);
         }
       }
-      if (this.items.length > incomingItems.length) {
-        this.items.splice(incomingItems.length, this.items.length - incomingItems.length);
+      if (addedItems !== null) {
+        pushAllChunked<OrbitTimelineItemModel>(this.items, addedItems);
+      } else if (prevItemCount > incomingItems.length) {
+        this.items.splice(incomingItems.length, prevItemCount - incomingItems.length);
       }
-      const staleKeys: string[] = [];
-      this.itemByKey.forEach((_val: OrbitTimelineItemModel, k: string): void => {
-        if (!nextKeys.has(k)) {
-          staleKeys.push(k);
+      if (this.itemByKey.size > incomingItems.length || replacedOrRemoved) {
+        const nextKeys: Set<string> = new Set<string>();
+        for (let i = 0; i < incomingItems.length; i++) {
+          nextKeys.add(deriveTimelineItemKey(incomingItems[i]));
         }
-      });
-      for (let i = 0; i < staleKeys.length; i++) {
-        this.itemByKey.delete(staleKeys[i]);
+        if (this.itemByKey.size > nextKeys.size) {
+          const staleKeys: string[] = [];
+          this.itemByKey.forEach((_val: OrbitTimelineItemModel, k: string): void => {
+            if (!nextKeys.has(k)) {
+              staleKeys.push(k);
+            }
+          });
+          for (let i = 0; i < staleKeys.length; i++) {
+            this.itemByKey.delete(staleKeys[i]);
+          }
+        }
       }
     }
   }
@@ -1428,14 +1806,14 @@ export class OrbitStageTurnModel {
   private displaySegmentByKey: Map<string, OrbitLiveSegmentModel> = new Map<string, OrbitLiveSegmentModel>();
   private compactionByKey: Map<string, OrbitCompactionModel> = new Map<string, OrbitCompactionModel>();
 
-  constructor(dto?: StageTurnDto) {
+  constructor(dto?: StageTurnDto, syncFlags: boolean = true) {
     this.turnKey = dto !== undefined ? dto.key : '';
     if (dto !== undefined) {
-      this.patchFromDto(dto);
+      this.patchFromDto(dto, syncFlags);
     }
   }
 
-  public patchFromDto(dto: StageTurnDto): void {
+  public patchFromDto(dto: StageTurnDto, syncFlags: boolean = true): void {
     if (this.turnIndex !== dto.turn_index) {
       this.turnIndex = dto.turn_index;
     }
@@ -1497,18 +1875,7 @@ export class OrbitStageTurnModel {
       this.latestVisibleProgressMs = nextLatestVis;
     }
     const nextFoldHint = dto.fold_hint ?? null;
-    const prevFoldHint = this.foldHint;
-    if (
-      prevFoldHint === null && nextFoldHint !== null ||
-      prevFoldHint !== null && nextFoldHint === null ||
-      (prevFoldHint !== null && nextFoldHint !== null && (
-        prevFoldHint.threshold !== nextFoldHint.threshold ||
-        prevFoldHint.recent_visible !== nextFoldHint.recent_visible ||
-        prevFoldHint.hidden_count !== nextFoldHint.hidden_count ||
-        prevFoldHint.is_worked_only_foldable !== nextFoldHint.is_worked_only_foldable ||
-        prevFoldHint.trailing_failure_start !== nextFoldHint.trailing_failure_start
-      ))
-    ) {
+    if (!foldHintsEqual(this.foldHint, nextFoldHint)) {
       this.foldHint = nextFoldHint;
     }
     // Preserve earlierStepsRevealed across optimistic anchorSeq (0 -> >0); reset on rewind/change.
@@ -1614,20 +1981,27 @@ export class OrbitStageTurnModel {
         });
         this.displaySegmentByKey.clear();
       }
+      const prevDispCount = this.displaySegments.length;
+      let addedDisp: OrbitLiveSegmentModel[] | null = null;
       for (let i = 0; i < this.liveSegments.length; i++) {
         const seg = this.liveSegments[i];
-        if (i < this.displaySegments.length) {
+        if (i < prevDispCount) {
           if (this.displaySegments[i] !== seg) {
             this.displaySegments[i] = seg;
           }
         } else {
-          this.displaySegments.push(seg);
+          if (addedDisp === null) {
+            addedDisp = [];
+          }
+          addedDisp.push(seg);
         }
       }
-      if (this.displaySegments.length > this.liveSegments.length) {
+      if (addedDisp !== null) {
+        pushAllChunked<OrbitLiveSegmentModel>(this.displaySegments, addedDisp);
+      } else if (prevDispCount > this.liveSegments.length) {
         this.displaySegments.splice(
           this.liveSegments.length,
-          this.displaySegments.length - this.liveSegments.length
+          prevDispCount - this.liveSegments.length
         );
       }
     }
@@ -1670,7 +2044,9 @@ export class OrbitStageTurnModel {
       this.turnDiffs = dto.turn_diffs;
     }
     this.patchRevision += 1;
-    this.syncActiveTurnFlags(dto.has_active_item);
+    if (syncFlags) {
+      this.syncActiveTurnFlags(dto.has_active_item);
+    }
   }
 
   public syncActiveTurnFlags(isTurnActive: boolean): void {
@@ -1730,18 +2106,31 @@ export class OrbitStageTurnModel {
     incoming: TimelineItemDto[],
     resolveItem: (itemDto: TimelineItemDto) => OrbitTimelineItemModel
   ): void {
+    const prevCount = target.length;
+    if (incoming.length === 0) {
+      if (prevCount > 0) {
+        target.splice(0, prevCount);
+      }
+      return;
+    }
+    let added: OrbitTimelineItemModel[] | null = null;
     for (let i = 0; i < incoming.length; i++) {
       const model = resolveItem(incoming[i]);
-      if (i < target.length) {
+      if (i < prevCount) {
         if (target[i] !== model) {
           target[i] = model;
         }
       } else {
-        target.push(model);
+        if (added === null) {
+          added = [];
+        }
+        added.push(model);
       }
     }
-    if (target.length > incoming.length) {
-      target.splice(incoming.length, target.length - incoming.length);
+    if (added !== null) {
+      pushAllChunked<OrbitTimelineItemModel>(target, added);
+    } else if (prevCount > incoming.length) {
+      target.splice(incoming.length, prevCount - incoming.length);
     }
   }
 
@@ -1753,7 +2142,21 @@ export class OrbitStageTurnModel {
     resolveItem: (itemDto: TimelineItemDto) => OrbitTimelineItemModel,
     fallbackStateSource?: Map<string, OrbitLiveSegmentModel>
   ): void {
-    const nextKeys: Set<string> = new Set<string>();
+    if (incoming.length === 0) {
+      if (target.length > 0) {
+        target.splice(0, target.length);
+      }
+      if (indexMap.size > 0) {
+        indexMap.clear();
+      }
+      if (target === this.displaySegments && this.workOrdinal !== 0) {
+        this.workOrdinal = 0;
+      }
+      return;
+    }
+    const prevCount = target.length;
+    let replacedOrRemoved = prevCount > incoming.length;
+    let added: OrbitLiveSegmentModel[] | null = null;
     let workGroupCount = 0;
     for (let i = 0; i < incoming.length; i++) {
       const segDto = incoming[i];
@@ -1761,7 +2164,6 @@ export class OrbitStageTurnModel {
         workGroupCount += 1;
       }
       const key = segDto.key;
-      nextKeys.add(key);
       let model = indexMap.get(key);
       if (model !== undefined) {
         model.patchFromDto(segDto, resolveItem);
@@ -1782,25 +2184,39 @@ export class OrbitStageTurnModel {
         indexMap.set(key, model);
       }
       model.reconcileAnchorChange(nextAnchorSeq);
-      if (i < target.length) {
+      if (i < prevCount) {
         if (target[i] !== model) {
           target[i] = model;
+          replacedOrRemoved = true;
         }
       } else {
-        target.push(model);
+        if (added === null) {
+          added = [];
+        }
+        added.push(model);
       }
     }
-    if (target.length > incoming.length) {
-      target.splice(incoming.length, target.length - incoming.length);
+    if (added !== null) {
+      pushAllChunked<OrbitLiveSegmentModel>(target, added);
+    } else if (prevCount > incoming.length) {
+      target.splice(incoming.length, prevCount - incoming.length);
     }
-    const staleKeys: string[] = [];
-    indexMap.forEach((_v: OrbitLiveSegmentModel, k: string): void => {
-      if (!nextKeys.has(k)) {
-        staleKeys.push(k);
+    if (indexMap.size > incoming.length || replacedOrRemoved) {
+      const nextKeys: Set<string> = new Set<string>();
+      for (let i = 0; i < incoming.length; i++) {
+        nextKeys.add(incoming[i].key);
       }
-    });
-    for (let i = 0; i < staleKeys.length; i++) {
-      indexMap.delete(staleKeys[i]);
+      if (indexMap.size > nextKeys.size) {
+        const staleKeys: string[] = [];
+        indexMap.forEach((_v: OrbitLiveSegmentModel, k: string): void => {
+          if (!nextKeys.has(k)) {
+            staleKeys.push(k);
+          }
+        });
+        for (let i = 0; i < staleKeys.length; i++) {
+          indexMap.delete(staleKeys[i]);
+        }
+      }
     }
     if (target === this.displaySegments && this.workOrdinal !== workGroupCount) {
       this.workOrdinal = workGroupCount;
@@ -1808,11 +2224,21 @@ export class OrbitStageTurnModel {
   }
 
   private patchCompactions(incoming: TurnCompactionItemDto[]): void {
-    const nextKeys: Set<string> = new Set<string>();
+    if (incoming.length === 0) {
+      if (this.compactions.length > 0) {
+        this.compactions.splice(0, this.compactions.length);
+      }
+      if (this.compactionByKey.size > 0) {
+        this.compactionByKey.clear();
+      }
+      return;
+    }
+    const prevCount = this.compactions.length;
+    let replacedOrRemoved = prevCount > incoming.length;
+    let added: OrbitCompactionModel[] | null = null;
     for (let i = 0; i < incoming.length; i++) {
       const compDto = incoming[i];
       const key = `compaction:${compDto.seq}`;
-      nextKeys.add(key);
       let model = this.compactionByKey.get(key);
       if (model !== undefined) {
         model.patchFromDto(compDto);
@@ -1820,25 +2246,39 @@ export class OrbitStageTurnModel {
         model = new OrbitCompactionModel(compDto);
         this.compactionByKey.set(key, model);
       }
-      if (i < this.compactions.length) {
+      if (i < prevCount) {
         if (this.compactions[i] !== model) {
           this.compactions[i] = model;
+          replacedOrRemoved = true;
         }
       } else {
-        this.compactions.push(model);
+        if (added === null) {
+          added = [];
+        }
+        added.push(model);
       }
     }
-    if (this.compactions.length > incoming.length) {
-      this.compactions.splice(incoming.length, this.compactions.length - incoming.length);
+    if (added !== null) {
+      pushAllChunked<OrbitCompactionModel>(this.compactions, added);
+    } else if (prevCount > incoming.length) {
+      this.compactions.splice(incoming.length, prevCount - incoming.length);
     }
-    const staleKeys: string[] = [];
-    this.compactionByKey.forEach((_v: OrbitCompactionModel, k: string): void => {
-      if (!nextKeys.has(k)) {
-        staleKeys.push(k);
+    if (this.compactionByKey.size > incoming.length || replacedOrRemoved) {
+      const nextKeys: Set<string> = new Set<string>();
+      for (let i = 0; i < incoming.length; i++) {
+        nextKeys.add(`compaction:${incoming[i].seq}`);
       }
-    });
-    for (let i = 0; i < staleKeys.length; i++) {
-      this.compactionByKey.delete(staleKeys[i]);
+      if (this.compactionByKey.size > nextKeys.size) {
+        const staleKeys: string[] = [];
+        this.compactionByKey.forEach((_v: OrbitCompactionModel, k: string): void => {
+          if (!nextKeys.has(k)) {
+            staleKeys.push(k);
+          }
+        });
+        for (let i = 0; i < staleKeys.length; i++) {
+          this.compactionByKey.delete(staleKeys[i]);
+        }
+      }
     }
   }
 }

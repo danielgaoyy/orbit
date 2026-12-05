@@ -1,10 +1,18 @@
-import { ToolStepDescriptorDto, TurnFoldHintDto, resolveScopedCwd, stripWorkspacePrefix } from '../../model/OrbitTypes';
+import { UIContext, UIUtils } from '@kit.ArkUI';
+import { TurnFoldHintDto, resolveScopedCwd, stripWorkspacePrefix } from '../../model/OrbitTypes';
 import { resolveEffectiveOrbitLanguage } from '../../model/OrbitDeviceBridge';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { ORBIT_COLOR, OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
+import {
+  ORBIT_COLOR,
+  OrbitInteractiveRowModifier,
+  OrbitTextModifier,
+  OrbitTokens,
+  orbitInteractiveRowBg,
+  orbitTextMeta
+} from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
 import { StageAgentMessageCard } from './StageAgentMessageCard';
@@ -17,7 +25,48 @@ import {
   resolveStepGroupEffectiveExpanded
 } from './StageFoldLogic';
 import { StageThinkingRow } from './StageThinkingRow';
-import { StageToolRow, resolveToolStepSymbol } from './StageToolRow';
+import {
+  STAGE_ALERT_ICON_SPEC,
+  StageToolRow,
+  StageToolStepGlyph,
+  TRACE_ICON_SLOT_VP,
+  ToolStepIconSpec,
+  resolveToolStepIconSpec
+} from './StageToolRow';
+
+const STEP_FAILURE_SUFFIX_REGEX: RegExp = /\s+with\s+(\d+)\s+failures?$/i;
+const STEP_SHIMMER_DURATION_MS: number = 1800;
+
+const STEP_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
+  Color.Transparent,
+  ORBIT_COLOR.headerBtnPressed,
+  true
+);
+
+// Matches sibling `orbitTextMeta` chrome font scaling (1.45x) on live elapsed timers.
+const STEP_LIVE_ELAPSED_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgMuted,
+  FontWeight.Normal,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+
+function flushStepUiUpdatesSafely(): void {
+  try {
+    UIUtils.flushUIUpdates();
+  } catch (_err) {
+    // Ignore outside normal flush context (e.g., mid-layout recycle).
+  }
+}
+
+function applyStepSyncSafely(mutate: () => void): void {
+  try {
+    UIUtils.applySync(mutate);
+  } catch (_err) {
+    mutate();
+  }
+}
 
 /**
  * Desktop-parity unified step disclosure (`TurnWorkedDisclosure` + `TurnActivityDisclosure`
@@ -102,7 +151,7 @@ function localizeWorkSummaryLabel(raw: string, appLanguage: string): string {
   }
   let body = clean;
   let failureSuffix = '';
-  const failMatch = body.match(/\s+with\s+(\d+)\s+failures?$/i);
+  const failMatch = body.match(STEP_FAILURE_SUFFIX_REGEX);
   if (failMatch !== null && failMatch.index !== undefined) {
     body = body.slice(0, failMatch.index).trim();
     failureSuffix = `（${failMatch[1]} 项失败）`;
@@ -141,12 +190,21 @@ export struct StageStepGroup {
   @Local private shimmerOpacity: number = 1.0;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
+  private isHeaderAttached: boolean = false;
+  private shimmerRunning: boolean = false;
 
-  aboutToAppear(): void {
+  aboutToReuse(): void {
+    this.isHeaderAttached = this.showSummaryHeader && this.items.length > 0;
     this.syncShimmerAnimation();
   }
 
+  aboutToRecycle(): void {
+    this.isHeaderAttached = false;
+    this.stopShimmerAnimation();
+  }
+
   aboutToDisappear(): void {
+    this.isHeaderAttached = false;
     this.stopShimmerAnimation();
   }
 
@@ -156,9 +214,14 @@ export struct StageStepGroup {
   }
 
   private stopShimmerAnimation(): void {
+    this.shimmerRunning = false;
     try {
-      this.getUIContext().animateTo({ duration: 0, curve: Curve.Linear }, () => {
-        this.shimmerOpacity = 1.0;
+      const uiCtx: UIContext = this.getUIContext();
+      flushStepUiUpdatesSafely();
+      uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
+        applyStepSyncSafely((): void => {
+          this.shimmerOpacity = 1.0;
+        });
       });
     } catch (_err) {
       this.shimmerOpacity = 1.0;
@@ -166,21 +229,51 @@ export struct StageStepGroup {
   }
 
   private syncShimmerAnimation(): void {
-    if (this.isActive && !this.shellStore.reducedMotion) {
-      this.shimmerOpacity = 0.96;
-      this.getUIContext().animateTo(
+    const shouldShimmer: boolean =
+      this.isHeaderAttached && this.isActive && !this.shellStore.reducedMotion;
+    if (!shouldShimmer) {
+      if (this.shimmerRunning || this.shimmerOpacity !== 1.0) {
+        this.stopShimmerAnimation();
+      }
+      return;
+    }
+    if (this.shimmerRunning) {
+      return;
+    }
+    const durationMs: number = OrbitTheme.resolveDuration(
+      STEP_SHIMMER_DURATION_MS,
+      this.shellStore.reducedMotion
+    );
+    if (durationMs <= 0) {
+      this.stopShimmerAnimation();
+      return;
+    }
+    this.shimmerRunning = true;
+    try {
+      const uiCtx: UIContext = this.getUIContext();
+      flushStepUiUpdatesSafely();
+      uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
+        applyStepSyncSafely((): void => {
+          this.shimmerOpacity = 0.96;
+        });
+      });
+      flushStepUiUpdatesSafely();
+      uiCtx.animateTo(
         {
-          duration: 1800,
+          duration: durationMs,
           curve: Curve.EaseInOut,
           iterations: -1,
           playMode: PlayMode.Alternate
         },
-        () => {
-          this.shimmerOpacity = 0.48;
+        (): void => {
+          applyStepSyncSafely((): void => {
+            this.shimmerOpacity = 0.48;
+          });
         }
       );
-    } else {
-      this.stopShimmerAnimation();
+    } catch (_err) {
+      this.shimmerRunning = false;
+      this.shimmerOpacity = 1.0;
     }
   }
 
@@ -278,6 +371,15 @@ export struct StageStepGroup {
   }
 
   @Computed
+  get activeLiveToolIconSpec(): ToolStepIconSpec {
+    const liveTool: OrbitTimelineItemModel | null = this.activeLiveToolItem;
+    if (liveTool === null) {
+      return resolveToolStepIconSpec(null, '');
+    }
+    return resolveToolStepIconSpec(liveTool.stepDescriptor, liveTool.title);
+  }
+
+  @Computed
   get liveElapsedLabel(): string {
     if (!this.isActive) {
       return '';
@@ -359,100 +461,144 @@ export struct StageStepGroup {
     return this.items.slice(startIdx);
   }
 
+  @Builder
+  private renderSummaryHeaderContent() {
+    if (this.isActive) {
+      if (this.activeLiveToolItem !== null) {
+        StageToolStepGlyph({
+          spec: this.activeLiveToolIconSpec,
+          iconSize: 13,
+          iconColor: ORBIT_COLOR.iconSecondary,
+          slotSize: TRACE_ICON_SLOT_VP
+        })
+          .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
+      } else {
+        Stack({ alignContent: Alignment.Center }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_brain'),
+            iconSize: 13,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
+        }
+        .width(TRACE_ICON_SLOT_VP)
+        .height(TRACE_ICON_SLOT_VP)
+        .flexShrink(0)
+        .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
+      }
+    } else if (this.isThoughtOnly) {
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_brain'),
+          iconSize: 13,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
+      }
+      .width(TRACE_ICON_SLOT_VP)
+      .height(TRACE_ICON_SLOT_VP)
+      .flexShrink(0)
+    } else if (this.hasUnrecoveredFailure) {
+      StageToolStepGlyph({
+        spec: STAGE_ALERT_ICON_SPEC,
+        iconSize: 13,
+        iconColor: ORBIT_COLOR.statusDanger,
+        slotSize: TRACE_ICON_SLOT_VP
+      })
+    }
+
+    Text(this.isActive ? this.activeHeaderTitle : this.settledHeaderTitle)
+      .attributeModifier(
+        orbitTextMeta(
+          this.hasUnrecoveredFailure
+            ? ORBIT_COLOR.statusDanger
+            : (this.isActive ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted),
+          FontWeight.Medium
+        )
+      )
+      .fontFeature('"tnum" 1')
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .flexShrink(1)
+      .opacity(this.isActive && !this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
+
+    if (this.isActive && this.liveElapsedLabel.length > 0) {
+      Text(this.liveElapsedLabel)
+        .attributeModifier(STEP_LIVE_ELAPSED_MONO_MOD)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+    }
+
+    if (this.showFailureSuffix) {
+      Text('·') // i18n-ignore
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+        .flexShrink(0)
+      Text($r('app.string.stage_failed_count_suffix', this.effectiveUnrecoveredCount))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Medium))
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+    }
+
+    if (this.canExpandHeader) {
+      OrbitDisclosureChevron({
+        expanded: this.effectiveExpanded,
+        iconSize: 12,
+        slotSize: TRACE_ICON_SLOT_VP,
+        iconColor: this.hasUnrecoveredFailure
+          ? ORBIT_COLOR.statusDanger
+          : ORBIT_COLOR.fgMuted
+      })
+    }
+  }
+
   build() {
     if (this.items.length > 0) {
       Column({ space: 0 }) {
         if (this.showSummaryHeader) {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            if (this.isActive) {
-              if (this.activeLiveToolItem !== null) {
-                OrbitIcon({
-                  icon: resolveToolStepSymbol(
-                    this.activeLiveToolItem.stepDescriptor,
-                    this.activeLiveToolItem.title
-                  ),
-                  iconSize: 13,
-                  iconColor: ORBIT_COLOR.iconSecondary
-                })
-                  .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
-              } else {
-                OrbitIcon({
-                  icon: $r('app.media.ic_lucide_brain'),
-                  iconSize: 14,
-                  iconColor: ORBIT_COLOR.fgMuted
-                })
-                  .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
-              }
-            } else if (this.isThoughtOnly) {
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_brain'),
-                iconSize: 14,
-                iconColor: ORBIT_COLOR.fgMuted
-              })
-            } else if (this.hasUnrecoveredFailure) {
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_triangle_alert'),
-                iconSize: 13,
-                iconColor: ORBIT_COLOR.statusDanger
-              })
-            }
-
-            Text(this.isActive ? this.activeHeaderTitle : this.settledHeaderTitle)
-              .attributeModifier(
-                orbitTextMeta(
-                  this.hasUnrecoveredFailure
-                    ? ORBIT_COLOR.statusDanger
-                    : (this.isActive ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted),
-                  FontWeight.Medium
-                )
-              )
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .flexShrink(1)
-              .opacity(this.isActive && !this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
-
-            if (this.isActive && this.liveElapsedLabel.length > 0) {
-              Text(this.liveElapsedLabel)
-                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
-                .flexShrink(0)
-            }
-
-            if (this.showFailureSuffix) {
-              Text('·') // i18n-ignore
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
-                .flexShrink(0)
-              Text($r('app.string.stage_failed_count_suffix', this.effectiveUnrecoveredCount))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Medium))
-                .maxLines(1)
-                .flexShrink(0)
-            }
-
+          Column() {
             if (this.canExpandHeader) {
-              OrbitDisclosureChevron({
-                expanded: this.effectiveExpanded,
-                iconSize: 12,
-                slotSize: 16,
-                iconColor: this.hasUnrecoveredFailure
-                  ? ORBIT_COLOR.statusDanger
-                  : ORBIT_COLOR.fgMuted
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                this.renderSummaryHeaderContent()
+              }
+              .width('100%')
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+              .borderRadius(OrbitTokens.RADIUS_SM)
+              .attributeModifier(STEP_ROW_PRESS_BG_MOD)
+              .hoverEffect(HoverEffect.Highlight)
+              .alignItems(VerticalAlign.Center)
+              .onClick((): void => {
+                this.onToggleStepsExpanded(!this.effectiveExpanded);
               })
+            } else {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                this.renderSummaryHeaderContent()
+              }
+              .width('100%')
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+              .borderRadius(OrbitTokens.RADIUS_SM)
+              .backgroundColor(Color.Transparent)
+              .hoverEffect(HoverEffect.None)
+              .hitTestBehavior(HitTestMode.None)
+              .alignItems(VerticalAlign.Center)
             }
           }
           .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
-          .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
-          .alignItems(VerticalAlign.Center)
-          .onClick(() => {
-            if (this.canExpandHeader) {
-              this.onToggleStepsExpanded(!this.effectiveExpanded);
-            }
+          .onAppear((): void => {
+            this.isHeaderAttached = true;
+            this.syncShimmerAnimation();
+          })
+          .onDisAppear((): void => {
+            this.isHeaderAttached = false;
+            this.stopShimmerAnimation();
           })
         }
 
         if (this.effectiveExpanded && this.canExpandHeader) {
           // ArkUI layout invariant: NEVER combine `.width('100%')` with horizontal `.margin({ left })`
           // on the same container (causes right-edge overflow clipping on child code boxes & icons).
-          // Indent via outer `.padding({ left: 6 })` so inner `.width('100%')` fits exact remaining width.
+          // Indent via outer `.padding({ left: 7 })` so the 1vp hairline rail centers under the 16vp icon slot.
           Column() {
             Column({ space: OrbitTokens.SPACE_MICRO }) {
               if (this.isSingleThoughtGroup && this.singleInlineThoughtText.length > 0) {
@@ -464,24 +610,37 @@ export struct StageStepGroup {
                   .width('100%')
               } else {
                 if (this.foldSlice.hiddenCount > 0 && !this.earlierStepsRevealed) {
-                  Row({ space: OrbitTokens.SPACE_XS }) {
-                    OrbitIcon({
-                      icon: $r('app.media.ic_lucide_chevrons_up_down'),
-                      iconSize: 12,
-                      iconColor: ORBIT_COLOR.fgMuted
-                    })
+                  Row({ space: OrbitTokens.SPACE_SM }) {
+                    Stack({ alignContent: Alignment.Center }) {
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_chevrons_up_down'),
+                        iconSize: 12,
+                        iconColor: ORBIT_COLOR.fgMuted
+                      })
+                    }
+                    .width(TRACE_ICON_SLOT_VP)
+                    .height(TRACE_ICON_SLOT_VP)
+                    .flexShrink(0)
+
                     Text(
                       this.foldSlice.hiddenCount === 1
                         ? $r('app.string.stage_show_earlier_step')
                         : $r('app.string.stage_show_earlier_steps', this.foldSlice.hiddenCount)
                     )
                       .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                      .fontFeature('"tnum" 1')
                       .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .flexShrink(1)
                   }
-                  .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
-                  .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_XS })
+                  .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                  .borderRadius(OrbitTokens.RADIUS_SM)
+                  .attributeModifier(STEP_ROW_PRESS_BG_MOD)
+                  .hoverEffect(HoverEffect.Highlight)
                   .alignItems(VerticalAlign.Center)
-                  .onClick(() => {
+                  .onClick((): void => {
                     this.onRevealEarlier();
                     this.store.triggerHapticPreset('selection');
                   })
@@ -545,7 +704,7 @@ export struct StageStepGroup {
             .alignItems(HorizontalAlign.Start)
           }
           .width('100%')
-          .padding(this.showSummaryHeader ? { left: 6 } : { left: 0 })
+          .padding(this.showSummaryHeader ? { left: 7 } : { left: 0 })
           .alignItems(HorizontalAlign.Start)
           .transition(OrbitTheme.disclosureTransition(this.shellStore.reducedMotion))
         }

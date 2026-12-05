@@ -95,6 +95,24 @@ public final class OrbitStageStreamState: ObservableObject {
         var isPersonalAgentSession = false
     }
     private var projectionOptions = ProjectionOptions()
+    private var lastFlattenedTurns: [FfiStageTurn] = []
+    private var lastFlattenedOptions: ProjectionOptions? = nil
+
+    internal func prepareProjectionOptions(
+        isLatestTurnActive: Bool,
+        agentStatusLabel: String?,
+        hasLiveBackgroundTasks: Bool,
+        coalesceExploration: Bool,
+        isPersonalAgentSession: Bool
+    ) {
+        projectionOptions = ProjectionOptions(
+            isLatestTurnActive: isLatestTurnActive,
+            agentStatusLabel: agentStatusLabel,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+            coalesceExploration: coalesceExploration,
+            isPersonalAgentSession: isPersonalAgentSession
+        )
+    }
 
     public func updateCachedFlattenedRows(
         isLatestTurnActive: Bool,
@@ -110,26 +128,76 @@ public final class OrbitStageStreamState: ObservableObject {
             coalesceExploration: coalesceExploration,
             isPersonalAgentSession: isPersonalAgentSession
         )
-        guard options != projectionOptions else { return }
+        guard options != projectionOptions || lastFlattenedOptions != options else { return }
         projectionOptions = options
+        let turns = agentStage?.turns ?? []
+        if turns.isEmpty {
+            lastFlattenedTurns = []
+            lastFlattenedOptions = options
+            if !cachedFlattenedRows.isEmpty {
+                objectWillChange.send()
+                cachedFlattenedRows = []
+                cachedRowIndexById = [:]
+            }
+            return
+        }
+        let nextRows = Self.flattenRows(turns: turns, options: options)
+        lastFlattenedTurns = turns
+        lastFlattenedOptions = options
+        guard nextRows != cachedFlattenedRows else { return }
         objectWillChange.send()
-        rebuildCachedFlattenedRows()
+        cachedFlattenedRows = nextRows
+        cachedRowIndexById = Self.buildRowIndexById(nextRows)
     }
 
     private func rebuildCachedFlattenedRows() {
         let options = projectionOptions
-        cachedFlattenedRows = OrbitStageRowBuilder.flatten(
-            turns: agentStage?.turns ?? [],
+        let turns = agentStage?.turns ?? []
+        if turns.isEmpty {
+            lastFlattenedTurns = []
+            lastFlattenedOptions = options
+            if !cachedFlattenedRows.isEmpty { cachedFlattenedRows = [] }
+            if !cachedRowIndexById.isEmpty { cachedRowIndexById = [:] }
+            return
+        }
+        // Check tail turn first so 20-40 Hz streaming deltas reject immediately without scanning earlier turns,
+        // while aux-only stage updates skip full transcript re-flattening completely.
+        if lastFlattenedOptions == options,
+           lastFlattenedTurns.count == turns.count,
+           lastFlattenedTurns.last == turns.last,
+           lastFlattenedTurns.first == turns.first,
+           lastFlattenedTurns.dropFirst().dropLast().elementsEqual(turns.dropFirst().dropLast()) {
+            return
+        }
+        let nextRows = Self.flattenRows(turns: turns, options: options)
+        lastFlattenedTurns = turns
+        lastFlattenedOptions = options
+        guard nextRows != cachedFlattenedRows else { return }
+        cachedFlattenedRows = nextRows
+        cachedRowIndexById = Self.buildRowIndexById(nextRows)
+    }
+
+    private static func flattenRows(
+        turns: [FfiStageTurn],
+        options: ProjectionOptions
+    ) -> [StageDisplayRow] {
+        OrbitStageRowBuilder.flatten(
+            turns: turns,
             isLatestTurnActive: options.isLatestTurnActive,
             agentStatusLabel: options.agentStatusLabel,
             hasLiveBackgroundTasks: options.hasLiveBackgroundTasks,
             coalesceExploration: options.coalesceExploration,
             isPersonalAgentSession: options.isPersonalAgentSession
         )
-        cachedRowIndexById = Dictionary(
-            cachedFlattenedRows.enumerated().map { ($0.element.id, $0.offset) },
-            uniquingKeysWith: { first, _ in first }
-        )
+    }
+
+    private static func buildRowIndexById(_ rows: [StageDisplayRow]) -> [String: Int] {
+        var indexById: [String: Int] = [:]
+        indexById.reserveCapacity(rows.count)
+        for (offset, row) in rows.enumerated() where indexById[row.id] == nil {
+            indexById[row.id] = offset
+        }
+        return indexById
     }
 
     private var olderHistoryWake: (token: UUID, hostId: String, agentId: String, signal: AsyncStream<Void>.Continuation)?
@@ -326,8 +394,12 @@ public final class OrbitStageStreamState: ObservableObject {
         }()
         let nextInsights = mustApplyAux ? delta.insights : current.insights
         if mustApplyAux {
-            auxRevision = delta.auxRevision
-            pendingPlanApproval = delta.pendingPlanApproval
+            if auxRevision != delta.auxRevision {
+                auxRevision = delta.auxRevision
+            }
+            if pendingPlanApproval != delta.pendingPlanApproval {
+                pendingPlanApproval = delta.pendingPlanApproval
+            }
         }
 
         let nextStage = FfiAgentStage(
@@ -342,15 +414,25 @@ public final class OrbitStageStreamState: ObservableObject {
             latestSeq: max(delta.latestSeq, current.latestSeq)
         )
 
-        windowStartTurnIndex = delta.windowStartTurnIndex
+        if windowStartTurnIndex != delta.windowStartTurnIndex {
+            windowStartTurnIndex = delta.windowStartTurnIndex
+        }
+        var nextOldestSeq = oldestLoadedSeq
         if delta.oldestLoadedSeq > 0 {
-            oldestLoadedSeq = delta.oldestLoadedSeq
+            nextOldestSeq = delta.oldestLoadedSeq
         } else if let first = mergedTurns.first {
             let derived = Self.earliestSeq(in: first)
-            if derived > 0 { oldestLoadedSeq = derived }
+            if derived > 0 { nextOldestSeq = derived }
         }
-        totalTurnCount = delta.totalTurnCount
-        activeTurnKey = delta.activeTurnKey
+        if oldestLoadedSeq != nextOldestSeq {
+            oldestLoadedSeq = nextOldestSeq
+        }
+        if totalTurnCount != delta.totalTurnCount {
+            totalTurnCount = delta.totalTurnCount
+        }
+        if activeTurnKey != delta.activeTurnKey {
+            activeTurnKey = delta.activeTurnKey
+        }
 
         let nextFirstKey = mergedTurns.first?.key ?? ""
         let headKeyChanged = !nextFirstKey.isEmpty && nextFirstKey != prevFirstKey
@@ -360,11 +442,18 @@ public final class OrbitStageStreamState: ObservableObject {
         agentStage = nextStage
 
         let effectiveOlder = delta.hasOlderHistory || delta.hasOlderTurns || delta.windowStartTurnIndex > 0 || outlineProvesOlder
-        hasOlderHistory = effectiveOlder
-        stageHasOlderTurns = delta.hasOlderTurns || delta.hasOlderHistory
+        if hasOlderHistory != effectiveOlder {
+            hasOlderHistory = effectiveOlder
+        }
+        let nextStageHasOlder = delta.hasOlderTurns || delta.hasOlderHistory
+        if stageHasOlderTurns != nextStageHasOlder {
+            stageHasOlderTurns = nextStageHasOlder
+        }
 
         if netAddedTurns > 0 || headKeyChanged || !delta.prependedTurns.isEmpty || oldestSeqAdvanced {
-            lastPrependAddedTurnCount = netAddedTurns
+            if lastPrependAddedTurnCount != netAddedTurns {
+                lastPrependAddedTurnCount = netAddedTurns
+            }
             prependCommitVersion &+= 1
         }
 
@@ -412,7 +501,9 @@ public final class OrbitStageStreamState: ObservableObject {
             agentStage = nextStage
         }
 
-        windowStartTurnIndex = newWindowStart
+        if windowStartTurnIndex != newWindowStart {
+            windowStartTurnIndex = newWindowStart
+        }
         if let first = mergedTurns.first {
             let derived = Self.earliestSeq(in: first)
             if derived > 0 && (oldestLoadedSeq == 0 || derived < oldestLoadedSeq) {
@@ -420,11 +511,18 @@ public final class OrbitStageStreamState: ObservableObject {
             }
         }
         let effectiveOlder = newWindowStart > 0 || hasOlderHistory || outlineProvesOlder
-        stageHasOlderTurns = newWindowStart > 0 || hasOlderHistory
-        hasOlderHistory = effectiveOlder
+        let nextStageHasOlder = newWindowStart > 0 || hasOlderHistory
+        if stageHasOlderTurns != nextStageHasOlder {
+            stageHasOlderTurns = nextStageHasOlder
+        }
+        if hasOlderHistory != effectiveOlder {
+            hasOlderHistory = effectiveOlder
+        }
 
         if !uniquePrefix.isEmpty {
-            lastPrependAddedTurnCount = uniquePrefix.count
+            if lastPrependAddedTurnCount != uniquePrefix.count {
+                lastPrependAddedTurnCount = uniquePrefix.count
+            }
             prependCommitVersion &+= 1
         }
         return uniquePrefix.count
@@ -433,16 +531,16 @@ public final class OrbitStageStreamState: ObservableObject {
     private func resetPaginationMetadata() {
         olderTurnsLoadGeneration &+= 1
         finishOlderHistoryWait()
-        isLoadingOlderTurns = false
-        stageHasOlderTurns = false
-        windowStartTurnIndex = 0
-        oldestLoadedSeq = 0
-        totalTurnCount = 0
-        auxRevision = 0
-        activeTurnKey = nil
-        pendingPlanApproval = nil
-        hasOlderHistory = false
-        lastPrependAddedTurnCount = 0
+        if isLoadingOlderTurns { isLoadingOlderTurns = false }
+        if stageHasOlderTurns { stageHasOlderTurns = false }
+        if windowStartTurnIndex != 0 { windowStartTurnIndex = 0 }
+        if oldestLoadedSeq != 0 { oldestLoadedSeq = 0 }
+        if totalTurnCount != 0 { totalTurnCount = 0 }
+        if auxRevision != 0 { auxRevision = 0 }
+        if activeTurnKey != nil { activeTurnKey = nil }
+        if pendingPlanApproval != nil { pendingPlanApproval = nil }
+        if hasOlderHistory { hasOlderHistory = false }
+        if lastPrependAddedTurnCount != 0 { lastPrependAddedTurnCount = 0 }
     }
 
     private func syncDerivedPaginationMetadata(from stage: FfiAgentStage) {
@@ -589,6 +687,15 @@ extension OrbitIosStore {
                     return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory)
                 }
                 let prevFirstKey = stage.turns.first?.key ?? ""
+                let card = activeAgent ?? stage.agent
+                let running = card?.isForegroundRunning == true
+                stageState.prepareProjectionOptions(
+                    isLatestTurnActive: running,
+                    agentStatusLabel: running ? card?.statusLabel : nil,
+                    hasLiveBackgroundTasks: running && !stage.insights.backgroundTasks.isEmpty,
+                    coalesceExploration: coalesceExploration,
+                    isPersonalAgentSession: selectedAgentId != nil && card?.isPersonalRouter == true
+                )
                 let added = stageState.applyPrependedTurnSlice(slice, newWindowStart: start, hostId: hostId)
                 guard added > 0 else { return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory) }
                 refreshStageProjection()
@@ -640,6 +747,18 @@ extension OrbitIosStore {
                 return .fallbackDispatched
             }
             guard progressed || reachedEnd else { return nil }
+            let mustApplyAux = !delta.auxUnchanged || delta.auxRevision != stageState.auxRevision
+            let nextInsights = mustApplyAux ? delta.insights : current.insights
+            let projectionCard = activeAgent ?? delta.agent ?? current.agent
+            let projectedNonEmpty = !current.turns.isEmpty || !delta.prependedTurns.isEmpty || !delta.tailChangedTurns.isEmpty
+            let projectedRunning = projectionCard?.isForegroundRunning == true && projectedNonEmpty
+            stageState.prepareProjectionOptions(
+                isLatestTurnActive: projectedRunning,
+                agentStatusLabel: projectedRunning ? projectionCard?.statusLabel : nil,
+                hasLiveBackgroundTasks: projectedRunning && !nextInsights.backgroundTasks.isEmpty,
+                coalesceExploration: coalesceExploration,
+                isPersonalAgentSession: selectedAgentId != nil && projectionCard?.isPersonalRouter == true
+            )
             switch stageState.applyPrependDelta(delta, hostId: hostId) {
             case let .applied(added, headChanged, seqAdvanced, hasOlder):
                 refreshStageProjection()
@@ -667,9 +786,15 @@ extension OrbitIosStore {
             stageState?.cancelOlderHistoryWait(token: notifications.token)
         }
         defer { timeout.cancel() }
-        let dispatched = await Task.detached(priority: .userInitiated) {
-            coreRef.loadOlderAgentTimeline(hostId: hostId, agentId: agentId, limitEvents: remoteEventStep)
-        }.value
+        let dispatchTask = Task.detached(priority: .userInitiated) { () -> Bool in
+            guard !Task.isCancelled else { return false }
+            return coreRef.loadOlderAgentTimeline(hostId: hostId, agentId: agentId, limitEvents: remoteEventStep)
+        }
+        let dispatched = await withTaskCancellationHandler {
+            await dispatchTask.value
+        } onCancel: {
+            dispatchTask.cancel()
+        }
         guard scopeIsCurrent() else { return .skipped }
         if !dispatched {
             if stageState.effectiveOldestLoadedSeq <= 1 && !stageState.outlineProvesOlder {
@@ -693,7 +818,8 @@ extension OrbitIosStore {
 public final class OrbitTerminalState: ObservableObject {
     @Published public private(set) var terminalScreen: FfiTerminalScreen? = nil
     /// Rolling scrollback keyed by host and terminal identity.
-    @Published public private(set) var scrollbackByTerminalId: [String: [String]] = [:]
+    /// Updated atomically alongside `terminalScreen` to emit at most one `objectWillChange` per PTY frame.
+    public private(set) var scrollbackByTerminalId: [String: [String]] = [:]
 
     private let maxScrollbackLines = 5000
     private var terminalRecency: [String] = []
@@ -717,15 +843,24 @@ public final class OrbitTerminalState: ObservableObject {
     func clearScrollback(for terminalId: String, hostId: String? = nil) {
         let key = scrollbackKey(terminalId, hostId: hostId ?? terminalScreenHostId)
         terminalRecency.removeAll { $0 == key }
-        scrollbackByTerminalId.removeValue(forKey: key)
+        if scrollbackByTerminalId[key] != nil {
+            objectWillChange.send()
+            scrollbackByTerminalId.removeValue(forKey: key)
+        }
     }
 
     func purge(hostId: String) {
         let prefix = "\(hostId)::"
         terminalRecency.removeAll { $0.hasPrefix(prefix) }
-        let remaining = scrollbackByTerminalId.filter { !$0.key.hasPrefix(prefix) }
-        if remaining != scrollbackByTerminalId { scrollbackByTerminalId = remaining }
-        if terminalScreenHostId == hostId { setTerminalScreen(nil) }
+        let hadScrollback = scrollbackByTerminalId.keys.contains { $0.hasPrefix(prefix) }
+        let willClearScreen = terminalScreenHostId == hostId
+        if hadScrollback {
+            if !willClearScreen {
+                objectWillChange.send()
+            }
+            scrollbackByTerminalId = scrollbackByTerminalId.filter { !$0.key.hasPrefix(prefix) }
+        }
+        if willClearScreen { setTerminalScreen(nil) }
     }
 
     func deltaRevision(hostId: String, slot: UInt8, terminalId: String?) -> UInt64 {
@@ -738,6 +873,17 @@ public final class OrbitTerminalState: ObservableObject {
         let revision = deltaRevision(hostId: hostId, slot: delta.slot, terminalId: terminalId)
         guard delta.reset || revision != 0 else { return }
         guard delta.reset || revision != delta.revision else { return }
+
+        let didChangeRows = delta.reset || !delta.changedRows.isEmpty
+        let didChangeScrollback = delta.reset || delta.scrollbackLines != nil
+        if !didChangeRows, !didChangeScrollback, let current = terminalScreen,
+           terminalScreenHostId == hostId, terminalScreenTerminalId == terminalId,
+           current.cols == delta.cols, current.rows == delta.rows,
+           current.cursorRow == delta.cursorRow, current.cursorCol == delta.cursorCol {
+            screenDelta = (delta.slot, terminalId, delta.revision)
+            return
+        }
+
         var rows = delta.reset ? [] : terminalScreen?.rowsData ?? []
         if delta.reset {
             rows = delta.changedRows.sorted { $0.rowIndex < $1.rowIndex }
@@ -752,73 +898,136 @@ public final class OrbitTerminalState: ObservableObject {
             cols: delta.cols, rows: delta.rows, cursorRow: delta.cursorRow, cursorCol: delta.cursorCol,
             rowsData: rows, scrollbackLines: scrollback
         )
-        setTerminalScreen(screen, terminalId: terminalId, hostId: hostId, coreScrollback: scrollback)
+        setTerminalScreen(
+            screen,
+            terminalId: terminalId,
+            hostId: hostId,
+            coreScrollback: scrollback,
+            skipScrollbackIngest: !didChangeRows && !didChangeScrollback,
+            knownScreenChanged: true
+        )
         screenDelta = (delta.slot, terminalId, delta.revision)
     }
 
     func setTerminalScreen(
-        _ next: FfiTerminalScreen?, terminalId: String? = nil,
-        hostId: String? = nil, coreScrollback: [String]? = nil
+        _ next: FfiTerminalScreen?,
+        terminalId: String? = nil,
+        hostId: String? = nil,
+        coreScrollback: [String]? = nil,
+        skipScrollbackIngest: Bool = false,
+        knownScreenChanged: Bool = false
     ) {
         screenGeneration &+= 1
         screenDelta = nil
         let nextHostId = next == nil ? nil : hostId
         let nextTerminalId = next == nil ? nil : terminalId
         let identityChanged = terminalScreenHostId != nextHostId || terminalScreenTerminalId != nextTerminalId
-        if identityChanged, terminalScreen == next { objectWillChange.send() }
-        terminalScreenHostId = nextHostId
-        terminalScreenTerminalId = nextTerminalId
+        let screenChanged = knownScreenChanged || terminalScreen != next
+
+        var evictKey: String? = nil
+        var updatedScrollback: (key: String, lines: [String])? = nil
         if let screen = next, let tid = terminalId, !tid.isEmpty {
             let key = scrollbackKey(tid, hostId: hostId)
             terminalRecency.removeAll { $0 == key }
             terminalRecency.append(key)
             if terminalRecency.count > 8 {
-                scrollbackByTerminalId.removeValue(forKey: terminalRecency.removeFirst())
+                let candidate = terminalRecency.removeFirst()
+                if scrollbackByTerminalId[candidate] != nil {
+                    evictKey = candidate
+                }
             }
-            if let coreScrollback {
-                ingestCoreScrollback(coreScrollback, screen: screen, terminalId: key)
-            } else {
-                ingestScreenIntoScrollback(screen, terminalId: key)
+            if !skipScrollbackIngest {
+                if let coreScrollback {
+                    if let combined = computeCoreScrollback(coreScrollback, screen: screen, terminalId: key) {
+                        updatedScrollback = (key, combined)
+                    }
+                } else if let merged = computeMergedScrollback(screen, terminalId: key) {
+                    updatedScrollback = (key, merged)
+                }
             }
         }
-        if terminalScreen != next { terminalScreen = next }
+
+        if !screenChanged && (identityChanged || evictKey != nil || updatedScrollback != nil) {
+            objectWillChange.send()
+        }
+        terminalScreenHostId = nextHostId
+        terminalScreenTerminalId = nextTerminalId
+        if let evictKey {
+            scrollbackByTerminalId.removeValue(forKey: evictKey)
+        }
+        if let updatedScrollback {
+            scrollbackByTerminalId[updatedScrollback.key] = updatedScrollback.lines
+        }
+        if screenChanged {
+            terminalScreen = next
+        }
     }
 
-    private func ingestCoreScrollback(_ coreScrollback: [String], screen: FfiTerminalScreen, terminalId tid: String) {
-        var visibleLines: [String] = screen.rowsData.map { row in
-            row.spans
-                .map(\.text)
-                .joined()
-                .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+    private static func trimTrailingWhitespace(_ line: String) -> String {
+        var end = line.endIndex
+        while end > line.startIndex {
+            let prev = line.index(before: end)
+            let ch = line[prev]
+            if ch.isWhitespace || ch.isNewline {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return end == line.endIndex ? line : String(line[..<end])
+    }
+
+    private static func extractVisibleLines(from screen: FfiTerminalScreen) -> [String] {
+        var visibleLines: [String] = []
+        visibleLines.reserveCapacity(screen.rowsData.count)
+        for row in screen.rowsData {
+            if row.spans.isEmpty {
+                visibleLines.append("")
+                continue
+            }
+            if row.spans.count == 1 {
+                visibleLines.append(trimTrailingWhitespace(row.spans[0].text))
+                continue
+            }
+            var raw = ""
+            for span in row.spans {
+                raw.append(span.text)
+            }
+            visibleLines.append(trimTrailingWhitespace(raw))
         }
         while let last = visibleLines.last, last.isEmpty {
             visibleLines.removeLast()
         }
-        var combined = coreScrollback
-        combined.append(contentsOf: visibleLines)
-        if combined.count > maxScrollbackLines {
-            combined = Array(combined.suffix(maxScrollbackLines))
+        return visibleLines
+    }
+
+    private func computeCoreScrollback(_ coreScrollback: [String], screen: FfiTerminalScreen, terminalId tid: String) -> [String]? {
+        let visibleLines = Self.extractVisibleLines(from: screen)
+        let total = coreScrollback.count + visibleLines.count
+        var combined: [String] = []
+        if total > maxScrollbackLines {
+            let dropCount = total - maxScrollbackLines
+            combined.reserveCapacity(maxScrollbackLines)
+            if dropCount < coreScrollback.count {
+                combined.append(contentsOf: coreScrollback[dropCount...])
+                combined.append(contentsOf: visibleLines)
+            } else {
+                combined.append(contentsOf: visibleLines.suffix(maxScrollbackLines))
+            }
+        } else {
+            combined.reserveCapacity(total)
+            combined.append(contentsOf: coreScrollback)
+            combined.append(contentsOf: visibleLines)
         }
-        if scrollbackByTerminalId[tid] != combined {
-            scrollbackByTerminalId[tid] = combined
-        }
+        return scrollbackByTerminalId[tid] == combined ? nil : combined
     }
 
     /// Extract visible screen lines (trimmed trailing whitespace) and append any scrolled-off prefix
     /// or novel tail lines to a bounded ring buffer so users can scroll back and copy full history.
-    private func ingestScreenIntoScrollback(_ screen: FfiTerminalScreen, terminalId tid: String) {
-        guard !tid.isEmpty, !screen.rowsData.isEmpty else { return }
-
-        var visibleLines: [String] = screen.rowsData.map { row in
-            row.spans
-                .map(\.text)
-                .joined()
-                .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
-        }
-        while let last = visibleLines.last, last.isEmpty {
-            visibleLines.removeLast()
-        }
-        guard !visibleLines.isEmpty else { return }
+    private func computeMergedScrollback(_ screen: FfiTerminalScreen, terminalId tid: String) -> [String]? {
+        guard !tid.isEmpty, !screen.rowsData.isEmpty else { return nil }
+        let visibleLines = Self.extractVisibleLines(from: screen)
+        guard !visibleLines.isEmpty else { return nil }
 
         let prior = scrollbackByTerminalId[tid] ?? []
         let updated = OrbitTerminalScrollbackLogic.merge(
@@ -827,8 +1036,6 @@ public final class OrbitTerminalState: ObservableObject {
             windowRows: Int(screen.rows),
             maxLines: maxScrollbackLines
         )
-        if scrollbackByTerminalId[tid] != updated {
-            scrollbackByTerminalId[tid] = updated
-        }
+        return scrollbackByTerminalId[tid] == updated ? nil : updated
     }
 }

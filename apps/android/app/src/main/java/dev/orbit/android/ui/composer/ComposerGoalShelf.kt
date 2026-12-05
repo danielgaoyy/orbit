@@ -1,5 +1,6 @@
 package dev.orbit.android.ui.composer
 
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
@@ -7,12 +8,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,14 +22,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,24 +46,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
+import dev.orbit.android.ui.theme.LocalOrbitAppInForeground
+import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitRadius
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.rememberAmbientMotionActive
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import dev.orbit.android.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
 import uniffi.orbit_ffi_uniffi.FfiGoalControlAction
@@ -62,6 +75,15 @@ import uniffi.orbit_ffi_uniffi.FfiGoalStatus
 private const val GOAL_SUCCEEDED_AUTO_DISMISS_MS = 4_000L
 private const val GOAL_SUCCEEDED_FRESH_HANDOFF_MS = 10_000L
 private const val GOAL_DISMISSED_MAX_IDS = 64
+
+private val GoalShelfShape = RoundedCornerShape(OrbitRadius.lg)
+private val GoalControlButtonPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+
+private enum class GoalControlTone {
+    PRIMARY,
+    SECONDARY,
+    DANGER,
+}
 
 private data class GoalShelfState(
     val visibleGoal: FfiGoalRunRecord? = null,
@@ -139,6 +161,15 @@ internal fun formatGoalDuration(totalSecs: Long): String {
     return if (remHours > 0L) "${days}d ${remHours}h" else "${days}d"
 }
 
+internal fun nextGoalElapsedTickDelayMs(elapsedSecs: Long): Long {
+    val safe = elapsedSecs.coerceAtLeast(0L)
+    return when {
+        safe >= 86_400L -> ((3_600L - (safe % 3_600L)) * 1_000L).coerceAtLeast(1_000L)
+        safe >= 3_600L -> ((60L - (safe % 60L)) * 1_000L).coerceAtLeast(1_000L)
+        else -> 1_000L
+    }
+}
+
 private fun reconcileGoalShelf(
     prev: GoalShelfState,
     goal: FfiGoalRunRecord?,
@@ -160,7 +191,7 @@ private fun reconcileGoalShelf(
                 seenLiveActiveGoalId = if (prev.seenLiveActiveGoalId == goal.goalId) null else prev.seenLiveActiveGoalId,
                 pendingSucceededSinceMs = null,
                 expanded = false,
-            )
+            ),
         )
     }
 
@@ -171,7 +202,7 @@ private fun reconcileGoalShelf(
                 seenLiveActiveGoalId = goal.goalId,
                 pendingSucceededSinceMs = null,
                 expanded = nextExpanded,
-            )
+            ),
         )
     }
 
@@ -190,7 +221,7 @@ private fun reconcileGoalShelf(
                     seenLiveActiveGoalId = prev.seenLiveActiveGoalId,
                     pendingSucceededSinceMs = null,
                     expanded = false,
-                )
+                ),
             )
         }
 
@@ -220,7 +251,7 @@ private fun reconcileGoalShelf(
                 seenLiveActiveGoalId = goal.goalId,
                 pendingSucceededSinceMs = sinceMs,
                 expanded = nextExpanded,
-            )
+            ),
         )
     }
 
@@ -230,10 +261,11 @@ private fun reconcileGoalShelf(
             seenLiveActiveGoalId = if (prev.seenLiveActiveGoalId == goal.goalId) null else prev.seenLiveActiveGoalId,
             pendingSucceededSinceMs = null,
             expanded = false,
-        )
+        ),
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ComposerGoalShelf(
     hostId: String?,
@@ -252,14 +284,17 @@ fun ComposerGoalShelf(
 
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
     val reducedMotion = rememberReducedMotion()
+    val ambientMotionActive = rememberAmbientMotionActive()
     val scopeKey = "$cleanHost::$cleanAgent"
 
     var dismissedGoalIds by remember(cleanHost) { mutableStateOf(syncedDismissedGoalIds) }
     LaunchedEffect(cleanHost, syncedDismissedGoalIds) {
         if (syncedDismissedGoalIds.isNotEmpty()) {
-            val merged = (dismissedGoalIds + syncedDismissedGoalIds).distinct().takeLast(GOAL_DISMISSED_MAX_IDS)
+            val merged = (dismissedGoalIds + syncedDismissedGoalIds)
+                .distinct()
+                .takeLast(GOAL_DISMISSED_MAX_IDS)
             if (merged != dismissedGoalIds) {
                 dismissedGoalIds = merged
             }
@@ -267,7 +302,6 @@ fun ComposerGoalShelf(
     }
     var shelfState by remember(scopeKey) { mutableStateOf(GoalShelfState()) }
     var lastTail by remember(scopeKey) { mutableStateOf<GoalTailSnapshot?>(null) }
-    var nowMs by remember(scopeKey) { mutableLongStateOf(System.currentTimeMillis()) }
 
     val sessionGoal = remember(goalRuns, cleanAgent) {
         selectSessionGoalRun(goalRuns, cleanAgent)
@@ -275,7 +309,6 @@ fun ComposerGoalShelf(
 
     LaunchedEffect(scopeKey, sessionGoal, dismissedGoalIds, tailTurnKey, turnCount) {
         val currentNow = System.currentTimeMillis()
-        nowMs = currentNow
         val prevTail = lastTail
         val newTurnStarted = prevTail != null &&
             prevTail.scopeKey == scopeKey &&
@@ -302,8 +335,13 @@ fun ComposerGoalShelf(
     }
 
     val visibleGoal = shelfState.visibleGoal
-    // Auto-dismiss freshly completed goal after 2.8s while collapsed
-    LaunchedEffect(visibleGoal?.goalId, visibleGoal?.status, shelfState.pendingSucceededSinceMs, shelfState.expanded) {
+    // Auto-dismiss freshly completed goal after 4s while collapsed
+    LaunchedEffect(
+        visibleGoal?.goalId,
+        visibleGoal?.status,
+        shelfState.pendingSucceededSinceMs,
+        shelfState.expanded,
+    ) {
         val sinceMs = shelfState.pendingSucceededSinceMs ?: return@LaunchedEffect
         if (visibleGoal == null || visibleGoal.status != FfiGoalStatus.SUCCEEDED || shelfState.expanded) {
             return@LaunchedEffect
@@ -312,7 +350,6 @@ fun ComposerGoalShelf(
         val remaining = (GOAL_SUCCEEDED_AUTO_DISMISS_MS - elapsed).coerceAtLeast(0L)
         delay(remaining + 25L)
         val checkNow = System.currentTimeMillis()
-        nowMs = checkNow
         val outcome = reconcileGoalShelf(
             prev = shelfState,
             goal = sessionGoal,
@@ -329,18 +366,6 @@ fun ComposerGoalShelf(
         }
     }
 
-    // Live 1s elapsed timer while goal is running or verifying
-    LaunchedEffect(visibleGoal?.goalId, visibleGoal?.status) {
-        if (visibleGoal == null) return@LaunchedEffect
-        if (visibleGoal.status != FfiGoalStatus.RUNNING && visibleGoal.status != FfiGoalStatus.VERIFYING) {
-            return@LaunchedEffect
-        }
-        while (true) {
-            delay(1_000L)
-            nowMs = System.currentTimeMillis()
-        }
-    }
-
     if (visibleGoal == null) return
 
     val statusText = when (visibleGoal.status) {
@@ -354,285 +379,328 @@ fun ComposerGoalShelf(
         FfiGoalStatus.PAUSED -> colors.warning
         else -> colors.fgSecondary
     }
-    val statusPillBg = when (visibleGoal.status) {
-        FfiGoalStatus.SUCCEEDED -> colors.directAdded.copy(alpha = 0.14f)
-        FfiGoalStatus.PAUSED -> colors.warning.copy(alpha = 0.14f)
-        else -> colors.subtleFill
-    }
 
     val criteriaPassed = remember(visibleGoal.criteria) {
         visibleGoal.criteria.count { it.passed }
     }
     val criteriaTotal = visibleGoal.criteria.size
-    val elapsedLabel = formatGoalDuration(resolveGoalElapsedSecs(visibleGoal, nowMs))
-    val chevronRotation by animateFloatAsState(
+    val chevronRotation = animateFloatAsState(
         targetValue = if (shelfState.expanded) 180f else 0f,
         animationSpec = OrbitMotion.uiSpec(reducedMotion),
         label = "goalShelfChevron",
     )
 
-    val shelfShape = RoundedCornerShape(OrbitRadius.lg + 2.dp)
     val expandDesc = stringResource(
-        if (shelfState.expanded) R.string.goal_shelf_collapse_a11y else R.string.goal_shelf_expand_a11y
+        if (shelfState.expanded) R.string.goal_shelf_collapse_a11y else R.string.goal_shelf_expand_a11y,
     )
     val dismissDesc = stringResource(R.string.goal_shelf_dismiss_a11y)
+    val passedStateDesc = stringResource(R.string.w2_auto_status_completed)
+    val pendingStateDesc = stringResource(R.string.w2_auto_status_pending)
 
     Surface(
-        shape = shelfShape,
+        shape = GoalShelfShape,
         color = colors.elevated,
         tonalElevation = 0.dp,
         shadowElevation = if (colors.isDark) 1.dp else 2.dp,
-        border = BorderStroke(1.dp, colors.borderDefault),
+        border = BorderStroke(0.75.dp, colors.borderDefault),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Single-line compact docked header
+            // Non-clickable outer header splitting disclosure Row and sibling 48dp dismiss IconButton
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 38.dp)
-                    .clickable {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        shelfState = shelfState.copy(expanded = !shelfState.expanded)
-                    }
-                    .semantics {
-                        contentDescription = expandDesc
-                        role = Role.Button
-                    }
-                    .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = 4.dp, bottom = 4.dp),
+                    .heightIn(min = OrbitSpacing.touchTarget),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp),
             ) {
-                when (visibleGoal.status) {
-                    FfiGoalStatus.RUNNING, FfiGoalStatus.VERIFYING -> {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
-                            strokeWidth = 1.6.dp,
-                            color = colors.fgSecondary,
-                        )
-                    }
-                    FfiGoalStatus.PAUSED -> {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.CirclePause,
-                            contentDescription = null,
-                            tint = colors.warning,
-                            size = 14.dp,
-                        )
-                    }
-                    FfiGoalStatus.SUCCEEDED -> {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.CircleCheck,
-                            contentDescription = null,
-                            tint = colors.directAdded,
-                            size = 14.dp,
-                        )
-                    }
-                    else -> {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.Target,
-                            contentDescription = null,
-                            tint = colors.primary,
-                            size = 14.dp,
-                        )
-                    }
-                }
-
-                Text(
-                    text = statusText,
-                    style = typography.metaMedium,
-                    color = statusTone,
-                    maxLines = 1,
+                Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(statusPillBg, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
+                        .weight(1f)
+                        .heightIn(min = OrbitSpacing.touchTarget)
+                        .clip(GoalShelfShape)
+                        .clickable(role = Role.Button) {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            shelfState = shelfState.copy(expanded = !shelfState.expanded)
+                        }
+                        .semantics(mergeDescendants = true) {
+                            stateDescription = expandDesc
+                        }
+                        .padding(
+                            start = OrbitSpacing.md,
+                            end = OrbitSpacing.xs,
+                            top = OrbitSpacing.sm,
+                            bottom = OrbitSpacing.sm,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp),
+                ) {
+                    when (visibleGoal.status) {
+                        FfiGoalStatus.RUNNING, FfiGoalStatus.VERIFYING -> {
+                            if (ambientMotionActive) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 1.6.dp,
+                                    color = colors.fgSecondary,
+                                )
+                            } else {
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.CircleDot,
+                                    contentDescription = null,
+                                    tint = colors.fgSecondary,
+                                    size = 13.dp,
+                                )
+                            }
+                        }
+                        FfiGoalStatus.PAUSED -> {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.CirclePause,
+                                contentDescription = null,
+                                tint = colors.warning,
+                                size = 14.dp,
+                            )
+                        }
+                        FfiGoalStatus.SUCCEEDED -> {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.CircleCheck,
+                                contentDescription = null,
+                                tint = colors.directAdded,
+                                size = 14.dp,
+                            )
+                        }
+                        else -> {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.Target,
+                                contentDescription = null,
+                                tint = colors.fgSecondary,
+                                size = 14.dp,
+                            )
+                        }
+                    }
 
-                Text(
-                    text = visibleGoal.objective,
-                    style = typography.meta,
-                    color = colors.fgPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                    Text(
+                        text = statusText,
+                        style = typography.metaMedium,
+                        color = statusTone,
+                        maxLines = 1,
+                    )
 
-                val progressBadge = if (criteriaTotal > 0) {
-                    "$criteriaPassed/$criteriaTotal"
-                } else {
-                    stringResource(
-                        R.string.goal_shelf_iteration_badge,
-                        visibleGoal.currentIteration.toInt(),
-                        visibleGoal.maxIterations.toInt(),
+                    Text(
+                        text = visibleGoal.objective,
+                        style = typography.meta,
+                        color = colors.fgPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    if (criteriaTotal > 0) {
+                        Text(
+                            text = "$criteriaPassed/$criteriaTotal",
+                            style = typography.codeMedium.copy(fontFeatureSettings = "tnum"),
+                            color = colors.fgMuted,
+                            maxLines = 1,
+                        )
+                    }
+
+                    GoalElapsedText(
+                        goal = visibleGoal,
+                        color = colors.fgMuted,
+                    )
+
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.ChevronDown,
+                        contentDescription = null,
+                        tint = colors.fgMuted,
+                        size = 13.dp,
+                        modifier = Modifier.graphicsLayer {
+                            rotationZ = chevronRotation.value
+                        },
                     )
                 }
-                Text(
-                    text = progressBadge,
-                    style = typography.codeMedium,
-                    color = colors.fgMuted,
-                    maxLines = 1,
-                )
 
-                Text(
-                    text = elapsedLabel,
-                    style = typography.code,
-                    color = colors.fgMuted,
-                    maxLines = 1,
-                )
-
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.ChevronDown,
-                    contentDescription = null,
-                    tint = colors.fgMuted,
-                    size = 13.dp,
-                    modifier = Modifier.rotate(chevronRotation),
-                )
-
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val gid = visibleGoal.goalId
-                            if (gid !in dismissedGoalIds) {
-                                dismissedGoalIds = (dismissedGoalIds + gid).takeLast(GOAL_DISMISSED_MAX_IDS)
-                            }
-                            onDismissGoal(gid)
-                            shelfState = GoalShelfState()
+                IconButton(
+                    onClick = {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        val gid = visibleGoal.goalId
+                        if (gid !in dismissedGoalIds) {
+                            dismissedGoalIds = (dismissedGoalIds + gid)
+                                .takeLast(GOAL_DISMISSED_MAX_IDS)
                         }
-                        .semantics {
-                            contentDescription = dismissDesc
-                            role = Role.Button
-                        },
-                    contentAlignment = Alignment.Center,
+                        onDismissGoal(gid)
+                        shelfState = GoalShelfState()
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(OrbitSpacing.touchTarget),
                 ) {
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.X,
-                        contentDescription = null,
+                        contentDescription = dismissDesc,
                         tint = colors.fgMuted,
-                        size = 12.dp,
+                        size = 14.dp,
                     )
                 }
             }
 
             AnimatedVisibility(
                 visible = shelfState.expanded,
-                enter = expandVertically(OrbitMotion.uiSpec(reducedMotion)) + fadeIn(OrbitMotion.uiSpec(reducedMotion)),
-                exit = shrinkVertically(OrbitMotion.exitSpec(reducedMotion)) + fadeOut(OrbitMotion.exitSpec(reducedMotion)),
+                enter = expandVertically(OrbitMotion.uiSpec(reducedMotion)) +
+                    fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                exit = shrinkVertically(OrbitMotion.exitSpec(reducedMotion)) +
+                    fadeOut(OrbitMotion.exitSpec(reducedMotion)),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            start = OrbitSpacing.md,
-                            end = OrbitSpacing.md,
-                            bottom = OrbitSpacing.sm,
-                            top = 2.dp,
-                        ),
-                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                ) {
-                    Text(
-                        text = visibleGoal.objective,
-                        style = typography.subheadMedium,
-                        color = colors.fgPrimary,
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(
+                        thickness = OrbitSpacing.hairline,
+                        color = colors.hairline,
+                        modifier = Modifier.padding(horizontal = OrbitSpacing.md),
                     )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    ) {
+                        Text(
+                            text = visibleGoal.objective,
+                            style = typography.subheadMedium,
+                            color = colors.fgPrimary,
+                        )
 
-                    if (visibleGoal.criteria.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            visibleGoal.criteria.forEach { criterion ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    OrbitLucideIcon(
-                                        iconRes = if (criterion.passed) {
-                                            OrbitLucideIcons.CircleCheck
-                                        } else {
-                                            OrbitLucideIcons.Circle
-                                        },
-                                        contentDescription = null,
-                                        tint = if (criterion.passed) colors.directAdded else colors.fgMuted,
-                                        size = 13.dp,
-                                    )
-                                    Text(
-                                        text = criterion.label,
-                                        style = typography.meta,
-                                        color = if (criterion.passed) colors.fgMuted else colors.fgPrimary,
-                                        modifier = Modifier.weight(1f),
-                                    )
+                        if (visibleGoal.criteria.isNotEmpty()) {
+                            val criterionFirstLineHeight = with(LocalDensity.current) {
+                                typography.meta.lineHeight.toDp()
+                            }
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                visibleGoal.criteria.forEachIndexed { idx, criterion ->
+                                    key("${idx}_${criterion.id}") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .semantics(mergeDescendants = true) {
+                                                    stateDescription = if (criterion.passed) {
+                                                        passedStateDesc
+                                                    } else {
+                                                        pendingStateDesc
+                                                    }
+                                                }
+                                                .padding(vertical = 3.dp),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.height(criterionFirstLineHeight),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                OrbitLucideIcon(
+                                                    iconRes = if (criterion.passed) {
+                                                        OrbitLucideIcons.CircleCheck
+                                                    } else {
+                                                        OrbitLucideIcons.Circle
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = if (criterion.passed) {
+                                                        colors.directAdded
+                                                    } else {
+                                                        colors.fgMuted
+                                                    },
+                                                    size = 13.dp,
+                                                )
+                                            }
+                                            Text(
+                                                text = criterion.label,
+                                                style = typography.meta,
+                                                color = if (criterion.passed) {
+                                                    colors.fgMuted
+                                                } else {
+                                                    colors.fgPrimary
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    val pauseReason = visibleGoal.pauseReason?.trim()
-                    if (visibleGoal.status == FfiGoalStatus.PAUSED && !pauseReason.isNullOrEmpty()) {
-                        Text(
-                            text = pauseReason,
-                            style = typography.meta,
-                            color = colors.warning,
-                        )
-                    }
+                        val pauseReason = visibleGoal.pauseReason?.trim()
+                        if (visibleGoal.status == FfiGoalStatus.PAUSED && !pauseReason.isNullOrEmpty()) {
+                            Text(
+                                text = pauseReason,
+                                style = typography.meta,
+                                color = colors.warning,
+                            )
+                        }
 
-                    if (visibleGoal.status != FfiGoalStatus.SUCCEEDED) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp),
-                        ) {
-                            if (visibleGoal.status == FfiGoalStatus.PAUSED) {
-                                GoalControlPill(
-                                    iconRes = OrbitLucideIcons.Play,
-                                    label = stringResource(R.string.goal_shelf_action_resume),
-                                    containerColor = colors.primary,
-                                    contentColor = colors.onPrimary,
-                                    onClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onControlGoal(visibleGoal.goalId, FfiGoalControlAction.RESUME)
-                                    },
-                                )
-                            } else {
-                                GoalControlPill(
-                                    iconRes = OrbitLucideIcons.Pause,
-                                    label = stringResource(R.string.goal_shelf_action_pause),
-                                    containerColor = colors.subtleFill,
-                                    contentColor = colors.fgPrimary,
-                                    borderColor = colors.hairline,
-                                    onClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onControlGoal(visibleGoal.goalId, FfiGoalControlAction.PAUSE)
-                                    },
+                        if (visibleGoal.status != FfiGoalStatus.SUCCEEDED) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = OrbitSpacing.xs),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                            ) {
+                                FlowRow(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                ) {
+                                    if (visibleGoal.status == FfiGoalStatus.PAUSED) {
+                                        GoalControlButton(
+                                            iconRes = OrbitLucideIcons.Play,
+                                            label = stringResource(R.string.goal_shelf_action_resume),
+                                            tone = GoalControlTone.PRIMARY,
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                onControlGoal(
+                                                    visibleGoal.goalId,
+                                                    FfiGoalControlAction.RESUME,
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        GoalControlButton(
+                                            iconRes = OrbitLucideIcons.Pause,
+                                            label = stringResource(R.string.goal_shelf_action_pause),
+                                            tone = GoalControlTone.SECONDARY,
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                onControlGoal(
+                                                    visibleGoal.goalId,
+                                                    FfiGoalControlAction.PAUSE,
+                                                )
+                                            },
+                                        )
+                                    }
+
+                                    GoalControlButton(
+                                        iconRes = OrbitLucideIcons.Square,
+                                        label = stringResource(R.string.goal_shelf_action_stop),
+                                        tone = GoalControlTone.DANGER,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.WARNING)
+                                            onControlGoal(
+                                                visibleGoal.goalId,
+                                                FfiGoalControlAction.CANCEL,
+                                            )
+                                        },
+                                    )
+                                }
+
+                                Text(
+                                    text = stringResource(
+                                        R.string.goal_shelf_iteration_badge,
+                                        visibleGoal.currentIteration.toInt(),
+                                        visibleGoal.maxIterations.toInt(),
+                                    ),
+                                    style = typography.code.copy(fontFeatureSettings = "tnum"),
+                                    color = colors.fgMuted,
+                                    maxLines = 1,
                                 )
                             }
-
-                            GoalControlPill(
-                                iconRes = OrbitLucideIcons.Square,
-                                label = stringResource(R.string.goal_shelf_action_stop),
-                                containerColor = colors.diffRemovedBg,
-                                contentColor = colors.dangerRemoved,
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onControlGoal(visibleGoal.goalId, FfiGoalControlAction.CANCEL)
-                                },
-                            )
-
-                            Spacer(modifier = Modifier.weight(1f))
-
-                            Text(
-                                text = stringResource(
-                                    R.string.goal_shelf_iteration_badge,
-                                    visibleGoal.currentIteration.toInt(),
-                                    visibleGoal.maxIterations.toInt(),
-                                ),
-                                style = typography.code,
-                                color = colors.fgMuted,
-                                maxLines = 1,
-                            )
                         }
                     }
                 }
@@ -641,44 +709,138 @@ fun ComposerGoalShelf(
     }
 }
 
+/**
+ * Isolated leaf timer so live elapsed ticks recompose only this single `Text`
+ * and align to minute/hour boundaries once elapsed time exceeds 1h / 24h.
+ */
 @Composable
-private fun GoalControlPill(
-    iconRes: Int,
-    label: String,
-    containerColor: Color,
-    contentColor: Color,
-    borderColor: Color? = null,
-    onClick: () -> Unit,
+private fun GoalElapsedText(
+    goal: FfiGoalRunRecord,
+    color: Color,
+    modifier: Modifier = Modifier,
 ) {
     val typography = OrbitTheme.typography
-    Row(
-        modifier = Modifier
-            .height(30.dp)
-            .clip(CircleShape)
-            .background(containerColor, CircleShape)
-            .then(
-                if (borderColor != null) {
-                    Modifier.border(OrbitSpacing.hairline, borderColor, CircleShape)
-                } else {
-                    Modifier
-                }
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        OrbitLucideIcon(
-            iconRes = iconRes,
-            contentDescription = null,
-            tint = contentColor,
-            size = 11.dp,
-        )
-        Text(
-            text = label,
-            style = typography.metaMedium,
-            color = contentColor,
-            maxLines = 1,
-        )
+    val appInForeground = LocalOrbitAppInForeground.current
+    var nowMs by remember(goal.goalId, goal.status, goal.updatedAtMs, goal.activeDurationSecs) {
+        mutableLongStateOf(System.currentTimeMillis())
     }
+
+    LaunchedEffect(
+        goal.goalId,
+        goal.status,
+        goal.updatedAtMs,
+        goal.activeDurationSecs,
+        appInForeground,
+    ) {
+        nowMs = System.currentTimeMillis()
+        if (!appInForeground) return@LaunchedEffect
+        if (goal.status != FfiGoalStatus.RUNNING && goal.status != FfiGoalStatus.VERIFYING) {
+            return@LaunchedEffect
+        }
+        while (true) {
+            val currentElapsed = resolveGoalElapsedSecs(goal, nowMs)
+            delay(nextGoalElapsedTickDelayMs(currentElapsed))
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    Text(
+        text = formatGoalDuration(resolveGoalElapsedSecs(goal, nowMs)),
+        style = typography.code.copy(fontFeatureSettings = "tnum"),
+        color = color,
+        maxLines = 1,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun GoalControlButton(
+    @DrawableRes iconRes: Int,
+    label: String,
+    tone: GoalControlTone,
+    onClick: () -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val buttonModifier = Modifier
+        .minimumInteractiveComponentSize()
+        .heightIn(min = OrbitSpacing.touchTarget)
+    val flatElevation = ButtonDefaults.buttonElevation(
+        defaultElevation = 0.dp,
+        pressedElevation = 0.dp,
+        focusedElevation = 0.dp,
+        hoveredElevation = 0.dp,
+        disabledElevation = 0.dp,
+    )
+
+    when (tone) {
+        GoalControlTone.PRIMARY -> {
+            Button(
+                onClick = onClick,
+                shape = CircleShape,
+                elevation = flatElevation,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.primary,
+                    contentColor = colors.onPrimary,
+                ),
+                contentPadding = GoalControlButtonPadding,
+                modifier = buttonModifier,
+            ) {
+                GoalControlButtonContent(iconRes = iconRes, label = label)
+            }
+        }
+        GoalControlTone.SECONDARY -> {
+            OutlinedButton(
+                onClick = onClick,
+                shape = CircleShape,
+                border = BorderStroke(OrbitSpacing.hairline, colors.borderDefault),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.tonalContainer,
+                    contentColor = colors.fgPrimary,
+                ),
+                contentPadding = GoalControlButtonPadding,
+                modifier = buttonModifier,
+            ) {
+                GoalControlButtonContent(iconRes = iconRes, label = label)
+            }
+        }
+        GoalControlTone.DANGER -> {
+            FilledTonalButton(
+                onClick = onClick,
+                shape = CircleShape,
+                elevation = flatElevation,
+                border = BorderStroke(
+                    OrbitSpacing.hairline,
+                    colors.dangerRemoved.copy(alpha = 0.24f),
+                ),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = colors.dangerBg,
+                    contentColor = colors.dangerRemoved,
+                ),
+                contentPadding = GoalControlButtonPadding,
+                modifier = buttonModifier,
+            ) {
+                GoalControlButtonContent(iconRes = iconRes, label = label)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoalControlButtonContent(
+    @DrawableRes iconRes: Int,
+    label: String,
+) {
+    val typography = OrbitTheme.typography
+    OrbitLucideIcon(
+        iconRes = iconRes,
+        contentDescription = null,
+        size = 12.dp,
+    )
+    Spacer(modifier = Modifier.width(6.dp))
+    Text(
+        text = label,
+        style = typography.metaMedium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }

@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -166,6 +167,36 @@ enum OrbitStageFoldLogic {
         return nil
     }
 
+    static func settledSummary(
+        rawSummaryLabel: String,
+        itemCount: Int,
+        isThoughtOnly: Bool,
+        thoughtDurationMs: Int64?,
+        effectiveWorkDurationMs: Int64?,
+        isWorkedOnlyFoldable: Bool
+    ) -> (label: String, includesDuration: Bool) {
+        if isThoughtOnly {
+            if let dur = OrbitFormatters.formatDurationMs(thoughtDurationMs) {
+                return (OrbitL10n.fmt("Thought for %@", dur), true)
+            }
+            return (OrbitL10n.tr("Thought"), false)
+        }
+        let trimmed = rawSummaryLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isWorkedOnlyFoldable, let dur = OrbitFormatters.formatDurationMs(effectiveWorkDurationMs) {
+            return (OrbitL10n.fmt("Worked for %@", dur), true)
+        }
+        if !trimmed.isEmpty {
+            return (trimmed, false)
+        }
+        if let dur = OrbitFormatters.formatDurationMs(effectiveWorkDurationMs) {
+            return (OrbitL10n.fmt("Worked for %@", dur), true)
+        }
+        let fallback = itemCount == 1
+            ? OrbitL10n.tr("Completed 1 step")
+            : OrbitL10n.fmt("Completed %d steps", itemCount)
+        return (fallback, false)
+    }
+
     static func settledSummaryLabel(
         rawSummaryLabel: String,
         itemCount: Int,
@@ -174,25 +205,14 @@ enum OrbitStageFoldLogic {
         effectiveWorkDurationMs: Int64?,
         isWorkedOnlyFoldable: Bool
     ) -> String {
-        if isThoughtOnly {
-            if let dur = OrbitFormatters.formatDurationMs(thoughtDurationMs) {
-                return OrbitL10n.fmt("Thought for %@", dur)
-            }
-            return OrbitL10n.tr("Thought")
-        }
-        let trimmed = rawSummaryLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isWorkedOnlyFoldable, let dur = OrbitFormatters.formatDurationMs(effectiveWorkDurationMs) {
-            return OrbitL10n.fmt("Worked for %@", dur)
-        }
-        if !trimmed.isEmpty {
-            return trimmed
-        }
-        if let dur = OrbitFormatters.formatDurationMs(effectiveWorkDurationMs) {
-            return OrbitL10n.fmt("Worked for %@", dur)
-        }
-        return itemCount == 1
-            ? OrbitL10n.tr("Completed 1 step")
-            : OrbitL10n.fmt("Completed %d steps", itemCount)
+        settledSummary(
+            rawSummaryLabel: rawSummaryLabel,
+            itemCount: itemCount,
+            isThoughtOnly: isThoughtOnly,
+            thoughtDurationMs: thoughtDurationMs,
+            effectiveWorkDurationMs: effectiveWorkDurationMs,
+            isWorkedOnlyFoldable: isWorkedOnlyFoldable
+        ).label
     }
 
     /// Mirrors HarmonyOS `OrbitStageRows.ets` & Android `StageRows.kt` (`H-17`):
@@ -292,6 +312,7 @@ enum StageDisplayRowKind: Equatable {
         summary: FfiWorkSummaryResult,
         settledLabel: String,
         settledDurationMs: Int64?,
+        labelIncludesDuration: Bool,
         unrecoveredFailureCount: UInt32,
         fallbackLiveLabel: String,
         fallbackLiveDetail: String?,
@@ -351,7 +372,9 @@ enum StageDisplayRowKind: Equatable {
         turnDurationMs: Int64?,
         workDurationMs: Int64?,
         thoughtDurationMs: Int64?,
-        replyText: String?
+        replyText: String?,
+        forkUpToSeq: UInt64?,
+        isLastTurn: Bool
     )
     case wakeup(
         label: String
@@ -363,6 +386,121 @@ enum StageDisplayRowKind: Equatable {
         label: String,
         startedAtMs: Int64?
     )
+
+    static func == (lhs: StageDisplayRowKind, rhs: StageDisplayRowKind) -> Bool {
+        switch (lhs, rhs) {
+        case let (
+            .prompt(lSeq, lText, lDisplay, lSlash, lBadges, lInferred, lBlocks, lTs),
+            .prompt(rSeq, rText, rDisplay, rSlash, rBadges, rInferred, rBlocks, rTs)
+        ):
+            return lSeq == rSeq
+                && lTs == rTs
+                && lSlash == rSlash
+                && lDisplay == rDisplay
+                && lText == rText
+                && lBadges == rBadges
+                && lInferred == rInferred
+                && lBlocks == rBlocks
+
+        case let (
+            .stepGroup(lId, lItems, lSummary, lLabel, lDur, lIncDur, lFail, lFbLabel, lFbDetail, lStart, lLatest, lFold, lLive, lDiff, lFirstStep, lFirstTurn, lHint),
+            .stepGroup(rId, rItems, rSummary, rLabel, rDur, rIncDur, rFail, rFbLabel, rFbDetail, rStart, rLatest, rFold, rLive, rDiff, rFirstStep, rFirstTurn, rHint)
+        ):
+            return lId == rId
+                && lLive == rLive
+                && lFold == rFold
+                && lIncDur == rIncDur
+                && lFail == rFail
+                && lDur == rDur
+                && lItems.count == rItems.count
+                && lDiff == rDiff
+                && lFirstStep == rFirstStep
+                && lFirstTurn == rFirstTurn
+                && lStart == rStart
+                && lLatest == rLatest
+                && lLabel == rLabel
+                && lFbLabel == rFbLabel
+                && lFbDetail == rFbDetail
+                && lHint == rHint
+                && lSummary == rSummary
+                && lItems.last == rItems.last
+                && lItems == rItems
+
+        case let (.thinking(lItem, lActive), .thinking(rItem, rActive)):
+            return lActive == rActive && lItem == rItem
+
+        case let (.tool(lItem, lAuto, lErr), .tool(rItem, rAuto, rErr)):
+            return lAuto == rAuto && lErr == rErr && lItem == rItem
+
+        case let (
+            .markdownBlock(lBlocks, lFallback, lStreaming, lVer),
+            .markdownBlock(rBlocks, rFallback, rStreaming, rVer)
+        ):
+            guard lStreaming == rStreaming,
+                  lVer == rVer,
+                  lBlocks.count == rBlocks.count,
+                  lFallback == rFallback else {
+                return false
+            }
+            // Fast-path single Rust-hashed code/math blocks to avoid deep token-span diffs during streaming.
+            if lVer.hasPrefix("cb:") || lVer.hasPrefix("mb:") {
+                return true
+            }
+            return lBlocks == rBlocks
+
+        case let (
+            .diagram(lKind, lLang, lRaw, lLines, lStreaming),
+            .diagram(rKind, rLang, rRaw, rLines, rStreaming)
+        ):
+            return lStreaming == rStreaming
+                && lKind == rKind
+                && lLang == rLang
+                && lLines.count == rLines.count
+                && lRaw == rRaw
+                && lLines == rLines
+
+        case let (.agentMessage(lItem, lReport), .agentMessage(rItem, rReport)):
+            return lReport == rReport && lItem == rItem
+
+        case let (
+            .personalAgentReportDetail(lHost, lAgent, lTitle, lText),
+            .personalAgentReportDetail(rHost, rAgent, rTitle, rText)
+        ):
+            return lHost == rHost && lAgent == rAgent && lTitle == rTitle && lText == rText
+
+        case let (.notice(lLevel, lMsg, lRetry), .notice(rLevel, rMsg, rRetry)):
+            return lLevel == rLevel && lMsg == rMsg && lRetry == rRetry
+
+        case let (.changesBar(lDiffs), .changesBar(rDiffs)):
+            return lDiffs == rDiffs
+
+        case let (
+            .turnFooter(lActive, lStart, lEnd, lTurnDur, lWorkDur, lThoughtDur, lReply, lFork, lIsLast),
+            .turnFooter(rActive, rStart, rEnd, rTurnDur, rWorkDur, rThoughtDur, rReply, rFork, rIsLast)
+        ):
+            return lActive == rActive
+                && lIsLast == rIsLast
+                && lFork == rFork
+                && lStart == rStart
+                && lEnd == rEnd
+                && lTurnDur == rTurnDur
+                && lWorkDur == rWorkDur
+                && lThoughtDur == rThoughtDur
+                && lReply == rReply
+
+        case let (.wakeup(lLabel), .wakeup(rLabel)):
+            return lLabel == rLabel
+
+        case let (.compaction(lLabel), .compaction(rLabel)):
+            return lLabel == rLabel
+
+        case let (.trailingActivity(lLabel, lStart), .trailingActivity(rLabel, rStart)):
+            return lStart == rStart && lLabel == rLabel
+
+        default:
+            return false
+        }
+    }
 }
 
 struct StageDisplayRow: Identifiable, Equatable {
@@ -421,12 +559,30 @@ enum OrbitStageRowBuilder {
         }
 
         for (turnOffset, turn) in turns.enumerated() {
-            let isTurnActive = (turn.key == lastTurnKey) && isLatestTurnActive
+            let isLastTurn = (turn.key == lastTurnKey)
+            let isTurnActive = isLastTurn && isLatestTurnActive
             let isFirstTurn = (turn.key == firstTurnKey)
             let isFirstStepBearingTurn = (turn.key == firstStepBearingTurnKey)
             let turnStableAnchor = stableTurnAnchorKey(for: turn)
+            let turnTailAnchor = stableTurnTailAnchorKey(for: turn)
             let turnStartSpacing: StageDisplayRowSpacing = turnOffset == 0 ? .compactGap : .turnGap
             var emittedInTurn = false
+            var emittedAssistantBody = false
+
+            func appendTurnRow(
+                baseId: String,
+                turn: FfiStageTurn,
+                spacing: StageDisplayRowSpacing,
+                kind: StageDisplayRowKind
+            ) {
+                switch kind {
+                case .prompt, .wakeup, .compaction, .changesBar, .turnFooter:
+                    break
+                case .stepGroup, .thinking, .tool, .markdownBlock, .diagram, .agentMessage, .personalAgentReportDetail, .notice, .trailingActivity:
+                    emittedAssistantBody = true
+                }
+                appendRow(baseId: baseId, turn: turn, spacing: spacing, kind: kind)
+            }
 
             func nextTurnSpacing(_ normal: StageDisplayRowSpacing) -> StageDisplayRowSpacing {
                 if !emittedInTurn {
@@ -438,7 +594,7 @@ enum OrbitStageRowBuilder {
 
             // Pure compaction command turn
             if turn.isCompactionCommand && effectiveDisplaySegments(for: turn, isPersonalAgentSession: isPersonalAgentSession).isEmpty && turn.terminalReply == nil {
-                appendRow(
+                appendTurnRow(
                     baseId: "compaction::\(turnStableAnchor)",
                     turn: turn,
                     spacing: nextTurnSpacing(.sectionGap),
@@ -451,7 +607,7 @@ enum OrbitStageRowBuilder {
             if let promptItem = turn.userPrompt,
                case let .userPrompt(promptSeq, _, text, displayText, slashDirective, badges, inferredBadges, blocks, timestampMs) = promptItem {
                 let itemKey = stableItemKey(promptItem)
-                appendRow(
+                appendTurnRow(
                     baseId: "prompt::\(itemKey)",
                     turn: turn,
                     spacing: nextTurnSpacing(.sectionGap),
@@ -475,7 +631,7 @@ enum OrbitStageRowBuilder {
                 let isPersonalReport = isPersonalAgentSession && permissionContext == nil && kind != .heartbeat
                 if visibility != .hidden || isPersonalReport {
                     let itemKey = stableItemKey(agentMsg)
-                    appendRow(
+                    appendTurnRow(
                         baseId: isPersonalReport ? "pareport-hdr::\(itemKey)" : "agmsg::\(itemKey)",
                         turn: turn,
                         spacing: nextTurnSpacing(.sectionGap),
@@ -524,7 +680,8 @@ enum OrbitStageRowBuilder {
 
             if canFoldPreReplyWork {
                 let firstItemKey = combinedWorkedSteps.first.map(stableItemKey) ?? turnStableAnchor
-                let groupId = "settled-grp::\(firstItemKey)"
+                // Unified `grp::` prefix keeps expansion state intact when a live turn settles.
+                let groupId = "grp::\(firstItemKey)"
                 let isThoughtOnly = OrbitStageFoldLogic.isThoughtOnlyGroup(
                     combinedWorkedSteps,
                     actionSteps: turn.workCounts.actionSteps
@@ -534,7 +691,7 @@ enum OrbitStageRowBuilder {
                     foldHint: turn.foldHint,
                     summaryUnrecoveredCount: turn.workCounts.unrecoveredFailureCount
                 )
-                let settledLabel = OrbitStageFoldLogic.settledSummaryLabel(
+                let settled = OrbitStageFoldLogic.settledSummary(
                     rawSummaryLabel: turn.workSummaryLabel,
                     itemCount: combinedWorkedSteps.count,
                     isThoughtOnly: isThoughtOnly,
@@ -544,13 +701,13 @@ enum OrbitStageRowBuilder {
                 )
                 let summary = FfiWorkSummaryResult(
                     counts: turn.workCounts,
-                    label: settledLabel,
+                    label: settled.label,
                     liveLabel: turn.workSummaryLiveLabel,
                     liveDetail: turn.workSummaryLiveDetail,
                     labelIncludesFailure: turn.workSummaryIncludesFailure
                 )
                 let shouldFoldGroup = !(turn.hasUnrecoveredError && unrecovered > 0)
-                appendRow(
+                appendTurnRow(
                     baseId: groupId,
                     turn: turn,
                     spacing: nextTurnSpacing(.sectionGap),
@@ -558,8 +715,9 @@ enum OrbitStageRowBuilder {
                         groupId: groupId,
                         items: combinedWorkedSteps,
                         summary: summary,
-                        settledLabel: settledLabel,
-                        settledDurationMs: isThoughtOnly ? nil : effectiveWorkMs,
+                        settledLabel: settled.label,
+                        settledDurationMs: (isThoughtOnly || settled.includesDuration) ? nil : effectiveWorkMs,
+                        labelIncludesDuration: settled.includesDuration,
                         unrecoveredFailureCount: unrecovered,
                         fallbackLiveLabel: turn.workSummaryLiveLabel,
                         fallbackLiveDetail: turn.workSummaryLiveDetail,
@@ -574,10 +732,10 @@ enum OrbitStageRowBuilder {
                     )
                 )
 
-                for (nIdx, noticeItem) in turn.notices.enumerated() {
+                for noticeItem in turn.notices {
                     if case let .notice(seq, level, message, retry, _) = noticeItem {
-                        appendRow(
-                            baseId: "notice::seq-\(seq)-\(nIdx)",
+                        appendTurnRow(
+                            baseId: "notice::seq-\(seq)",
                             turn: turn,
                             spacing: nextTurnSpacing(.blockGap),
                             kind: .notice(level: level, message: message, retry: retry)
@@ -590,7 +748,7 @@ enum OrbitStageRowBuilder {
                         item: replyItem,
                         turn: turn,
                         nextSpacing: { nextTurnSpacing($0) },
-                        append: appendRow
+                        append: appendTurnRow
                     )
                 }
             } else if !visibleSegments.isEmpty || trailingLabel != nil {
@@ -621,14 +779,14 @@ enum OrbitStageRowBuilder {
                                 let stepKey = stableItemKey(stepItem)
                                 switch stepItem {
                                 case .assistantThinking:
-                                    appendRow(
+                                    appendTurnRow(
                                         baseId: "think-row::\(stepKey)",
                                         turn: turn,
                                         spacing: nextTurnSpacing(itemIdx == 0 ? .sectionGap : .compactGap),
                                         kind: .thinking(item: stepItem, isActivelyThinking: false)
                                     )
                                 case .toolCall:
-                                    appendRow(
+                                    appendTurnRow(
                                         baseId: "tool-row::\(stepKey)",
                                         turn: turn,
                                         spacing: nextTurnSpacing(itemIdx == 0 ? .sectionGap : .compactGap),
@@ -641,7 +799,7 @@ enum OrbitStageRowBuilder {
                                 default:
                                     // Keep heterogeneous step group together if it contains non-thinking/tool items
                                     let grpId = "grp::\(stepKey)"
-                                    appendRow(
+                                    appendTurnRow(
                                         baseId: grpId,
                                         turn: turn,
                                         spacing: nextTurnSpacing(.compactGap),
@@ -651,6 +809,7 @@ enum OrbitStageRowBuilder {
                                             summary: summary,
                                             settledLabel: summary.label,
                                             settledDurationMs: nil,
+                                            labelIncludesDuration: false,
                                             unrecoveredFailureCount: unrecovered,
                                             fallbackLiveLabel: turn.workSummaryLiveLabel,
                                             fallbackLiveDetail: turn.workSummaryLiveDetail,
@@ -679,7 +838,7 @@ enum OrbitStageRowBuilder {
                                 if sum > 0 { return sum }
                                 return effectiveWorkMs
                             }()
-                            let settledGroupLabel = OrbitStageFoldLogic.settledSummaryLabel(
+                            let settled = OrbitStageFoldLogic.settledSummary(
                                 rawSummaryLabel: summary.label,
                                 itemCount: items.count,
                                 isThoughtOnly: isThoughtOnly,
@@ -687,7 +846,7 @@ enum OrbitStageRowBuilder {
                                 effectiveWorkDurationMs: combinedDurationMs,
                                 isWorkedOnlyFoldable: effectiveFoldHint?.isWorkedOnlyFoldable ?? false
                             )
-                            appendRow(
+                            appendTurnRow(
                                 baseId: groupId,
                                 turn: turn,
                                 spacing: nextTurnSpacing(.sectionGap),
@@ -695,8 +854,9 @@ enum OrbitStageRowBuilder {
                                     groupId: groupId,
                                     items: items,
                                     summary: summary,
-                                    settledLabel: settledGroupLabel,
-                                    settledDurationMs: combinedDurationMs,
+                                    settledLabel: settled.label,
+                                    settledDurationMs: settled.includesDuration ? nil : combinedDurationMs,
+                                    labelIncludesDuration: settled.includesDuration,
                                     unrecoveredFailureCount: unrecovered,
                                     fallbackLiveLabel: turn.workSummaryLiveLabel,
                                     fallbackLiveDetail: turn.workSummaryLiveDetail,
@@ -717,7 +877,7 @@ enum OrbitStageRowBuilder {
                             item: item,
                             turn: turn,
                             nextSpacing: { nextTurnSpacing($0) },
-                            append: appendRow
+                            append: appendTurnRow
                         )
 
                     case let .agentMessage(_, item):
@@ -725,13 +885,13 @@ enum OrbitStageRowBuilder {
                         if case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, displaySourceAgentId, displaySourceHostId, displaySourceTitle, _, text, permissionContext, _, _, _, _, _, _, visibility, cleanText, _, _) = item {
                             let isPersonalReport = isPersonalAgentSession && permissionContext == nil && kind != .heartbeat
                             if isPersonalReport {
-                                appendRow(
+                                appendTurnRow(
                                     baseId: "pareport-hdr::\(itemKey)",
                                     turn: turn,
                                     spacing: nextTurnSpacing(.sectionGap),
                                     kind: .agentMessage(item: item, isPersonalAgentReport: true)
                                 )
-                                appendRow(
+                                appendTurnRow(
                                     baseId: "pareport-dtl::\(itemKey)",
                                     turn: turn,
                                     spacing: nextTurnSpacing(.compactGap),
@@ -743,7 +903,7 @@ enum OrbitStageRowBuilder {
                                     )
                                 )
                             } else if visibility != .hidden {
-                                appendRow(
+                                appendTurnRow(
                                     baseId: "agmsg::\(itemKey)",
                                     turn: turn,
                                     spacing: nextTurnSpacing(.sectionGap),
@@ -754,7 +914,7 @@ enum OrbitStageRowBuilder {
 
                     case let .notice(_, item):
                         if case let .notice(seq, level, message, retry, _) = item {
-                            appendRow(
+                            appendTurnRow(
                                 baseId: "notice::seq-\(seq)",
                                 turn: turn,
                                 spacing: nextTurnSpacing(.blockGap),
@@ -764,7 +924,7 @@ enum OrbitStageRowBuilder {
 
                     case let .compaction(segKey, label):
                         let cleanKey = stableSegmentKey(segKey, fallbackAnchor: turnStableAnchor, index: segIdx, tag: "cmp")
-                        appendRow(
+                        appendTurnRow(
                             baseId: "compaction::\(cleanKey)",
                             turn: turn,
                             spacing: nextTurnSpacing(.sectionGap),
@@ -773,7 +933,7 @@ enum OrbitStageRowBuilder {
 
                     case let .wakeup(segKey, label):
                         let cleanKey = stableSegmentKey(segKey, fallbackAnchor: turnStableAnchor, index: segIdx, tag: "wk")
-                        appendRow(
+                        appendTurnRow(
                             baseId: "wakeup::\(cleanKey)",
                             turn: turn,
                             spacing: nextTurnSpacing(.sectionGap),
@@ -783,7 +943,7 @@ enum OrbitStageRowBuilder {
                 }
 
                 if let trailingLabel {
-                    appendRow(
+                    appendTurnRow(
                         baseId: "trailing::\(turnStableAnchor)",
                         turn: turn,
                         spacing: nextTurnSpacing(.compactGap),
@@ -791,10 +951,10 @@ enum OrbitStageRowBuilder {
                     )
                 }
             } else {
-                for (nIdx, noticeItem) in turn.notices.enumerated() {
+                for noticeItem in turn.notices {
                     if case let .notice(seq, level, message, retry, _) = noticeItem {
-                        appendRow(
-                            baseId: "notice::seq-\(seq)-\(nIdx)",
+                        appendTurnRow(
+                            baseId: "notice::seq-\(seq)",
                             turn: turn,
                             spacing: nextTurnSpacing(.blockGap),
                             kind: .notice(level: level, message: message, retry: retry)
@@ -807,14 +967,14 @@ enum OrbitStageRowBuilder {
                         item: replyItem,
                         turn: turn,
                         nextSpacing: { nextTurnSpacing($0) },
-                        append: appendRow
+                        append: appendTurnRow
                     )
                 }
             }
 
             // 4. Personal Agent Report Collapsible Detail
             if let detail = personalAgentDetailPayload {
-                appendRow(
+                appendTurnRow(
                     baseId: "pareport-dtl::\(detail.itemKey)",
                     turn: turn,
                     spacing: nextTurnSpacing(.compactGap),
@@ -827,23 +987,23 @@ enum OrbitStageRowBuilder {
                 )
             }
 
-            // 5. Turn-End Aggregated File Changes Bar
+            // 5. Turn-End Aggregated File Changes Bar (anchored to tail item for prepend stability)
             if !isTurnActive && !turn.turnDiffs.isEmpty {
-                appendRow(
-                    baseId: "changes::\(turnStableAnchor)",
+                appendTurnRow(
+                    baseId: "changes::\(turnTailAnchor)",
                     turn: turn,
                     spacing: nextTurnSpacing(.blockGap),
                     kind: .changesBar(diffs: turn.turnDiffs)
                 )
             }
 
-            // 6. Settled Turn Footer (copy, quote, timestamp, compact duration)
+            // 6. Settled Turn Footer (copy, quote, fork, timestamp, compact duration)
             let replyText = resolveFooterReplyText(turn: turn)
             let hasFooterBody = !isTurnActive && (replyText != nil || turn.completedAtMs != nil)
-            let hasAssistantBody = emittedInTurn || turn.hasVisibleBody || replyText != nil
+            let hasAssistantBody = emittedAssistantBody || turn.hasVisibleBody || replyText != nil
             if hasFooterBody && hasAssistantBody {
-                appendRow(
-                    baseId: "footer::\(turnStableAnchor)",
+                appendTurnRow(
+                    baseId: "footer::\(turnTailAnchor)",
                     turn: turn,
                     spacing: nextTurnSpacing(.compactGap),
                     kind: .turnFooter(
@@ -853,7 +1013,9 @@ enum OrbitStageRowBuilder {
                         turnDurationMs: turn.turnDurationMs,
                         workDurationMs: effectiveWorkMs ?? turn.workDurationMs,
                         thoughtDurationMs: turn.thoughtDurationMs,
-                        replyText: replyText
+                        replyText: replyText,
+                        forkUpToSeq: turn.forkUpToSeq,
+                        isLastTurn: isLastTurn
                     )
                 )
             }
@@ -1034,6 +1196,35 @@ enum OrbitStageRowBuilder {
         return "seq-\(turn.anchorSeq)"
     }
 
+    /// Anchors settled tail rows (`changes::`, `footer::`) to the tail-most immutable item so
+    /// prepending a previously unloaded `userPrompt` onto the head of a turn preserves row IDs.
+    private static func stableTurnTailAnchorKey(for turn: FfiStageTurn) -> String {
+        if let reply = turn.terminalReply ?? turn.lastAssistantReply {
+            return stableItemKey(reply)
+        }
+        if let lastStep = turn.foldedSteps.last {
+            return stableItemKey(lastStep)
+        }
+        for segment in (turn.displaySegments ?? turn.liveSegments).reversed() {
+            switch segment {
+            case let .assistantMessage(_, item),
+                 let .agentMessage(_, item),
+                 let .notice(_, item):
+                return stableItemKey(item)
+            case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _):
+                if let lastItem = items.last {
+                    return stableItemKey(lastItem)
+                }
+            case .compaction, .wakeup:
+                continue
+            }
+        }
+        if let lastNotice = turn.notices.last {
+            return stableItemKey(lastNotice)
+        }
+        return stableTurnAnchorKey(for: turn)
+    }
+
     private static func stableSegmentKey(_ segKey: String, fallbackAnchor: String, index: Int, tag: String) -> String {
         let trimmed = segKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.contains("turn-init-") {
@@ -1147,10 +1338,31 @@ enum OrbitStageRowBuilder {
     }
 
     private static func blockChunkVersion(_ blocks: [FfiRichBlock]) -> String {
+        if blocks.count == 1, let sole = blocks.first {
+            switch sole {
+            case let .codeBlock(language, _, _, diagramKind, contentHash) where !contentHash.isEmpty:
+                return "cb:\(language):\(diagramKind ?? ""):\(contentHash)"
+            case let .mathBlock(_, _, _, contentHash) where !contentHash.isEmpty:
+                return "mb:\(contentHash)"
+            default:
+                break
+            }
+        }
         var hasher = Hasher()
         hasher.combine(blocks.count)
         for block in blocks {
-            hasher.combine(block)
+            switch block {
+            case let .codeBlock(language, _, _, diagramKind, contentHash) where !contentHash.isEmpty:
+                hasher.combine(UInt8(3))
+                hasher.combine(language)
+                hasher.combine(diagramKind)
+                hasher.combine(contentHash)
+            case let .mathBlock(_, _, _, contentHash) where !contentHash.isEmpty:
+                hasher.combine(UInt8(8))
+                hasher.combine(contentHash)
+            default:
+                hasher.combine(block)
+            }
         }
         return "v\(blocks.count)-\(hasher.finalize())"
     }
@@ -1231,18 +1443,24 @@ struct StageDisplayRowView: View, Equatable {
     let onOpenImageGallery: (PromptImageGalleryPresentation) -> Void
 
     static func == (lhs: StageDisplayRowView, rhs: StageDisplayRowView) -> Bool {
-        guard lhs.row == rhs.row else { return false }
+        guard lhs.actions === rhs.actions, lhs.row == rhs.row else { return false }
         switch lhs.row.kind {
         case .prompt:
-            return lhs.activeCwd == rhs.activeCwd && lhs.selectedHostId == rhs.selectedHostId
+            return lhs.activeCwd == rhs.activeCwd
+                && lhs.selectedHostId == rhs.selectedHostId
                 && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
+                && lhs.actions.allowRewind == rhs.actions.allowRewind
         case .stepGroup:
-            return lhs.selectedHostId == rhs.selectedHostId && lhs.isHostOnline == rhs.isHostOnline
+            return lhs.activeCwd == rhs.activeCwd
+                && lhs.selectedHostId == rhs.selectedHostId
+                && lhs.isHostOnline == rhs.isHostOnline
                 && lhs.expansionStore === rhs.expansionStore
                 && lhs.expandAllWorkGroupsByDefault == rhs.expandAllWorkGroupsByDefault
                 && lhs.expandFirstStepByDefault == rhs.expandFirstStepByDefault
                 && lhs.expandFirstTurnByDefault == rhs.expandFirstTurnByDefault
-        case .tool, .thinking, .personalAgentReportDetail:
+        case .tool:
+            return lhs.selectedHostId == rhs.selectedHostId && lhs.activeCwd == rhs.activeCwd
+        case .thinking, .personalAgentReportDetail:
             return lhs.selectedHostId == rhs.selectedHostId
         case .markdownBlock, .changesBar:
             return lhs.activeCwd == rhs.activeCwd
@@ -1252,14 +1470,17 @@ struct StageDisplayRowView: View, Equatable {
             return lhs.selectedHostId == rhs.selectedHostId && lhs.activeCwd == rhs.activeCwd
                 && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
                 && lhs.isPermissionLive == rhs.isPermissionLive
+        case .turnFooter:
+            return lhs.isHostOnline == rhs.isHostOnline
+                && lhs.activeCwd == rhs.activeCwd
+                && lhs.selectedHostId == rhs.selectedHostId
+                && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
         case .trailingActivity:
             return lhs.isHostOnline == rhs.isHostOnline
-        case .diagram, .notice, .turnFooter, .wakeup, .compaction:
+        case .diagram, .notice, .wakeup, .compaction:
             return true
         }
     }
-
-    @Environment(\.orbitPalette) private var palette
 
     var body: some View {
         rowContent
@@ -1308,6 +1529,7 @@ struct StageDisplayRowView: View, Equatable {
             summary,
             settledLabel,
             settledDurationMs,
+            labelIncludesDuration,
             unrecoveredFailureCount,
             fallbackLiveLabel,
             fallbackLiveDetail,
@@ -1323,6 +1545,7 @@ struct StageDisplayRowView: View, Equatable {
             StageRowStepGroupHostView(
                 groupId: groupId,
                 selectedHostId: selectedHostId,
+                activeCwd: activeCwd,
                 expandAllWorkGroupsByDefault: expandAllWorkGroupsByDefault,
                 expandFirstStepByDefault: expandFirstStepByDefault,
                 expandFirstTurnByDefault: expandFirstTurnByDefault,
@@ -1334,6 +1557,7 @@ struct StageDisplayRowView: View, Equatable {
                 summary: summary,
                 settledLabel: settledLabel,
                 settledDurationMs: settledDurationMs,
+                labelIncludesDuration: labelIncludesDuration,
                 unrecoveredFailureCount: unrecoveredFailureCount,
                 fallbackLiveLabel: fallbackLiveLabel,
                 fallbackLiveDetail: fallbackLiveDetail,
@@ -1349,22 +1573,26 @@ struct StageDisplayRowView: View, Equatable {
         case let .thinking(item, isActivelyThinking):
             StepRowView(
                 selectedHostId: selectedHostId,
+                activeCwd: activeCwd,
                 actions: actions,
                 item: item,
                 autoExpandOnAppear: false,
                 autoExpandError: false,
                 isActivelyThinking: isActivelyThinking
             )
+            .equatable()
 
         case let .tool(item, autoExpandOnAppear, autoExpandError):
             StepRowView(
                 selectedHostId: selectedHostId,
+                activeCwd: activeCwd,
                 actions: actions,
                 item: item,
                 autoExpandOnAppear: autoExpandOnAppear,
                 autoExpandError: autoExpandError,
                 isActivelyThinking: false
             )
+            .equatable()
 
         case let .markdownBlock(blocks, fallbackText, isStreaming, blockVersion):
             RichMarkdownView(
@@ -1447,6 +1675,7 @@ struct StageDisplayRowView: View, Equatable {
 
         case let .notice(level, message, retry):
             TurnNoticeRow(level: level, message: message, retry: retry)
+                .equatable()
 
         case let .changesBar(diffs):
             TurnChangesBarView(
@@ -1457,8 +1686,10 @@ struct StageDisplayRowView: View, Equatable {
                     actions.openGitDiff(focusFilePath: path)
                 }
             )
+            .equatable()
 
-        case let .turnFooter(isTurnActive, startedAtMs, completedAtMs, turnDurationMs, workDurationMs, thoughtDurationMs, replyText):
+        case let .turnFooter(isTurnActive, startedAtMs, completedAtMs, turnDurationMs, workDurationMs, thoughtDurationMs, replyText, forkUpToSeq, isLastTurn):
+            let canShowFork = isHostOnline && actions.canFork && (isLastTurn || forkUpToSeq != nil)
             TurnFooterView(
                 isTurnActive: isTurnActive,
                 startedAtMs: startedAtMs,
@@ -1467,19 +1698,26 @@ struct StageDisplayRowView: View, Equatable {
                 workDurationMs: workDurationMs,
                 thoughtDurationMs: thoughtDurationMs,
                 replyText: replyText,
+                isGitRepo: canShowFork ? actions.isActiveCwdGitRepo : false,
+                isForkFromEarlierTurn: !isLastTurn,
                 onCopy: { reply in
                     actions.copyAssistantReply(reply)
                 },
                 onQuote: { reply in
                     actions.quoteAssistantReply(turnKey: row.turnKey, text: reply)
-                }
+                },
+                onFork: canShowFork ? { worktree in
+                    actions.forkConversation(upToSeq: isLastTurn ? nil : forkUpToSeq, worktree: worktree)
+                } : nil
             )
 
         case let .wakeup(label):
             CompactionDividerView(label: label, icon: "arrow.triangle.2.circlepath")
+                .equatable()
 
         case let .compaction(label):
             CompactionDividerView(label: label, icon: "scissors")
+                .equatable()
 
         case let .trailingActivity(label, startedAtMs):
             InlineTrailingActivityView(
@@ -1496,6 +1734,7 @@ struct StageDisplayRowView: View, Equatable {
 private struct StageRowStepGroupHostView: View {
     let groupId: String
     let selectedHostId: String?
+    let activeCwd: String
     let expandAllWorkGroupsByDefault: Bool
     let expandFirstStepByDefault: Bool
     let expandFirstTurnByDefault: Bool
@@ -1507,6 +1746,7 @@ private struct StageRowStepGroupHostView: View {
     let summary: FfiWorkSummaryResult
     let settledLabel: String
     let settledDurationMs: Int64?
+    let labelIncludesDuration: Bool
     let unrecoveredFailureCount: UInt32
     let fallbackLiveLabel: String
     let fallbackLiveDetail: String?
@@ -1528,6 +1768,7 @@ private struct StageRowStepGroupHostView: View {
     var body: some View {
         LiveStepGroupView(
             selectedHostId: selectedHostId,
+            activeCwd: activeCwd,
             expandAllWorkGroupsByDefault: expandAllWorkGroupsByDefault,
             expandFirstStepByDefault: expandFirstStepByDefault && isFirstStepBearingTurn,
             actions: actions,
@@ -1536,6 +1777,7 @@ private struct StageRowStepGroupHostView: View {
             summary: summary,
             settledLabel: settledLabel,
             settledDurationMs: settledDurationMs,
+            labelIncludesDuration: labelIncludesDuration,
             unrecoveredFailureCountOverride: unrecoveredFailureCount,
             fallbackLiveLabel: fallbackLiveLabel,
             fallbackLiveDetail: fallbackLiveDetail,
@@ -1549,8 +1791,11 @@ private struct StageRowStepGroupHostView: View {
             isManualExpanded: $expansion.isExpanded,
             isLiveCollapsedOverride: $expansion.isLiveCollapsed
         )
+        .equatable()
         .onAppear { expansion.expandByDefaultIfNeeded(shouldDefaultExpand) }
-        .onChange(of: shouldDefaultExpand) { expansion.expandByDefaultIfNeeded($0) }
+        .onChange(of: shouldDefaultExpand) { next in
+            expansion.expandByDefaultIfNeeded(next)
+        }
     }
 }
 
@@ -1566,16 +1811,87 @@ private struct ScopedStageFilePreviewRequest: Identifiable, Equatable {
 }
 
 /// Read-only in-sheet file preview used by `StageScopedConversationView` so tapping a file link or
-/// diff path inside a subagent never mutates the main Stage's `selectedHostId` or `activeCwd`.
+/// diff path inside a subagent never mutates the main Stage's `selectedHostId` or `activeCwd`,
+/// and never re-renders on unrelated monolithic store ticks.
 private struct ScopedStageFilePreviewSheet: View {
-    @ObservedObject var store: OrbitIosStore
     let request: ScopedStageFilePreviewRequest
+    let readFile: @MainActor (_ hostId: String, _ cwd: String, _ path: String) async -> OrbitScopedOutcome<FfiWorkspaceFile>
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
     @State private var file: FfiWorkspaceFile? = nil
+    @State private var decodedImage: UIImage? = nil
+    @State private var isDecodingImage: Bool = false
+    @State private var textLines: [String] = []
+    @State private var highlightedByLine: [Int: [FfiHighlightedToken]] = [:]
     @State private var errorMessage: String? = nil
     @State private var isLoading: Bool = true
+    @State private var didJumpToTargetLine: Bool = false
+
+    private var targetLineRange: ClosedRange<Int>? {
+        guard let start = request.line, start > 0 else { return nil }
+        let end = max(start, request.endLine ?? start)
+        return start...end
+    }
+
+    private var lineNumberColumnWidth: CGFloat {
+        let digits = max(2, String(max(textLines.count, 1)).count)
+        return CGFloat(digits) * 8 + 8
+    }
+
+    private static func formatBytes(_ bytes: UInt64) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        if bytes < 1024 * 1024 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
+        return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    private static func decodeBoundedBase64Image(_ base64: String, maxPixelSize: Int = 2560) -> UIImage? {
+        guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else {
+            return nil
+        }
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        return UIImage(data: data)
+    }
+
+    private func attributedLine(index: Int, raw: String) -> AttributedString {
+        let lineNum = index + 1
+        guard let tokens = highlightedByLine[lineNum], !tokens.isEmpty else {
+            var plain = AttributedString(raw.isEmpty ? " " : raw)
+            plain.foregroundColor = palette.fgPrimary
+            return plain
+        }
+        var combined = AttributedString()
+        for token in tokens {
+            guard !token.text.isEmpty else { continue }
+            var piece = AttributedString(token.text)
+            let hex = palette.isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+            piece.foregroundColor = hex.isEmpty ? palette.fgPrimary : Color(hex: hex)
+            if token.bold && token.italic {
+                piece.font = OrbitTypography.codeItalic(.semibold)
+            } else if token.bold {
+                piece.font = OrbitTypography.code(.semibold)
+            } else if token.italic {
+                piece.font = OrbitTypography.codeItalic(.regular)
+            }
+            combined.append(piece)
+        }
+        if combined.characters.isEmpty {
+            var empty = AttributedString(" ")
+            empty.foregroundColor = palette.fgPrimary
+            return empty
+        }
+        return combined
+    }
 
     var body: some View {
         NavigationStack {
@@ -1591,8 +1907,9 @@ private struct ScopedStageFilePreviewSheet: View {
                 } else if let errorMessage {
                     VStack(spacing: OrbitSpacing.sm) {
                         Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 22))
+                            .font(.system(size: 22, weight: .medium))
                             .foregroundStyle(palette.warning)
+                            .accessibilityHidden(true)
                         Text(errorMessage)
                             .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgSecondary)
@@ -1601,13 +1918,152 @@ private struct ScopedStageFilePreviewSheet: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let file {
-                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                        Text(file.content)
-                            .font(OrbitTypography.code(.regular))
-                            .foregroundStyle(palette.fgPrimary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(OrbitSpacing.md)
+                    if file.contentKind == "image" {
+                        if let decodedImage {
+                            ScrollView(.vertical, showsIndicators: true) {
+                                Image(uiImage: decodedImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                    )
+                                    .padding(OrbitSpacing.lg)
+                                    .accessibilityLabel(OrbitPathLogic.basename(file.path))
+                            }
+                        } else if isDecodingImage {
+                            VStack(spacing: OrbitSpacing.sm) {
+                                OrbitSpinnerRingView(color: palette.fgMuted, size: 18)
+                                Text(OrbitL10n.tr("Loading file…"))
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            VStack(spacing: OrbitSpacing.sm) {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 28, weight: .medium))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .accessibilityHidden(true)
+                                Text(OrbitL10n.tr("Image preview unavailable"))
+                                    .font(OrbitTypography.subhead(.semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                                Text("\(OrbitPathLogic.basename(file.path)) · \(Self.formatBytes(file.sizeBytes))")
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .monospacedDigit()
+                            }
+                            .padding(OrbitSpacing.xl)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    } else if file.contentKind != "text" {
+                        VStack(spacing: OrbitSpacing.sm) {
+                            Image(systemName: "doc.zipper")
+                                .font(.system(size: 28, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
+                            Text(OrbitL10n.tr("Binary file preview unavailable"))
+                                .font(OrbitTypography.subhead(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                            Text("\(OrbitPathLogic.basename(file.path)) · \(Self.formatBytes(file.sizeBytes))")
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .monospacedDigit()
+                        }
+                        .padding(OrbitSpacing.xl)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(spacing: 0) {
+                            if file.truncated || targetLineRange != nil {
+                                HStack(spacing: OrbitSpacing.sm) {
+                                    Text(Self.formatBytes(file.sizeBytes))
+                                        .font(OrbitTypography.meta(.regular))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .monospacedDigit()
+                                    if !textLines.isEmpty {
+                                        Text("· \(OrbitL10n.fmt("%d lines", textLines.count))")
+                                            .font(OrbitTypography.meta(.regular))
+                                            .foregroundStyle(palette.fgMuted)
+                                            .monospacedDigit()
+                                    }
+                                    if let range = targetLineRange {
+                                        let badge = range.lowerBound == range.upperBound
+                                            ? "L\(range.lowerBound)"
+                                            : "L\(range.lowerBound)–L\(range.upperBound)"
+                                        Text("· \(badge)")
+                                            .font(OrbitTypography.meta(.medium))
+                                            .foregroundStyle(palette.fgSecondary)
+                                            .monospacedDigit()
+                                    }
+                                    Spacer(minLength: 0)
+                                    if let target = request.line, target > textLines.count {
+                                        Text(OrbitL10n.fmt("Line %d is outside the loaded preview.", target))
+                                            .font(OrbitTypography.meta(.regular))
+                                            .foregroundStyle(palette.warning)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .padding(.horizontal, OrbitSpacing.md)
+                                .padding(.vertical, OrbitSpacing.xs + 2)
+                                .background(palette.drawer)
+                                OrbitHairline()
+                            }
+
+                            ScrollViewReader { proxy in
+                                ScrollView(.vertical, showsIndicators: true) {
+                                    ScrollView(.horizontal, showsIndicators: true) {
+                                        LazyVStack(alignment: .leading, spacing: 0) {
+                                            ForEach(textLines.indices, id: \.self) { idx in
+                                                let lineNum = idx + 1
+                                                let isTargeted = targetLineRange?.contains(lineNum) ?? false
+                                                HStack(alignment: .top, spacing: OrbitSpacing.sm) {
+                                                    Text("\(lineNum)")
+                                                        .font(OrbitTypography.code(.regular))
+                                                        .foregroundStyle(isTargeted ? palette.fgPrimary : palette.fgMuted)
+                                                        .monospacedDigit()
+                                                        .frame(width: lineNumberColumnWidth, alignment: .trailing)
+                                                        .accessibilityHidden(true)
+
+                                                    Text(attributedLine(index: idx, raw: textLines[idx]))
+                                                        .font(OrbitTypography.code(.regular))
+                                                        .textSelection(.enabled)
+                                                        .fixedSize(horizontal: true, vertical: false)
+                                                }
+                                                .padding(.horizontal, OrbitSpacing.md)
+                                                .padding(.vertical, 2)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .background(
+                                                    isTargeted
+                                                        ? palette.primary.opacity(palette.isDark ? 0.14 : 0.08)
+                                                        : Color.clear
+                                                )
+                                                .overlay(alignment: .leading) {
+                                                    if isTargeted {
+                                                        Rectangle()
+                                                            .fill(palette.primary)
+                                                            .frame(width: 2)
+                                                    }
+                                                }
+                                                .id(lineNum)
+                                            }
+                                        }
+                                        .padding(.vertical, OrbitSpacing.sm)
+                                    }
+                                }
+                                .onAppear {
+                                    guard !didJumpToTargetLine,
+                                          let target = request.line,
+                                          target > 0,
+                                          target <= textLines.count else {
+                                        return
+                                    }
+                                    didJumpToTargetLine = true
+                                    proxy.scrollTo(target, anchor: .center)
+                                }
+                            }
+                        }
                     }
                 } else {
                     Text(OrbitL10n.tr("File unavailable"))
@@ -1617,7 +2073,7 @@ private struct ScopedStageFilePreviewSheet: View {
                 }
             }
             .background(palette.canvas.ignoresSafeArea())
-            .navigationTitle((request.path as NSString).lastPathComponent)
+            .navigationTitle(OrbitPathLogic.basename(request.path))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1629,16 +2085,53 @@ private struct ScopedStageFilePreviewSheet: View {
             .task(id: request.id) {
                 isLoading = true
                 errorMessage = nil
-                let outcome = await store.readWorkspaceFileChunk(
-                    hostId: request.hostId,
-                    cwd: request.cwd,
-                    path: request.path
-                )
-                file = outcome.value
-                if file == nil {
-                    errorMessage = outcome.errorMessage ?? OrbitL10n.tr("Unable to load file")
+                file = nil
+                decodedImage = nil
+                isDecodingImage = false
+                textLines = []
+                highlightedByLine = [:]
+                didJumpToTargetLine = false
+
+                let outcome = await readFile(request.hostId, request.cwd, request.path)
+                guard !Task.isCancelled else { return }
+                switch outcome {
+                case .stale:
+                    return
+                case let .failure(message):
+                    errorMessage = message.isEmpty ? OrbitL10n.tr("Unable to load file") : message
+                    isLoading = false
+                case let .success(loaded):
+                    file = loaded
+                    if loaded.contentKind == "text" {
+                        let content = loaded.content
+                        let rawHighlights = loaded.highlightedLines
+                        let prepared = await Task.detached(priority: .userInitiated) { () -> ([String], [Int: [FfiHighlightedToken]]) in
+                            let split = content.components(separatedBy: .newlines)
+                            var map: [Int: [FfiHighlightedToken]] = [:]
+                            map.reserveCapacity(rawHighlights.count)
+                            for hl in rawHighlights {
+                                map[Int(hl.lineNumber)] = hl.tokens
+                            }
+                            return (split, map)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        textLines = prepared.0
+                        highlightedByLine = prepared.1
+                        isLoading = false
+                    } else if loaded.contentKind == "image" {
+                        isLoading = false
+                        isDecodingImage = true
+                        let base64 = loaded.content
+                        let img = await Task.detached(priority: .userInitiated) {
+                            Self.decodeBoundedBase64Image(base64)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        decodedImage = img
+                        isDecodingImage = false
+                    } else {
+                        isLoading = false
+                    }
                 }
-                isLoading = false
             }
         }
     }
@@ -1667,17 +2160,40 @@ struct StageScopedConversationView: View {
     @StateObject private var expansionStore = StageRowExpansionStore()
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var isUserDragging: Bool = false
     @State private var isBottomAnchorVisible: Bool = true
     @State private var wasPinnedToBottom: Bool = true
-    @State private var isUserDragging: Bool = false
     @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
     @State private var filePreviewRequest: ScopedStageFilePreviewRequest? = nil
+    @State private var cachedRows: [StageDisplayRow] = []
+    @State private var cachedProjectionKey: String = ""
+    @State private var cachedPendingPermissionIds: Set<String> = []
+    @State private var cachedPermissionsKey: [String] = []
+    @State private var cachedHostDisplayNames: [String: String] = [:]
+    @State private var cachedHostsKey: [String] = []
     @State private var cachedActions: StageTurnActions? = nil
     @State private var cachedActionsScopeKey: String = ""
+    @State private var initialScrollTask: Task<Void, Never>? = nil
 
     private let bottomAnchorId = "scoped_stage_bottom_anchor"
 
-    private var flattenedRows: [StageDisplayRow] {
+    private var projectionKey: String {
+        "\(scopeKey)|\(contentRevisionToken)|\(isLatestTurnActive)|\(agentStatusLabel ?? "")|\(hasLiveBackgroundTasks)|\(store.coalesceExploration)|\(turns.count)"
+    }
+
+    private var permissionsKey: [String] {
+        store.cachedGlobalPendingDecisions.compactMap { $0.isQuestion ? nil : $0.id }
+    }
+
+    private var hostsKey: [String] {
+        store.hosts.map { "\($0.hostId)|\($0.displayName)|\($0.hostname)|\($0.customDirectEndpoint ?? "")" }
+    }
+
+    private var actionsScopeKey: String {
+        "\(hostId)::\(agentId)::\(activeCwd)::\(allowInterrupt)::\(onQuoteIntoSteer != nil)::\(onNavigateAgent != nil)"
+    }
+
+    private func computeFlattenedRows() -> [StageDisplayRow] {
         OrbitStageRowBuilder.flatten(
             turns: turns,
             isLatestTurnActive: isLatestTurnActive,
@@ -1688,42 +2204,26 @@ struct StageScopedConversationView: View {
         )
     }
 
-    private var livePendingPermissionIds: Set<String> {
-        Set(store.cachedGlobalPendingDecisions.lazy.filter { !$0.isQuestion }.map(\.id))
-    }
-
-    private var hostDisplayNames: [String: String] {
-        Dictionary(
-            store.hosts.map { h in
-                (h.hostId, h.displayName.isEmpty ? h.hostname : h.displayName)
+    private func computeHostDisplayNames() -> [String: String] {
+        let allHosts = store.hosts
+        return Dictionary(
+            allHosts.map { host in
+                (host.hostId, OrbitFormatters.compactHostLabel(for: host, in: allHosts))
             },
             uniquingKeysWith: { first, _ in first }
         )
     }
 
     @MainActor
-    private func resolveActions() -> StageTurnActions {
-        let key = "\(hostId)::\(agentId)::\(activeCwd)::\(allowInterrupt)"
-        if let existing = cachedActions, cachedActionsScopeKey == key {
-            existing.onQuoteReply = { _, text in handleScopedQuote(text) }
-            existing.onOpenFile = { path, line, endLine in handleScopedOpenFile(path: path, line: line, endLine: endLine) }
-            existing.onOpenDiff = { path in handleScopedOpenFile(path: path, line: nil, endLine: nil) }
-            existing.onNavigateAgent = { hId, aId in
-                if let onNavigateAgent {
-                    onNavigateAgent(hId, aId)
-                } else {
-                    store.selectAgent(hostId: hId, agentId: aId)
-                }
-            }
-            return existing
-        }
-        return StageTurnActions(
+    private func buildActions() -> StageTurnActions {
+        StageTurnActions(
             store: store,
             scopedHostId: hostId,
             scopedAgentId: agentId,
             scopedCwd: activeCwd,
             allowRewind: false,
             allowInterrupt: allowInterrupt,
+            allowFork: false,
             onQuoteReply: { _, text in handleScopedQuote(text) },
             onOpenFile: { path, line, endLine in handleScopedOpenFile(path: path, line: line, endLine: endLine) },
             onOpenDiff: { path in handleScopedOpenFile(path: path, line: nil, endLine: nil) },
@@ -1737,11 +2237,60 @@ struct StageScopedConversationView: View {
         )
     }
 
+    @MainActor
+    private func syncProjectionIfNeeded(force: Bool = false) {
+        let nextKey = projectionKey
+        if force || cachedProjectionKey != nextKey {
+            cachedRows = computeFlattenedRows()
+            cachedProjectionKey = nextKey
+        }
+    }
+
+    @MainActor
+    private func syncPermissionsIfNeeded(force: Bool = false) {
+        let nextKey = permissionsKey
+        if force || cachedPermissionsKey != nextKey {
+            cachedPendingPermissionIds = Set(nextKey)
+            cachedPermissionsKey = nextKey
+        }
+    }
+
+    @MainActor
+    private func syncHostDisplayNamesIfNeeded(force: Bool = false) {
+        let nextKey = hostsKey
+        if force || cachedHostsKey != nextKey {
+            cachedHostDisplayNames = computeHostDisplayNames()
+            cachedHostsKey = nextKey
+        }
+    }
+
+    @MainActor
+    private func syncActionsIfNeeded(force: Bool = false) {
+        let nextKey = actionsScopeKey
+        if force || cachedActions == nil || cachedActionsScopeKey != nextKey {
+            cachedActions = buildActions()
+            cachedActionsScopeKey = nextKey
+        }
+    }
+
+    @MainActor
+    private func scheduleInitialScroll(proxy: ScrollViewProxy) {
+        initialScrollTask?.cancel()
+        initialScrollTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, wasPinnedToBottom, !isUserDragging else { return }
+            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, wasPinnedToBottom, !isUserDragging else { return }
+            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+        }
+    }
+
     private func handleScopedQuote(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if let onQuoteIntoSteer {
-            store.hapticLight()
+            OrbitHaptics.trigger(.light)
             onQuoteIntoSteer(trimmed)
         } else {
             store.copyAssistantReply(trimmed)
@@ -1765,10 +2314,20 @@ struct StageScopedConversationView: View {
     }
 
     var body: some View {
-        let rows = flattenedRows
-        let actions = resolveActions()
-        let pendingPermIds = livePendingPermissionIds
-        let hostNames = hostDisplayNames
+        let currentProjectionKey = projectionKey
+        let currentPermissionsKey = permissionsKey
+        let currentHostsKey = hostsKey
+        let currentActionsKey = actionsScopeKey
+        let rows = cachedProjectionKey == currentProjectionKey ? cachedRows : computeFlattenedRows()
+        let actions = (cachedActions != nil && cachedActionsScopeKey == currentActionsKey)
+            ? (cachedActions ?? buildActions())
+            : buildActions()
+        let pendingPermIds = cachedPermissionsKey == currentPermissionsKey
+            ? cachedPendingPermissionIds
+            : Set(currentPermissionsKey)
+        let hostNames = cachedHostsKey == currentHostsKey
+            ? cachedHostDisplayNames
+            : computeHostDisplayNames()
 
         ZStack(alignment: .bottom) {
             ScrollViewReader { proxy in
@@ -1826,14 +2385,16 @@ struct StageScopedConversationView: View {
                 .id(scopeKey)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 6)
+                        .updating($isUserDragging) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { value in
-                            isUserDragging = true
                             if value.translation.height > 12 {
                                 wasPinnedToBottom = false
+                                initialScrollTask?.cancel()
                             }
                         }
                         .onEnded { _ in
-                            isUserDragging = false
                             if isBottomAnchorVisible {
                                 wasPinnedToBottom = true
                             }
@@ -1841,33 +2402,37 @@ struct StageScopedConversationView: View {
                 )
                 .scrollDismissesKeyboard(.interactively)
                 .onAppear {
-                    let key = "\(hostId)::\(agentId)::\(activeCwd)::\(allowInterrupt)"
-                    cachedActions = actions
-                    cachedActionsScopeKey = key
+                    syncProjectionIfNeeded(force: true)
+                    syncPermissionsIfNeeded(force: true)
+                    syncHostDisplayNamesIfNeeded(force: true)
+                    syncActionsIfNeeded(force: true)
                     wasPinnedToBottom = true
                     isBottomAnchorVisible = true
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        guard wasPinnedToBottom, !isUserDragging else { return }
-                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                    }
+                    scheduleInitialScroll(proxy: proxy)
+                }
+                .onDisappear {
+                    initialScrollTask?.cancel()
+                    initialScrollTask = nil
+                }
+                .onChange(of: currentProjectionKey) { _ in
+                    syncProjectionIfNeeded()
+                }
+                .onChange(of: currentPermissionsKey) { _ in
+                    syncPermissionsIfNeeded()
+                }
+                .onChange(of: currentHostsKey) { _ in
+                    syncHostDisplayNamesIfNeeded()
+                }
+                .onChange(of: currentActionsKey) { _ in
+                    syncActionsIfNeeded()
                 }
                 .onChange(of: scopeKey) { _ in
                     expansionStore.reset()
-                    let key = "\(hostId)::\(agentId)::\(activeCwd)::\(allowInterrupt)"
-                    cachedActions = actions
-                    cachedActionsScopeKey = key
+                    syncProjectionIfNeeded(force: true)
+                    syncActionsIfNeeded(force: true)
                     wasPinnedToBottom = true
                     isBottomAnchorVisible = true
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        guard wasPinnedToBottom, !isUserDragging else { return }
-                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                    }
+                    scheduleInitialScroll(proxy: proxy)
                 }
                 .onChange(of: contentRevisionToken) { _ in
                     guard wasPinnedToBottom, !isUserDragging else { return }
@@ -1876,14 +2441,10 @@ struct StageScopedConversationView: View {
                 .overlay(alignment: .bottom) {
                     if !isBottomAnchorVisible && !rows.isEmpty {
                         Button {
-                            store.hapticLight()
+                            OrbitHaptics.trigger(.light)
                             wasPinnedToBottom = true
-                            if reduceMotion {
+                            OrbitMotion.withResolvedAnimation(OrbitMotion.overlay, reduceMotion: reduceMotion) {
                                 proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                            } else {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                                }
                             }
                         } label: {
                             ZStack {
@@ -1891,29 +2452,45 @@ struct StageScopedConversationView: View {
                                     OrbitSpinnerRingView(color: palette.fgMuted, size: 26)
                                 }
                                 Image(systemName: "arrow.down")
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(OrbitTypography.iconSmall)
                                     .foregroundStyle(palette.fgPrimary)
+                                    .accessibilityHidden(true)
                             }
-                            .frame(width: 34, height: 34)
-                            .background(palette.elevated, in: Circle())
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                            .frame(width: 36, height: 36)
+                            .orbitGlassSurface(
+                                in: Circle(),
+                                interactive: true,
+                                fallbackFill: palette.elevated,
+                                fallbackBorder: palette.borderDefault,
+                                fallbackShadowOpacity: palette.isDark ? 0.24 : 0.10
                             )
-                            .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.1), radius: 8, y: 2)
+                            .orbitHitTarget()
                         }
                         .buttonStyle(.plain)
-                        .padding(.bottom, OrbitSpacing.sm)
+                        .padding(.bottom, OrbitSpacing.xs)
                         .accessibilityLabel(OrbitL10n.tr("Scroll to latest"))
                     }
                 }
             }
         }
         .sheet(item: $filePreviewRequest) { req in
-            ScopedStageFilePreviewSheet(store: store, request: req)
-                .environment(\.orbitPalette, palette)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+            let storeRef = store
+            ScopedStageFilePreviewSheet(
+                request: req,
+                readFile: { [weak storeRef] reqHostId, reqCwd, path in
+                    guard let storeRef else {
+                        return .failure(OrbitL10n.tr("Unable to load file"))
+                    }
+                    return await storeRef.readWorkspaceFileChunk(
+                        hostId: reqHostId,
+                        cwd: reqCwd,
+                        path: path
+                    )
+                }
+            )
+            .environment(\.orbitPalette, palette)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .fullScreenCover(item: $imageGalleryPresentation) { presentation in
             PromptImageGalleryView(

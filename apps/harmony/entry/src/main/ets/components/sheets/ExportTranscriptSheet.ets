@@ -1,44 +1,155 @@
 import { ExportedTranscriptDto } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitSurfaceModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
+  orbitInteractiveRowBg,
+  orbitSwitchPointColor,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitSheetHeader } from '../common/OrbitCommonControls';
+import {
+  OrbitSheetHeader,
+  OrbitSpinner,
+  dismissHarmonyKeyboard
+} from '../common/OrbitCommonControls';
+
+interface ExportFormatOption {
+  id: string;
+  label: Resource;
+}
+
+const EXPORT_FORMAT_OPTIONS: ExportFormatOption[] = [
+  { id: 'markdown', label: $r('app.string.export_format_md') },
+  { id: 'json', label: $r('app.string.export_format_json') },
+  { id: 'html', label: $r('app.string.export_format_html') }
+];
+
+const EXPORT_PREVIEW_MAX_CHARS: number = 4000;
 
 @ComponentV2
 export struct ExportTranscriptSheet {
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+
   @Local private selectedFormat: string = 'markdown';
   @Local private includeThinking: boolean = false;
   @Local private includeToolCalls: boolean = true;
   @Local private includeTimestamps: boolean = true;
   @Local private previewResult: ExportedTranscriptDto | null = null;
+  @Local private previewSnippet: string = '';
+  @Local private generating: boolean = true;
+
+  private exportTimerId: number = -1;
+  private exportSeq: number = 0;
+  private disposed: boolean = false;
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToAppear(): void {
-    this.regeneratePreview();
+    this.disposed = false;
+    this.scheduleRegeneratePreview();
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.exportSeq += 1;
+    this.clearExportTimer();
+  }
+
+  private clearExportTimer(): void {
+    if (this.exportTimerId !== -1) {
+      clearTimeout(this.exportTimerId);
+      this.exportTimerId = -1;
+    }
+  }
+
+  private scheduleRegeneratePreview(): void {
+    this.clearExportTimer();
+    this.exportSeq += 1;
+    const seq = this.exportSeq;
+    this.generating = true;
+    this.exportTimerId = setTimeout((): void => {
+      this.exportTimerId = -1;
+      if (this.disposed || seq !== this.exportSeq) {
+        return;
+      }
+      this.regeneratePreview();
+      this.generating = false;
+    }, 0);
   }
 
   private regeneratePreview(): void {
-    this.previewResult = this.store.exportCurrentSessionTranscript(
+    const res = this.store.exportCurrentSessionTranscript(
       this.selectedFormat,
       this.includeThinking,
       this.includeToolCalls,
       this.includeTimestamps
     );
+    this.previewResult = res;
+    if (res === null) {
+      this.previewSnippet = '';
+    } else if (res.content.length > EXPORT_PREVIEW_MAX_CHARS) {
+      this.previewSnippet = `${res.content.substring(0, EXPORT_PREVIEW_MAX_CHARS)}\n…`;
+    } else {
+      this.previewSnippet = res.content;
+    }
   }
 
   private formatSizeLabel(bytes: number): string {
     if (bytes < 1024) {
       return `${bytes} B`;
     }
+    if (bytes >= 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
     return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+
+  private selectFormat(nextFormat: string): void {
+    if (this.selectedFormat === nextFormat) {
+      return;
+    }
+    this.selectedFormat = nextFormat;
+    this.store.triggerHapticPreset('selection');
+    this.scheduleRegeneratePreview();
+  }
+
+  private toggleThinking(nextVal: boolean): void {
+    if (nextVal === this.includeThinking) {
+      return;
+    }
+    this.includeThinking = nextVal;
+    this.store.triggerHapticPreset('selection');
+    this.scheduleRegeneratePreview();
+  }
+
+  private toggleToolCalls(nextVal: boolean): void {
+    if (nextVal === this.includeToolCalls) {
+      return;
+    }
+    this.includeToolCalls = nextVal;
+    this.store.triggerHapticPreset('selection');
+    this.scheduleRegeneratePreview();
+  }
+
+  private toggleTimestamps(nextVal: boolean): void {
+    if (nextVal === this.includeTimestamps) {
+      return;
+    }
+    this.includeTimestamps = nextVal;
+    this.store.triggerHapticPreset('selection');
+    this.scheduleRegeneratePreview();
+  }
+
+  @Computed
+  get cardSurfaceMod(): OrbitSurfaceModifier {
+    return OrbitTheme.raisedCard(this.store.palette);
   }
 
   build() {
@@ -53,7 +164,8 @@ export struct ExportTranscriptSheet {
             this.formatSizeLabel(this.previewResult.byte_len)
           )
           : '',
-        onClose: () => {
+        onClose: (): void => {
+          dismissHarmonyKeyboard(this.getUIContext());
           this.store.showExportTranscriptSheet = false;
         }
       })
@@ -61,123 +173,163 @@ export struct ExportTranscriptSheet {
       Column({ space: OrbitTokens.SPACE_MD }) {
         // Format selector row
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Button($r('app.string.export_format_md'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(
-                this.selectedFormat === 'markdown'
-                  ? this.store.palette.onAccent
-                  : this.store.palette.fgPrimary,
-                this.selectedFormat === 'markdown'
-                  ? this.store.palette.accentPrimaryFill
-                  : this.store.palette.listCard
-              )
-            )
-            .height(OrbitTokens.HIT_COMPACT)
-            .layoutWeight(1)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.selectedFormat = 'markdown';
-              this.regeneratePreview();
+          Repeat<ExportFormatOption>(EXPORT_FORMAT_OPTIONS)
+            .each((ri: RepeatItem<ExportFormatOption>): void => {
+              Button(ri.item.label, { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonMeta(
+                    this.selectedFormat === ri.item.id
+                      ? this.store.palette.onAccent
+                      : this.store.palette.fgPrimary,
+                    this.selectedFormat === ri.item.id
+                      ? this.store.palette.accentPrimaryFill
+                      : this.store.palette.listCard
+                  )
+                )
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({
+                  left: OrbitTokens.SPACE_SM,
+                  right: OrbitTokens.SPACE_SM,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+                .border(
+                  this.selectedFormat === ri.item.id
+                    ? { width: 0, color: Color.Transparent }
+                    : { width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline }
+                )
+                .accessibilitySelected(this.selectedFormat === ri.item.id)
+                .onClick((): void => {
+                  this.selectFormat(ri.item.id);
+                })
             })
-
-          Button($r('app.string.export_format_json'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(
-                this.selectedFormat === 'json'
-                  ? this.store.palette.onAccent
-                  : this.store.palette.fgPrimary,
-                this.selectedFormat === 'json'
-                  ? this.store.palette.accentPrimaryFill
-                  : this.store.palette.listCard
-              )
-            )
-            .height(OrbitTokens.HIT_COMPACT)
-            .layoutWeight(1)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.selectedFormat = 'json';
-              this.regeneratePreview();
-            })
-
-          Button($r('app.string.export_format_html'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(
-                this.selectedFormat === 'html'
-                  ? this.store.palette.onAccent
-                  : this.store.palette.fgPrimary,
-                this.selectedFormat === 'html'
-                  ? this.store.palette.accentPrimaryFill
-                  : this.store.palette.listCard
-              )
-            )
-            .height(OrbitTokens.HIT_COMPACT)
-            .layoutWeight(1)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.selectedFormat = 'html';
-              this.regeneratePreview();
-            })
+            .key((opt: ExportFormatOption): string => opt.id)
         }
         .width('100%')
 
         // Option toggles
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          Row() {
+        Column({ space: 0 }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
             Text($r('app.string.export_include_thinking'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
               .layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.includeThinking })
               .selectedColor(this.store.palette.accentPrimaryFill)
-              .onChange((val: boolean) => {
-                this.includeThinking = val;
-                this.regeneratePreview();
+              .switchPointColor(orbitSwitchPointColor(this.includeThinking))
+              .accessibilityText($r('app.string.export_include_thinking'))
+              .onChange((val: boolean): void => {
+                this.toggleThinking(val);
               })
           }
           .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .attributeModifier(orbitInteractiveRowBg(Color.Transparent, this.store.palette.subtleSurface))
+          .alignItems(VerticalAlign.Center)
+          .onClick((): void => {
+            this.toggleThinking(!this.includeThinking);
+          })
 
-          Divider().strokeWidth(OrbitTokens.HAIRLINE).color(this.store.palette.hairline)
+          Divider()
+            .strokeWidth(OrbitTokens.HAIRLINE)
+            .color(this.store.palette.hairline)
+            .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
-          Row() {
+          Row({ space: OrbitTokens.SPACE_SM }) {
             Text($r('app.string.export_include_tools'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
               .layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.includeToolCalls })
               .selectedColor(this.store.palette.accentPrimaryFill)
-              .onChange((val: boolean) => {
-                this.includeToolCalls = val;
-                this.regeneratePreview();
+              .switchPointColor(orbitSwitchPointColor(this.includeToolCalls))
+              .accessibilityText($r('app.string.export_include_tools'))
+              .onChange((val: boolean): void => {
+                this.toggleToolCalls(val);
               })
           }
           .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .attributeModifier(orbitInteractiveRowBg(Color.Transparent, this.store.palette.subtleSurface))
+          .alignItems(VerticalAlign.Center)
+          .onClick((): void => {
+            this.toggleToolCalls(!this.includeToolCalls);
+          })
 
-          Divider().strokeWidth(OrbitTokens.HAIRLINE).color(this.store.palette.hairline)
+          Divider()
+            .strokeWidth(OrbitTokens.HAIRLINE)
+            .color(this.store.palette.hairline)
+            .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
-          Row() {
+          Row({ space: OrbitTokens.SPACE_SM }) {
             Text($r('app.string.export_include_timestamps'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
               .layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.includeTimestamps })
               .selectedColor(this.store.palette.accentPrimaryFill)
-              .onChange((val: boolean) => {
-                this.includeTimestamps = val;
-                this.regeneratePreview();
+              .switchPointColor(orbitSwitchPointColor(this.includeTimestamps))
+              .accessibilityText($r('app.string.export_include_timestamps'))
+              .onChange((val: boolean): void => {
+                this.toggleTimestamps(val);
               })
           }
           .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .attributeModifier(orbitInteractiveRowBg(Color.Transparent, this.store.palette.subtleSurface))
+          .alignItems(VerticalAlign.Center)
+          .onClick((): void => {
+            this.toggleTimestamps(!this.includeTimestamps);
+          })
         }
         .width('100%')
-        .padding(OrbitTokens.SPACE_MD)
-        .borderRadius(OrbitTokens.RADIUS_MD)
-        .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+        .borderRadius(OrbitTokens.RADIUS_LG)
+        .clip(true)
+        .attributeModifier(this.cardSurfaceMod)
 
-        if (this.previewResult !== null) {
+        if (this.generating && this.previewResult === null) {
           Scroll() {
-            Text(
-              this.previewResult.content.length > 4000
-                ? `${this.previewResult.content.substring(0, 4000)}\n…`
-                : this.previewResult.content
-            )
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              OrbitSpinner({
+                spinnerSize: 18,
+                tone: 'secondary'
+              })
+              Text($r('app.string.common_loading'))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                .textAlign(TextAlign.Center)
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+        } else if (this.previewResult !== null) {
+          Scroll() {
+            Text(this.previewSnippet)
               .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
+              .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
               .copyOption(CopyOptions.LocalDevice)
               .width('100%')
               .padding(OrbitTokens.SPACE_SM)
@@ -185,6 +337,7 @@ export struct ExportTranscriptSheet {
           .align(Alignment.TopStart)
           .width('100%')
           .layoutWeight(1)
+          .opacity(this.generating ? 0.6 : 1)
           .backgroundColor(this.store.palette.code)
           .borderRadius(OrbitTokens.RADIUS_MD)
           .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
@@ -192,15 +345,29 @@ export struct ExportTranscriptSheet {
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         } else {
-          Column() {
-            Blank()
-            Text($r('app.string.export_empty_hint'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            Blank()
+          Scroll() {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              SymbolGlyph($r('sys.symbol.doc_text'))
+                .fontSize(28)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([this.store.palette.fgMuted])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              Text($r('app.string.export_empty_hint'))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                .textAlign(TextAlign.Center)
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
           }
           .width('100%')
           .layoutWeight(1)
-          .alignItems(HorizontalAlign.Center)
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
 
         Button($r('app.string.export_copy_action'), { type: ButtonType.Capsule, stateEffect: true })
@@ -208,13 +375,20 @@ export struct ExportTranscriptSheet {
             orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
           )
           .width('100%')
-          .height(OrbitTokens.HIT_MIN)
-          .enabled(this.previewResult !== null && this.previewResult.content.length > 0)
-          .onClick(() => {
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_LG,
+            right: OrbitTokens.SPACE_LG,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .enabled(!this.generating && this.previewResult !== null && this.previewResult.content.length > 0)
+          .onClick((): void => {
             if (this.previewResult !== null) {
               this.store.copyToClipboard(
                 this.previewResult.content,
-                `Copied ${this.previewResult.suggested_filename}`
+                $r('app.string.export_copied_filename', this.previewResult.suggested_filename)
               );
               this.store.showExportTranscriptSheet = false;
             }
@@ -226,7 +400,9 @@ export struct ExportTranscriptSheet {
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_MD,
-        bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_MD
+          : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
       })
     }
     .width('100%')

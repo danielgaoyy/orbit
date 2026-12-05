@@ -11,10 +11,23 @@ import dev.orbit.android.store.buildComposerScopeKey
 import dev.orbit.android.store.extractScopedExtras
 import dev.orbit.android.store.scheduleRunsCacheKey
 import dev.orbit.android.store.transitionScopedComposerInState
+import dev.orbit.android.ui.shell.OrbitDrawerGestureArbitration
+import dev.orbit.android.ui.shell.OrbitDrawerPanLock
+import dev.orbit.android.ui.shell.OrbitHeaderDisplayInput
+import dev.orbit.android.ui.shell.OrbitHeaderSubtitleKind
+import dev.orbit.android.ui.shell.OrbitHostLabelInput
 import dev.orbit.android.ui.shell.computeFleetHealthSummary
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
+import dev.orbit.android.ui.shell.formatCompactHostLabel
+import dev.orbit.android.ui.shell.formatCompactHostLabelForHost
+import dev.orbit.android.ui.shell.isOrbitWorkspaceCwdUnset
 import dev.orbit.android.ui.shell.isSidebarConversationSelected
 import dev.orbit.android.ui.shell.isSidebarProjectActive
+import dev.orbit.android.ui.shell.orbitHeaderBasenameOfCwd
 import dev.orbit.android.ui.shell.projectMultiHostSidebar
+import dev.orbit.android.ui.shell.resolveDisambiguatedHostLabels
+import dev.orbit.android.ui.shell.resolveOrbitHeaderDisplayModel
+import dev.orbit.android.ui.shell.resolveOrbitHeaderSubtitleParts
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -38,15 +51,19 @@ class MultiHostSidebarLogicTest {
         id: String,
         name: String,
         state: FfiConnectionState = FfiConnectionState.ONLINE_DIRECT,
+        hostname: String = id,
+        customDirectEndpoint: String? = null,
+        directEndpoints: List<String> = emptyList(),
+        relayUrl: String? = null,
     ): FfiHostCard = FfiHostCard(
         hostId = id,
         displayName = name,
-        hostname = id,
+        hostname = hostname,
         customName = null,
         sshAlias = null,
         routeMode = FfiHostRouteMode.AUTO,
         remoteDaemonPort = 6868u,
-        customDirectEndpoint = null,
+        customDirectEndpoint = customDirectEndpoint,
         viaSshTunnel = false,
         lastPingMs = null,
         daemonVersion = null,
@@ -54,8 +71,8 @@ class MultiHostSidebarLogicTest {
         clientProtocolVersion = 1u,
         osArch = null,
         daemonPubkeyB64 = "",
-        directEndpoints = emptyList(),
-        relayUrl = null,
+        directEndpoints = directEndpoints,
+        relayUrl = relayUrl,
         connectionState = state,
         lastError = null,
         availableProviders = emptyList(),
@@ -534,5 +551,519 @@ class MultiHostSidebarLogicTest {
             item = uploadedFromA,
         )
         assertTrue(afterUnpair.composerExtrasByScope.isEmpty())
+    }
+
+    @Test
+    fun formatCompactHostLabelStripsLocalSuffixCompactsLongFqdnsAndPreservesIps() {
+        // Case-insensitive `.local` stripping when prefix length >= 2
+        assertEquals("MacBook-Pro", formatCompactHostLabel("  MacBook-Pro.local  "))
+        assertEquals("Mac-Studio", formatCompactHostLabel("Mac-Studio.LOCAL"))
+        assertEquals("ab", formatCompactHostLabel("ab.Local"))
+        assertEquals("dev.lab", formatCompactHostLabel("dev.lab.local"))
+
+        // Fallback to hostname when displayName is blank
+        assertEquals("studio", formatCompactHostLabel("   ", hostname = "studio.local"))
+        assertEquals("", formatCompactHostLabel("", hostname = ""))
+
+        // Guard short `.local` prefixes and malformed double dots
+        assertEquals("a.local", formatCompactHostLabel("a.local"))
+        assertEquals(".local", formatCompactHostLabel(".local"))
+        assertEquals("mac..local", formatCompactHostLabel("mac..local"))
+
+        // Preserve IPv4, IPv6, colon strings, and display names containing whitespace
+        assertEquals("192.168.1.42", formatCompactHostLabel("192.168.1.42"))
+        assertEquals("10.0.0.1", formatCompactHostLabel("10.0.0.1"))
+        assertEquals("fe80::1", formatCompactHostLabel("fe80::1"))
+        assertEquals("::1", formatCompactHostLabel("::1"))
+        assertEquals("mac.local:6868", formatCompactHostLabel("mac.local:6868"))
+        assertEquals("Jess's MacBook Pro", formatCompactHostLabel("Jess's MacBook Pro"))
+        assertEquals("Studio Mac.local", formatCompactHostLabel("Studio Mac.local"))
+
+        // Conservative FQDN compaction (> 24 chars AND >= 3 dot labels AND first label >= 2)
+        assertEquals("api.prod.internal", formatCompactHostLabel("api.prod.internal"))
+        assertEquals("dev.corp-engineering.com", formatCompactHostLabel("dev.corp-engineering.com"))
+        assertEquals(
+            "very-long-single-subdomain.com",
+            formatCompactHostLabel("very-long-single-subdomain.com"),
+        )
+        assertEquals(
+            "a.very-long-sub.example.com",
+            formatCompactHostLabel("a.very-long-sub.example.com"),
+        )
+        assertEquals("dev", formatCompactHostLabel("dev.us-east.internal.corp"))
+        assertEquals("dev", formatCompactHostLabel("dev.us-east.internal.corp.local"))
+        assertEquals(
+            "ip-172-31-10-220",
+            formatCompactHostLabel("ip-172-31-10-220.ap-southeast-1.compute.internal"),
+        )
+    }
+
+    @Test
+    fun hostLabelDisambiguationResolvesDnsEndpointAndHostIdCollisions() {
+        assertEquals(emptyMap<String, String>(), resolveDisambiguatedHostLabels(emptyList()))
+
+        // Duplicate hostId must not falsely self-collide
+        val single = OrbitHostLabelInput(hostId = "h1", displayName = "Studio.local")
+        assertEquals(mapOf("h1" to "Studio"), resolveDisambiguatedHostLabels(listOf(single, single)))
+
+        // Fallback to hostId when both displayName and hostname are empty
+        val anonymous = OrbitHostLabelInput(hostId = "node-7788", displayName = " ", hostname = "")
+        assertEquals("node-7788", formatCompactHostLabelForHost(anonymous, listOf(anonymous)))
+
+        // FQDN collision keeps unique distinguishing DNS labels by stripping shared trailing labels
+        val east = OrbitHostLabelInput(hostId = "h-east", displayName = "dev.us-east.internal.corp")
+        val west = OrbitHostLabelInput(hostId = "h-west", displayName = "dev.eu-west.internal.corp")
+        val fqdnMap = resolveDisambiguatedHostLabels(listOf(east, west))
+        assertEquals("dev.us-east", fqdnMap["h-east"])
+        assertEquals("dev.eu-west", fqdnMap["h-west"])
+
+        // Avoids trimming into another peer's existing compacted label
+        val localEast = OrbitHostLabelInput(hostId = "h-local", displayName = "dev.us-east.local")
+        val threeWay = resolveDisambiguatedHostLabels(listOf(east, west, localEast))
+        assertEquals("dev.us-east.internal.corp", threeWay["h-east"])
+        assertEquals("dev.eu-west", threeWay["h-west"])
+        assertEquals("dev.us-east", threeWay["h-local"])
+
+        // `.local` vs bare hostname collision preserves `.local` on the mDNS host
+        val mdns = OrbitHostLabelInput(hostId = "h-mdns", displayName = "MacBook.local")
+        val bare = OrbitHostLabelInput(hostId = "h-bare", displayName = "MacBook")
+        val localVsBare = resolveDisambiguatedHostLabels(listOf(mdns, bare))
+        assertEquals("MacBook.local", localVsBare["h-mdns"])
+        assertEquals("MacBook", localVsBare["h-bare"])
+
+        // Identical display names with distinct fallback endpoints use endpoint disambiguation
+        val ep1 = OrbitHostLabelInput(
+            hostId = "a1b2c3",
+            displayName = "Office Mac",
+            fallbackEndpoint = "http://192.168.1.10:6868",
+        )
+        val ep2 = OrbitHostLabelInput(
+            hostId = "d4e5f6",
+            displayName = "Office Mac",
+            fallbackEndpoint = "192.168.1.20:6868",
+        )
+        val epMap = resolveDisambiguatedHostLabels(listOf(ep1, ep2))
+        assertEquals("Office Mac · 192.168.1.10:6868", epMap["a1b2c3"])
+        assertEquals("Office Mac · 192.168.1.20:6868", epMap["d4e5f6"])
+
+        // Outside clash with an endpoint candidate falls back cleanly to `#hostId`
+        val outsideClash = OrbitHostLabelInput(
+            hostId = "z9y8x7",
+            displayName = "Office Mac · 192.168.1.10:6868",
+        )
+        val clashMap = resolveDisambiguatedHostLabels(listOf(ep1, ep2, outsideClash))
+        assertEquals("Office Mac #a1b2", clashMap["a1b2c3"])
+        assertEquals("Office Mac #d4e5", clashMap["d4e5f6"])
+        assertEquals("Office Mac · 192.168.1.10:6868", clashMap["z9y8x7"])
+
+        // Endpoint without explicit port avoids fabricating `:0`
+        val epNoPort1 = OrbitHostLabelInput(
+            hostId = "a1b2",
+            displayName = "Runner",
+            fallbackEndpoint = "https://runner-a.example.com",
+        )
+        val epNoPort2 = OrbitHostLabelInput(
+            hostId = "c3d4",
+            displayName = "Runner",
+            fallbackEndpoint = "https://runner-b.example.com",
+        )
+        val epNoPortMap = resolveDisambiguatedHostLabels(listOf(epNoPort1, epNoPort2))
+        assertEquals("Runner · runner-a.example.com", epNoPortMap["a1b2"])
+        assertEquals("Runner · runner-b.example.com", epNoPortMap["c3d4"])
+
+        // Identical or missing endpoints fall back to short `#hostId` suffix
+        val sameEp1 = OrbitHostLabelInput(
+            hostId = "abcd9999",
+            displayName = "Mac.local",
+            fallbackEndpoint = "http://127.0.0.1:6868",
+        )
+        val sameEp2 = OrbitHostLabelInput(
+            hostId = "efgh8888",
+            displayName = "Mac.local",
+            fallbackEndpoint = "http://127.0.0.1:6868",
+        )
+        val idMap = resolveDisambiguatedHostLabels(listOf(sameEp1, sameEp2))
+        assertEquals("Mac #abcd", idMap["abcd9999"])
+        assertEquals("Mac #efgh", idMap["efgh8888"])
+
+        // Shared 4-char prefix falls back to unique 4-char suffix or longer prefix
+        val sharedPref1 = OrbitHostLabelInput(hostId = "host-1111", displayName = "BuildBox")
+        val sharedPref2 = OrbitHostLabelInput(hostId = "host-2222", displayName = "BuildBox")
+        val prefMap = resolveDisambiguatedHostLabels(listOf(sharedPref1, sharedPref2))
+        assertEquals("BuildBox #1111", prefMap["host-1111"])
+        assertEquals("BuildBox #2222", prefMap["host-2222"])
+
+        val sharedBoth1 = OrbitHostLabelInput(hostId = "host-1-prod", displayName = "BuildBox")
+        val sharedBoth2 = OrbitHostLabelInput(hostId = "host-2-prod", displayName = "BuildBox")
+        val bothMap = resolveDisambiguatedHostLabels(listOf(sharedBoth1, sharedBoth2))
+        assertEquals("BuildBox #host-1", bothMap["host-1-prod"])
+        assertEquals("BuildBox #host-2", bothMap["host-2-prod"])
+
+        // `formatCompactHostLabelForHost` handles empty peers and target absent from `allHosts`
+        assertEquals("dev", formatCompactHostLabelForHost(east))
+        assertEquals("dev.us-east", formatCompactHostLabelForHost(east, listOf(west)))
+
+        // `formatCompactHostCardLabel` sanitizes fake-IP TUN / link-local endpoints and shared relays
+        val cardLan1 = hostCard(
+            id = "card1111",
+            name = "Studio.local",
+            directEndpoints = listOf("ws://198.18.0.1:6868", "ws://169.254.1.9:6868", "ws://192.168.10.5:6868"),
+        )
+        val cardLan2 = hostCard(
+            id = "card2222",
+            name = "Studio.local",
+            customDirectEndpoint = "ws://192.168.10.6:6868",
+            directEndpoints = listOf("ws://192.168.10.99:6868"),
+        )
+        assertEquals("Studio", formatCompactHostCardLabel(cardLan1))
+        assertEquals("Studio · 192.168.10.5:6868", formatCompactHostCardLabel(cardLan1, listOf(cardLan1, cardLan2)))
+        assertEquals("Studio · 192.168.10.6:6868", formatCompactHostCardLabel(cardLan2, listOf(cardLan1, cardLan2)))
+
+        val relayCard1 = hostCard(id = "r1a2-host", name = "Mini.local", relayUrl = "https://relay.orbit.dev")
+        val relayCard2 = hostCard(id = "r3b4-host", name = "Mini.local", relayUrl = "https://relay.orbit.dev")
+        assertEquals("Mini #r1a2", formatCompactHostCardLabel(relayCard1, listOf(relayCard1, relayCard2)))
+        assertEquals("Mini #r3b4", formatCompactHostCardLabel(relayCard2, listOf(relayCard1, relayCard2)))
+    }
+
+    @Test
+    fun drawerGestureArbitrationHandlesMidScrollReversalLeftEdgeRtlAndClose() {
+        assertEquals(0.5f, OrbitDrawerGestureArbitration.LEFT_EDGE_EPSILON_PX, 0f)
+
+        // Without horizontal scroll range
+        assertEquals(
+            OrbitDrawerPanLock.ALLOW_DRAWER,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = false,
+                leadingScrollOffsetPx = 40f,
+                dx = 12f,
+                dy = 10f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = false,
+                leadingScrollOffsetPx = 0f,
+                dx = 10f,
+                dy = 10f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = false,
+                leadingScrollOffsetPx = 0f,
+                dx = -16f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = false,
+                leadingScrollOffsetPx = 0f,
+                dx = Float.NaN,
+                dy = 0f,
+            ),
+        )
+
+        // Mid-scroll locks entire gesture to horizontal scroll even on strong rightward drag
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0.51f,
+                dx = 30f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 24f,
+                dx = 0f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = Float.POSITIVE_INFINITY,
+                dx = 20f,
+                dy = 0f,
+            ),
+        )
+
+        // Initial leftward drag at exact left edge locks entire gesture (blocks mid-stroke reversal)
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0f,
+                dx = -0.6f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0f,
+                dx = -0.5f,
+                dy = 0f,
+            ),
+        )
+
+        // Fresh rightward drag at exact left edge (<= 0.5px) with horizontal dominance opens drawer
+        assertEquals(
+            OrbitDrawerPanLock.ALLOW_DRAWER,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0f,
+                dx = 12f,
+                dy = 10f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.ALLOW_DRAWER,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0.5f,
+                dx = 14f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0f,
+                dx = 11f,
+                dy = 10f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0f,
+                dx = 2f,
+                dy = 28f,
+            ),
+        )
+
+        // RTL open mirroring (forward is negative dx)
+        assertEquals(
+            OrbitDrawerPanLock.ALLOW_DRAWER,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0f,
+                dx = -16f,
+                dy = 0f,
+                isRtl = true,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 0f,
+                dx = 0.8f,
+                dy = 0f,
+                isRtl = true,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = true,
+                leadingScrollOffsetPx = 4f,
+                dx = -24f,
+                dy = 0f,
+                isRtl = true,
+            ),
+        )
+
+        // Symmetric close protection (LTR closes leftward, RTL closes rightward)
+        assertEquals(
+            OrbitDrawerPanLock.ALLOW_DRAWER,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = false,
+                trailingScrollOffsetPx = 20f,
+                dx = -16f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = false,
+                trailingScrollOffsetPx = 0f,
+                dx = 16f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = true,
+                trailingScrollOffsetPx = 8f,
+                dx = -24f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = true,
+                trailingScrollOffsetPx = 0f,
+                dx = 0.8f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.ALLOW_DRAWER,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = true,
+                trailingScrollOffsetPx = 0.5f,
+                dx = -14f,
+                dy = 0f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.UNDECIDED,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = true,
+                trailingScrollOffsetPx = 0f,
+                dx = -10f,
+                dy = 12f,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.ALLOW_DRAWER,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = true,
+                trailingScrollOffsetPx = 0f,
+                dx = 16f,
+                dy = 0f,
+                isRtl = true,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = true,
+                trailingScrollOffsetPx = 0f,
+                dx = -0.8f,
+                dy = 0f,
+                isRtl = true,
+            ),
+        )
+        assertEquals(
+            OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL,
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = true,
+                trailingScrollOffsetPx = 4f,
+                dx = 24f,
+                dy = 0f,
+                isRtl = true,
+            ),
+        )
+    }
+
+    @Test
+    fun headerCwdUnsetGuardsTrailingSlashesAndSubtitlePartsSplitSegments() {
+        for (unsetPath in listOf("", "   ", "~", "~/", "~//", "~\\", "  ~/\\  ")) {
+            assertTrue("Expected unset for '$unsetPath'", isOrbitWorkspaceCwdUnset(unsetPath))
+            assertEquals("", orbitHeaderBasenameOfCwd(unsetPath))
+        }
+        assertFalse(isOrbitWorkspaceCwdUnset("/"))
+        assertEquals("/", orbitHeaderBasenameOfCwd("/"))
+        assertEquals("/", orbitHeaderBasenameOfCwd("///"))
+        assertFalse(isOrbitWorkspaceCwdUnset("C:\\"))
+        assertEquals("C:", orbitHeaderBasenameOfCwd("C:\\"))
+        assertEquals("orbit", orbitHeaderBasenameOfCwd("C:\\code\\orbit\\"))
+        assertEquals("orbit", orbitHeaderBasenameOfCwd("~/orbit/"))
+
+        val tildeSlashModel = resolveOrbitHeaderDisplayModel(
+            OrbitHeaderDisplayInput(
+                hasPairedHosts = true,
+                agentTitle = "Chat",
+                activeCwd = "~/",
+                hostName = "Studio",
+                hostCount = 2,
+            ),
+        )
+        assertTrue(tildeSlashModel.isCwdUnset)
+        assertEquals(OrbitHeaderSubtitleKind.HOST_SELECT_PROJECT, tildeSlashModel.subtitleKind)
+        val selectParts = resolveOrbitHeaderSubtitleParts(tildeSlashModel)
+        assertTrue(selectParts.isSplit)
+        assertEquals("Studio", selectParts.leadingText)
+        assertEquals("·", selectParts.separator)
+        assertTrue(selectParts.trailingIsSelectProject)
+
+        val hostRepoModel = resolveOrbitHeaderDisplayModel(
+            OrbitHeaderDisplayInput(
+                hasPairedHosts = true,
+                agentTitle = "Refactor",
+                activeCwd = "/code/orbit",
+                hostName = "Studio",
+                hostCount = 2,
+            ),
+        )
+        val hostRepoParts = resolveOrbitHeaderSubtitleParts(hostRepoModel)
+        assertTrue(hostRepoParts.isSplit)
+        assertEquals("Studio", hostRepoParts.leadingText)
+        assertEquals("/", hostRepoParts.separator)
+        assertEquals("orbit", hostRepoParts.trailingText)
+        assertFalse(hostRepoParts.trailingIsSelectProject)
+
+        val hostWorktreeModel = resolveOrbitHeaderDisplayModel(
+            OrbitHeaderDisplayInput(
+                hasPairedHosts = true,
+                agentTitle = "Worktree",
+                activeCwd = "/code/orbit",
+                hostName = "Studio",
+                hostCount = 2,
+                gitBranch = "feat/header",
+                isWorktree = true,
+            ),
+        )
+        val hostWorktreeParts = resolveOrbitHeaderSubtitleParts(hostWorktreeModel)
+        assertTrue(hostWorktreeParts.isSplit)
+        assertEquals("Studio", hostWorktreeParts.leadingText)
+        assertEquals("·", hostWorktreeParts.separator)
+        assertEquals("feat/header", hostWorktreeParts.trailingText)
+
+        val repoBranchModel = resolveOrbitHeaderDisplayModel(
+            OrbitHeaderDisplayInput(
+                hasPairedHosts = true,
+                agentTitle = "Fix",
+                activeCwd = "/code/orbit",
+                hostName = "Studio",
+                hostCount = 1,
+                gitBranch = "main",
+            ),
+        )
+        val repoBranchParts = resolveOrbitHeaderSubtitleParts(repoBranchModel)
+        assertTrue(repoBranchParts.isSplit)
+        assertEquals("orbit", repoBranchParts.leadingText)
+        assertEquals("·", repoBranchParts.separator)
+        assertEquals("main", repoBranchParts.trailingText)
+
+        val repoOnlyModel = resolveOrbitHeaderDisplayModel(
+            OrbitHeaderDisplayInput(
+                hasPairedHosts = true,
+                agentTitle = "Fix",
+                activeCwd = "/code/orbit",
+                hostName = "Studio",
+                hostCount = 1,
+            ),
+        )
+        val repoOnlyParts = resolveOrbitHeaderSubtitleParts(repoOnlyModel)
+        assertFalse(repoOnlyParts.isSplit)
+        assertEquals("orbit", repoOnlyParts.trailingText)
     }
 }

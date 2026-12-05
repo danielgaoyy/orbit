@@ -1,12 +1,53 @@
-import {
-  TurnFileDiffSummaryDto,
-  basenameOfPath
-} from '../../model/OrbitTypes';
+import { TurnFileDiffSummaryDto } from '../../model/OrbitTypes';
 import { OrbitStageTurnModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitTheme } from '../../theme/OrbitTheme';
-import { ORBIT_COLOR, OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
+import {
+  ORBIT_COLOR,
+  OrbitInteractiveRowModifier,
+  OrbitTextModifier,
+  OrbitTokens,
+  orbitInteractiveRowBg,
+  orbitTextMeta
+} from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
+
+// Chrome-scale mono modifiers (1.45x maxFontScale) keep counters and paths aligned with
+// sibling `orbitTextMeta` chrome labels instead of jumping to 2.0x body scale.
+const CHANGES_PATH_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgPrimary,
+  FontWeight.Normal,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+
+const CHANGES_ADD_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.statusDirect,
+  FontWeight.Medium,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+
+const CHANGES_DEL_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.statusDanger,
+  FontWeight.Medium,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+
+const CHANGES_HEADER_PRESS_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
+  ORBIT_COLOR.subtleSurface,
+  ORBIT_COLOR.headerBtnPressed,
+  true
+);
+
+const CHANGES_FILE_PRESS_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
+  ORBIT_COLOR.listCard,
+  ORBIT_COLOR.headerBtnPressed,
+  true
+);
 
 @ComponentV2
 export struct StageChangesBar {
@@ -35,126 +76,197 @@ export struct StageChangesBar {
     return sum;
   }
 
+  private openDiffFile(path: string): void {
+    this.store.openTurnChangedFile(
+      path,
+      this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+      this.cwd.trim().length > 0 ? this.cwd : undefined
+    );
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private toggleExpanded(): void {
+    // Apply disclosure state synchronously without `UIContext.animateTo`: animated ListItem
+    // height changes inside `List.maintainVisibleContentPosition(true)` can jump the viewport.
+    // The GPU-compositor chevron rotation inside `OrbitDisclosureChevron` remains animated.
+    this.turn.changesExpanded = !this.turn.changesExpanded;
+    this.store.triggerHapticPreset('selection');
+  }
+
+  @Builder
+  private renderHeaderContent(): void {
+    OrbitIcon({
+      icon: $r('app.media.ic_lucide_file_code_2'),
+      iconSize: 13,
+      iconColor: ORBIT_COLOR.iconSecondary
+    })
+
+    if (this.turn.turnDiffs.length === 1) {
+      Text(this.turn.turnDiffs[0].path)
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .ellipsisMode(EllipsisMode.CENTER)
+        .layoutWeight(1)
+    } else {
+      Text($r('app.string.stage_files_changed', this.turn.turnDiffs.length))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+    }
+
+    if (this.totalAdditions > 0) {
+      Text(`+${this.totalAdditions}`)
+        .attributeModifier(CHANGES_ADD_MONO_MOD)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+    }
+    if (this.totalDeletions > 0) {
+      Text(`-${this.totalDeletions}`)
+        .attributeModifier(CHANGES_DEL_MONO_MOD)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+    }
+
+    if (this.turn.turnDiffs.length === 1) {
+      Text($r('app.string.stage_review_changes'))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .maxLines(1)
+        .flexShrink(0)
+    }
+
+    OrbitDisclosureChevron({
+      expanded: this.turn.turnDiffs.length > 1 && this.turn.changesExpanded,
+      iconSize: 12,
+      slotSize: 16,
+      iconColor: ORBIT_COLOR.fgMuted
+    })
+  }
+
   build() {
     if (this.turn.turnDiffs.length > 0) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_file_code_2'),
-            iconSize: 13,
-            iconColor: ORBIT_COLOR.iconSecondary
-          })
-
+      Column() {
+        Column({ space: 0 }) {
           if (this.turn.turnDiffs.length === 1) {
-            Text(
-              this.turn.turnDiffs[0].path.length > 0
-                ? this.turn.turnDiffs[0].path
-                : basenameOfPath(this.turn.turnDiffs[0].path)
-            )
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              this.renderHeaderContent()
+            }
+            .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_SM,
+              bottom: OrbitTokens.SPACE_SM
+            })
+            .attributeModifier(CHANGES_HEADER_PRESS_MOD)
+            .hoverEffect(HoverEffect.Highlight)
+            .alignItems(VerticalAlign.Center)
+            .accessibilityGroup(true)
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .accessibilityText(this.turn.turnDiffs[0].path)
+            .accessibilityDescription($r('app.string.stage_review_changes'))
+            .onClick((): void => {
+              this.openDiffFile(this.turn.turnDiffs[0].path);
+            })
           } else {
-            Text($r('app.string.stage_files_changed', this.turn.turnDiffs.length))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              this.renderHeaderContent()
+            }
+            .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_SM,
+              bottom: OrbitTokens.SPACE_SM
+            })
+            .attributeModifier(CHANGES_HEADER_PRESS_MOD)
+            .hoverEffect(HoverEffect.Highlight)
+            .alignItems(VerticalAlign.Center)
+            .accessibilityGroup(true)
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .accessibilityText($r('app.string.stage_files_changed', this.turn.turnDiffs.length))
+            .accessibilityDescription(
+              this.turn.changesExpanded
+                ? $r('app.string.action_collapse')
+                : $r('app.string.action_expand')
+            )
+            .onClick((): void => {
+              this.toggleExpanded();
+            })
           }
 
-          if (this.totalAdditions > 0) {
-            Text(`+${this.totalAdditions}`)
-              .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDirect, FontWeight.Medium))
-          }
-          if (this.totalDeletions > 0) {
-            Text(`-${this.totalDeletions}`)
-              .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDanger, FontWeight.Medium))
-          }
+          if (this.turn.turnDiffs.length > 1 && this.turn.changesExpanded) {
+            Repeat<TurnFileDiffSummaryDto>(this.turn.turnDiffs)
+              .each((ri: RepeatItem<TurnFileDiffSummaryDto>): void => {
+                Column({ space: 0 }) {
+                  Divider()
+                    .color(ORBIT_COLOR.hairline)
+                    .strokeWidth(OrbitTokens.HAIRLINE)
+                    .width('100%')
 
-          if (this.turn.turnDiffs.length === 1) {
-            Text($r('app.string.stage_review_changes'))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-              .flexShrink(0)
-          }
+                  Row({ space: OrbitTokens.SPACE_SM }) {
+                    Text(ri.item.path)
+                      .attributeModifier(CHANGES_PATH_MONO_MOD)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .ellipsisMode(EllipsisMode.CENTER)
+                      .layoutWeight(1)
 
-          OrbitDisclosureChevron({
-            expanded: this.turn.turnDiffs.length > 1 && this.turn.changesExpanded,
-            iconSize: 12,
-            slotSize: 16,
-            iconColor: ORBIT_COLOR.fgMuted
-          })
-        }
-        .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .backgroundColor(ORBIT_COLOR.subtleSurface)
-        .borderRadius(OrbitTokens.RADIUS_MD)
-        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-        .alignItems(VerticalAlign.Center)
-        .onClick(() => {
-          if (this.turn.turnDiffs.length === 1) {
-            this.store.openTurnChangedFile(
-              this.turn.turnDiffs[0].path,
-              this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
-              this.cwd.trim().length > 0 ? this.cwd : undefined
-            );
-            this.store.triggerHapticPreset('selection');
-            return;
-          }
-          OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
-            this.turn.changesExpanded = !this.turn.changesExpanded;
-          });
-          this.store.triggerHapticPreset('selection');
-        })
-
-        if (this.turn.turnDiffs.length > 1 && this.turn.changesExpanded) {
-          Column({ space: OrbitTokens.SPACE_XS }) {
-            ForEach(
-              this.turn.turnDiffs,
-              (diff: TurnFileDiffSummaryDto) => {
-                Row({ space: OrbitTokens.SPACE_SM }) {
-                  Text(diff.path.length > 0 ? diff.path : basenameOfPath(diff.path))
-                    .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
-
-                  if (diff.additions > 0) {
-                    Text(`+${diff.additions}`)
-                      .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDirect, FontWeight.Medium))
+                    if (ri.item.additions > 0) {
+                      Text(`+${ri.item.additions}`)
+                        .attributeModifier(CHANGES_ADD_MONO_MOD)
+                        .fontFeature('"tnum" 1')
+                        .maxLines(1)
+                        .flexShrink(0)
+                    }
+                    if (ri.item.deletions > 0) {
+                      Text(`-${ri.item.deletions}`)
+                        .attributeModifier(CHANGES_DEL_MONO_MOD)
+                        .fontFeature('"tnum" 1')
+                        .maxLines(1)
+                        .flexShrink(0)
+                    }
                   }
-                  if (diff.deletions > 0) {
-                    Text(`-${diff.deletions}`)
-                      .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDanger, FontWeight.Medium))
-                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({
+                    left: OrbitTokens.SPACE_MD,
+                    right: OrbitTokens.SPACE_MD,
+                    top: OrbitTokens.SPACE_SM,
+                    bottom: OrbitTokens.SPACE_SM
+                  })
+                  .attributeModifier(CHANGES_FILE_PRESS_MOD)
+                  .hoverEffect(HoverEffect.Highlight)
+                  .alignItems(VerticalAlign.Center)
+                  .accessibilityGroup(true)
+                  .accessibilityRole(AccessibilityRoleType.BUTTON)
+                  .accessibilityText(ri.item.path)
+                  .accessibilityDescription($r('app.string.stage_review_changes'))
+                  .onClick((): void => {
+                    this.openDiffFile(ri.item.path);
+                  })
                 }
                 .width('100%')
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                .backgroundColor(ORBIT_COLOR.listCard)
-                .borderRadius(OrbitTokens.RADIUS_SM)
-                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-                .alignItems(VerticalAlign.Center)
-                .onClick(() => {
-                  this.store.openTurnChangedFile(
-                    diff.path,
-                    this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
-                    this.cwd.trim().length > 0 ? this.cwd : undefined
-                  );
-                  this.store.triggerHapticPreset('selection');
-                })
-              },
-              (diff: TurnFileDiffSummaryDto): string => `diff_${diff.path}_${diff.additions}_${diff.deletions}`
-            )
+              })
+              .key((diff: TurnFileDiffSummaryDto, index: number): string =>
+                diff.path.length > 0 ? `diff_${diff.path}` : `diff_idx_${index}`
+              )
           }
-          .width('100%')
-          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
+        .width('100%')
+        .backgroundColor(ORBIT_COLOR.listCard)
+        .borderRadius(OrbitTokens.RADIUS_MD)
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+        .clip(true)
       }
       .width('100%')
       .padding({ top: OrbitTokens.SPACE_XS })
-      .clip(true)
     }
   }
 }

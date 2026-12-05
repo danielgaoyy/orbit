@@ -19,21 +19,20 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -46,6 +45,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,24 +54,29 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
@@ -78,10 +84,18 @@ import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitScopedOutcome
 import dev.orbit.android.store.previewRewindAgentParity
 import dev.orbit.android.store.rewindAgentParity
+import dev.orbit.android.ui.theme.LocalOrbitAppInForeground
+import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
+import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMenuActionRow
+import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
+import dev.orbit.android.ui.theme.rememberAmbientMotionActive
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import dev.orbit.android.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -139,21 +153,22 @@ private val LEGACY_WORKFLOW_BLOCK_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 private val LEADING_SLASH_REGEX = Regex("""^/(plan|review|compact)(?:\s+([\s\S]*))?$""", RegexOption.IGNORE_CASE)
+private val LEGACY_PARAGRAPH_SPLIT_REGEX = Regex("""\n\n(?![`>-])""")
+private val LEGACY_PROMPT_MARKERS = listOf(
+    "Attached image file:",
+    "Referenced workspace files:",
+    "Working Tree Diff:",
+    "Staged Diff:",
+    "Active terminal output:",
+    "Reference `",
+    "Quoted diff lines:",
+    "Quoted assistant context:",
+)
 
 internal fun cleanLegacyPromptText(rawText: String): Pair<String, String?> {
     var working = rawText.replace(LEGACY_WORKFLOW_BLOCK_REGEX, "").trim()
 
-    val markers = listOf(
-        "Attached image file:",
-        "Referenced workspace files:",
-        "Working Tree Diff:",
-        "Staged Diff:",
-        "Active terminal output:",
-        "Reference `",
-        "Quoted diff lines:",
-        "Quoted assistant context:",
-    )
-    if (markers.any { working.startsWith(it) } && working.contains("\n\n")) {
+    if (LEGACY_PROMPT_MARKERS.any { working.startsWith(it) } && working.contains("\n\n")) {
         val userTagStart = working.indexOf("<USER_REQUEST>")
         working = if (userTagStart >= 0) {
             working.substring(userTagStart)
@@ -161,10 +176,10 @@ internal fun cleanLegacyPromptText(rawText: String): Pair<String, String?> {
                 .removeSuffix("</USER_REQUEST>")
                 .trim()
         } else {
-            val segments = working.split(Regex("""\n\n(?![`>-])"""))
+            val segments = working.split(LEGACY_PARAGRAPH_SPLIT_REGEX)
             segments.lastOrNull { seg ->
                 val s = seg.trim()
-                s.isNotEmpty() && markers.none { s.startsWith(it) } && !s.startsWith("```")
+                s.isNotEmpty() && LEGACY_PROMPT_MARKERS.none { s.startsWith(it) } && !s.startsWith("```")
             }?.trim().orEmpty()
         }
     }
@@ -222,6 +237,109 @@ private fun semanticLucideStepIcon(
     FfiToolStepKind.SUBAGENT -> OrbitLucideIcons.Bot
     FfiToolStepKind.GENERIC, null -> OrbitLucideIcons.Wrench
 }
+
+private val OrbitCompactIconRipple = ripple(bounded = true)
+
+/**
+ * Draws the `1.dp` vertical step hairline in O(1) without `IntrinsicSize.Min`, avoiding
+ * double-measure passes and `SubcomposeLayout` intrinsic-measurement crashes on inline diagrams.
+ */
+private fun Modifier.orbitHairlineStepRail(hairlineColor: Color): Modifier = this
+    .drawBehind {
+        val strokePx = 1.dp.toPx()
+        val insetX = 6.dp.toPx() + strokePx * 0.5f
+        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - insetX else insetX
+        drawLine(
+            color = hairlineColor,
+            start = Offset(x, 0f),
+            end = Offset(x, size.height),
+            strokeWidth = strokePx,
+        )
+    }
+    .padding(start = 19.dp) // 6.dp inset + 1.dp rail + 12.dp (OrbitSpacing.md) gap
+
+/**
+ * Compact circular action button pairing a calm `32.dp` visual ripple circle inside a full
+ * `48.dp` Material 3 hit container with merged `Role.Button` semantics.
+ */
+@Composable
+private fun OrbitCompactIconAction(
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    visualSize: Dp = 32.dp,
+    hitSize: Dp = OrbitSpacing.touchTarget,
+    hapticTier: OrbitHapticTier = OrbitHapticTier.ACTION,
+    enabled: Boolean = true,
+    stateDescription: String? = null,
+    content: @Composable () -> Unit,
+) {
+    val haptics = rememberOrbitHaptics()
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .size(hitSize)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = contentDescription
+                if (stateDescription != null) {
+                    this.stateDescription = stateDescription
+                }
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = {
+                    haptics.perform(hapticTier)
+                    onClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(visualSize)
+                .clip(CircleShape)
+                .indication(interactionSource, OrbitCompactIconRipple),
+            contentAlignment = Alignment.Center,
+        ) {
+            content()
+        }
+    }
+}
+
+/**
+ * Disclosure chevron deferring rotation reads to the draw/layer phase (`graphicsLayer`)
+ * using [OrbitMotion.uiSpec] with reduced-motion compliance (zero parent recomposition per frame).
+ */
+@Composable
+private fun OrbitDisclosureChevron(
+    expanded: Boolean,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 14.dp,
+    label: String = "disclosure_chevron",
+) {
+    val reducedMotion = rememberReducedMotion()
+    val rotationState = animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = OrbitMotion.uiSpec(reducedMotion),
+        label = label,
+    )
+    OrbitLucideIcon(
+        iconRes = OrbitLucideIcons.ChevronRight,
+        contentDescription = null,
+        tint = tint,
+        size = size,
+        modifier = modifier.graphicsLayer {
+            rotationZ = rotationState.value
+        },
+    )
+}
+
+private fun disclosureStateText(expanded: Boolean): String =
+    if (expanded) "Expanded" else "Collapsed"
 
 @Composable
 internal fun StageCompactionDividerRow(
@@ -328,7 +446,7 @@ internal fun StageWorkingRow(
         BreathingDot(color = colors.primary)
         Text(
             text = label.ifBlank { stringResource(R.string.stage_w1_working) },
-            style = typography.subheadMedium,
+            style = typography.subheadTabular,
             color = colors.fgSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -361,7 +479,7 @@ internal fun StagePromptBubbleRow(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
     val stageLinkHandler = LocalStageLinkHandler.current
 
     val effectiveBadges = remember(prompt.badges, prompt.inferredBadges) {
@@ -417,11 +535,7 @@ internal fun StagePromptBubbleRow(
     }
 
     val bubbleShape = RoundedCornerShape(20.dp)
-    val hairlineColor = if (colors.isDark) {
-        Color.White.copy(alpha = 0.09f)
-    } else {
-        Color.Black.copy(alpha = 0.075f)
-    }
+    val hairlineColor = colors.borderDefault
     val timestampSecs = (prompt.timestampMs ?: 0L) / 1000L
     val relTime = remember(timestampSecs) {
         if (timestampSecs > 0L) OrbitFormatters.relativeTimeLabel(timestampSecs) else ""
@@ -552,17 +666,30 @@ internal fun StagePromptBubbleRow(
                     }
 
                     if (exceedsMaxLines) {
-                        Text(
-                            text = stringResource(
-                                if (expanded) R.string.stage_w1_show_less else R.string.stage_w1_show_more
-                            ),
-                            style = typography.metaMedium,
-                            color = colors.fgSecondary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { expanded = !expanded }
-                                .padding(vertical = 2.dp),
+                        val toggleLabel = stringResource(
+                            if (expanded) R.string.stage_w1_show_less else R.string.stage_w1_show_more
                         )
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(6.dp))
+                                .semantics(mergeDescendants = true) {
+                                    stateDescription = disclosureStateText(expanded)
+                                }
+                                .clickable(role = Role.Button) {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    expanded = !expanded
+                                }
+                                .heightIn(min = 36.dp)
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            Text(
+                                text = toggleLabel,
+                                style = typography.metaMedium,
+                                color = colors.fgSecondary,
+                            )
+                        }
                     }
                 }
             }
@@ -573,59 +700,53 @@ internal fun StagePromptBubbleRow(
         val canRewind = showRewindAction && anchorSeq > 0uL && onRequestRewind != null
         if (relTime.isNotEmpty() || canCopy || canRewind) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(end = 4.dp),
             ) {
                 if (relTime.isNotEmpty()) {
                     Text(
                         text = relTime,
                         style = typography.meta,
                         color = colors.fgMuted,
-                        modifier = Modifier.padding(end = 4.dp),
+                        modifier = Modifier.padding(end = 2.dp),
                     )
                 }
                 if (canCopy) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (onCopyPrompt != null) {
-                                    onCopyPrompt(copyPayload)
-                                } else {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", copyPayload))
-                                }
-                                copied = true
-                            },
-                        contentAlignment = Alignment.Center,
+                    OrbitCompactIconAction(
+                        contentDescription = stringResource(
+                            if (copied) R.string.nav_copied else R.string.nav_copy
+                        ),
+                        onClick = {
+                            if (onCopyPrompt != null) {
+                                onCopyPrompt(copyPayload)
+                            } else {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", copyPayload))
+                            }
+                            copied = true
+                        },
                     ) {
                         OrbitLucideIcon(
                             iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                            contentDescription = stringResource(R.string.nav_copy),
+                            contentDescription = null,
                             tint = if (copied) colors.directAdded else colors.fgMuted,
-                            size = 13.dp,
+                            size = 14.dp,
                         )
                     }
                 }
                 if (canRewind) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onRequestRewind?.invoke(anchorSeq, copyPayload)
-                            },
-                        contentAlignment = Alignment.Center,
+                    OrbitCompactIconAction(
+                        contentDescription = stringResource(R.string.stage_w1_undo_to_here),
+                        hapticTier = OrbitHapticTier.WARNING,
+                        onClick = {
+                            onRequestRewind?.invoke(anchorSeq, copyPayload)
+                        },
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.Undo2,
-                            contentDescription = stringResource(R.string.stage_w1_undo_to_here),
+                            contentDescription = null,
                             tint = colors.fgMuted,
-                            size = 13.dp,
+                            size = 14.dp,
                         )
                     }
                 }
@@ -649,7 +770,7 @@ internal fun DelegatedPromptBubbleRow(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
     val sourceTitle = (message.displaySourceTitle ?: message.sourceTitle)?.trim().orEmpty()
     val sourceAgentId = (message.displaySourceAgentId ?: message.sourceAgentId)?.takeIf { it.isNotBlank() }
     val targetHostId = (message.displaySourceHostId ?: message.sourceHostId)?.takeIf { it.isNotBlank() } ?: currentHostId
@@ -696,21 +817,25 @@ internal fun DelegatedPromptBubbleRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val canOpenSource = sourceAgentId != null && !targetHostId.isNullOrBlank() && onOpenSourceAgent != null
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(6.dp))
                         .then(
-                            if (sourceAgentId != null && !targetHostId.isNullOrBlank() && onOpenSourceAgent != null) {
-                                Modifier.clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onOpenSourceAgent(targetHostId, sourceAgentId)
-                                }
-                            } else {
+                            if (canOpenSource) {
                                 Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(role = Role.Button) {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        onOpenSourceAgent?.invoke(targetHostId.orEmpty(), sourceAgentId.orEmpty())
+                                    }
+                                    .heightIn(min = 36.dp)
+                                    .padding(vertical = 6.dp)
+                            } else {
+                                Modifier.padding(vertical = 4.dp)
                             }
-                        )
-                        .padding(vertical = 2.dp),
+                        ),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -734,43 +859,39 @@ internal fun DelegatedPromptBubbleRow(
                 }
 
                 if (resolvedBody.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("delegated_directive", resolvedBody))
-                                copied = true
-                            },
-                        contentAlignment = Alignment.Center,
+                    OrbitCompactIconAction(
+                        contentDescription = stringResource(
+                            if (copied) R.string.nav_copied else R.string.nav_copy
+                        ),
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("delegated_directive", resolvedBody))
+                            copied = true
+                        },
                     ) {
                         OrbitLucideIcon(
                             iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                            contentDescription = stringResource(R.string.nav_copy),
+                            contentDescription = null,
                             tint = if (copied) colors.directAdded else colors.fgMuted,
-                            size = 12.dp,
+                            size = 13.dp,
                         )
                     }
                 }
 
                 if (isLong) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                expanded = !expanded
-                            },
-                        contentAlignment = Alignment.Center,
+                    OrbitCompactIconAction(
+                        contentDescription = stringResource(
+                            if (expanded) R.string.stage_w1_show_less else R.string.stage_w1_show_more
+                        ),
+                        hapticTier = OrbitHapticTier.SELECTION,
+                        stateDescription = disclosureStateText(expanded),
+                        onClick = { expanded = !expanded },
                     ) {
-                        OrbitLucideIcon(
-                            iconRes = if (expanded) OrbitLucideIcons.ChevronDown else OrbitLucideIcons.ChevronRight,
-                            contentDescription = null,
+                        OrbitDisclosureChevron(
+                            expanded = expanded,
                             tint = colors.fgMuted,
                             size = 13.dp,
+                            label = "delegated_directive_chevron",
                         )
                     }
                 }
@@ -785,7 +906,14 @@ internal fun DelegatedPromptBubbleRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { expanded = true },
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = stringResource(R.string.stage_w1_show_more),
+                        ) {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            expanded = true
+                        },
                 )
             } else {
                 MarkdownBlocks(
@@ -813,15 +941,24 @@ internal fun DelegatedPromptBubbleRow(
                             color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.fgMuted,
                         )
                         if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
-                            Text(
-                                text = stringResource(R.string.stage_interrupt_deliver),
-                                style = typography.metaMedium,
-                                color = colors.primary,
+                            Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(6.dp))
-                                    .clickable(onClick = onInterruptDeliver)
-                                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                            )
+                                    .clickable(role = Role.Button) {
+                                        haptics.perform(OrbitHapticTier.ACTION)
+                                        onInterruptDeliver()
+                                    }
+                                    .heightIn(min = 36.dp)
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.stage_interrupt_deliver),
+                                    style = typography.metaMedium,
+                                    color = colors.primary,
+                                )
+                            }
                         }
                     }
                     if (relTime.isNotEmpty()) {
@@ -843,6 +980,7 @@ internal fun DelegatedPromptBubbleRow(
  * and lets the user choose `Undo messages` or `Undo & restore files`, restoring the original
  * prompt text into Composer.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RewindConfirmationDialog(
     hostId: String,
@@ -1007,7 +1145,7 @@ internal fun RewindConfirmationDialog(
                                         style = typography.code,
                                         color = colors.fgPrimary,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                        overflow = TextOverflow.MiddleEllipsis,
                                         modifier = Modifier.weight(1f),
                                     )
                                     if (file.additions > 0u) {
@@ -1071,7 +1209,10 @@ internal fun RewindConfirmationDialog(
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+            ) {
                 TextButton(
                     enabled = !executing,
                     onClick = { executeRewind(restoreFiles = false) },
@@ -1079,6 +1220,8 @@ internal fun RewindConfirmationDialog(
                     Text(
                         text = stringResource(R.string.stage_w1_rewind_messages_only),
                         color = if (affectedFiles.isNotEmpty()) colors.fgPrimary else colors.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (affectedFiles.isNotEmpty()) {
@@ -1089,6 +1232,8 @@ internal fun RewindConfirmationDialog(
                         Text(
                             text = stringResource(R.string.stage_w1_rewind_restore_files),
                             color = colors.dangerRemoved,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1104,7 +1249,7 @@ private fun PromptBadgePill(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
     val iconRes: Int = when (badge.kind) {
         "image" -> OrbitLucideIcons.Image
         "git_diff", "git" -> OrbitLucideIcons.FileDiff
@@ -1116,20 +1261,23 @@ private fun PromptBadgePill(
     val shape = RoundedCornerShape(7.dp)
     Row(
         modifier = Modifier
+            .then(if (onClick != null) Modifier.minimumInteractiveComponentSize() else Modifier)
             .clip(shape)
             .background(colors.subtleFill, shape)
             .border(OrbitSpacing.hairline, colors.hairline, shape)
             .then(
                 if (onClick != null) {
-                    Modifier.clickable {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onClick()
-                    }
-                } else {
                     Modifier
+                        .clickable(role = Role.Button) {
+                            haptics.perform(OrbitHapticTier.ACTION)
+                            onClick()
+                        }
+                        .heightIn(min = 36.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                } else {
+                    Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                 }
-            )
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            ),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1144,7 +1292,7 @@ private fun PromptBadgePill(
             style = typography.metaMedium,
             color = if (onClick != null) colors.primary else colors.fgSecondary,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            overflow = if (badge.kind == "file") TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
         )
     }
 }
@@ -1154,11 +1302,14 @@ internal fun StageTurnFooterRow(
     row: StageDisplayRow.TurnFooter,
     onCopy: (String) -> Unit,
     modifier: Modifier = Modifier,
+    canFork: Boolean = false,
+    canForkWorktree: Boolean = false,
+    onFork: ((upToSeq: ULong?, worktree: Boolean) -> Unit)? = null,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
     var copied by remember(row.stableKey) { mutableStateOf(false) }
+    var forkMenuExpanded by remember(row.stableKey) { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -1171,32 +1322,78 @@ internal fun StageTurnFooterRow(
     val relTime = remember(timestampSecs) {
         if (timestampSecs > 0L) OrbitFormatters.relativeTimeLabel(timestampSecs) else ""
     }
+    val effectiveForkSeq = if (row.isLastTurn) null else row.forkUpToSeq
+    val showFork = canFork && onFork != null && (row.isLastTurn || row.forkUpToSeq != null)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
             .padding(top = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (row.replyText.isNotBlank()) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .clickable {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCopy(row.replyText)
-                        copied = true
-                    },
-                contentAlignment = Alignment.Center,
+            OrbitCompactIconAction(
+                contentDescription = stringResource(
+                    if (copied) R.string.nav_copied else R.string.nav_copy
+                ),
+                onClick = {
+                    onCopy(row.replyText)
+                    copied = true
+                },
             ) {
                 OrbitLucideIcon(
                     iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                    contentDescription = stringResource(R.string.nav_copy),
+                    contentDescription = null,
                     tint = if (copied) colors.directAdded else colors.fgMuted,
                     size = 14.dp,
                 )
+            }
+        }
+        if (showFork) {
+            Box {
+                OrbitCompactIconAction(
+                    contentDescription = stringResource(R.string.nav_fork_conversation),
+                    onClick = {
+                        if (canForkWorktree) {
+                            forkMenuExpanded = true
+                        } else {
+                            onFork?.invoke(effectiveForkSeq, false)
+                        }
+                    },
+                ) {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.GitFork,
+                        contentDescription = null,
+                        tint = colors.fgMuted,
+                        size = 14.dp,
+                    )
+                }
+                if (canForkWorktree) {
+                    OrbitCompactDropdownMenu(
+                        expanded = forkMenuExpanded,
+                        onDismissRequest = { forkMenuExpanded = false },
+                        width = 240.dp,
+                    ) {
+                        OrbitMenuActionRow(
+                            title = stringResource(R.string.nav_fork_conversation),
+                            lucideIconRes = OrbitLucideIcons.GitFork,
+                            onClick = {
+                                forkMenuExpanded = false
+                                onFork?.invoke(effectiveForkSeq, false)
+                            },
+                        )
+                        OrbitMenuActionRow(
+                            title = stringResource(R.string.nav_fork_conversation),
+                            subtitle = stringResource(R.string.wave1_shell_sidebar_create_ws_worktree),
+                            lucideIconRes = OrbitLucideIcons.GitBranch,
+                            onClick = {
+                                forkMenuExpanded = false
+                                onFork?.invoke(effectiveForkSeq, true)
+                            },
+                        )
+                    }
+                }
             }
         }
         if (relTime.isNotEmpty()) {
@@ -1204,14 +1401,65 @@ internal fun StageTurnFooterRow(
                 text = relTime,
                 style = typography.meta,
                 color = colors.fgMuted,
+                modifier = Modifier.padding(start = 2.dp),
             )
         }
     }
 }
 
+@Composable
+private fun ThinkingHeaderLabel(
+    stableKey: String,
+    isActive: Boolean,
+    startedAtMs: Long,
+    thoughtDurationMs: Long,
+    headline: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val inForeground = LocalOrbitAppInForeground.current
+    var liveElapsedSec by remember(stableKey, isActive, startedAtMs) {
+        val initial = if (isActive && startedAtMs > 0L) {
+            ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        mutableLongStateOf(initial)
+    }
+    LaunchedEffect(stableKey, isActive, startedAtMs, inForeground) {
+        if (!isActive || !inForeground) return@LaunchedEffect
+        val baseStart = if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
+        while (true) {
+            liveElapsedSec = ((System.currentTimeMillis() - baseStart) / 1000L).coerceAtLeast(0L)
+            delay(1000L)
+        }
+    }
+    val label = when {
+        isActive -> {
+            val base = stringResource(R.string.stage_w1_thinking_active)
+            if (liveElapsedSec > 0L) "$base ${formatElapsedDurationSec(liveElapsedSec)}" else base
+        }
+        thoughtDurationMs >= 1000L -> stringResource(
+            R.string.stage_w1_thought_for,
+            formatElapsedDurationSec(thoughtDurationMs / 1000L),
+        )
+        headline.isNotBlank() -> headline
+        else -> stringResource(R.string.stage_w1_thought_about_it)
+    }
+    Text(
+        text = label,
+        style = typography.subheadTabular,
+        color = colors.fgSecondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
 /**
  * Single-thought 1-tap direct expand row (`H-17`): skips any redundant outer wrapper and reveals
- * the thought text directly on tap, with a live elapsed timer while streaming.
+ * the thought text directly on tap, with a live elapsed timer isolated to [ThinkingHeaderLabel].
  */
 @Composable
 internal fun StageThinkingRow(
@@ -1220,55 +1468,32 @@ internal fun StageThinkingRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
+    val reducedMotion = rememberReducedMotion()
     var expanded by rememberSaveable(row.stableKey) { mutableStateOf(false) }
     val hasBody = row.item.text.isNotBlank()
-
-    var liveElapsedSec by remember(row.stableKey, row.isActive, row.startedAtMs) {
-        val initial = if (row.isActive && row.startedAtMs > 0L) {
-            ((System.currentTimeMillis() - row.startedAtMs) / 1000L).coerceAtLeast(0L)
-        } else {
-            0L
-        }
-        mutableLongStateOf(initial)
-    }
-    LaunchedEffect(row.stableKey, row.isActive, row.startedAtMs) {
-        if (!row.isActive) return@LaunchedEffect
-        val baseStart = if (row.startedAtMs > 0L) row.startedAtMs else System.currentTimeMillis()
-        while (true) {
-            liveElapsedSec = ((System.currentTimeMillis() - baseStart) / 1000L).coerceAtLeast(0L)
-            delay(1000L)
-        }
-    }
-
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 90f else 0f,
-        animationSpec = tween(durationMillis = 160),
-        label = "single_think_chevron",
-    )
-
-    val label = when {
-        row.isActive -> {
-            val base = stringResource(R.string.stage_w1_thinking_active)
-            if (liveElapsedSec > 0L) "$base ${formatElapsedDurationSec(liveElapsedSec)}" else base
-        }
-        row.thoughtDurationMs >= 1000L -> stringResource(
-            R.string.stage_w1_thought_for,
-            formatElapsedDurationSec(row.thoughtDurationMs / 1000L),
-        )
-        row.item.headline.isNotBlank() -> row.item.headline
-        else -> stringResource(R.string.stage_w1_thought_about_it)
-    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = hasBody) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    expanded = !expanded
-                }
-                .padding(vertical = 4.dp, horizontal = 2.dp),
+                .then(
+                    if (hasBody) {
+                        Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .semantics(mergeDescendants = true) {
+                                stateDescription = disclosureStateText(expanded)
+                            }
+                            .clickable(role = Role.Button) {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                expanded = !expanded
+                            }
+                            .heightIn(min = 36.dp)
+                            .padding(vertical = 6.dp, horizontal = 2.dp)
+                    } else {
+                        Modifier.padding(vertical = 6.dp, horizontal = 2.dp)
+                    }
+                ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         ) {
@@ -1282,20 +1507,20 @@ internal fun StageThinkingRow(
                     size = 14.dp,
                 )
             }
-            Text(
-                text = label,
-                style = typography.subheadMedium,
-                color = colors.fgSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            ThinkingHeaderLabel(
+                stableKey = row.stableKey,
+                isActive = row.isActive,
+                startedAtMs = row.startedAtMs,
+                thoughtDurationMs = row.thoughtDurationMs,
+                headline = row.item.headline,
+                modifier = Modifier.weight(1f, fill = false),
             )
             if (hasBody) {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.ChevronRight,
-                    contentDescription = null,
+                OrbitDisclosureChevron(
+                    expanded = expanded,
                     tint = colors.fgMuted,
                     size = 14.dp,
-                    modifier = Modifier.rotate(chevronRotation),
+                    label = "single_think_chevron",
                 )
             }
         }
@@ -1303,34 +1528,123 @@ internal fun StageThinkingRow(
         if (hasBody) {
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
-                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
+                enter = expandVertically(
+                    animationSpec = OrbitMotion.uiSpec(reducedMotion),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                exit = shrinkVertically(
+                    animationSpec = OrbitMotion.exitSpec(reducedMotion),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(OrbitMotion.exitSpec(reducedMotion)),
             ) {
-                Row(
+                SelectionContainer(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = OrbitSpacing.xs)
-                        .height(IntrinsicSize.Min),
+                        .orbitHairlineStepRail(colors.hairline),
                 ) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .fillMaxHeight()
-                            .background(colors.hairline),
+                    Text(
+                        text = row.item.text.trim(),
+                        style = typography.meta,
+                        color = colors.fgSecondary,
                     )
-                    Spacer(modifier = Modifier.width(OrbitSpacing.md))
-                    SelectionContainer(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = row.item.text.trim(),
-                            style = typography.meta,
-                            color = colors.fgSecondary,
-                        )
-                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun StepGroupHeaderLabel(
+    stableKey: String,
+    isActive: Boolean,
+    startedAtMs: Long,
+    thoughtOnly: Boolean,
+    disclosureMode: StepDisclosureMode,
+    workSummaryLabel: String,
+    workSummaryLiveLabel: String,
+    workDurationMs: Long,
+    thoughtDurationMs: Long,
+    stepCount: Int,
+    unrecoveredFailureCount: Int,
+    workSummaryIncludesFailure: Boolean,
+    hasUnrecoveredFailure: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val inForeground = LocalOrbitAppInForeground.current
+    var liveElapsedSec by remember(stableKey, isActive, startedAtMs) {
+        val initial = if (isActive && startedAtMs > 0L) {
+            ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        mutableLongStateOf(initial)
+    }
+    LaunchedEffect(stableKey, isActive, startedAtMs, inForeground) {
+        if (!isActive || !inForeground) return@LaunchedEffect
+        val baseStart = if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
+        while (true) {
+            liveElapsedSec = ((System.currentTimeMillis() - baseStart) / 1000L).coerceAtLeast(0L)
+            delay(1000L)
+        }
+    }
+    val baseLabel = when {
+        isActive -> {
+            val raw = if (thoughtOnly) {
+                stringResource(R.string.stage_w1_thinking_active)
+            } else {
+                workSummaryLiveLabel.ifBlank { stringResource(R.string.stage_w1_working) }
+            }
+            if (liveElapsedSec > 0L) "$raw · ${formatElapsedDurationSec(liveElapsedSec)}" else raw
+        }
+        thoughtOnly -> {
+            if (thoughtDurationMs >= 1000L) {
+                stringResource(
+                    R.string.stage_w1_thought_for,
+                    formatElapsedDurationSec(thoughtDurationMs / 1000L),
+                )
+            } else {
+                stringResource(R.string.stage_w1_thought_process)
+            }
+        }
+        disclosureMode == StepDisclosureMode.WORKED -> {
+            if (workDurationMs >= 1000L) {
+                stringResource(
+                    R.string.stage_w1_worked_for,
+                    formatElapsedDurationSec(workDurationMs / 1000L),
+                )
+            } else {
+                stringResource(R.string.stage_w1_worked)
+            }
+        }
+        else -> {
+            workSummaryLabel.ifBlank {
+                if (workDurationMs >= 1000L) {
+                    stringResource(
+                        R.string.stage_w1_worked_for,
+                        formatElapsedDurationSec(workDurationMs / 1000L),
+                    )
+                } else {
+                    "$stepCount steps"
+                }
+            }
+        }
+    }
+    val failedSuffix = if (hasUnrecoveredFailure && !workSummaryIncludesFailure) {
+        " · ${stringResource(R.string.stage_w1_failed_count_suffix, unrecoveredFailureCount)}"
+    } else {
+        ""
+    }
+    Text(
+        text = "$baseLabel$failedSuffix",
+        style = typography.subheadTabular,
+        color = if (hasUnrecoveredFailure) colors.dangerRemoved else colors.fgSecondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
 }
 
 /**
@@ -1353,8 +1667,8 @@ internal fun StageStepGroupRow(
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
+    val reducedMotion = rememberReducedMotion()
 
     // 0 = untouched, 1 = user expanded, -1 = user collapsed; keyed by globally stable row key.
     var userExpandState by rememberSaveable(row.stableKey) { mutableIntStateOf(0) }
@@ -1365,80 +1679,8 @@ internal fun StageStepGroupRow(
         autoOpenForError = row.autoOpenForError,
     )
 
-    var liveElapsedSec by remember(row.stableKey, row.isActive, row.startedAtMs) {
-        val initial = if (row.isActive && row.startedAtMs > 0L) {
-            ((System.currentTimeMillis() - row.startedAtMs) / 1000L).coerceAtLeast(0L)
-        } else {
-            0L
-        }
-        mutableLongStateOf(initial)
-    }
-    LaunchedEffect(row.stableKey, row.isActive, row.startedAtMs) {
-        if (!row.isActive) return@LaunchedEffect
-        val baseStart = if (row.startedAtMs > 0L) row.startedAtMs else System.currentTimeMillis()
-        while (true) {
-            liveElapsedSec = ((System.currentTimeMillis() - baseStart) / 1000L).coerceAtLeast(0L)
-            delay(1000L)
-        }
-    }
-
     val thoughtOnly = remember(row.items) { isThoughtOnlyStepGroup(row.items) }
-    val baseLabel = when {
-        row.isActive -> {
-            val raw = if (thoughtOnly) {
-                stringResource(R.string.stage_w1_thinking_active)
-            } else {
-                row.workSummaryLiveLabel.ifBlank { stringResource(R.string.stage_w1_working) }
-            }
-            if (liveElapsedSec > 0L) "$raw · ${formatElapsedDurationSec(liveElapsedSec)}" else raw
-        }
-        thoughtOnly -> {
-            if (row.thoughtDurationMs >= 1000L) {
-                stringResource(
-                    R.string.stage_w1_thought_for,
-                    formatElapsedDurationSec(row.thoughtDurationMs / 1000L),
-                )
-            } else {
-                stringResource(R.string.stage_w1_thought_process)
-            }
-        }
-        row.disclosureMode == StepDisclosureMode.WORKED -> {
-            if (row.workDurationMs >= 1000L) {
-                stringResource(
-                    R.string.stage_w1_worked_for,
-                    formatElapsedDurationSec(row.workDurationMs / 1000L),
-                )
-            } else {
-                stringResource(R.string.stage_w1_worked)
-            }
-        }
-        else -> {
-            row.workSummaryLabel.ifBlank {
-                if (row.workDurationMs >= 1000L) {
-                    stringResource(
-                        R.string.stage_w1_worked_for,
-                        formatElapsedDurationSec(row.workDurationMs / 1000L),
-                    )
-                } else {
-                    "${row.items.size} steps"
-                }
-            }
-        }
-    }
-
     val hasUnrecoveredFailure = row.unrecoveredFailureCount > 0
-    val failedSuffix = if (hasUnrecoveredFailure && !row.workSummaryIncludesFailure) {
-        " · ${stringResource(R.string.stage_w1_failed_count_suffix, row.unrecoveredFailureCount)}"
-    } else {
-        ""
-    }
-    val headerLabel = "$baseLabel$failedSuffix"
-
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (effectiveExpanded) 90f else 0f,
-        animationSpec = tween(durationMillis = 170),
-        label = "step_group_chevron",
-    )
 
     val foldSlice = remember(row.items, row.foldHint, earlierStepsRevealed) {
         resolveStepFoldSlice(
@@ -1451,48 +1693,66 @@ internal fun StageStepGroupRow(
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                .semantics(mergeDescendants = true) {
+                    stateDescription = disclosureStateText(effectiveExpanded)
+                }
+                .clickable(role = Role.Button) {
+                    haptics.perform(OrbitHapticTier.SELECTION)
                     userExpandState = if (effectiveExpanded) -1 else 1
                 }
-                .padding(vertical = 4.dp, horizontal = 2.dp),
+                .heightIn(min = 36.dp)
+                .padding(vertical = 6.dp, horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         ) {
             if (row.isActive) {
                 BreathingDot(color = colors.primary)
             } else {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.ChevronRight,
-                    contentDescription = null,
+                OrbitDisclosureChevron(
+                    expanded = effectiveExpanded,
                     tint = if (hasUnrecoveredFailure) colors.dangerRemoved else colors.fgMuted,
                     size = 14.dp,
-                    modifier = Modifier.rotate(chevronRotation),
+                    label = "step_group_chevron",
                 )
             }
-            Text(
-                text = headerLabel,
-                style = typography.subheadMedium,
-                color = if (hasUnrecoveredFailure) colors.dangerRemoved else colors.fgSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            StepGroupHeaderLabel(
+                stableKey = row.stableKey,
+                isActive = row.isActive,
+                startedAtMs = row.startedAtMs,
+                thoughtOnly = thoughtOnly,
+                disclosureMode = row.disclosureMode,
+                workSummaryLabel = row.workSummaryLabel,
+                workSummaryLiveLabel = row.workSummaryLiveLabel,
+                workDurationMs = row.workDurationMs,
+                thoughtDurationMs = row.thoughtDurationMs,
+                stepCount = row.items.size,
+                unrecoveredFailureCount = row.unrecoveredFailureCount,
+                workSummaryIncludesFailure = row.workSummaryIncludesFailure,
+                hasUnrecoveredFailure = hasUnrecoveredFailure,
+                modifier = Modifier.weight(1f, fill = false),
             )
             if (row.isActive) {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.ChevronRight,
-                    contentDescription = null,
+                OrbitDisclosureChevron(
+                    expanded = effectiveExpanded,
                     tint = colors.fgMuted,
                     size = 13.dp,
-                    modifier = Modifier.rotate(chevronRotation),
+                    label = "step_group_active_chevron",
                 )
             }
         }
 
         AnimatedVisibility(
             visible = effectiveExpanded,
-            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
-            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
+            enter = expandVertically(
+                animationSpec = OrbitMotion.uiSpec(reducedMotion),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+            exit = shrinkVertically(
+                animationSpec = OrbitMotion.exitSpec(reducedMotion),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(OrbitMotion.exitSpec(reducedMotion)),
         ) {
             val visibleItems = remember(row.items, foldSlice.startIndex) {
                 if (foldSlice.startIndex > 0 && foldSlice.startIndex < row.items.size) {
@@ -1540,77 +1800,67 @@ private fun HairlineStepRail(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
 
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min),
+            .orbitHairlineStepRail(colors.hairline),
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
-        Spacer(modifier = Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .width(1.dp)
-                .fillMaxHeight()
-                .background(colors.hairline)
-        )
-        Spacer(modifier = Modifier.width(OrbitSpacing.md))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-        ) {
-            if (hiddenEarlierCount > 0) {
-                val revealShape = RoundedCornerShape(7.dp)
-                Row(
-                    modifier = Modifier
-                        .clip(revealShape)
-                        .background(colors.subtleFill, revealShape)
-                        .border(OrbitSpacing.hairline, colors.hairline, revealShape)
-                        .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onRevealEarlier()
-                        }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.ChevronsUpDown,
-                        contentDescription = null,
-                        tint = colors.fgMuted,
-                        size = 12.dp,
-                    )
-                    Text(
-                        text = if (hiddenEarlierCount == 1) {
-                            stringResource(R.string.stage_w1_show_earlier_step)
-                        } else {
-                            stringResource(R.string.stage_w1_show_earlier_steps, hiddenEarlierCount)
-                        },
-                        style = typography.metaMedium,
-                        color = colors.fgSecondary,
-                    )
-                }
+        if (hiddenEarlierCount > 0) {
+            val revealShape = RoundedCornerShape(7.dp)
+            Row(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(revealShape)
+                    .background(colors.subtleFill, revealShape)
+                    .border(OrbitSpacing.hairline, colors.hairline, revealShape)
+                    .clickable(role = Role.Button) {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        onRevealEarlier()
+                    }
+                    .heightIn(min = 36.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ChevronsUpDown,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 12.dp,
+                )
+                Text(
+                    text = if (hiddenEarlierCount == 1) {
+                        stringResource(R.string.stage_w1_show_earlier_step)
+                    } else {
+                        stringResource(R.string.stage_w1_show_earlier_steps, hiddenEarlierCount)
+                    },
+                    style = typography.metaMedium,
+                    color = colors.fgSecondary,
+                )
             }
+        }
 
-            steps.forEachIndexed { localIdx, step ->
-                val originalIndex = startIndexOffset + localIdx
-                val stableKey = stableTimelineItemKey(step)
-                val autoExpand = shouldAutoExpandToolStep(originalIndex, step, trailingFailureStart)
-                key(stableKey) {
-                    StepRow(
-                        item = step,
-                        stableKey = stableKey,
-                        autoExpandForError = autoExpand,
-                        isTurnActive = isTurnActive,
-                        activeCwd = activeCwd,
-                        describeStep = describeStep,
-                        onOpenDiffFile = onOpenDiffFile,
-                        onQuoteDiffLine = onQuoteDiffLine,
-                        onInterruptDeliver = onInterruptDeliver,
-                        currentHostId = currentHostId,
-                        onOpenSourceAgent = onOpenSourceAgent,
-                    )
-                }
+        steps.forEachIndexed { localIdx, step ->
+            val originalIndex = startIndexOffset + localIdx
+            val stableKey = stableTimelineItemKey(step)
+            val autoExpand = shouldAutoExpandToolStep(originalIndex, step, trailingFailureStart)
+            key(stableKey) {
+                StepRow(
+                    item = step,
+                    stableKey = stableKey,
+                    autoExpandForError = autoExpand,
+                    isTurnActive = isTurnActive,
+                    activeCwd = activeCwd,
+                    describeStep = describeStep,
+                    onOpenDiffFile = onOpenDiffFile,
+                    onQuoteDiffLine = onQuoteDiffLine,
+                    onInterruptDeliver = onInterruptDeliver,
+                    currentHostId = currentHostId,
+                    onOpenSourceAgent = onOpenSourceAgent,
+                )
             }
         }
     }
@@ -1632,7 +1882,8 @@ private fun StepRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
+    val reducedMotion = rememberReducedMotion()
 
     when (item) {
         is FfiTimelineItem.AssistantThinking -> {
@@ -1642,12 +1893,24 @@ private fun StepRow(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = hasBody) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            expanded = !expanded
-                        }
-                        .padding(vertical = 3.dp),
+                        .then(
+                            if (hasBody) {
+                                Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .semantics(mergeDescendants = true) {
+                                        stateDescription = disclosureStateText(expanded)
+                                    }
+                                    .clickable(role = Role.Button) {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        expanded = !expanded
+                                    }
+                                    .heightIn(min = 36.dp)
+                                    .padding(vertical = 6.dp)
+                            } else {
+                                Modifier.padding(vertical = 4.dp)
+                            }
+                        ),
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1666,17 +1929,11 @@ private fun StepRow(
                         modifier = Modifier.weight(1f),
                     )
                     if (hasBody) {
-                        val rot by animateFloatAsState(
-                            targetValue = if (expanded) 90f else 0f,
-                            animationSpec = tween(160),
-                            label = "think_chevron",
-                        )
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.ChevronRight,
-                            contentDescription = null,
+                        OrbitDisclosureChevron(
+                            expanded = expanded,
                             tint = colors.fgMuted,
                             size = 13.dp,
-                            modifier = Modifier.rotate(rot),
+                            label = "think_chevron",
                         )
                     }
                 }
@@ -1684,8 +1941,14 @@ private fun StepRow(
                 if (hasBody) {
                     AnimatedVisibility(
                         visible = expanded,
-                        enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(140)),
-                        exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(110)),
+                        enter = expandVertically(
+                            animationSpec = OrbitMotion.uiSpec(reducedMotion),
+                            expandFrom = Alignment.Top,
+                        ) + fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                        exit = shrinkVertically(
+                            animationSpec = OrbitMotion.exitSpec(reducedMotion),
+                            shrinkTowards = Alignment.Top,
+                        ) + fadeOut(OrbitMotion.exitSpec(reducedMotion)),
                     ) {
                         SelectionContainer {
                             Text(
@@ -1750,18 +2013,29 @@ internal fun StageToolStepRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
+    val reducedMotion = rememberReducedMotion()
+    val latestItem by rememberUpdatedState(item)
+    val latestDescribeStep by rememberUpdatedState(describeStep)
 
-    val descriptorState by produceState<FfiToolStepDescriptor?>(
-        initialValue = item.stepDescriptor,
-        key1 = item,
-        key2 = activeCwd,
-    ) {
-        if (value == null) {
-            value = describeStep(item)
+    // Key by stable tool call identity/status so streaming previewBody chunks neither flicker
+    // the verb back to "Run" nor spam redundant UniFFI describeStep calls.
+    val descriptorIdentity = item.callId.ifBlank { stableKey }
+    var resolvedDescriptor by remember(descriptorIdentity, activeCwd) {
+        mutableStateOf(item.stepDescriptor)
+    }
+    LaunchedEffect(descriptorIdentity, item.seq, item.status, item.stepDescriptor, activeCwd) {
+        val inline = item.stepDescriptor
+        if (inline != null) {
+            resolvedDescriptor = inline
+        } else {
+            val fetched = latestDescribeStep(latestItem)
+            if (fetched != null) {
+                resolvedDescriptor = fetched
+            }
         }
     }
-    val descriptor = descriptorState
+    val descriptor = item.stepDescriptor ?: resolvedDescriptor
     val stepKind = descriptor?.kind
     val verb = descriptor?.verb?.takeIf { it.isNotBlank() } ?: "Run"
     val targetRaw = descriptor?.target?.takeIf { it.isNotBlank() } ?: item.summaryTitle
@@ -1785,12 +2059,24 @@ internal fun StageToolStepRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .clickable(enabled = hasDetails) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    userToggle = if (expanded) -1 else 1
-                }
-                .padding(vertical = 3.dp),
+                .then(
+                    if (hasDetails) {
+                        Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(6.dp))
+                            .semantics(mergeDescendants = true) {
+                                stateDescription = disclosureStateText(expanded)
+                            }
+                            .clickable(role = Role.Button) {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                userToggle = if (expanded) -1 else 1
+                            }
+                            .heightIn(min = 36.dp)
+                            .padding(vertical = 6.dp)
+                    } else {
+                        Modifier.padding(vertical = 4.dp)
+                    }
+                ),
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1817,7 +2103,7 @@ internal fun StageToolStepRow(
                 style = typography.code,
                 color = if (failed) colors.dangerRemoved else colors.fgPrimary,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                overflow = TextOverflow.MiddleEllipsis,
                 modifier = Modifier.weight(1f),
             )
 
@@ -1848,17 +2134,11 @@ internal fun StageToolStepRow(
             }
 
             if (hasDetails) {
-                val rot by animateFloatAsState(
-                    targetValue = if (expanded) 90f else 0f,
-                    animationSpec = tween(160),
-                    label = "tool_chevron",
-                )
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.ChevronRight,
-                    contentDescription = null,
+                OrbitDisclosureChevron(
+                    expanded = expanded,
                     tint = colors.fgMuted,
                     size = 13.dp,
-                    modifier = Modifier.rotate(rot),
+                    label = "tool_chevron",
                 )
             }
         }
@@ -1866,8 +2146,14 @@ internal fun StageToolStepRow(
         if (hasDetails) {
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
-                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
+                enter = expandVertically(
+                    animationSpec = OrbitMotion.uiSpec(reducedMotion),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                exit = shrinkVertically(
+                    animationSpec = OrbitMotion.exitSpec(reducedMotion),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(OrbitMotion.exitSpec(reducedMotion)),
             ) {
                 ToolStepDetailPanel(
                     item = item,
@@ -1940,7 +2226,6 @@ private fun ToolStepDetailPanel(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
     val panelShape = RoundedCornerShape(10.dp)
     val (snippetText, copyPayload) = remember(item, descriptor) {
         buildToolSnippetAndCopyPayload(item, descriptor)
@@ -1964,6 +2249,7 @@ private fun ToolStepDetailPanel(
         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
     ) {
         if (snippetText.isNotEmpty()) {
+            val snippetScrollState = rememberScrollState()
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1972,30 +2258,29 @@ private fun ToolStepDetailPanel(
                 SelectionContainer(
                     modifier = Modifier
                         .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
+                        .orbitHorizontalScrollDrawerArbitration(snippetScrollState)
+                        .horizontalScroll(snippetScrollState),
                 ) {
                     Text(
                         text = snippetText,
                         style = typography.code,
-                        color = if (colors.isDark) Color(0xFFE6E8EE) else colors.fgPrimary,
+                        color = colors.fgPrimary,
                     )
                 }
                 if (copyPayload.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("step_output", copyPayload))
-                                copied = true
-                            },
-                        contentAlignment = Alignment.Center,
+                    OrbitCompactIconAction(
+                        contentDescription = stringResource(
+                            if (copied) R.string.nav_copied else R.string.nav_copy
+                        ),
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("step_output", copyPayload))
+                            copied = true
+                        },
                     ) {
                         OrbitLucideIcon(
                             iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                            contentDescription = stringResource(R.string.nav_copy),
+                            contentDescription = null,
                             tint = if (copied) colors.directAdded else colors.fgMuted,
                             size = 13.dp,
                         )
@@ -2022,6 +2307,8 @@ private fun InlineDiffFileBlock(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
+    val quoteClickLabel = stringResource(R.string.files_quote_composer)
     val shape = RoundedCornerShape(8.dp)
 
     Column(
@@ -2034,8 +2321,13 @@ private fun InlineDiffFileBlock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onOpenDiffFile)
-                .padding(horizontal = OrbitSpacing.sm, vertical = 6.dp),
+                .minimumInteractiveComponentSize()
+                .clickable(role = Role.Button) {
+                    haptics.perform(OrbitHapticTier.ACTION)
+                    onOpenDiffFile()
+                }
+                .heightIn(min = 40.dp)
+                .padding(horizontal = OrbitSpacing.sm, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -2050,7 +2342,7 @@ private fun InlineDiffFileBlock(
                 style = typography.codeMedium,
                 color = colors.fgPrimary,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                overflow = TextOverflow.MiddleEllipsis,
                 modifier = Modifier.weight(1f),
             )
             if (diffFile.additions > 0u) {
@@ -2070,12 +2362,14 @@ private fun InlineDiffFileBlock(
         }
 
         if (diffFile.lines.isNotEmpty()) {
+            val diffScrollState = rememberScrollState()
             HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
             SelectionContainer {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
+                        .orbitHorizontalScrollDrawerArbitration(diffScrollState)
+                        .horizontalScroll(diffScrollState)
                         .padding(vertical = 4.dp),
                 ) {
                     diffFile.lines.take(30).forEach { line ->
@@ -2097,16 +2391,25 @@ private fun InlineDiffFileBlock(
                             else -> " "
                         }
                         val lineNo = (line.newLine ?: line.oldLine)?.toString() ?: ""
+                        val quotable = line.kind == FfiDiffLineKind.ADDED || line.kind == FfiDiffLineKind.REMOVED
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(bg)
-                                .clickable(
-                                    enabled = line.kind == FfiDiffLineKind.ADDED || line.kind == FfiDiffLineKind.REMOVED
-                                ) {
-                                    onQuoteDiffLine(diffFile.path, lineNo, line.content)
-                                }
-                                .padding(horizontal = OrbitSpacing.sm, vertical = 1.dp),
+                                .then(
+                                    if (quotable) {
+                                        Modifier.clickable(
+                                            role = Role.Button,
+                                            onClickLabel = quoteClickLabel,
+                                        ) {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            onQuoteDiffLine(diffFile.path, lineNo, line.content)
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(horizontal = OrbitSpacing.sm, vertical = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                         ) {
                             Text(
@@ -2137,11 +2440,13 @@ internal fun StageChangesBarRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
+    val reducedMotion = rememberReducedMotion()
     var expanded by remember { mutableStateOf(false) }
 
     val totalAdditions = remember(diffs) { diffs.sumOf { it.additions.toLong() } }
     val totalDeletions = remember(diffs) { diffs.sumOf { it.deletions.toLong() } }
+    val isMultiFile = diffs.size > 1
     val shape = RoundedCornerShape(10.dp)
 
     Column(
@@ -2149,21 +2454,27 @@ internal fun StageChangesBarRow(
             .fillMaxWidth()
             .clip(shape)
             .background(colors.subtleFill, shape)
-            .border(OrbitSpacing.hairline, colors.hairline, shape)
-            .padding(horizontal = OrbitSpacing.sm, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+            .border(OrbitSpacing.hairline, colors.hairline, shape),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                .minimumInteractiveComponentSize()
+                .semantics(mergeDescendants = true) {
+                    if (isMultiFile) {
+                        stateDescription = disclosureStateText(expanded)
+                    }
+                }
+                .clickable(role = Role.Button) {
+                    haptics.perform(if (isMultiFile) OrbitHapticTier.SELECTION else OrbitHapticTier.ACTION)
                     if (diffs.size == 1) {
                         onOpenDiffFile(diffs.first().path)
                     } else {
                         expanded = !expanded
                     }
-                },
+                }
+                .heightIn(min = 44.dp)
+                .padding(horizontal = OrbitSpacing.sm, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -2182,7 +2493,7 @@ internal fun StageChangesBarRow(
                 style = typography.metaMedium,
                 color = colors.fgPrimary,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                overflow = if (diffs.size == 1) TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             if (totalAdditions > 0L) {
@@ -2199,42 +2510,51 @@ internal fun StageChangesBarRow(
                     color = colors.dangerRemoved,
                 )
             }
-            if (diffs.size > 1) {
-                val rot by animateFloatAsState(
-                    targetValue = if (expanded) 90f else 0f,
-                    animationSpec = tween(160),
-                    label = "changes_chevron",
-                )
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.ChevronRight,
-                    contentDescription = null,
+            if (isMultiFile) {
+                OrbitDisclosureChevron(
+                    expanded = expanded,
                     tint = colors.fgMuted,
                     size = 14.dp,
-                    modifier = Modifier.rotate(rot),
+                    label = "changes_chevron",
                 )
             }
         }
 
-        if (diffs.size > 1) {
+        if (isMultiFile) {
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(140)),
-                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(110)),
+                enter = expandVertically(
+                    animationSpec = OrbitMotion.uiSpec(reducedMotion),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(OrbitMotion.uiSpec(reducedMotion)),
+                exit = shrinkVertically(
+                    animationSpec = OrbitMotion.exitSpec(reducedMotion),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(OrbitMotion.exitSpec(reducedMotion)),
             ) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                    modifier = Modifier.padding(top = 2.dp),
+                    modifier = Modifier.padding(
+                        start = OrbitSpacing.sm,
+                        end = OrbitSpacing.sm,
+                        bottom = OrbitSpacing.sm,
+                    ),
                 ) {
                     diffs.forEach { d ->
                         val pillShape = RoundedCornerShape(7.dp)
                         Row(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(pillShape)
                                 .background(colors.canvas, pillShape)
                                 .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                                .clickable { onOpenDiffFile(d.path) }
-                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                                .clickable(role = Role.Button) {
+                                    haptics.perform(OrbitHapticTier.ACTION)
+                                    onOpenDiffFile(d.path)
+                                }
+                                .heightIn(min = 36.dp)
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -2242,6 +2562,9 @@ internal fun StageChangesBarRow(
                                 text = OrbitFormatters.shortPath(d.path),
                                 style = typography.code,
                                 color = colors.fgPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.MiddleEllipsis,
+                                modifier = Modifier.widthIn(max = 220.dp),
                             )
                             if (d.additions > 0u) {
                                 Text(
@@ -2277,6 +2600,7 @@ internal fun StageNoticeBannerRow(
     val retry = notice.retry
 
     if (retry != null && retry.recovered) {
+        val haptics = rememberOrbitHaptics()
         var expanded by remember(notice.seq) { mutableStateOf(false) }
         val detail = retry.detail.trim()
         val label = if (retry.attempt <= 1u) {
@@ -2296,18 +2620,27 @@ internal fun StageNoticeBannerRow(
                     .fillMaxWidth()
                     .then(
                         if (detail.isNotEmpty()) {
-                            Modifier.clickable { expanded = !expanded }
-                        } else {
                             Modifier
+                                .minimumInteractiveComponentSize()
+                                .semantics(mergeDescendants = true) {
+                                    stateDescription = disclosureStateText(expanded)
+                                }
+                                .clickable(role = Role.Button) {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    expanded = !expanded
+                                }
+                                .heightIn(min = OrbitSpacing.touchTarget)
+                                .padding(horizontal = OrbitSpacing.md, vertical = 10.dp)
+                        } else {
+                            Modifier.padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm)
                         }
-                    )
-                    .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                    ),
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                verticalAlignment = Alignment.Top,
+                verticalAlignment = if (detail.isNotEmpty()) Alignment.CenterVertically else Alignment.Top,
             ) {
                 val firstLineHeight = with(LocalDensity.current) { typography.meta.lineHeight.toDp() }
                 Box(
-                    modifier = Modifier.height(firstLineHeight),
+                    modifier = Modifier.heightIn(min = firstLineHeight),
                     contentAlignment = Alignment.Center,
                 ) {
                     OrbitLucideIcon(
@@ -2336,14 +2669,14 @@ internal fun StageNoticeBannerRow(
                 }
                 if (detail.isNotEmpty()) {
                     Box(
-                        modifier = Modifier.height(firstLineHeight),
+                        modifier = Modifier.heightIn(min = firstLineHeight),
                         contentAlignment = Alignment.Center,
                     ) {
-                        OrbitLucideIcon(
-                            iconRes = if (expanded) OrbitLucideIcons.ChevronDown else OrbitLucideIcons.ChevronRight,
-                            contentDescription = null,
+                        OrbitDisclosureChevron(
+                            expanded = expanded,
                             tint = colors.fgMuted,
                             size = 13.dp,
+                            label = "retry_notice_chevron",
                         )
                     }
                 }
@@ -2382,7 +2715,7 @@ internal fun StageNoticeBannerRow(
         ) {
             val firstLineHeight = with(LocalDensity.current) { typography.meta.lineHeight.toDp() }
             Box(
-                modifier = Modifier.height(firstLineHeight),
+                modifier = Modifier.heightIn(min = firstLineHeight),
                 contentAlignment = Alignment.Center,
             ) {
                 OrbitLucideIcon(
@@ -2449,7 +2782,7 @@ internal fun StageNoticeBannerRow(
     ) {
         val firstLineHeight = with(LocalDensity.current) { typography.meta.lineHeight.toDp() }
         Box(
-            modifier = Modifier.height(firstLineHeight),
+            modifier = Modifier.heightIn(min = firstLineHeight),
             contentAlignment = Alignment.Center,
         ) {
             OrbitLucideIcon(
@@ -2474,26 +2807,30 @@ fun BreathingDot(
     color: Color,
     modifier: Modifier = Modifier,
 ) {
-    val reducedMotion = rememberReducedMotion()
-    val alpha = if (reducedMotion) {
-        0.85f
-    } else {
-        val transition = rememberInfiniteTransition(label = "orbit_breathing")
-        val animated by transition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 850),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "dot_alpha",
+    val ambientActive = rememberAmbientMotionActive()
+    if (!ambientActive) {
+        Box(
+            modifier = modifier
+                .size(6.dp)
+                .graphicsLayer { alpha = 0.85f }
+                .background(color, CircleShape),
         )
-        animated
+        return
     }
+    val transition = rememberInfiniteTransition(label = "orbit_breathing")
+    val animatedAlphaState = transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "dot_alpha",
+    )
     Box(
         modifier = modifier
             .size(6.dp)
-            .alpha(alpha)
-            .background(color, CircleShape)
+            .graphicsLayer { alpha = animatedAlphaState.value }
+            .background(color, CircleShape),
     )
 }

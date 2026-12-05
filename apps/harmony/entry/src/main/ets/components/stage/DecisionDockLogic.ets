@@ -86,6 +86,15 @@ export function updateQuestionOptionSelection(
   return out;
 }
 
+function matchesAnyPrefix(value: string, prefixes: string[]): boolean {
+  for (let i = 0; i < prefixes.length; i++) {
+    if (value.startsWith(prefixes[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Shared production coordinator owning per-`(hostId, agentId, requestId)` question custom text
  * drafts, option selections, and in-flight submission deduplication across session switches
@@ -99,12 +108,38 @@ export function updateQuestionOptionSelection(
 @ObservedV2
 export class QuestionDraftCoordinator {
   @Trace public selectedOptions: string[] = [];
+  @Trace private submittingRevision: number = 0;
   private readonly customDraftsByKey: Map<string, OrbitCustomAnswerDraftModel> =
     new Map<string, OrbitCustomAnswerDraftModel>();
   private readonly submittingQuestionKeys: Set<string> = new Set<string>();
 
   public static scopePrefix(hostId: string, agentId: string): string {
     return `${hostId}::${agentId}`;
+  }
+
+  public getExistingCustomDraft(
+    scopePrefix: string,
+    reqId: string,
+    qId: string
+  ): OrbitCustomAnswerDraftModel | undefined {
+    return this.customDraftsByKey.get(`${scopePrefix}::${reqId}::${qId}`);
+  }
+
+  public ensureCustomDrafts(
+    scopePrefix: string,
+    reqId: string,
+    questions: QuestionItemDto[]
+  ): void {
+    if (reqId.length === 0 || questions.length === 0) {
+      return;
+    }
+    const reqPrefix: string = `${scopePrefix}::${reqId}::`;
+    for (let i = 0; i < questions.length; i++) {
+      const key: string = `${reqPrefix}${questions[i].id}`;
+      if (!this.customDraftsByKey.has(key)) {
+        this.customDraftsByKey.set(key, new OrbitCustomAnswerDraftModel(key));
+      }
+    }
   }
 
   public getOrCreateCustomDraft(
@@ -145,24 +180,51 @@ export class QuestionDraftCoordinator {
     );
   }
 
+  /**
+   * Side-effect-free readiness check safe to invoke inside `@Computed` / `build()`:
+   * reads existing drafts via `Map.get` without inserting new entries or allocating temporary Maps.
+   */
+  public hasAnsweredAllQuestions(
+    scopePrefix: string,
+    reqId: string,
+    questions: QuestionItemDto[]
+  ): boolean {
+    if (reqId.length === 0 || questions.length === 0) {
+      return false;
+    }
+    const selected: string[] = this.selectedOptions;
+    const reqPrefix: string = `${scopePrefix}::${reqId}::`;
+    for (let qIdx = 0; qIdx < questions.length; qIdx++) {
+      const q: QuestionItemDto = questions[qIdx];
+      const qPrefix: string = `${reqPrefix}${q.id}::`;
+      let hasAnswer: boolean = false;
+      for (let sIdx = 0; sIdx < selected.length; sIdx++) {
+        const entry: string = selected[sIdx];
+        if (entry.startsWith(qPrefix) && q.options.indexOf(entry.substring(qPrefix.length)) >= 0) {
+          hasAnswer = true;
+          break;
+        }
+      }
+      if (!hasAnswer) {
+        const draft: OrbitCustomAnswerDraftModel | undefined =
+          this.customDraftsByKey.get(`${reqPrefix}${q.id}`);
+        if (draft !== undefined && draft.text.trim().length > 0) {
+          hasAnswer = true;
+        }
+      }
+      if (!hasAnswer) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public canSubmitQuestionForm(
     scopePrefix: string,
     reqId: string,
     questions: QuestionItemDto[]
   ): boolean {
-    const customTexts: Map<string, string> = new Map<string, string>();
-    for (let i = 0; i < questions.length; i++) {
-      const q = questions[i];
-      const draft = this.getOrCreateCustomDraft(scopePrefix, reqId, q.id);
-      customTexts.set(q.id, draft.text);
-    }
-    return areAllQuestionsAnswered(
-      scopePrefix,
-      reqId,
-      questions,
-      this.selectedOptions,
-      customTexts
-    );
+    return this.hasAnsweredAllQuestions(scopePrefix, reqId, questions);
   }
 
   public buildFormAnswers(
@@ -170,9 +232,10 @@ export class QuestionDraftCoordinator {
     reqId: string,
     questions: QuestionItemDto[]
   ): string[][] | null {
-    if (reqId.length === 0 || questions.length === 0 || !this.canSubmitQuestionForm(scopePrefix, reqId, questions)) {
+    if (reqId.length === 0 || questions.length === 0 || !this.hasAnsweredAllQuestions(scopePrefix, reqId, questions)) {
       return null;
     }
+    const reqPrefix: string = `${scopePrefix}::${reqId}::`;
     const matrix: string[][] = [];
     for (let qIdx = 0; qIdx < questions.length; qIdx++) {
       const q = questions[qIdx];
@@ -183,16 +246,11 @@ export class QuestionDraftCoordinator {
           chosen.push(opt);
         }
       }
-      const draft = this.getOrCreateCustomDraft(scopePrefix, reqId, q.id);
-      const custom = draft.text.trim();
-      if (custom.length > 0) {
-        if (!q.is_multi_select && chosen.length === 0) {
-          chosen.push(custom);
-        } else if (q.is_multi_select) {
-          chosen.push(custom);
-        } else if (chosen.length === 0) {
-          chosen.push(custom);
-        }
+      const draft: OrbitCustomAnswerDraftModel | undefined =
+        this.customDraftsByKey.get(`${reqPrefix}${q.id}`);
+      const custom: string = draft !== undefined ? draft.text.trim() : '';
+      if (custom.length > 0 && (q.is_multi_select || chosen.length === 0)) {
+        chosen.push(custom);
       }
       if (chosen.length === 0) {
         return null;
@@ -203,6 +261,9 @@ export class QuestionDraftCoordinator {
   }
 
   public isSubmitting(scopePrefix: string, reqId: string): boolean {
+    if (this.submittingRevision < 0) {
+      return false;
+    }
     return this.submittingQuestionKeys.has(`${scopePrefix}::${reqId}`);
   }
 
@@ -235,17 +296,19 @@ export class QuestionDraftCoordinator {
    * sessions' pending/in-flight/failed drafts untouched across session switches (R4-10).
    */
   public pruneResolvedInScope(scopePrefix: string, activeRequestIds: Set<string>): void {
-    const scopeHead = `${scopePrefix}::`;
-    const activePrefixes: Set<string> = new Set<string>();
+    const scopeHead: string = `${scopePrefix}::`;
+    const keepPrefixes: string[] = [];
     activeRequestIds.forEach((reqId: string): void => {
       if (reqId.length > 0) {
-        activePrefixes.add(`${scopeHead}${reqId}::`);
+        keepPrefixes.push(`${scopeHead}${reqId}::`);
       }
     });
-    const inFlightPrefixes: Set<string> = new Set<string>();
     this.submittingQuestionKeys.forEach((submitKey: string): void => {
       if (submitKey.startsWith(scopeHead)) {
-        inFlightPrefixes.add(`${submitKey}::`);
+        const prefix: string = `${submitKey}::`;
+        if (keepPrefixes.indexOf(prefix) < 0) {
+          keepPrefixes.push(prefix);
+        }
       }
     });
 
@@ -254,20 +317,7 @@ export class QuestionDraftCoordinator {
       if (!k.startsWith(scopeHead)) {
         return;
       }
-      let keep = false;
-      activePrefixes.forEach((prefix: string): void => {
-        if (k.startsWith(prefix)) {
-          keep = true;
-        }
-      });
-      if (!keep) {
-        inFlightPrefixes.forEach((prefix: string): void => {
-          if (k.startsWith(prefix)) {
-            keep = true;
-          }
-        });
-      }
-      if (!keep) {
+      if (!matchesAnyPrefix(k, keepPrefixes)) {
         staleDraftKeys.push(k);
       }
     });
@@ -278,25 +328,8 @@ export class QuestionDraftCoordinator {
     if (this.selectedOptions.length > 0) {
       const retained: string[] = [];
       for (let i = 0; i < this.selectedOptions.length; i++) {
-        const key = this.selectedOptions[i];
-        if (!key.startsWith(scopeHead)) {
-          retained.push(key);
-          continue;
-        }
-        let keep = false;
-        activePrefixes.forEach((prefix: string): void => {
-          if (key.startsWith(prefix)) {
-            keep = true;
-          }
-        });
-        if (!keep) {
-          inFlightPrefixes.forEach((prefix: string): void => {
-            if (key.startsWith(prefix)) {
-              keep = true;
-            }
-          });
-        }
-        if (keep) {
+        const key: string = this.selectedOptions[i];
+        if (!key.startsWith(scopeHead) || matchesAnyPrefix(key, keepPrefixes)) {
           retained.push(key);
         }
       }
@@ -320,6 +353,7 @@ export class QuestionDraftCoordinator {
       return false;
     }
     this.submittingQuestionKeys.add(submitKey);
+    this.submittingRevision += 1;
     try {
       let ok = false;
       try {
@@ -333,6 +367,7 @@ export class QuestionDraftCoordinator {
       return ok;
     } finally {
       this.submittingQuestionKeys.delete(submitKey);
+      this.submittingRevision += 1;
     }
   }
 }

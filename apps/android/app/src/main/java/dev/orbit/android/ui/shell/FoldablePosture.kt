@@ -2,20 +2,23 @@ package dev.orbit.android.ui.shell
 
 import androidx.activity.compose.LocalActivity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import androidx.window.layout.WindowLayoutInfo
+import kotlinx.coroutines.CancellationException
 
 /**
  * Plain geometry snapshot extracted from Android Jetpack WindowManager `FoldingFeature`
  * so hinge math can be unit-tested cleanly on the JVM.
  */
+@Immutable
 data class OrbitHingeGeometry(
     val isVerticalAxis: Boolean,
     val isSeparatingSurface: Boolean,
@@ -32,14 +35,18 @@ data class OrbitHingeGeometry(
 /**
  * Hinge-aware layout posture for Orbit Android foldables & tablets.
  */
+@Immutable
 sealed interface OrbitFoldablePosture {
+    @Immutable
     data object FlatOrStandard : OrbitFoldablePosture
 
+    @Immutable
     data class BookDualPane(
         val masterWidthDp: Dp,
         val hingeGapDp: Dp,
     ) : OrbitFoldablePosture
 
+    @Immutable
     data class TabletopSplit(
         val upperStageHeightDp: Dp,
         val hingeGapDp: Dp,
@@ -56,11 +63,14 @@ object OrbitFoldablePostureMapper {
         viewportHeightPx: Int,
         density: Float,
     ): OrbitFoldablePosture {
-        if (hinge == null || density <= 0f || viewportWidthPx <= 0 || viewportHeightPx <= 0) {
+        if (hinge == null || !density.isFinite() || density <= 0f || viewportWidthPx <= 0 || viewportHeightPx <= 0) {
             return OrbitFoldablePosture.FlatOrStandard
         }
 
         if (hinge.isVerticalAxis && (hinge.isSeparatingSurface || hinge.isHalfFolded)) {
+            if (hinge.leftPx < 0 || hinge.rightPx < hinge.leftPx || hinge.rightPx > viewportWidthPx) {
+                return OrbitFoldablePosture.FlatOrStandard
+            }
             val leftWidthDp = hinge.leftPx / density
             val gapDp = hinge.spanWidthPx / density
             val rightWidthDp = (viewportWidthPx - hinge.rightPx) / density
@@ -73,6 +83,9 @@ object OrbitFoldablePostureMapper {
         }
 
         if (!hinge.isVerticalAxis && hinge.isHalfFolded) {
+            if (hinge.topPx < 0 || hinge.bottomPx < hinge.topPx || hinge.bottomPx > viewportHeightPx) {
+                return OrbitFoldablePosture.FlatOrStandard
+            }
             val topHeightDp = hinge.topPx / density
             val gapDp = hinge.spanHeightPx / density
             val bottomHeightDp = (viewportHeightPx - hinge.bottomPx) / density
@@ -93,10 +106,13 @@ object OrbitFoldablePostureMapper {
         viewportHeightPx: Int,
         density: Float,
     ): OrbitFoldablePosture {
-        val folding = layoutInfo
+        val foldingFeatures = layoutInfo
             ?.displayFeatures
             ?.filterIsInstance<FoldingFeature>()
-            ?.firstOrNull()
+            .orEmpty()
+        val folding = foldingFeatures.firstOrNull {
+            it.isSeparating || it.state == FoldingFeature.State.HALF_OPENED
+        } ?: foldingFeatures.firstOrNull()
             ?: return OrbitFoldablePosture.FlatOrStandard
 
         return mapGeometry(
@@ -129,17 +145,23 @@ fun rememberOrbitFoldablePosture(
             value = null
             return@produceState
         }
-        runCatching {
+        try {
             WindowInfoTracker.getOrCreate(activity)
                 .windowLayoutInfo(activity)
                 .collect { next -> value = next }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            value = null
         }
     }
 
-    return OrbitFoldablePostureMapper.fromLayoutInfo(
-        layoutInfo = layoutInfo,
-        viewportWidthPx = viewportWidthPx,
-        viewportHeightPx = viewportHeightPx,
-        density = density,
-    )
+    return remember(layoutInfo, viewportWidthPx, viewportHeightPx, density) {
+        OrbitFoldablePostureMapper.fromLayoutInfo(
+            layoutInfo = layoutInfo,
+            viewportWidthPx = viewportWidthPx,
+            viewportHeightPx = viewportHeightPx,
+            density = density,
+        )
+    }
 }

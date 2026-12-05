@@ -1,6 +1,7 @@
 import { orbitRuntime } from '../../model/OrbitRuntime';
-import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
+import { ORBIT_COLOR } from '../../theme/OrbitTokens';
 import {
   OrbitSubagentAvatarAsset,
   resolveOrbitSubagentAvatar
@@ -18,7 +19,8 @@ export {
   resolveSubagentCharacter
 } from '../../model/OrbitSubagentAvatarModel';
 
-const BREATH_INTERVAL_MS: number = 1200;
+const BREATH_HALF_CYCLE_MS: number = 600;
+const VISIBLE_AREA_RATIOS: number[] = [0.0, 0.01];
 
 @ComponentV2
 export struct OrbitSubagentAvatar {
@@ -27,23 +29,35 @@ export struct OrbitSubagentAvatar {
   @Param status: string = 'completed';
   @Param avatarSize: number = 24;
   @Param showStatusBadge: boolean = true;
+  @Param cutoutColor: ResourceColor = ORBIT_COLOR.canvas;
 
   @Local private breathOn: boolean = false;
-  @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private shellStore: OrbitShellStore = orbitRuntime().shellStore;
-  private breathTimerId: number = -1;
+  private isMounted: boolean = false;
+  private isVisible: boolean = true;
+  private isAnimating: boolean = false;
 
-  aboutToAppear(): void {
-    this.syncBreathTimer();
+  aboutToRecycle(): void {
+    this.isMounted = false;
+    this.isVisible = false;
+    this.stopBreathAnimation();
+  }
+
+  aboutToReuse(): void {
+    this.isMounted = true;
+    this.isVisible = true;
+    this.syncBreathAnimation();
   }
 
   aboutToDisappear(): void {
-    this.stopBreathTimer();
+    this.isMounted = false;
+    this.isVisible = false;
+    this.stopBreathAnimation();
   }
 
   @Monitor('status', 'shellStore.reducedMotion')
   onMotionStateChanged(_mon: IMonitor): void {
-    this.syncBreathTimer();
+    this.syncBreathAnimation();
   }
 
   private isActiveStatus(): boolean {
@@ -54,34 +68,55 @@ export struct OrbitSubagentAvatar {
     return this.isActiveStatus() && !this.shellStore.reducedMotion;
   }
 
-  private syncBreathTimer(): void {
-    if (!this.shouldAnimate()) {
-      this.stopBreathTimer();
+  private syncBreathAnimation(): void {
+    if (!this.isMounted || !this.isVisible || !this.shouldAnimate()) {
+      this.stopBreathAnimation();
+      return;
+    }
+    if (this.isAnimating) {
+      return;
+    }
+    const duration = OrbitTheme.resolveDuration(BREATH_HALF_CYCLE_MS, this.shellStore.reducedMotion);
+    if (duration <= 0) {
+      this.stopBreathAnimation();
+      return;
+    }
+    this.breathOn = false;
+    this.isAnimating = true;
+    try {
+      this.getUIContext().animateTo(
+        {
+          duration: duration,
+          curve: Curve.EaseInOut,
+          iterations: -1,
+          playMode: PlayMode.Alternate
+        },
+        (): void => {
+          this.breathOn = true;
+        }
+      );
+    } catch (_err) {
+      this.isAnimating = false;
       this.breathOn = false;
+    }
+  }
+
+  private stopBreathAnimation(): void {
+    if (!this.isAnimating && !this.breathOn) {
       return;
     }
-    if (this.breathTimerId !== -1) {
-      return;
-    }
-    this.breathOn = true;
-    this.breathTimerId = setInterval((): void => {
-      if (!this.shouldAnimate()) {
-        this.stopBreathTimer();
+    this.isAnimating = false;
+    try {
+      this.getUIContext().animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         this.breathOn = false;
-        return;
-      }
-      this.breathOn = !this.breathOn;
-    }, BREATH_INTERVAL_MS);
-  }
-
-  private stopBreathTimer(): void {
-    if (this.breathTimerId !== -1) {
-      clearInterval(this.breathTimerId);
-      this.breathTimerId = -1;
+      });
+    } catch (_err) {
+      this.breathOn = false;
     }
   }
 
-  private clampedSize(): number {
+  @Computed
+  get clampedSize(): number {
     if (this.avatarSize <= 18) {
       return 18;
     }
@@ -94,59 +129,57 @@ export struct OrbitSubagentAvatar {
     return 28;
   }
 
-  private showTerminalBadge(): boolean {
+  @Computed
+  get showTerminalBadge(): boolean {
     return (
       this.showStatusBadge &&
       (this.status === 'completed' || this.status === 'failed' || this.status === 'canceled')
     );
   }
 
-  private terminalBadgeColor(): ResourceColor {
+  @Computed
+  get terminalBadgeColor(): ResourceColor {
     if (this.status === 'completed') {
-      return this.store.palette.statusDirect;
+      return ORBIT_COLOR.statusDirect;
     }
     if (this.status === 'failed') {
-      return this.store.palette.statusDanger;
+      return ORBIT_COLOR.statusDanger;
     }
-    return this.store.palette.fgMuted;
+    return ORBIT_COLOR.fgMuted;
   }
 
-  private resolvedAsset(): OrbitSubagentAvatarAsset {
+  @Computed
+  get resolvedAsset(): OrbitSubagentAvatarAsset {
     return resolveOrbitSubagentAvatar(this.characterId, this.seedKey);
   }
 
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Stack({ alignContent: Alignment.Center }) {
-        Image(this.resolvedAsset().media)
-          .width(this.clampedSize())
-          .height(this.clampedSize())
+        Image(this.resolvedAsset.media)
+          .width(this.clampedSize)
+          .height(this.clampedSize)
           .objectFit(ImageFit.Contain)
           .draggable(false)
       }
-      .width(this.clampedSize())
-      .height(this.clampedSize())
-      .borderRadius(this.clampedSize() / 2)
-      .backgroundColor(this.resolvedAsset().bgColor)
+      .width(this.clampedSize)
+      .height(this.clampedSize)
+      .borderRadius(this.clampedSize / 2)
+      .backgroundColor(this.resolvedAsset.bgColor)
       .border(
         this.status === 'awaiting_permission'
-          ? { width: 1.5, color: this.store.palette.statusWarning }
-          : { width: 0.5, color: this.store.palette.hairline }
+          ? { width: 1.5, color: ORBIT_COLOR.statusWarning }
+          : { width: 0.5, color: ORBIT_COLOR.hairline }
       )
       .clip(true)
-      .opacity(this.shouldAnimate() && this.breathOn ? 0.78 : 1.0)
+      .opacity(this.breathOn ? 0.78 : 1.0)
       .scale(
-        this.shouldAnimate() && this.breathOn
+        this.breathOn
           ? { x: 1.04, y: 1.04 }
           : { x: 1.0, y: 1.0 }
       )
-      .animation(
-        this.shouldAnimate()
-          ? { duration: 600, curve: Curve.EaseInOut }
-          : { duration: 0 }
-      )
 
-      if (this.showTerminalBadge()) {
+      if (this.showTerminalBadge) {
         Row() {
           Image(
             this.status === 'completed'
@@ -156,22 +189,31 @@ export struct OrbitSubagentAvatar {
             .width(6)
             .height(6)
             .objectFit(ImageFit.Contain)
-            .fillColor($r('sys.color.font_on_primary'))
+            .fillColor(ORBIT_COLOR.onAccent)
             .draggable(false)
         }
-        .width(8)
-        .height(8)
-        .borderRadius(4)
+        .width(9)
+        .height(9)
+        .borderRadius(4.5)
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .backgroundColor(this.terminalBadgeColor())
-        .border({ width: 1, color: this.store.palette.canvas })
+        .backgroundColor(this.terminalBadgeColor)
+        .border({ width: 1.5, color: this.cutoutColor })
         .offset({ x: 1, y: 1 })
+        .accessibilityLevel('no')
       }
     }
-    .width(this.clampedSize())
-    .height(this.clampedSize())
+    .width(this.clampedSize)
+    .height(this.clampedSize)
     .flexShrink(0)
-    .accessibilityText(this.resolvedAsset().nameResource)
+    .accessibilityText(this.resolvedAsset.nameResource)
+    .onAppear((): void => {
+      this.isMounted = true;
+      this.syncBreathAnimation();
+    })
+    .onVisibleAreaChange(VISIBLE_AREA_RATIOS, (isExpanding: boolean, currentRatio: number): void => {
+      this.isVisible = currentRatio > 0 || isExpanding;
+      this.syncBreathAnimation();
+    })
   }
 }

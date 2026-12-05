@@ -1821,6 +1821,9 @@ struct HostMemoryState {
     conditional_timers: Vec<ConditionalTimerRecord>,
     schedule_runs: HashMap<String, Vec<ScheduleRunRecord>>,
     connected_hosts: Vec<ConnectedHostSummary>,
+    /// Transient friendly alias inferred from authenticated peer `connected_hosts` in the
+    /// same `mesh_id` (used only when both `custom_name` and `ssh_alias` are unset).
+    mesh_label: Option<String>,
     orchestration_config: OrchestrationConfig,
     orchestration_skills: Vec<OrchestrationSkillInfo>,
     managed_skills: Vec<ManagedSkillRecord>,
@@ -1842,6 +1845,78 @@ struct HostMemoryState {
     goal_runs: Vec<GoalRunRecord>,
     monitor_watches: Vec<MonitorWatchRecord>,
     workflow_runs: Vec<WorkflowRunRecord>,
+}
+
+/// Recompute transient `mesh_label` fallbacks across all paired hosts using only `connected_hosts`
+/// snapshots already scoped to this client's own authenticated `mesh_id`.
+///
+/// Matching requires exact non-empty `daemon_pubkey_b64` equality (plus matching `host_id` whenever
+/// the summary carries one) and excludes blank labels, raw OS hostnames, and synthetic `host_id`s.
+/// Among multiple valid peer reports, picks the newest `updated_at` (tie-broken by `peer_id`).
+/// Returns the sorted list of `host_id`s whose `effective_display_name()` changed.
+fn recompute_mesh_labels(hosts: &mut HashMap<String, HostMemoryState>) -> Vec<String> {
+    let mut best_by_target: HashMap<String, (chrono::DateTime<Utc>, String, String)> =
+        HashMap::new();
+    for (target_id, target) in hosts.iter() {
+        let target_pk = target.profile.daemon_pubkey_b64.trim();
+        if target_pk.is_empty() {
+            continue;
+        }
+        let target_hostname = target.profile.hostname.trim();
+        let target_hid = target.profile.host_id.trim();
+        for (peer_id, peer) in hosts.iter() {
+            if peer_id == target_id {
+                continue;
+            }
+            for ch in &peer.connected_hosts {
+                if !ch.enabled || ch.daemon_pubkey_b64.trim() != target_pk {
+                    continue;
+                }
+                if let Some(ref ch_hid) = ch.host_id
+                    && !ch_hid.trim().is_empty()
+                    && ch_hid.trim() != target_hid
+                {
+                    continue;
+                }
+                let lbl = ch.label.trim();
+                if lbl.is_empty() || lbl.eq_ignore_ascii_case(target_hostname) || lbl == target_hid
+                {
+                    continue;
+                }
+                if let Some(ref ch_hostname) = ch.hostname {
+                    let clean_ch_host = ch_hostname.trim();
+                    if !clean_ch_host.is_empty() && lbl.eq_ignore_ascii_case(clean_ch_host) {
+                        continue;
+                    }
+                }
+                let replace = match best_by_target.get(target_id) {
+                    None => true,
+                    Some((best_ts, best_peer, _)) => {
+                        ch.updated_at > *best_ts
+                            || (ch.updated_at == *best_ts && peer_id < best_peer)
+                    }
+                };
+                if replace {
+                    best_by_target.insert(
+                        target_id.clone(),
+                        (ch.updated_at, peer_id.clone(), lbl.to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut changed: Vec<String> = Vec::new();
+    for (hid, state) in hosts.iter_mut() {
+        let prev_effective = state.effective_display_name();
+        let next_label = best_by_target.remove(hid).map(|(_, _, lbl)| lbl);
+        state.mesh_label = next_label;
+        if state.effective_display_name() != prev_effective {
+            changed.push(hid.clone());
+        }
+    }
+    changed.sort();
+    changed
 }
 
 impl HostMemoryState {
@@ -2157,6 +2232,7 @@ impl HostMemoryState {
             conditional_timers: Vec::new(),
             schedule_runs: HashMap::new(),
             connected_hosts: Vec::new(),
+            mesh_label: None,
             orchestration_config: OrchestrationConfig::default(),
             orchestration_skills: Vec::new(),
             managed_skills: Vec::new(),
@@ -2647,6 +2723,11 @@ impl HostMemoryState {
         }
     }
 
+    fn effective_display_name(&self) -> String {
+        self.profile
+            .effective_display_name_with_fallback(self.mesh_label.as_deref())
+    }
+
     fn to_card(&self) -> HostCardView {
         let pending_approval_count = self
             .agents
@@ -2668,7 +2749,7 @@ impl HostMemoryState {
             .count() as u32;
         HostCardView {
             host_id: self.profile.host_id.clone(),
-            display_name: self.profile.effective_display_name(),
+            display_name: self.effective_display_name(),
             hostname: self.profile.hostname.clone(),
             custom_name: self.profile.custom_name.clone(),
             ssh_alias: self.profile.ssh_alias.clone(),
@@ -3087,6 +3168,7 @@ impl OrbitAppCore {
             && let Ok(offer) = PairingOffer::from_qr_uri(&uri)
         {
             let local_port = extract_ws_port(&offer.direct_endpoints).unwrap_or(6868);
+            let offer_label = offer.normalized_label();
             let mut endpoints: Vec<String> = offer
                 .direct_endpoints
                 .into_iter()
@@ -3116,7 +3198,7 @@ impl OrbitAppCore {
                 let mut mem = HostMemoryState::new(SavedHostProfile {
                     host_id: offer.host_id.clone(),
                     hostname: offer.hostname,
-                    custom_name: None,
+                    custom_name: offer_label,
                     ssh_alias: None,
                     route_mode: HostRouteMode::Auto,
                     remote_daemon_port: local_port,
@@ -3644,7 +3726,7 @@ impl OrbitAppCore {
                 let fleet_nodes: Vec<crate::subagents::FleetAgentNodeRef> = read_guard
                     .iter()
                     .flat_map(|(hid, hs)| {
-                        let hname = hs.profile.effective_display_name();
+                        let hname = hs.effective_display_name();
                         let armed = collect_agents_with_armed_timers(hs);
                         let active_goals = collect_agents_with_active_goals(hs);
                         hs.agents
@@ -5424,7 +5506,7 @@ impl OrbitAppCore {
 
                 host_inputs_owned.push(OwnedSidebarHostData {
                     host_id: hid.clone(),
-                    host_name: state.profile.effective_display_name(),
+                    host_name: state.effective_display_name(),
                     workspaces: state.workspaces.clone(),
                     discovered_projects: state.discovered_projects.clone(),
                     agents: agents_with_order,
@@ -5559,7 +5641,7 @@ impl OrbitAppCore {
         if let Ok(guard) = self.hosts.read()
             && let Some(host_state) = guard.get(host_id)
         {
-            let hname = host_state.profile.effective_display_name();
+            let hname = host_state.effective_display_name();
             if !hname.trim().is_empty() {
                 meta.host_name = Some(hname);
             }
@@ -5985,7 +6067,7 @@ impl OrbitAppCore {
             }
 
             let resolved_host_id = hid.to_string();
-            let mut host_name = mem.profile.effective_display_name();
+            let mut host_name = mem.effective_display_name();
             if host_name.is_empty() {
                 host_name = resolved_host_id.clone();
             }
@@ -7132,11 +7214,20 @@ impl OrbitAppCore {
                 .write()
                 .map_err(|_| ClientCoreError::LockPoisoned)?;
             let prev = guard.get(&offer.host_id);
-            let custom_name = prev.and_then(|h| h.profile.custom_name.clone());
             let ssh_alias = ssh_info
                 .as_ref()
                 .map(|(a, _)| a.clone())
                 .or_else(|| prev.and_then(|h| h.profile.ssh_alias.clone()));
+            let offer_label = offer.normalized_label().filter(|lbl| {
+                ssh_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|sa| !sa.eq_ignore_ascii_case(lbl))
+            });
+            let custom_name = prev
+                .and_then(|h| h.profile.custom_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or(offer_label);
             let remote_port = ssh_info
                 .as_ref()
                 .and_then(|(_, p)| *p)
@@ -7214,7 +7305,14 @@ impl OrbitAppCore {
             entry.profile = profile;
             entry.is_local = is_local_daemon;
             entry.ssh_heal_attempted = false;
-            (entry.to_card(), entry.to_stored_host())
+            let stored = entry.to_stored_host();
+            let fallback_card = entry.to_card();
+            let _ = recompute_mesh_labels(&mut guard);
+            let card = guard
+                .get(&offer.host_id)
+                .map(HostMemoryState::to_card)
+                .unwrap_or(fallback_card);
+            (card, stored)
         };
 
         self.store.upsert_client_host(&stored)?;
@@ -7259,9 +7357,25 @@ impl OrbitAppCore {
                     .into(),
             ));
         }
+        let effective = h.effective_display_name();
+        let raw_hostname = h.profile.hostname.trim();
+        let label = {
+            let clean = effective.trim();
+            if !clean.is_empty() && !clean.eq_ignore_ascii_case(raw_hostname) {
+                Some(clean.to_string())
+            } else {
+                None
+            }
+        };
+        let hostname = if raw_hostname.is_empty() {
+            effective
+        } else {
+            h.profile.hostname.clone()
+        };
         let offer = PairingOffer {
             host_id: h.profile.host_id.clone(),
-            hostname: h.profile.effective_display_name(),
+            hostname,
+            label,
             daemon_pubkey_b64: h.profile.daemon_pubkey_b64.clone(),
             direct_endpoints: h.profile.direct_endpoints.clone(),
             relay_url,
@@ -7276,7 +7390,7 @@ impl OrbitAppCore {
         self.record_cloud_meta_mutation(|meta| meta.record_host_deleted(host_id, now_ms));
         Self::invalidate_cached_mesh_tokens_for_host(&self.store, host_id);
         let mesh_id = self.active_mesh_id();
-        let peer_sessions: Vec<HostSessionHandle> = {
+        let (peer_sessions, mesh_label_changed_hosts): (Vec<HostSessionHandle>, Vec<String>) = {
             let mut guard = self
                 .hosts
                 .write()
@@ -7287,11 +7401,13 @@ impl OrbitAppCore {
                 }
                 fail_pending_host_requests(&mut removed, "Host removed before request completed");
             }
-            guard
+            let changed = recompute_mesh_labels(&mut guard);
+            let sessions = guard
                 .iter()
                 .filter(|(hid, _)| hid.as_str() != host_id)
                 .filter_map(|(_, h)| h.session.clone())
-                .collect()
+                .collect();
+            (sessions, changed)
         };
         if let Ok(mut projs) = self.projects.write() {
             projs.retain(|_, p| p.host_id != host_id);
@@ -7333,6 +7449,12 @@ impl OrbitAppCore {
             });
         }
         self.emit(|revision| CoreNotification::FleetChanged { revision });
+        for changed_hid in mesh_label_changed_hosts {
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: changed_hid,
+            });
+        }
         Ok(())
     }
 
@@ -7434,8 +7556,16 @@ impl OrbitAppCore {
             let prev_relay = h.profile.relay_url.clone();
 
             if let Some(cn) = custom_name {
+                let had_custom_name = h
+                    .profile
+                    .custom_name
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
                 let t = cn.trim();
                 h.profile.custom_name = if t.is_empty() {
+                    if had_custom_name {
+                        h.mesh_label = None;
+                    }
                     None
                 } else {
                     Some(t.to_string())
@@ -8850,6 +8980,7 @@ impl OrbitAppCore {
         let mut rewound_seen_reset: Option<(String, u64)> = None;
         let mut adopted_daemon_relay = false;
         let mut adopted_modern_relay: Option<String> = None;
+        let mut refresh_mesh_labels = false;
         let mut schedule_vault_refresh = false;
         let mut persist_has_older: Option<(String, bool)> = None;
         let mut history_page_to_persist: Option<Vec<TimelineEvent>> = None;
@@ -8882,6 +9013,9 @@ impl OrbitAppCore {
             }
             match msg {
                 WireMessage::Welcome { host } => {
+                    if state.profile.hostname != host.hostname {
+                        refresh_mesh_labels = true;
+                    }
                     state.profile.hostname = host.hostname;
                     state.daemon_version = Some(host.daemon_version);
                     state.daemon_protocol_version = Some(host.protocol_version);
@@ -9661,6 +9795,7 @@ impl OrbitAppCore {
                 }
                 WireMessage::ConnectedHostsSnapshot { hosts, .. } => {
                     state.connected_hosts = hosts;
+                    refresh_mesh_labels = true;
                     notify_host = true;
                 }
                 WireMessage::ConnectedHostAdded { host, .. }
@@ -9674,12 +9809,14 @@ impl OrbitAppCore {
                     } else {
                         state.connected_hosts.push(host);
                     }
+                    refresh_mesh_labels = true;
                     notify_host = true;
                 }
                 WireMessage::ConnectedHostRemoved { registration_id } => {
                     state
                         .connected_hosts
                         .retain(|h| h.registration_id != registration_id);
+                    refresh_mesh_labels = true;
                     notify_host = true;
                 }
                 WireMessage::OrchestrationConfigSnapshot { config, .. } => {
@@ -13660,6 +13797,13 @@ impl OrbitAppCore {
                 }
             });
         }
+        let mut mesh_label_changed_hosts: Vec<String> = Vec::new();
+        if refresh_mesh_labels && let Ok(mut guard) = self.hosts.write() {
+            mesh_label_changed_hosts = recompute_mesh_labels(&mut guard);
+            if !mesh_label_changed_hosts.is_empty() {
+                notify_fleet = true;
+            }
+        }
         let mut cross_host_ancestors_to_notify: Vec<(String, String)> = Vec::new();
         if !ancestor_seeds_to_dirty.is_empty()
             && let Ok(mut guard) = self.hosts.write()
@@ -13685,6 +13829,18 @@ impl OrbitAppCore {
             });
         }
         let mut notified_cross_hosts: Vec<String> = Vec::new();
+        for changed_hid in mesh_label_changed_hosts {
+            if (notify_host && changed_hid == host_id)
+                || notified_cross_hosts.iter().any(|h| h == &changed_hid)
+            {
+                continue;
+            }
+            notified_cross_hosts.push(changed_hid.clone());
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: changed_hid,
+            });
+        }
         for (ph, pid) in cross_host_ancestors_to_notify {
             if !notified_cross_hosts.iter().any(|h| h == &ph) {
                 notified_cross_hosts.push(ph.clone());
@@ -19590,7 +19746,7 @@ impl OrbitAppCore {
                 .values()
                 .map(|h| HostSnap {
                     host_id: h.profile.host_id.clone(),
-                    label: h.profile.effective_display_name(),
+                    label: h.effective_display_name(),
                     hostname: h.profile.hostname.clone(),
                     daemon_pubkey_b64: h.profile.daemon_pubkey_b64.clone(),
                     direct_endpoints: {
@@ -19827,9 +19983,19 @@ impl OrbitAppCore {
                 target.daemon_protocol_version,
             ) {
                 for m in members {
+                    let raw_hostname = m.hostname.clone().unwrap_or_default();
+                    let clean_label = m.label.trim();
+                    let offer_label = if !clean_label.is_empty()
+                        && !clean_label.eq_ignore_ascii_case(raw_hostname.trim())
+                    {
+                        Some(clean_label.to_string())
+                    } else {
+                        None
+                    };
                     let offer = orbit_crypto::PairingOffer {
                         host_id: m.host_id.clone(),
-                        hostname: m.hostname.clone().unwrap_or_default(),
+                        hostname: raw_hostname,
+                        label: offer_label,
                         daemon_pubkey_b64: m.daemon_pubkey_b64.clone(),
                         direct_endpoints: m.direct_endpoints.clone(),
                         relay_url: m.relay_url.clone(),
@@ -19896,15 +20062,28 @@ impl OrbitAppCore {
                 )
                 .await
             {
-                if let Ok(mut guard) = self.hosts.write()
-                    && let Some(h) = guard.get_mut(&target.host_id)
-                {
-                    h.connected_hosts = hosts;
+                let mut mesh_label_changed: Vec<String> = Vec::new();
+                if let Ok(mut guard) = self.hosts.write() {
+                    if let Some(h) = guard.get_mut(&target.host_id) {
+                        h.connected_hosts = hosts;
+                    }
+                    mesh_label_changed = recompute_mesh_labels(&mut guard);
+                }
+                if !mesh_label_changed.is_empty() {
+                    self.emit(|revision| CoreNotification::FleetChanged { revision });
                 }
                 self.emit(|revision| CoreNotification::HostChanged {
                     revision,
                     host_id: target.host_id.clone(),
                 });
+                for changed_hid in mesh_label_changed {
+                    if changed_hid != target.host_id {
+                        self.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: changed_hid,
+                        });
+                    }
+                }
                 total_synced = total_synced.saturating_add(member_count);
             }
         }
@@ -23453,10 +23632,7 @@ impl OrbitAppCore {
                 .get(host_id)
                 .ok_or_else(|| format!("host `{host_id}` not found"))?;
             let session = h.session.clone().ok_or_else(|| {
-                format!(
-                    "Host `{}` is currently offline",
-                    h.profile.effective_display_name()
-                )
+                format!("Host `{}` is currently offline", h.effective_display_name())
             })?;
             (session, h.daemon_protocol_version.unwrap_or(0))
         };
@@ -26603,7 +26779,7 @@ impl OrbitAppCore {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned);
-                    let display_name = h.profile.effective_display_name();
+                    let display_name = h.effective_display_name();
                     (
                         hid.clone(),
                         display_name,
@@ -26781,7 +26957,7 @@ impl OrbitAppCore {
 
                 owned_hosts.push(OwnedBriefingHost {
                     host_id: hid.clone(),
-                    host_name: state.profile.effective_display_name(),
+                    host_name: state.effective_display_name(),
                     online: matches!(
                         state.profile.state,
                         HostConnectionState::OnlineDirect | HostConnectionState::OnlineRelay
@@ -36410,6 +36586,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_devbox".into(),
             hostname: "ip-172-31-33-74.ap-southeast-1.compute.internal".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -36478,6 +36655,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_1".into(),
             hostname: "workstation".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -36694,6 +36872,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_mobile".into(),
             hostname: "mac-studio".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -36786,6 +36965,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_cache".into(),
             hostname: "cache-box".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -36856,6 +37036,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_remote_att".into(),
             hostname: "devbox".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: Some("ws://127.0.0.1:7878".into()),
@@ -36882,6 +37063,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_err_vis".into(),
             hostname: "mac-studio".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -36965,6 +37147,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_rpc_err".into(),
             hostname: "mac-studio".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -37242,6 +37425,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: host.into(),
             hostname: host.into(),
+            label: None,
             daemon_pubkey_b64: orbit_crypto::HostIdentityKeypair::generate()
                 .expect("keypair")
                 .public_key_b64,
@@ -37457,6 +37641,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: host.into(),
             hostname: host.into(),
+            label: None,
             daemon_pubkey_b64: orbit_crypto::HostIdentityKeypair::generate()
                 .expect("keypair")
                 .public_key_b64,
@@ -41572,6 +41757,7 @@ mod tests {
         let offer1 = PairingOffer {
             host_id: h1_id.clone(),
             hostname: "secret-studio-mac".into(),
+            label: None,
             daemon_pubkey_b64: kp1.public_key_b64,
             direct_endpoints: vec![
                 "ws://127.0.0.1:6868/ws".into(),
@@ -41583,6 +41769,7 @@ mod tests {
         let offer2 = PairingOffer {
             host_id: h2_id.clone(),
             hostname: "gpu-cluster-box".into(),
+            label: None,
             daemon_pubkey_b64: kp2.public_key_b64,
             direct_endpoints: vec!["ws://10.0.0.5:6868/ws".into()],
             relay_url: None,
@@ -41857,6 +42044,7 @@ mod tests {
         let offer1 = PairingOffer {
             host_id: h1_id.clone(),
             hostname: "zero-friction-box".into(),
+            label: None,
             daemon_pubkey_b64: kp1.public_key_b64,
             direct_endpoints: vec!["ws://100.102.1.5:6868/ws".into()],
             relay_url: Some("wss://cf-tunnel.trycloudflare.com?ft=fleet_secret".into()),
@@ -42920,6 +43108,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_opt".into(),
             hostname: "devbox".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -42996,6 +43185,7 @@ mod tests {
         let offer = orbit_crypto::PairingOffer {
             host_id: "host_art".into(),
             hostname: "art-box".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -43109,6 +43299,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_local_cwd_test".into(),
             hostname: "macbook".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,
@@ -43486,6 +43677,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: "host_export_1".into(),
             hostname: "workstation".into(),
+            label: None,
             daemon_pubkey_b64: "pk_export_1".into(),
             direct_endpoints: vec!["ws://192.168.1.99:6868/ws".into()],
             relay_url: Some("wss://relay.example.com:7878".into()),
@@ -43514,6 +43706,334 @@ mod tests {
                 .clear();
         }
         assert!(core.export_host_pairing_uri("host_export_1").is_err());
+    }
+
+    #[test]
+    fn qr_pairing_preserves_friendly_label_across_welcome_hostname_update() {
+        let desktop = OrbitAppCore::open_in_memory().expect("desktop");
+        let secret = orbit_crypto::generate_pairing_secret();
+        let raw_fqdn = "ip-172-31-10-220.ap-southeast-1.compute.internal";
+        let initial_offer = PairingOffer {
+            host_id: "host_devbox".into(),
+            hostname: raw_fqdn.into(),
+            label: None,
+            daemon_pubkey_b64: "pk_devbox".into(),
+            direct_endpoints: vec![],
+            relay_url: Some("wss://relay.example.com/ws/e2ee".into()),
+            pairing_secret: secret.clone(),
+        };
+        desktop
+            .pair_host(&initial_offer.to_qr_uri().expect("qr"))
+            .expect("pair desktop");
+        desktop
+            .update_host_config(
+                "host_devbox",
+                None,
+                None,
+                Some("devbox".into()),
+                None,
+                None,
+                None,
+                false,
+            )
+            .expect("set desktop ssh alias");
+
+        let exported_uri = desktop
+            .export_host_pairing_uri("host_devbox")
+            .expect("export uri");
+        let decoded = PairingOffer::from_qr_uri(&exported_uri).expect("decode uri");
+        assert_eq!(decoded.hostname, raw_fqdn);
+        assert_eq!(decoded.label.as_deref(), Some("devbox"));
+
+        // Mobile scans the exported QR (no ssh_info)
+        let mobile = OrbitAppCore::open_in_memory().expect("mobile");
+        let card = mobile.pair_host(&exported_uri).expect("pair mobile");
+        assert_eq!(card.display_name, "devbox");
+        assert_eq!(card.custom_name.as_deref(), Some("devbox"));
+        assert_eq!(card.hostname, raw_fqdn);
+
+        // Subsequent Welcome carrying raw OS FQDN MUST NOT wipe `devbox`
+        mobile.handle_inbound_wire(
+            "host_devbox",
+            WireMessage::Welcome {
+                host: orbit_protocol::HostInfo {
+                    host_id: "host_devbox".into(),
+                    hostname: raw_fqdn.into(),
+                    os: "linux".into(),
+                    arch: "aarch64".into(),
+                    daemon_version: "0.12.1".into(),
+                    protocol_version: orbit_protocol::PROTOCOL_VERSION,
+                    public_key_b64: "pk_devbox".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    available_providers: vec![],
+                    supports_exact_create_mode: true,
+                    supports_rich_side_sessions: true,
+                    supports_safe_queue_flush: true,
+                    board_cas_supported: true,
+                    composer_draft_sync_supported: true,
+                },
+            },
+        );
+        let after_welcome = mobile
+            .fleet_overview()
+            .hosts
+            .into_iter()
+            .find(|h| h.host_id == "host_devbox")
+            .expect("host_devbox card");
+        assert_eq!(after_welcome.display_name, "devbox");
+
+        // Re-pairing an already user-renamed host preserves the existing local custom_name
+        mobile
+            .update_host_config(
+                "host_devbox",
+                Some("my-gpu-box".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .expect("rename");
+        let repaired = mobile.pair_host(&exported_uri).expect("re-pair");
+        assert_eq!(repaired.display_name, "my-gpu-box");
+        assert_eq!(repaired.custom_name.as_deref(), Some("my-gpu-box"));
+    }
+
+    #[test]
+    fn mesh_connected_hosts_label_provides_safe_transient_display_fallback() {
+        let core = OrbitAppCore::open_in_memory().expect("core");
+        let raw_fqdn = "ip-172-31-10-220.ap-southeast-1.compute.internal";
+        let mac_offer = PairingOffer {
+            host_id: "host_mac".into(),
+            hostname: "jessdeMacBook-Pro".into(),
+            label: None,
+            daemon_pubkey_b64: "pk_mac".into(),
+            direct_endpoints: vec!["ws://192.168.1.10:6868/ws".into()],
+            relay_url: None,
+            pairing_secret: "sec_mac".into(),
+        };
+        let ec2_offer = PairingOffer {
+            host_id: "host_ec2".into(),
+            hostname: raw_fqdn.into(),
+            label: None,
+            daemon_pubkey_b64: "pk_ec2".into(),
+            direct_endpoints: vec![],
+            relay_url: Some("wss://relay.example.com/ws/e2ee".into()),
+            pairing_secret: "sec_ec2".into(),
+        };
+        core.pair_host(&mac_offer.to_qr_uri().expect("mac qr"))
+            .expect("pair mac");
+        core.pair_host(&ec2_offer.to_qr_uri().expect("ec2 qr"))
+            .expect("pair ec2");
+
+        struct Events(Mutex<Vec<CoreNotification>>);
+        impl CoreEventSubscriber for Events {
+            fn on_notification(&self, event: CoreNotification) {
+                self.0.lock().expect("events").push(event);
+            }
+        }
+        let events = Arc::new(Events(Mutex::new(Vec::new())));
+        core.subscribe(Arc::clone(&events) as Arc<dyn CoreEventSubscriber>);
+
+        // Wrong pubkey MUST be ignored (cryptographic identity binding)
+        let t1 = Utc::now();
+        core.handle_inbound_wire(
+            "host_mac",
+            WireMessage::ConnectedHostsSnapshot {
+                request_id: Uuid::new_v4(),
+                hosts: vec![ConnectedHostSummary {
+                    registration_id: "ch_wrong_pk".into(),
+                    host_id: Some("host_ec2".into()),
+                    label: "spoofed".into(),
+                    daemon_pubkey_b64: "pk_other".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    enabled: true,
+                    status: orbit_protocol::ConnectedHostStatus::Online,
+                    last_error: None,
+                    available_providers: vec![],
+                    hostname: Some(raw_fqdn.into()),
+                    daemon_version: Some("0.12.1".into()),
+                    updated_at: t1,
+                }],
+            },
+        );
+        let card_spoof = core
+            .fleet_overview()
+            .hosts
+            .into_iter()
+            .find(|h| h.host_id == "host_ec2")
+            .expect("ec2");
+        assert_eq!(card_spoof.display_name, raw_fqdn);
+
+        // Authenticated matching pubkey + host_id with friendly label adopts `devbox` transiently
+        events.0.lock().expect("events").clear();
+        core.handle_inbound_wire(
+            "host_mac",
+            WireMessage::ConnectedHostsSnapshot {
+                request_id: Uuid::new_v4(),
+                hosts: vec![ConnectedHostSummary {
+                    registration_id: "ch_devbox".into(),
+                    host_id: Some("host_ec2".into()),
+                    label: "devbox".into(),
+                    daemon_pubkey_b64: "pk_ec2".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    enabled: true,
+                    status: orbit_protocol::ConnectedHostStatus::Online,
+                    last_error: None,
+                    available_providers: vec![],
+                    hostname: Some(raw_fqdn.into()),
+                    daemon_version: Some("0.12.1".into()),
+                    updated_at: t1,
+                }],
+            },
+        );
+        let card_adopted = core
+            .fleet_overview()
+            .hosts
+            .into_iter()
+            .find(|h| h.host_id == "host_ec2")
+            .expect("ec2");
+        assert_eq!(card_adopted.display_name, "devbox");
+        assert_eq!(card_adopted.custom_name, None);
+
+        // Emits FleetChanged + HostChanged for host_ec2
+        let mut saw_fleet = false;
+        let mut saw_ec2_host_changed = false;
+        for ev in events.0.lock().expect("events").drain(..) {
+            match ev {
+                CoreNotification::FleetChanged { .. } => saw_fleet = true,
+                CoreNotification::HostChanged { host_id, .. } if host_id == "host_ec2" => {
+                    saw_ec2_host_changed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_fleet);
+        assert!(saw_ec2_host_changed);
+
+        // Exporting QR from the device that learned `devbox` propagates `label: Some("devbox")`
+        let reexported = PairingOffer::from_qr_uri(
+            &core
+                .export_host_pairing_uri("host_ec2")
+                .expect("reexport uri"),
+        )
+        .expect("decode reexport");
+        assert_eq!(reexported.hostname, raw_fqdn);
+        assert_eq!(reexported.label.as_deref(), Some("devbox"));
+
+        // Saving unrelated config (with empty custom_name when none was set) keeps `devbox`
+        core.update_host_config(
+            "host_ec2",
+            Some(String::new()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("noop config save");
+        assert_eq!(
+            core.fleet_overview()
+                .hosts
+                .into_iter()
+                .find(|h| h.host_id == "host_ec2")
+                .expect("ec2")
+                .display_name,
+            "devbox"
+        );
+
+        // Explicit custom_name overrides mesh label, and explicitly clearing it resets to hostname
+        core.update_host_config(
+            "host_ec2",
+            Some("custom-box".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("set custom");
+        assert_eq!(
+            core.fleet_overview()
+                .hosts
+                .into_iter()
+                .find(|h| h.host_id == "host_ec2")
+                .expect("ec2")
+                .display_name,
+            "custom-box"
+        );
+        core.update_host_config(
+            "host_ec2",
+            Some(String::new()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("clear custom");
+        assert_eq!(
+            core.fleet_overview()
+                .hosts
+                .into_iter()
+                .find(|h| h.host_id == "host_ec2")
+                .expect("ec2")
+                .display_name,
+            raw_fqdn
+        );
+
+        // Removing the peer that supplied connected_hosts also clears fallback
+        core.handle_inbound_wire(
+            "host_mac",
+            WireMessage::ConnectedHostUpdated {
+                host: ConnectedHostSummary {
+                    registration_id: "ch_devbox".into(),
+                    host_id: Some("host_ec2".into()),
+                    label: "devbox-v2".into(),
+                    daemon_pubkey_b64: "pk_ec2".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    enabled: true,
+                    status: orbit_protocol::ConnectedHostStatus::Online,
+                    last_error: None,
+                    available_providers: vec![],
+                    hostname: Some(raw_fqdn.into()),
+                    daemon_version: Some("0.12.1".into()),
+                    updated_at: t1 + chrono::Duration::seconds(5),
+                },
+            },
+        );
+        assert_eq!(
+            core.fleet_overview()
+                .hosts
+                .into_iter()
+                .find(|h| h.host_id == "host_ec2")
+                .expect("ec2")
+                .display_name,
+            "devbox-v2"
+        );
+        core.handle_inbound_wire(
+            "host_mac",
+            WireMessage::ConnectedHostRemoved {
+                registration_id: "ch_devbox".into(),
+            },
+        );
+        assert_eq!(
+            core.fleet_overview()
+                .hosts
+                .into_iter()
+                .find(|h| h.host_id == "host_ec2")
+                .expect("ec2")
+                .display_name,
+            raw_fqdn
+        );
     }
 
     #[test]
@@ -45404,6 +45924,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: kp.host_id().expect("host_id"),
             hostname: "ip-172-31-33-74.ap-southeast-1.compute.internal".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: vec![
                 "ws://127.0.0.1:6868/ws".into(),
@@ -45954,6 +46475,7 @@ mod tests {
         let offer1 = PairingOffer {
             host_id: kp1.host_id().expect("id1"),
             hostname: "host-a".into(),
+            label: None,
             daemon_pubkey_b64: kp1.public_key_b64,
             direct_endpoints: vec!["ws://10.0.0.10:6868/ws".into()],
             relay_url: Some("ssh+relay://ec2-user@1.2.3.4:22/7878?key=legacy".into()),
@@ -45962,6 +46484,7 @@ mod tests {
         let offer2 = PairingOffer {
             host_id: kp2.host_id().expect("id2"),
             hostname: "host-b".into(),
+            label: None,
             daemon_pubkey_b64: kp2.public_key_b64,
             direct_endpoints: vec!["ws://10.0.0.11:6868/ws".into()],
             relay_url: None,
@@ -46189,6 +46712,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "spark".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://192.168.50.50:6868/ws".into()],
             relay_url: None,
@@ -46242,6 +46766,7 @@ mod tests {
         let offer1 = PairingOffer {
             host_id: h1.clone(),
             hostname: "legacy-host".into(),
+            label: None,
             daemon_pubkey_b64: kp1.public_key_b64,
             direct_endpoints: vec![],
             relay_url: Some(legacy_url.into()),
@@ -46250,6 +46775,7 @@ mod tests {
         let offer2 = PairingOffer {
             host_id: h2.clone(),
             hostname: "clean-host".into(),
+            label: None,
             daemon_pubkey_b64: kp2.public_key_b64,
             direct_endpoints: vec![],
             relay_url: None,
@@ -46437,6 +46963,7 @@ mod tests {
             let offer = PairingOffer {
                 host_id: hid.clone(),
                 hostname: name.into(),
+                label: None,
                 daemon_pubkey_b64: pubkey,
                 direct_endpoints: vec![],
                 relay_url: Some(legacy_url.into()),
@@ -46574,6 +47101,7 @@ mod tests {
                 &PairingOffer {
                     host_id: h1.clone(),
                     hostname: "offline-legacy".into(),
+                    label: None,
                     daemon_pubkey_b64: kp1.public_key_b64,
                     direct_endpoints: vec![],
                     relay_url: Some(legacy_url.into()),
@@ -46587,6 +47115,7 @@ mod tests {
                 &PairingOffer {
                     host_id: h2.clone(),
                     hostname: "modern-host".into(),
+                    label: None,
                     daemon_pubkey_b64: kp2.public_key_b64,
                     direct_endpoints: vec![],
                     relay_url: Some(modern_url.into()),
@@ -47065,6 +47594,7 @@ mod tests {
             &PairingOffer {
                 host_id: kp.host_id().expect("hid"),
                 hostname: "storm-box".into(),
+                label: None,
                 daemon_pubkey_b64: kp.public_key_b64,
                 direct_endpoints: vec![],
                 relay_url: Some("wss://storm.trycloudflare.com?ft=tok".into()),
@@ -47580,6 +48110,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: host_id.clone(),
             hostname: "precious-workstation".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: vec!["ws://192.168.10.20:6868/ws".into()],
             relay_url: Some("wss://relay.example.com?ft=tok123".into()),
@@ -48125,6 +48656,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: host_id.clone(),
             hostname: "survives-verify-fail".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: vec!["ws://192.168.1.99:6868/ws".into()],
             relay_url: None,
@@ -48900,6 +49432,7 @@ mod tests {
         let offer1 = PairingOffer {
             host_id: h1.clone(),
             hostname: "direct-only-host".into(),
+            label: None,
             daemon_pubkey_b64: kp1.public_key_b64,
             direct_endpoints: vec!["http://127.0.0.1:18868".into()],
             relay_url: None,
@@ -48908,6 +49441,7 @@ mod tests {
         let offer2 = PairingOffer {
             host_id: h2.clone(),
             hostname: "auto-host".into(),
+            label: None,
             daemon_pubkey_b64: kp2.public_key_b64,
             direct_endpoints: vec!["http://127.0.0.1:18869".into()],
             relay_url: None,
@@ -48948,6 +49482,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "legacy-v4".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16868/ws".into()],
             relay_url: None,
@@ -49154,6 +49689,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "reconn-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16868/ws".into()],
             relay_url: Some("wss://relay.example.invalid".into()),
@@ -49313,6 +49849,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "async-rpc-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16868/ws".into()],
             relay_url: None,
@@ -49737,6 +50274,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "r4-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16869/ws".into()],
             relay_url: None,
@@ -49899,6 +50437,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "full-chan-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16870/ws".into()],
             relay_url: None,
@@ -50002,6 +50541,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "dedup-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16871/ws".into()],
             relay_url: None,
@@ -50146,6 +50686,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "r5-02-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16872/ws".into()],
             relay_url: Some("wss://relay.example.invalid".into()),
@@ -50244,6 +50785,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: hid.clone(),
             hostname: "r5-05-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64.clone(),
             direct_endpoints: vec!["ws://127.0.0.1:16873/ws".into()],
             relay_url: None,
@@ -56741,6 +57283,7 @@ mod tests {
         let offer1 = orbit_crypto::PairingOffer {
             host_id: h1_id.clone(),
             hostname: "spark-host".into(),
+            label: None,
             daemon_pubkey_b64: kp1.public_key_b64.clone(),
             direct_endpoints: vec![
                 "ws://198.18.0.1:6868/ws".into(),
@@ -56807,6 +57350,7 @@ mod tests {
         let offer2 = orbit_crypto::PairingOffer {
             host_id: h2_id.clone(),
             hostname: "peer-host".into(),
+            label: None,
             daemon_pubkey_b64: kp2.public_key_b64,
             direct_endpoints: vec![
                 "ws://127.0.0.1:6868/ws".into(),
@@ -56939,6 +57483,7 @@ mod tests {
             let offer = orbit_crypto::PairingOffer {
                 host_id: hid.clone(),
                 hostname: name.into(),
+                label: None,
                 daemon_pubkey_b64: pk.clone(),
                 direct_endpoints: vec!["ws://192.168.1.50:6868/ws".into()],
                 relay_url: None,
@@ -57128,6 +57673,7 @@ mod tests {
             let offer = orbit_crypto::PairingOffer {
                 host_id: hid.clone(),
                 hostname: name.into(),
+                label: None,
                 daemon_pubkey_b64: pk.clone(),
                 direct_endpoints: vec![ep.into()],
                 relay_url: Some(format!("ws://{closed_relay}")),
@@ -57435,6 +57981,7 @@ mod tests {
         let offer = orbit_crypto::PairingOffer {
             host_id: host_id.clone(),
             hostname: "blackhole-spark".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: vec!["ws://198.18.0.1:6868/ws".into()],
             relay_url: Some(format!("ws://{bh_addr}")),

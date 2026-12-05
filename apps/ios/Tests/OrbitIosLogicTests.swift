@@ -1518,6 +1518,321 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(pa.subtitleKind, .hostsCount)
         try checkTrue(pa.showsOverviewButton)
     }
+
+    func testHostLabelCompactionLocalStrippingAndPreservation() throws {
+        // Case-insensitive `.local` stripping when prefix length >= 2
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "  MacBook-Pro.local  "), "MacBook-Pro")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "Mac-Studio.LOCAL"), "Mac-Studio")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "ab.Local"), "ab")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "dev.lab.local"), "dev.lab")
+
+        // Fallback to hostname when displayName is blank
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "   ", hostname: "studio.local"), "studio")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "", hostname: ""), "")
+
+        // Guard short `.local` prefixes and malformed double dots
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "a.local"), "a.local")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: ".local"), ".local")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "mac..local"), "mac..local")
+
+        // Preserve IPv4, IPv6, colon strings, and whitespace display names
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "192.168.1.42"), "192.168.1.42")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "10.0.0.1"), "10.0.0.1")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "fe80::1"), "fe80::1")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "::1"), "::1")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "mac.local:6868"), "mac.local:6868")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "Jess's MacBook Pro"), "Jess's MacBook Pro")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "Studio Mac.local"), "Studio Mac.local")
+
+        // Conservative FQDN compaction (> 24 chars AND >= 3 dot labels AND first label >= 2)
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "api.prod.internal"), "api.prod.internal")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "dev.corp-engineering.com"), "dev.corp-engineering.com")
+        try checkEqual(
+            OrbitHostLabelLogic.compactLabel(displayName: "very-long-single-subdomain.com"),
+            "very-long-single-subdomain.com"
+        )
+        try checkEqual(
+            OrbitHostLabelLogic.compactLabel(displayName: "a.very-long-sub.example.com"),
+            "a.very-long-sub.example.com"
+        )
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "dev.us-east.internal.corp"), "dev")
+        try checkEqual(OrbitHostLabelLogic.compactLabel(displayName: "dev.us-east.internal.corp.local"), "dev")
+        try checkEqual(
+            OrbitHostLabelLogic.compactLabel(displayName: "ip-172-31-10-220.ap-southeast-1.compute.internal"),
+            "ip-172-31-10-220"
+        )
+    }
+
+    func testHostLabelCollisionDisambiguation() throws {
+        try checkEqual(OrbitHostLabelLogic.disambiguatedLabels(for: []), [:])
+
+        // Duplicate hostId must not falsely self-collide
+        let single = OrbitHostLabelInput(hostId: "h1", displayName: "Studio.local")
+        try checkEqual(OrbitHostLabelLogic.disambiguatedLabels(for: [single, single]), ["h1": "Studio"])
+
+        // Fallback to hostId when displayName and hostname are both empty
+        let anonymous = OrbitHostLabelInput(hostId: "node-7788", displayName: " ", hostname: "")
+        try checkEqual(OrbitHostLabelLogic.label(for: anonymous, among: [anonymous]), "node-7788")
+
+        // FQDN collision keeps unique distinguishing DNS labels by stripping shared trailing labels
+        let east = OrbitHostLabelInput(hostId: "h-east", displayName: "dev.us-east.internal.corp")
+        let west = OrbitHostLabelInput(hostId: "h-west", displayName: "dev.eu-west.internal.corp")
+        let fqdnMap = OrbitHostLabelLogic.disambiguatedLabels(for: [east, west])
+        try checkEqual(fqdnMap["h-east"], "dev.us-east")
+        try checkEqual(fqdnMap["h-west"], "dev.eu-west")
+
+        // Avoids trimming into another peer's existing compacted label
+        let localEast = OrbitHostLabelInput(hostId: "h-local", displayName: "dev.us-east.local")
+        let threeWay = OrbitHostLabelLogic.disambiguatedLabels(for: [east, west, localEast])
+        try checkEqual(threeWay["h-east"], "dev.us-east.internal.corp")
+        try checkEqual(threeWay["h-west"], "dev.eu-west")
+        try checkEqual(threeWay["h-local"], "dev.us-east")
+
+        // `.local` vs bare hostname collision preserves `.local` on the mDNS host
+        let mdns = OrbitHostLabelInput(hostId: "h-mdns", displayName: "MacBook.local")
+        let bare = OrbitHostLabelInput(hostId: "h-bare", displayName: "MacBook")
+        let localVsBare = OrbitHostLabelLogic.disambiguatedLabels(for: [mdns, bare])
+        try checkEqual(localVsBare["h-mdns"], "MacBook.local")
+        try checkEqual(localVsBare["h-bare"], "MacBook")
+
+        // Identical display names with distinct fallback endpoints use endpoint disambiguation
+        let ep1 = OrbitHostLabelInput(hostId: "a1b2c3", displayName: "Office Mac", fallbackEndpoint: "http://192.168.1.10:6868")
+        let ep2 = OrbitHostLabelInput(hostId: "d4e5f6", displayName: "Office Mac", fallbackEndpoint: "192.168.1.20:6868")
+        let epMap = OrbitHostLabelLogic.disambiguatedLabels(for: [ep1, ep2])
+        try checkEqual(epMap["a1b2c3"], "Office Mac · 192.168.1.10:6868")
+        try checkEqual(epMap["d4e5f6"], "Office Mac · 192.168.1.20:6868")
+
+        // Endpoint without explicit port avoids fabricating `:0`
+        let epNoPort1 = OrbitHostLabelInput(hostId: "a1b2", displayName: "Runner", fallbackEndpoint: "https://runner-a.example.com")
+        let epNoPort2 = OrbitHostLabelInput(hostId: "c3d4", displayName: "Runner", fallbackEndpoint: "https://runner-b.example.com")
+        let epNoPortMap = OrbitHostLabelLogic.disambiguatedLabels(for: [epNoPort1, epNoPort2])
+        try checkEqual(epNoPortMap["a1b2"], "Runner · runner-a.example.com")
+        try checkEqual(epNoPortMap["c3d4"], "Runner · runner-b.example.com")
+
+        // Identical endpoints or missing endpoints fall back to short `#hostId` suffix
+        let sameEp1 = OrbitHostLabelInput(hostId: "abcd9999", displayName: "Mac.local", fallbackEndpoint: "http://127.0.0.1:6868")
+        let sameEp2 = OrbitHostLabelInput(hostId: "efgh8888", displayName: "Mac.local", fallbackEndpoint: "http://127.0.0.1:6868")
+        let idMap = OrbitHostLabelLogic.disambiguatedLabels(for: [sameEp1, sameEp2])
+        try checkEqual(idMap["abcd9999"], "Mac #abcd")
+        try checkEqual(idMap["efgh8888"], "Mac #efgh")
+
+        // Shared 4-char hostId prefix falls back cleanly to unique suffix / longer prefix
+        let sharedPref1 = OrbitHostLabelInput(hostId: "host-1111", displayName: "BuildBox")
+        let sharedPref2 = OrbitHostLabelInput(hostId: "host-2222", displayName: "BuildBox")
+        let prefMap = OrbitHostLabelLogic.disambiguatedLabels(for: [sharedPref1, sharedPref2])
+        try checkEqual(prefMap["host-1111"], "BuildBox #1111")
+        try checkEqual(prefMap["host-2222"], "BuildBox #2222")
+
+        let sharedBoth1 = OrbitHostLabelInput(hostId: "host-1-prod", displayName: "BuildBox")
+        let sharedBoth2 = OrbitHostLabelInput(hostId: "host-2-prod", displayName: "BuildBox")
+        let bothMap = OrbitHostLabelLogic.disambiguatedLabels(for: [sharedBoth1, sharedBoth2])
+        try checkEqual(bothMap["host-1-prod"], "BuildBox #host-1")
+        try checkEqual(bothMap["host-2-prod"], "BuildBox #host-2")
+
+        // `label(for:among:)` works when target is absent from `allHosts` or `allHosts` is empty
+        try checkEqual(OrbitHostLabelLogic.label(for: east, among: []), "dev")
+        try checkEqual(OrbitHostLabelLogic.label(for: east, among: [west]), "dev.us-east")
+    }
+
+    func testDrawerGestureArbitrationOpenCloseRtlAndSafeEdge() throws {
+        try checkEqual(OrbitDrawerGestureArbitration.leftEdgeEpsilon, 0.5)
+
+        // Without competing horizontal scroller
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: false, scrollerLeadingOffset: 40, dx: 12, dy: 10),
+            .allowDrawer
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: false, scrollerLeadingOffset: 0, dx: 10, dy: 10),
+            .undecided
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: false, scrollerLeadingOffset: 0, dx: -16, dy: 0),
+            .undecided
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: false, scrollerLeadingOffset: 0, dx: .nan, dy: 0),
+            .undecided
+        )
+
+        // With horizontal scroller: mid-scroll locks out drawer even on strong rightward swipe
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0.51, dx: 30, dy: 0),
+            .lockToHorizontalScroll
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 24, dx: 0, dy: 0),
+            .lockToHorizontalScroll
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: .infinity, dx: 20, dy: 0),
+            .lockToHorizontalScroll
+        )
+
+        // Initial leftward swipe at exact left edge locks entire gesture (blocks reversal without lifting)
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0, dx: -0.6, dy: 0),
+            .lockToHorizontalScroll
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0, dx: -0.5, dy: 0),
+            .undecided
+        )
+
+        // Fresh right-swipe at exact left edge (<= 0.5pt) with horizontal dominance opens drawer
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0, dx: 12, dy: 10),
+            .allowDrawer
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0.5, dx: 14, dy: 0),
+            .allowDrawer
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0, dx: 11, dy: 10),
+            .undecided
+        )
+
+        // RTL open mirroring (forward is negative dx)
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0, dx: -16, dy: 0, isRTL: true),
+            .allowDrawer
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 0, dx: 0.8, dy: 0, isRTL: true),
+            .lockToHorizontalScroll
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateOpenStart(hasHorizontalScroller: true, scrollerLeadingOffset: 4, dx: -24, dy: 0, isRTL: true),
+            .lockToHorizontalScroll
+        )
+
+        // Symmetric close protection (LTR closes leftward, RTL closes rightward)
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateCloseStart(hasHorizontalScroller: false, scrollerTrailingOffset: 20, dx: -18, dy: 0),
+            .allowDrawer
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateCloseStart(hasHorizontalScroller: true, scrollerTrailingOffset: 10, dx: -24, dy: 0),
+            .lockToHorizontalScroll
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateCloseStart(hasHorizontalScroller: true, scrollerTrailingOffset: 0, dx: 0.8, dy: 0),
+            .lockToHorizontalScroll
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateCloseStart(hasHorizontalScroller: true, scrollerTrailingOffset: 0.5, dx: -18, dy: 0),
+            .allowDrawer
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateCloseStart(hasHorizontalScroller: true, scrollerTrailingOffset: 0, dx: 18, dy: 0, isRTL: true),
+            .allowDrawer
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateCloseStart(hasHorizontalScroller: true, scrollerTrailingOffset: 0, dx: -0.8, dy: 0, isRTL: true),
+            .lockToHorizontalScroll
+        )
+        try checkEqual(
+            OrbitDrawerGestureArbitration.evaluateCloseStart(hasHorizontalScroller: true, scrollerTrailingOffset: 2, dx: 24, dy: 0, isRTL: true),
+            .lockToHorizontalScroll
+        )
+
+        // Safe-area landscape edge hit predicate (Dynamic Island / notch)
+        try checkTrue(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: 70, containerWidth: 852, safeAreaLeading: 59, safeAreaTrailing: 0, edgeWidth: 28
+        ))
+        try checkTrue(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: 87, containerWidth: 852, safeAreaLeading: 59, safeAreaTrailing: 0, edgeWidth: 28
+        ))
+        try checkFalse(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: 88, containerWidth: 852, safeAreaLeading: 59, safeAreaTrailing: 0, edgeWidth: 28
+        ))
+        try checkFalse(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: -1, containerWidth: 852, safeAreaLeading: 59, safeAreaTrailing: 0, edgeWidth: 28
+        ))
+        try checkTrue(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: 765, containerWidth: 852, safeAreaLeading: 0, safeAreaTrailing: 59, edgeWidth: 28, isRTL: true
+        ))
+        try checkFalse(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: 764, containerWidth: 852, safeAreaLeading: 0, safeAreaTrailing: 59, edgeWidth: 28, isRTL: true
+        ))
+        try checkFalse(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: 800, containerWidth: 852, safeAreaLeading: 59, safeAreaTrailing: 0, edgeWidth: 28, isRTL: true
+        ))
+        try checkFalse(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: 10, containerWidth: 0, safeAreaLeading: 0, safeAreaTrailing: 0, edgeWidth: 28
+        ))
+        try checkFalse(OrbitDrawerGestureArbitration.isWithinSafeEdge(
+            locationX: .nan, containerWidth: 393, safeAreaLeading: 0, safeAreaTrailing: 0, edgeWidth: 28
+        ))
+    }
+
+    func testContextOccupancyLogicTiersRoundingSymbolsAndTokens() throws {
+        // Tiers evaluated on raw float percent
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: -5), .normal)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: 0), .normal)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: 69.9), .normal)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: .nan), .normal)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: .infinity), .normal)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: 70.0), .warning)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: 89.99), .warning)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: 90.0), .critical)
+        try checkEqual(OrbitContextOccupancyLogic.tier(forPercent: 125.0), .critical)
+
+        // Clamped rounded percent (0...100)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(.nan), 0)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(-.infinity), 0)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(-12.4), 0)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(0), 0)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(69.4), 69)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(69.5), 70)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(99.6), 100)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(120.0), 100)
+        try checkEqual(OrbitContextOccupancyLogic.clampedPercent(.infinity), 100)
+
+        // iOS 16-safe SF Symbols
+        try checkEqual(OrbitContextOccupancyLogic.symbolName(forPercent: 0), "gauge.low")
+        try checkEqual(OrbitContextOccupancyLogic.symbolName(forPercent: 42.3), "gauge.low")
+        try checkEqual(OrbitContextOccupancyLogic.symbolName(forPercent: 70.0), "gauge.medium")
+        try checkEqual(OrbitContextOccupancyLogic.symbolName(forPercent: 85.0), "gauge.medium")
+        try checkEqual(OrbitContextOccupancyLogic.symbolName(forPercent: 90.0), "gauge.high")
+        try checkEqual(OrbitContextOccupancyLogic.symbolName(forPercent: 100.0), "gauge.high")
+
+        // Compact POSIX token formatting
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(0), "0")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(850), "850")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(999), "999")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(1_000), "1.0k")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(12_400), "12.4k")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(999_900), "999.9k")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(999_950), "1.0M")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(1_000_000), "1.0M")
+        try checkEqual(OrbitContextOccupancyLogic.formatTokenCount(1_200_000), "1.2M")
+    }
+
+    func testMathFormatterPrefixCommandsAndUnicodePlanExtractionSafety() throws {
+        // Longer commands sharing prefixes with `\le` and `\subset` must not be corrupted
+        try checkEqual(
+            OrbitMathFormatter.format("\\left(a \\leftarrow b \\leftrightarrow c\\right)"),
+            "(a ← b ↔ c)"
+        )
+        try checkEqual(OrbitMathFormatter.format("A \\subseteq B \\subset C"), "A ⊆ B ⊂ C")
+        try checkEqual(OrbitMathFormatter.format("x \\le0"), "x ≤0")
+        try checkEqual(OrbitMathFormatter.format("\\frac{\\frac{1}{2}}{3}"), "(1/2)/3")
+        try checkEqual(OrbitMathFormatter.format("\\input{foo}"), "\\input(foo)")
+
+        // Turkish dotted `İ` (U+0130) expands UTF-8 byte length under `.lowercased()`; must not crash or slice off-by-one
+        let turkishInput = "İİİntro <PROPOSED_PLAN version=\"1\">\n## Auth Plan ##  \n- Step 1\n</PROPOSED_PLAN> tail"
+        let extracted = OrbitPlanApprovalLogic.extractCodexProposedPlan(from: turkishInput)
+        try checkEqual(extracted, "## Auth Plan ##  \n- Step 1")
+        try checkEqual(OrbitPlanApprovalLogic.extractPlanTitle(fromMarkdown: extracted ?? ""), "Auth Plan")
+
+        // Zero-regex status / wakeup word-boundary parity
+        try checkFalse(OrbitAgentLogic.isWaitingWakeupLabel("Waiting forever"))
+        try checkTrue(OrbitAgentLogic.isWaitingWakeupLabel("Waiting for"))
+        try checkTrue(OrbitAgentLogic.isBackgroundWaitingStatusLabel("Running(background task)"))
+        try checkFalse(OrbitAgentLogic.isBackgroundWaitingStatusLabel("Running smoothly"))
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -1594,6 +1909,11 @@ enum OrbitLogicCliMain {
             ("testFullMentionTokenReplacementAtMidTokenCaret", suite.testFullMentionTokenReplacementAtMidTokenCaret),
             ("testSubagentDisplayLogicProjectedPromptAndSanitization", suite.testSubagentDisplayLogicProjectedPromptAndSanitization),
             ("testHeaderDisplayLogicAllStatesAndSilentWhenHealthy", suite.testHeaderDisplayLogicAllStatesAndSilentWhenHealthy),
+            ("testHostLabelCompactionLocalStrippingAndPreservation", suite.testHostLabelCompactionLocalStrippingAndPreservation),
+            ("testHostLabelCollisionDisambiguation", suite.testHostLabelCollisionDisambiguation),
+            ("testDrawerGestureArbitrationOpenCloseRtlAndSafeEdge", suite.testDrawerGestureArbitrationOpenCloseRtlAndSafeEdge),
+            ("testContextOccupancyLogicTiersRoundingSymbolsAndTokens", suite.testContextOccupancyLogicTiersRoundingSymbolsAndTokens),
+            ("testMathFormatterPrefixCommandsAndUnicodePlanExtractionSafety", suite.testMathFormatterPrefixCommandsAndUnicodePlanExtractionSafety),
         ]
 
         var passed = 0

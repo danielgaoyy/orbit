@@ -1,5 +1,12 @@
-import { ColorMetrics, CustomColors, CustomTheme, LengthMetrics } from '@kit.ArkUI';
-import { orbitLogWarn } from '../model/OrbitLogger';
+import {
+  ColorMetrics,
+  CustomColors,
+  CustomTheme,
+  LengthMetrics,
+  SymbolGlyphModifier,
+  uiMaterial
+} from '@kit.ArkUI';
+import { orbitLogInfo, orbitLogWarn } from '../model/OrbitLogger';
 
 class OrbitCustomColors implements CustomColors {
   public brand: ResourceColor = $r('app.color.orbit_brand');
@@ -22,6 +29,54 @@ class OrbitBrandTheme implements CustomTheme {
 
 export const ORBIT_DEFAULT_THEME: CustomTheme = new OrbitBrandTheme();
 
+function resourceCacheKey(res: Resource): string {
+  return `r:${res.id ?? 0}_${res.bundleName ?? ''}_${res.moduleName ?? ''}`;
+}
+
+function colorCacheKey(color: ResourceColor): string {
+  if (typeof color === 'string') {
+    return `s:${color}`;
+  }
+  if (typeof color === 'number') {
+    return `n:${color}`;
+  }
+  return resourceCacheKey(color as Resource);
+}
+
+function numericOrResourceKey(val: number | Resource | undefined): string {
+  if (val === undefined) {
+    return 'u';
+  }
+  if (typeof val === 'number') {
+    return `${val}`;
+  }
+  return resourceCacheKey(val as Resource);
+}
+
+function shadowCacheKey(shadowStyle?: ShadowOptions | ShadowStyle): string {
+  if (shadowStyle === undefined) {
+    return 'none';
+  }
+  if (typeof shadowStyle === 'number') {
+    return `st:${shadowStyle}`;
+  }
+  const opts: ShadowOptions = shadowStyle;
+  const col = opts.color;
+  let colKey: string = 'u';
+  if (col !== undefined) {
+    if (typeof col === 'string') {
+      colKey = `s:${col}`;
+    } else if (typeof col === 'number') {
+      colKey = `n:${col}`;
+    } else {
+      colKey = resourceCacheKey(col as Resource);
+    }
+  }
+  const typeKey: string = opts.type !== undefined ? `${opts.type}` : 'u';
+  const fillKey: string = opts.fill === true ? '1' : (opts.fill === false ? '0' : 'u');
+  return `so:${numericOrResourceKey(opts.radius)}|${typeKey}|${colKey}|${numericOrResourceKey(opts.offsetX)}|${numericOrResourceKey(opts.offsetY)}|${fillKey}`;
+}
+
 export function orbitColorMetrics(color: ResourceColor): ColorMetrics | undefined {
   try {
     return ColorMetrics.resourceColor(color);
@@ -31,12 +86,42 @@ export function orbitColorMetrics(color: ResourceColor): ColorMetrics | undefine
   }
 }
 
+const SEGMENT_COLOR_METRICS_CACHE: Map<string, ColorMetrics> = new Map<string, ColorMetrics>();
+
+/**
+ * Clears cached `ColorMetrics` entries for `CapsuleSegmentButtonV2` when the active
+ * application or system color mode changes so dual-mode `$r('app.color.*')` tokens re-resolve.
+ */
+export function resetOrbitSegmentColorMetricsCache(): void {
+  SEGMENT_COLOR_METRICS_CACHE.clear();
+}
+
+function cachedSegmentColorMetrics(
+  slot: string,
+  isDark: boolean,
+  color: ResourceColor
+): ColorMetrics | undefined {
+  const key = `${slot}|${isDark ? 1 : 0}|${colorCacheKey(color)}`;
+  const hit = SEGMENT_COLOR_METRICS_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const resolved = orbitColorMetrics(color);
+  if (resolved !== undefined) {
+    if (SEGMENT_COLOR_METRICS_CACHE.size >= 16) {
+      SEGMENT_COLOR_METRICS_CACHE.clear();
+    }
+    SEGMENT_COLOR_METRICS_CACHE.set(key, resolved);
+  }
+  return resolved;
+}
+
 export function orbitSegmentSelectedBg(palette: OrbitThemePalette): ColorMetrics | undefined {
-  return orbitColorMetrics(palette.isDark ? '#F1F2F7' : '#14161D');
+  return cachedSegmentColorMetrics('bg', palette.isDark, palette.accentPrimary);
 }
 
 export function orbitSegmentSelectedFg(palette: OrbitThemePalette): ColorMetrics | undefined {
-  return orbitColorMetrics(palette.isDark ? '#14161D' : '#FCFCFE');
+  return cachedSegmentColorMetrics('fg', palette.isDark, palette.onAccent);
 }
 
 export class OrbitTokens {
@@ -74,13 +159,34 @@ export class OrbitTokens {
 
   // Compact Popup / Menu / Popover Metrics (strictly on 4vp grid, proportional to 280vp sidebar)
   public static readonly MENU_WIDTH_COMPACT: number = 184;
+  public static readonly MENU_WIDTH_SIDEBAR: number = 216;
   public static readonly MENU_WIDTH_STANDARD: number = 256;
-  public static readonly MENU_ITEM_HEIGHT: number = 40;
-  public static readonly MENU_ITEM_MIN_HEIGHT: number = 40;
-  public static readonly MENU_HEADER_FIRST_HEIGHT: number = 20;
-  public static readonly MENU_HEADER_HEIGHT: number = 24;
+  public static readonly MENU_ITEM_HEIGHT: number = 44;
+  public static readonly MENU_ITEM_MIN_HEIGHT: number = 44;
+  public static readonly MENU_ITEM_TWO_LINE_PAD_Y: number = 10;
+  public static readonly MENU_CONTAINER_PADDING: number = 6;
+  // Calibrated for native HarmonyOS 7 `MenuItemGroup({ header })` slots (which automatically apply
+  // `12vp` horizontal inset and vertically center headers inside a `48vp` minimum slot height).
+  public static readonly MENU_HEADER_TOP_FIRST_VP: number = 12;
+  public static readonly MENU_HEADER_TOP_VP: number = 20;
+  public static readonly MENU_HEADER_BOTTOM_VP: number = 4;
+  public static readonly MENU_TELEMETRY_PAD_Y: number = 10;
   public static readonly MENU_ICON_SIZE: number = 15;
+  public static readonly MENU_SYMBOL_SIZE: number = 17;
+  public static readonly MENU_ICON_SLOT_SIZE: number = 18;
   public static readonly MENU_END_ICON_SIZE: number = 13;
+  public static readonly SIDEBAR_SYMBOL_SIZE: number = 17;
+  public static readonly SEARCH_SYMBOL_SIZE: number = 16;
+  public static readonly SEARCH_CANCEL_SYMBOL_SIZE: number = 14;
+  // Native HarmonyOS 7 floating header & popover menu metrics (4vp grid)
+  public static readonly HEADER_MENU_ITEM_HEIGHT: number = 44;
+  public static readonly HEADER_MENU_RADIUS: number = 20;
+  public static readonly HEADER_BUTTON_GAP: number = 8;
+  public static readonly HEADER_SYMBOL_SIZE: number = 21;
+  public static readonly HEADER_FEATHER_TAIL_VP: number = 32;
+  public static readonly LINE_HEIGHT_HEADER_TITLE: number = 21;
+  public static readonly LINE_HEIGHT_HEADER_TITLE_LG: number = 26;
+  public static readonly LINE_HEIGHT_HEADER_SUBTITLE: number = 16;
 
   // Orbital Quiet Precision 4vp Spatial Grid (2vp micro strictly for 2-line optical stacks & dense code rows)
   public static readonly SPACE_MICRO: number = 2;
@@ -95,10 +201,19 @@ export class OrbitTokens {
   // Canonical Motion & Gesture Durations (ms) aligned with .interface-design/system.md
   public static readonly DUR_FAST: number = 110;
   public static readonly DUR_UI: number = 150;
+  public static readonly DUR_DISCLOSURE: number = 180;
   public static readonly DUR_OVERLAY: number = 190;
   public static readonly DUR_PANEL: number = 240;
   public static readonly DUR_EXIT: number = 130;
   public static readonly LONG_PRESS_DURATION_MS: number = 300;
+
+  // Quiet Precision Elevation Metrics (vp — scaled to px via UIContext/display density for ShadowOptions)
+  public static readonly SHADOW_RAISED_RADIUS_VP: number = 8;
+  public static readonly SHADOW_RAISED_OFFSET_Y_VP: number = 1;
+  public static readonly SHADOW_DOCKED_RADIUS_LIGHT_VP: number = 10;
+  public static readonly SHADOW_DOCKED_RADIUS_DARK_VP: number = 12;
+  public static readonly SHADOW_DOCKED_OFFSET_Y_LIGHT_VP: number = 1;
+  public static readonly SHADOW_DOCKED_OFFSET_Y_DARK_VP: number = 2;
 
   // HarmonyOS Corner Radius Scale ($r('sys.float.corner_radius_level*'))
   public static readonly RADIUS_XS: Resource = $r('sys.float.corner_radius_level2');  // 4vp
@@ -146,6 +261,12 @@ export interface OrbitThemePalette {
   overlay: ResourceColor;
   code: ResourceColor;
   subtleSurface: ResourceColor;
+  headerBtnPressed: ResourceColor;
+  headerVeil96: ResourceColor;
+  headerVeil84: ResourceColor;
+  headerVeil56: ResourceColor;
+  headerVeil22: ResourceColor;
+  canvasTransparent: ResourceColor;
   userBubble: ResourceColor;
   // 4-tier ink hierarchy
   fgPrimary: ResourceColor;
@@ -202,6 +323,12 @@ const SHARED_NATIVE_COLORS_LIGHT: OrbitThemePalette = {
   overlay: $r('app.color.orbit_surface_overlay'),
   code: $r('app.color.orbit_code_bg'),
   subtleSurface: $r('app.color.orbit_surface_subtle'),
+  headerBtnPressed: $r('app.color.orbit_header_btn_pressed'),
+  headerVeil96: $r('app.color.orbit_header_veil_96'),
+  headerVeil84: $r('app.color.orbit_header_veil_84'),
+  headerVeil56: $r('app.color.orbit_header_veil_56'),
+  headerVeil22: $r('app.color.orbit_header_veil_22'),
+  canvasTransparent: $r('app.color.orbit_surface_base_transparent'),
   userBubble: $r('app.color.orbit_surface_raised'),
   fgPrimary: $r('app.color.orbit_ink_primary'),
   fgSecondary: $r('app.color.orbit_ink_secondary'),
@@ -260,6 +387,12 @@ const SHARED_NATIVE_COLORS_DARK: OrbitThemePalette = {
   overlay: $r('app.color.orbit_surface_overlay'),
   code: $r('app.color.orbit_code_bg'),
   subtleSurface: $r('app.color.orbit_surface_subtle'),
+  headerBtnPressed: $r('app.color.orbit_header_btn_pressed'),
+  headerVeil96: $r('app.color.orbit_header_veil_96'),
+  headerVeil84: $r('app.color.orbit_header_veil_84'),
+  headerVeil56: $r('app.color.orbit_header_veil_56'),
+  headerVeil22: $r('app.color.orbit_header_veil_22'),
+  canvasTransparent: $r('app.color.orbit_surface_base_transparent'),
   userBubble: $r('app.color.orbit_surface_raised'),
   fgPrimary: $r('app.color.orbit_ink_primary'),
   fgSecondary: $r('app.color.orbit_ink_secondary'),
@@ -310,6 +443,10 @@ export function resolveOrbitPalette(themeMode: string, systemIsDark: boolean): O
     return DARK_PALETTE;
   }
   return systemIsDark ? DARK_PALETTE : LIGHT_PALETTE;
+}
+
+export function orbitSwitchPointColor(isOn: boolean): ResourceColor {
+  return isOn ? ORBIT_COLOR.onAccent : $r('sys.color.ohos_id_color_foreground_contrary');
 }
 
 // Centralized ArkUI V2 AttributeModifiers
@@ -438,9 +575,10 @@ export class OrbitMenuModifier implements AttributeModifier<MenuAttribute> {
   }
 
   applyNormalAttribute(instance: MenuAttribute): void {
+    const r = OrbitTokens.HEADER_MENU_RADIUS;
     instance.width(this.menuWidth);
-    instance.radius({ topLeft: 12, topRight: 12, bottomLeft: 12, bottomRight: 12 });
-    instance.padding(OrbitTokens.SPACE_XS);
+    instance.radius({ topLeft: r, topRight: r, bottomLeft: r, bottomRight: r });
+    instance.padding(OrbitTokens.MENU_CONTAINER_PADDING);
     instance.font({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
     instance.fontColor(this.fgColor);
     instance.menuItemGroupDivider({
@@ -452,81 +590,296 @@ export class OrbitMenuModifier implements AttributeModifier<MenuAttribute> {
   }
 }
 
-export class OrbitMenuHeaderItemModifier implements AttributeModifier<MenuItemAttribute> {
-  private readonly isFirst: boolean;
-
-  constructor(isFirst: boolean = true) {
-    this.isFirst = isFirst;
-  }
-
-  applyNormalAttribute(instance: MenuItemAttribute): void {
-    instance.constraintSize({ minHeight: 0 });
-    instance.height(
-      this.isFirst ? OrbitTokens.MENU_HEADER_FIRST_HEIGHT : OrbitTokens.MENU_HEADER_HEIGHT
-    );
-    instance.padding(0);
-    instance.focusable(false);
-    instance.hitTestBehavior(HitTestMode.None);
-  }
-}
+const COMPACT_MENU_MOD_CACHE: Map<string, OrbitMenuModifier> =
+  new Map<string, OrbitMenuModifier>();
 
 export function orbitCompactMenu(
   palette: OrbitThemePalette,
   menuWidth: number = OrbitTokens.MENU_WIDTH_COMPACT
 ): OrbitMenuModifier {
-  return new OrbitMenuModifier(menuWidth, palette.fgPrimary, palette.hairline);
+  const key = `${menuWidth}|${colorCacheKey(palette.fgPrimary)}|${colorCacheKey(palette.hairline)}`;
+  const hit = COMPACT_MENU_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitMenuModifier(menuWidth, palette.fgPrimary, palette.hairline);
+  if (COMPACT_MENU_MOD_CACHE.size < 64) {
+    COMPACT_MENU_MOD_CACHE.set(key, mod);
+  }
+  return mod;
 }
 
-export function orbitMenuHeaderItem(isFirst: boolean = true): OrbitMenuHeaderItemModifier {
-  return new OrbitMenuHeaderItemModifier(isFirst);
+export class OrbitNativeHeaderMenuModifier implements AttributeModifier<MenuAttribute> {
+  private readonly menuWidth: number;
+  private readonly fgColor: ResourceColor;
+  private readonly dividerColor: ResourceColor;
+
+  constructor(menuWidth: number, fgColor: ResourceColor, dividerColor: ResourceColor) {
+    this.menuWidth = menuWidth;
+    this.fgColor = fgColor;
+    this.dividerColor = dividerColor;
+  }
+
+  applyNormalAttribute(instance: MenuAttribute): void {
+    const r = OrbitTokens.HEADER_MENU_RADIUS;
+    instance.width(this.menuWidth);
+    instance.radius({ topLeft: r, topRight: r, bottomLeft: r, bottomRight: r });
+    instance.padding(OrbitTokens.MENU_CONTAINER_PADDING);
+    instance.font({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
+    instance.fontColor(this.fgColor);
+    instance.menuItemGroupDivider({
+      strokeWidth: LengthMetrics.vp(OrbitTokens.HAIRLINE),
+      color: this.dividerColor,
+      startMargin: LengthMetrics.vp(OrbitTokens.SPACE_MD),
+      endMargin: LengthMetrics.vp(OrbitTokens.SPACE_MD)
+    });
+  }
+}
+
+const NATIVE_HEADER_MENU_MOD_CACHE: Map<string, OrbitNativeHeaderMenuModifier> =
+  new Map<string, OrbitNativeHeaderMenuModifier>();
+
+export function orbitNativeHeaderMenu(
+  palette: OrbitThemePalette,
+  menuWidth: number = OrbitTokens.MENU_WIDTH_STANDARD
+): OrbitNativeHeaderMenuModifier {
+  const key = `${menuWidth}|${colorCacheKey(palette.fgPrimary)}|${colorCacheKey(palette.hairline)}`;
+  const hit = NATIVE_HEADER_MENU_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitNativeHeaderMenuModifier(menuWidth, palette.fgPrimary, palette.hairline);
+  if (NATIVE_HEADER_MENU_MOD_CACHE.size < 64) {
+    NATIVE_HEADER_MENU_MOD_CACHE.set(key, mod);
+  }
+  return mod;
+}
+
+export class OrbitNativeHeaderMenuItemModifier implements AttributeModifier<MenuItemAttribute> {
+  constructor(_fixedHeight: boolean = false) {
+    // Rely strictly on minHeight so 2-line wrapped labels and 1.45x scaled text never clip.
+  }
+
+  applyNormalAttribute(instance: MenuItemAttribute): void {
+    instance.padding(0);
+    instance.constraintSize({ minHeight: OrbitTokens.HEADER_MENU_ITEM_HEIGHT });
+  }
+}
+
+const NATIVE_HEADER_MENU_ITEM_MOD: OrbitNativeHeaderMenuItemModifier =
+  new OrbitNativeHeaderMenuItemModifier(false);
+
+export function orbitNativeHeaderMenuItem(
+  _fixedHeight: boolean = false
+): OrbitNativeHeaderMenuItemModifier {
+  return NATIVE_HEADER_MENU_ITEM_MOD;
+}
+
+/**
+ * Shared HarmonyOS 7 native popover `MenuOptions` aligned 1:1 with the conversation Header
+ * (`20vp` `corner_radius_level10`, `COMPONENT_ULTRA_THICK` system blur, `6vp` vertical offset).
+ */
+export function orbitNativeMenuOptions(
+  placement: Placement = Placement.BottomRight,
+  hapticFeedbackMode: HapticFeedbackMode = HapticFeedbackMode.AUTO,
+  onClose?: () => void
+): MenuOptions {
+  const opensUpward =
+    placement === Placement.Top ||
+    placement === Placement.TopLeft ||
+    placement === Placement.TopRight;
+  const opts: MenuOptions = {
+    placement: placement,
+    offset: { x: 0, y: opensUpward ? -6 : 6 },
+    enableArrow: false,
+    borderRadius: $r('sys.float.corner_radius_level10'),
+    backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+    hapticFeedbackMode: hapticFeedbackMode
+  };
+  if (onClose !== undefined) {
+    opts.aboutToDisappear = onClose;
+    opts.onDisappear = onClose;
+  }
+  return opts;
+}
+
+/**
+ * Shared HarmonyOS 7 native long-press `ContextMenuOptions` with rounded snapshot preview,
+ * `20vp` menu corner radius, and `COMPONENT_ULTRA_THICK` system blur.
+ */
+export function orbitNativeContextMenuOptions(
+  onClose: () => void,
+  previewRadius: Length = OrbitTokens.RADIUS_MD
+): ContextMenuOptions {
+  return {
+    preview: MenuPreviewMode.IMAGE,
+    previewBorderRadius: previewRadius,
+    borderRadius: $r('sys.float.corner_radius_level10'),
+    backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+    hapticFeedbackMode: HapticFeedbackMode.AUTO,
+    aboutToDisappear: onClose,
+    onDisappear: onClose
+  };
+}
+
+let cachedImmersiveSupport: boolean | null = null;
+let cachedHeaderButtonMaterial: uiMaterial.Material | null = null;
+
+/**
+ * Probes HarmonyOS 7+ (API 26) `uiMaterial.isImmersiveMaterialSupported()` once per process,
+ * safely returning `false` on devices/environments where immersive material is unavailable.
+ */
+export function isOrbitImmersiveMaterialSupported(): boolean {
+  if (cachedImmersiveSupport !== null) {
+    return cachedImmersiveSupport;
+  }
+  try {
+    cachedImmersiveSupport = uiMaterial.isImmersiveMaterialSupported() === true;
+    const info = uiMaterial.getMaterialInfo();
+    const level = uiMaterial.getGlobalMaterialLevel();
+    orbitLogInfo(
+      'OrbitTokens',
+      `uiMaterial supported=${cachedImmersiveSupport} state=${info.state} level=${level}`
+    );
+  } catch (err) {
+    orbitLogWarn('OrbitTokens', 'isImmersiveMaterialSupported failed', err as Object);
+    cachedImmersiveSupport = false;
+  }
+  return cachedImmersiveSupport;
+}
+
+/**
+ * Shared HarmonyOS 7+ interactive circular header-button material.
+ * Per ArkUI `CommonMethod.systemMaterial` contract, callers must NOT chain `backgroundColor`,
+ * `border`, or `shadow` onto nodes using this material so the native specular rim and soft
+ * drop shadow render intact. Returns `undefined` when unsupported (fallback to `subtleSurface`).
+ */
+export function orbitHeaderButtonMaterial(): uiMaterial.Material | undefined {
+  if (!isOrbitImmersiveMaterialSupported()) {
+    return undefined;
+  }
+  if (cachedHeaderButtonMaterial === null) {
+    try {
+      cachedHeaderButtonMaterial = new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.REGULAR,
+        applyShadow: true,
+        interactive: true
+      });
+    } catch (err) {
+      orbitLogWarn('OrbitTokens', 'Failed to construct ImmersiveMaterial', err as Object);
+      cachedImmersiveSupport = false;
+      return undefined;
+    }
+  }
+  return cachedHeaderButtonMaterial;
 }
 
 export class OrbitMenuCustomItemModifier implements AttributeModifier<MenuItemAttribute> {
-  private readonly fixedCompactHeight: boolean;
-
-  constructor(fixedCompactHeight: boolean = true) {
-    this.fixedCompactHeight = fixedCompactHeight;
+  constructor(_fixedCompactHeight: boolean = false) {
+    // Rely strictly on minHeight so 2-line wrapped labels and 1.45x scaled text never clip.
   }
 
   applyNormalAttribute(instance: MenuItemAttribute): void {
     instance.padding(0);
     instance.constraintSize({ minHeight: OrbitTokens.MENU_ITEM_MIN_HEIGHT });
-    if (this.fixedCompactHeight) {
-      instance.height(OrbitTokens.MENU_ITEM_HEIGHT);
-    }
   }
 }
 
-export function orbitMenuCustomItem(fixedCompactHeight: boolean = true): OrbitMenuCustomItemModifier {
-  return new OrbitMenuCustomItemModifier(fixedCompactHeight);
+const MENU_CUSTOM_ITEM_MOD: OrbitMenuCustomItemModifier =
+  new OrbitMenuCustomItemModifier(false);
+
+export function orbitMenuCustomItem(
+  _fixedCompactHeight: boolean = false
+): OrbitMenuCustomItemModifier {
+  return MENU_CUSTOM_ITEM_MOD;
 }
 
 export class OrbitSearchIconModifier implements AttributeModifier<SearchAttribute> {
-  private readonly iconColor: ResourceColor;
+  private readonly searchGlyph: SymbolGlyphModifier;
+  private readonly cancelGlyph: SymbolGlyphModifier;
 
   constructor(iconColor: ResourceColor) {
-    this.iconColor = iconColor;
+    const searchGlyph: SymbolGlyphModifier = new SymbolGlyphModifier($r('sys.symbol.magnifyingglass'));
+    searchGlyph.fontSize(OrbitTokens.SEARCH_SYMBOL_SIZE);
+    searchGlyph.fontColor([iconColor]);
+    searchGlyph.renderingStrategy(SymbolRenderingStrategy.SINGLE);
+    this.searchGlyph = searchGlyph;
+
+    const cancelGlyph: SymbolGlyphModifier = new SymbolGlyphModifier($r('sys.symbol.xmark'));
+    cancelGlyph.fontSize(OrbitTokens.SEARCH_CANCEL_SYMBOL_SIZE);
+    cancelGlyph.fontColor([iconColor]);
+    cancelGlyph.renderingStrategy(SymbolRenderingStrategy.SINGLE);
+    this.cancelGlyph = cancelGlyph;
   }
 
   applyNormalAttribute(instance: SearchAttribute): void {
-    instance.searchIcon({
-      src: $r('app.media.ic_lucide_search'),
-      size: 15,
-      color: this.iconColor
-    });
+    instance.searchIcon(this.searchGlyph);
     instance.cancelButton({
       style: CancelButtonStyle.INPUT,
-      icon: {
-        src: $r('app.media.ic_lucide_x'),
-        size: 14,
-        color: this.iconColor
-      }
+      icon: this.cancelGlyph
     });
   }
 }
 
+const SEARCH_ICON_MOD_CACHE: Map<string, OrbitSearchIconModifier> =
+  new Map<string, OrbitSearchIconModifier>();
+
 export function orbitSearchIcons(palette: OrbitThemePalette): OrbitSearchIconModifier {
-  return new OrbitSearchIconModifier(palette.fgMuted);
+  const key = colorCacheKey(palette.fgMuted);
+  const hit = SEARCH_ICON_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitSearchIconModifier(palette.fgMuted);
+  if (SEARCH_ICON_MOD_CACHE.size < 32) {
+    SEARCH_ICON_MOD_CACHE.set(key, mod);
+  }
+  return mod;
+}
+
+/**
+ * Zero-rerender ArkUI V2 polymorphic press background modifier for interactive list/nav rows.
+ * Uses native `applyPressedAttribute` so press highlight responds immediately and cancels
+ * cleanly during scroll drags without triggering ArkTS component updates.
+ */
+export class OrbitInteractiveRowModifier implements AttributeModifier<CommonAttribute> {
+  private readonly normalBg: ResourceColor;
+  private readonly pressedBg: ResourceColor;
+  private readonly interactive: boolean;
+
+  constructor(normalBg: ResourceColor, pressedBg: ResourceColor, interactive: boolean = true) {
+    this.normalBg = normalBg;
+    this.pressedBg = pressedBg;
+    this.interactive = interactive;
+  }
+
+  applyNormalAttribute(instance: CommonAttribute): void {
+    instance.backgroundColor(this.normalBg);
+  }
+
+  applyPressedAttribute(instance: CommonAttribute): void {
+    instance.backgroundColor(this.interactive ? this.pressedBg : this.normalBg);
+  }
+}
+
+const ROW_BG_MOD_CACHE: Map<string, OrbitInteractiveRowModifier> =
+  new Map<string, OrbitInteractiveRowModifier>();
+
+export function orbitInteractiveRowBg(
+  normalBg: ResourceColor,
+  pressedBg: ResourceColor,
+  interactive: boolean = true
+): OrbitInteractiveRowModifier {
+  const key = `${colorCacheKey(normalBg)}|${colorCacheKey(pressedBg)}|${interactive ? 1 : 0}`;
+  const hit = ROW_BG_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitInteractiveRowModifier(normalBg, pressedBg, interactive);
+  if (ROW_BG_MOD_CACHE.size < 64) {
+    ROW_BG_MOD_CACHE.set(key, mod);
+  }
+  return mod;
 }
 
 export class OrbitSurfaceModifier implements AttributeModifier<CommonAttribute> {
@@ -560,17 +913,6 @@ export class OrbitSurfaceModifier implements AttributeModifier<CommonAttribute> 
 
 const textModifierCache: Map<string, OrbitTextModifier> = new Map<string, OrbitTextModifier>();
 
-function colorCacheKey(color: ResourceColor): string {
-  if (typeof color === 'string') {
-    return color;
-  }
-  if (typeof color === 'number') {
-    return `n:${color}`;
-  }
-  const res = color as Resource;
-  return `r:${res.id ?? 0}_${res.bundleName ?? ''}_${res.moduleName ?? ''}`;
-}
-
 function cachedTextMod(
   tierKey: string,
   sizeFp: number,
@@ -587,7 +929,9 @@ function cachedTextMod(
     return existing;
   }
   const mod = new OrbitTextModifier(sizeFp, color, weight, mono, maxScale, lineHeightVp);
-  textModifierCache.set(key, mod);
+  if (textModifierCache.size < 256) {
+    textModifierCache.set(key, mod);
+  }
   return mod;
 }
 
@@ -596,6 +940,36 @@ export function orbitTextTitle(
   weight: FontWeight = FontWeight.Bold
 ): OrbitTextModifier {
   return cachedTextMod('title', OrbitTokens.FONT_TITLE, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
+}
+
+export function orbitTextHeaderTitle(
+  color: ResourceColor,
+  singleLine: boolean = false
+): OrbitTextModifier {
+  return cachedTextMod(
+    singleLine ? 'header_title_lg' : 'header_title',
+    singleLine ? OrbitTokens.FONT_TITLE : OrbitTokens.FONT_SHEET_TITLE,
+    color,
+    FontWeight.Bold,
+    false,
+    OrbitTokens.MAX_FONT_SCALE_CHROME,
+    singleLine ? OrbitTokens.LINE_HEIGHT_HEADER_TITLE_LG : OrbitTokens.LINE_HEIGHT_HEADER_TITLE
+  );
+}
+
+export function orbitTextHeaderSubtitle(
+  color: ResourceColor,
+  weight: FontWeight = FontWeight.Normal
+): OrbitTextModifier {
+  return cachedTextMod(
+    'header_subtitle',
+    OrbitTokens.FONT_META,
+    color,
+    weight,
+    false,
+    OrbitTokens.MAX_FONT_SCALE_CHROME,
+    OrbitTokens.LINE_HEIGHT_HEADER_SUBTITLE
+  );
 }
 
 export function orbitTextSheetTitle(
@@ -696,7 +1070,9 @@ function cachedSpanFont(
         weight: weight,
         style: italic ? FontStyle.Italic : FontStyle.Normal
       };
-  SPAN_FONT_CACHE.set(key, font);
+  if (SPAN_FONT_CACHE.size < 128) {
+    SPAN_FONT_CACHE.set(key, font);
+  }
   return font;
 }
 
@@ -766,12 +1142,33 @@ export function orbitButtonMeta(
   return cachedButtonMod(OrbitTokens.FONT_META, fgColor, bgColor);
 }
 
+const INPUT_MOD_CACHE: Map<string, OrbitInputModifier> = new Map<string, OrbitInputModifier>();
+
+function cachedInputMod(
+  sizeFp: number,
+  fgColor: ResourceColor,
+  placeholderColor: ResourceColor,
+  bgColor: ResourceColor,
+  mono: boolean
+): OrbitInputModifier {
+  const key = `${sizeFp}|${colorCacheKey(fgColor)}|${colorCacheKey(placeholderColor)}|${colorCacheKey(bgColor)}|${mono ? 1 : 0}`;
+  const hit = INPUT_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitInputModifier(sizeFp, fgColor, placeholderColor, bgColor, mono);
+  if (INPUT_MOD_CACHE.size < 128) {
+    INPUT_MOD_CACHE.set(key, mod);
+  }
+  return mod;
+}
+
 export function orbitInputSubhead(
   fgColor: ResourceColor,
   placeholderColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitInputModifier {
-  return new OrbitInputModifier(OrbitTokens.FONT_SUBHEAD, fgColor, placeholderColor, bgColor, false);
+  return cachedInputMod(OrbitTokens.FONT_SUBHEAD, fgColor, placeholderColor, bgColor, false);
 }
 
 export function orbitInputMono(
@@ -779,14 +1176,26 @@ export function orbitInputMono(
   placeholderColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitInputModifier {
-  return new OrbitInputModifier(OrbitTokens.FONT_META, fgColor, placeholderColor, bgColor, true);
+  return cachedInputMod(OrbitTokens.FONT_META, fgColor, placeholderColor, bgColor, true);
 }
+
+const COMPOSER_AREA_MOD_CACHE: Map<string, OrbitComposerAreaModifier> =
+  new Map<string, OrbitComposerAreaModifier>();
 
 export function orbitComposerArea(
   fgColor: ResourceColor,
   placeholderColor: ResourceColor
 ): OrbitComposerAreaModifier {
-  return new OrbitComposerAreaModifier(fgColor, placeholderColor);
+  const key = `${colorCacheKey(fgColor)}|${colorCacheKey(placeholderColor)}`;
+  const hit = COMPOSER_AREA_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitComposerAreaModifier(fgColor, placeholderColor);
+  if (COMPOSER_AREA_MOD_CACHE.size < 32) {
+    COMPOSER_AREA_MOD_CACHE.set(key, mod);
+  }
+  return mod;
 }
 
 export const ORBIT_SHEET_NESTED_SCROLL: NestedScrollOptions = {
@@ -794,13 +1203,25 @@ export const ORBIT_SHEET_NESTED_SCROLL: NestedScrollOptions = {
   scrollBackward: NestedScrollMode.SELF_FIRST
 };
 
+const SURFACE_MOD_CACHE: Map<string, OrbitSurfaceModifier> =
+  new Map<string, OrbitSurfaceModifier>();
+
 export function orbitSurface(
   bg: ResourceColor,
   borderCol: ResourceColor = $r('app.color.orbit_border_subtle'),
   borderWidth: number = OrbitTokens.HAIRLINE,
   shadowStyle?: ShadowOptions | ShadowStyle
 ): OrbitSurfaceModifier {
-  return new OrbitSurfaceModifier(bg, borderCol, borderWidth, shadowStyle);
+  const key = `${colorCacheKey(bg)}|${colorCacheKey(borderCol)}|${borderWidth}|${shadowCacheKey(shadowStyle)}`;
+  const hit = SURFACE_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitSurfaceModifier(bg, borderCol, borderWidth, shadowStyle);
+  if (SURFACE_MOD_CACHE.size < 128) {
+    SURFACE_MOD_CACHE.set(key, mod);
+  }
+  return mod;
 }
 
 const ORBIT_LOCKFILE_NAMES: string[] = [

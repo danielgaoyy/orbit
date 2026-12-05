@@ -30,6 +30,7 @@ import dev.orbit.android.ui.sheets.loadSavedSendBehaviorSlug
 import dev.orbit.android.ui.sheets.normalizeSendBehaviorSlug
 import dev.orbit.android.ui.sheets.saveDefaultPermissionMode
 import dev.orbit.android.ui.sheets.saveSendBehaviorSlug
+import dev.orbit.android.ui.shell.formatCompactHostLabel
 import dev.orbit.android.ui.theme.OrbitAppearanceMode
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
@@ -1010,6 +1011,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     private var cloudSyncPollJob: Job? = null
     @Volatile
     private var isAppInForeground: Boolean = true
+    private val wasBackgrounded = AtomicBoolean(false)
     @Volatile
     private var pendingDeepLink: Pair<String, String>? = null
     @Volatile
@@ -1077,6 +1079,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     private val coreEventDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val draftSyncDispatcher = Dispatchers.IO.limitedParallelism(1)
+    internal val localDraftDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val navigationGeneration = AtomicLong(0L)
     private val contextOccupancyGeneration = AtomicLong(0L)
     private val usageInsightsGeneration = AtomicLong(0L)
@@ -1085,9 +1088,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     @Volatile
     private var lastObservedOccupancyScopeKey: String? = null
     @Volatile
-    private var lastObservedOccupancySeq: ULong = 0uL
+    private var lastContextOccupancyScopeKey: String? = null
     @Volatile
-    private var lastObservedOccupancyRunning: Boolean = false
+    private var inFlightContextOccupancyScopeKey: String? = null
     @Volatile
     private var lastContextOccupancyFetchMs: Long = 0L
 
@@ -1416,6 +1419,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     fun onAppForeground() {
         isAppInForeground = true
+        if (!wasBackgrounded.compareAndSet(true, false)) return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.onAppForeground() }
             reloadFleetInternal()
@@ -1425,6 +1429,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     fun onAppBackground() {
         isAppInForeground = false
+        wasBackgrounded.set(true)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.onAppBackground() }
         }
@@ -2209,7 +2214,11 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 prev.agentStage?.hostId == hostId &&
                 prev.agentStage.agent?.agentId == nextSelectedAgentId
             val nextAgentStage = if (keepExistingStage) prev.agentStage else null
-            val nextOccupancy = if (!nextNewSessionMode && nextSelectedAgentId != null && prev.contextOccupancy?.agentId == nextSelectedAgentId) {
+            val nextOccupancy = if (!nextNewSessionMode &&
+                nextSelectedAgentId != null &&
+                prev.selectedHostId == hostId &&
+                prev.contextOccupancy?.agentId == nextSelectedAgentId
+            ) {
                 prev.contextOccupancy
             } else {
                 null
@@ -2343,11 +2352,21 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         )
     }
 
+    private fun compactHostLabelForNotification(hostId: String): String? {
+        val snap = _state.value
+        if (snap.hosts.size <= 1) return null
+        val card = snap.detailForHost(hostId)?.host
+            ?: snap.hosts.firstOrNull { it.hostId == hostId }
+            ?: return null
+        return formatCompactHostLabel(card.displayName, card.hostname).takeIf { it.isNotBlank() }
+    }
+
     private fun dispatchAgentNotificationsAndQueues(
         hostId: String,
         agents: List<FfiAgentCard>,
         activeAgentId: String?,
     ) {
+        val hostLabel = compactHostLabelForNotification(hostId)
         agents.forEach { ag ->
             val qKey = agentQueueKey(hostId, ag.agentId)
             val busy = ag.isForegroundRunning() || ag.isAwaitingPermission
@@ -2360,10 +2379,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         agentId = ag.agentId,
                         title = ag.title.ifBlank { OrbitFormatters.providerLabel(ag.provider) },
                         body = "Approval needed in ${OrbitFormatters.shortPath(ag.cwd)}",
+                        hostLabel = hostLabel,
                     )
                 }
-            } else {
-                notifiedApprovalAgentKeys.remove(qKey)
+            } else if (notifiedApprovalAgentKeys.remove(qKey)) {
+                OrbitNotificationHelper.cancelApprovalNotification(
+                    context = getApplication(),
+                    hostId = hostId,
+                    agentId = ag.agentId,
+                )
             }
             val holdingSettle = ag.isBackgroundWaiting() || ag.isSessionInFlight()
             if (busy) {
@@ -2387,6 +2411,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     private fun notifyAgentSettledInBackground(hostId: String, ag: FfiAgentCard) {
         val title = ag.title.ifBlank { OrbitFormatters.providerLabel(ag.provider) }
+        val hostLabel = compactHostLabelForNotification(hostId)
         if (ag.attentionLabel == "error") {
             OrbitNotificationHelper.notifyAgentError(
                 context = getApplication(),
@@ -2394,6 +2419,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 agentId = ag.agentId,
                 title = title,
                 body = ag.statusLabel.ifBlank { "Agent run ended with an error." },
+                hostLabel = hostLabel,
             )
         } else {
             OrbitNotificationHelper.notifyAgentCompleted(
@@ -2402,6 +2428,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 agentId = ag.agentId,
                 title = title,
                 body = ag.taskSummary?.takeIf { it.isNotBlank() } ?: "Run completed.",
+                hostLabel = hostLabel,
             )
         }
     }
@@ -2586,13 +2613,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         pendingDeepLink = null
         val navGen = navigationGeneration.incrementAndGet()
         modelSelectionGeneration.incrementAndGet()
-        contextOccupancyGeneration.incrementAndGet()
         val usageGen = usageInsightsGeneration.incrementAndGet()
-        contextOccupancyPollJob?.cancel()
-        contextOccupancyPollJob = null
-        lastObservedOccupancyScopeKey = null
-        lastObservedOccupancySeq = 0uL
-        lastObservedOccupancyRunning = false
+        resetContextOccupancyTracking(clearObservedScope = true)
         val prevSnapshot = _state.value
         val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
         saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
@@ -2672,7 +2694,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             runCatching { core?.fetchGitStatus(hostId, cwd) }
             runCatching { core?.fetchGitDiff(hostId, cwd, null, _state.value.gitStagedMode) }
             runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
-            refreshContextOccupancy(force = true)
+            invalidateContextOccupancy(hostId = hostId, clearCached = false)
         }
     }
 
@@ -2798,6 +2820,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 val hostPrefix = "$hostId::"
                 runningAgentKeys.removeIf { it.startsWith(hostPrefix) }
                 notifiedApprovalAgentKeys.removeIf { it.startsWith(hostPrefix) }
+                OrbitNotificationHelper.cancelHostNotifications(getApplication(), hostId)
                 drainingAgentKeys.removeIf { it.startsWith(hostPrefix) }
                 remoteSyncedComposerScopesByHost.remove(hostId)
                 composerDraftsByScope.keys.toList().forEach { k ->
@@ -2918,12 +2941,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val selectionGen = modelSelectionGeneration.incrementAndGet()
         val usageGen = if (switchingHost) usageInsightsGeneration.incrementAndGet() else usageInsightsGeneration.get()
         val defaultPermissionMode = loadSavedDefaultPermissionMode(getApplication())
-        contextOccupancyGeneration.incrementAndGet()
-        contextOccupancyPollJob?.cancel()
-        contextOccupancyPollJob = null
-        lastObservedOccupancyScopeKey = null
-        lastObservedOccupancySeq = 0uL
-        lastObservedOccupancyRunning = false
+        resetContextOccupancyTracking(clearObservedScope = true)
         _state.update { prev ->
             val (nextComposer, nextExtrasMap) = transitionScopedComposerInState(
                 prev = prev,
@@ -3026,9 +3044,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
             navigationGeneration.incrementAndGet()
             modelSelectionGeneration.incrementAndGet()
-            contextOccupancyGeneration.incrementAndGet()
-            contextOccupancyPollJob?.cancel()
-            contextOccupancyPollJob = null
+            resetContextOccupancyTracking(clearObservedScope = true)
         }
         val navGen = navigationGeneration.get()
         _state.update { prev ->
@@ -3082,9 +3098,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
             navigationGeneration.incrementAndGet()
             modelSelectionGeneration.incrementAndGet()
-            contextOccupancyGeneration.incrementAndGet()
-            contextOccupancyPollJob?.cancel()
-            contextOccupancyPollJob = null
+            resetContextOccupancyTracking(clearObservedScope = true)
         }
         val navGen = navigationGeneration.get()
         _state.update { prev ->
@@ -3139,10 +3153,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val navGen = navigationGeneration.incrementAndGet()
         modelSelectionGeneration.incrementAndGet()
         if (prevSnapshot.selectedAgentId != agentId || prevSnapshot.isNewSessionMode) {
-            contextOccupancyGeneration.incrementAndGet()
-            contextOccupancyPollJob?.cancel()
-            contextOccupancyPollJob = null
+            resetContextOccupancyTracking(clearObservedScope = true)
         }
+        OrbitNotificationHelper.cancelAgentNotifications(getApplication(), hostId, agentId)
         val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
         saveComposerTextForScope(prevScope, prevSnapshot.composer.text)
         val nextScope = composerScopeKey(hostId, agentId, false)
@@ -3178,7 +3191,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             runCatching { core?.openAgentTimeline(hostId, agentId) }
             if (navigationGeneration.get() != navGen) return@launch
             reloadStageInternal(hostId, agentId)
-            refreshContextOccupancy(force = true)
             if (navigationGeneration.get() != navGen) return@launch
             val curForGit = _state.value
             if (curForGit.selectedHostId != hostId || curForGit.isNewSessionMode || curForGit.selectedAgentId != agentId) {
@@ -3210,6 +3222,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             runningAgentKeys.remove(qKey)
             notifiedApprovalAgentKeys.remove(qKey)
             drainingAgentKeys.remove(qKey)
+            OrbitNotificationHelper.cancelAgentNotifications(getApplication(), resolvedHostId, agentId)
             val cur = _state.value
             if (cur.selectedHostId == resolvedHostId && cur.selectedAgentId == agentId) {
                 val defaultMode = loadSavedDefaultPermissionMode(getApplication())
@@ -3230,9 +3243,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     }
                 }
                 if (clearedActive) {
-                    contextOccupancyGeneration.incrementAndGet()
-                    contextOccupancyPollJob?.cancel()
-                    contextOccupancyPollJob = null
+                    resetContextOccupancyTracking(clearObservedScope = true)
                 }
             }
             reloadHostDetailIfSelected(resolvedHostId)
@@ -3290,9 +3301,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             }
             if (selectedArchived) {
                 val defaultMode = loadSavedDefaultPermissionMode(getApplication())
-                contextOccupancyGeneration.incrementAndGet()
-                contextOccupancyPollJob?.cancel()
-                contextOccupancyPollJob = null
+                resetContextOccupancyTracking(clearObservedScope = true)
                 _state.update {
                     it.copy(
                         selectedAgentId = null,
@@ -3527,7 +3536,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 runCatching { core?.setAgentConfig(hostId, agentId, resolvedModel, resolvedEffort) }
             }
             reloadHostDetailIfSelected(hostId)
-            refreshContextOccupancy(force = true)
+            invalidateContextOccupancy(hostId = hostId, agentId = agentId, clearCached = true)
         }
     }
 
@@ -3881,6 +3890,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     runningAgentKeys.remove(qKey)
                     throw sendErr
                 }
+                invalidateContextOccupancy(hostId = hostId, agentId = agentId, clearCached = true)
                 reloadStageInternal(hostId, agentId)
             } catch (t: Throwable) {
                 _state.update { it.copy(lastError = extractErrorMessage(t, "Failed to compact context")) }
@@ -5068,89 +5078,128 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun syncContextOccupancyPolling() {
-        val cur = _state.value
-        val validAgentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode && !it.startsWith("opt_") }
-        val shouldPoll = cur.selectedHostId != null &&
-            validAgentId != null &&
-            !cur.isActiveAgentPersonalAgent &&
-            cur.isActiveAgentRunning
-        if (!shouldPoll) {
-            contextOccupancyPollJob?.cancel()
-            contextOccupancyPollJob = null
-            return
+    private fun resetContextOccupancyTracking(clearObservedScope: Boolean = false) {
+        contextOccupancyGeneration.incrementAndGet()
+        lastContextOccupancyFetchMs = 0L
+        lastContextOccupancyScopeKey = null
+        inFlightContextOccupancyScopeKey = null
+        if (clearObservedScope) {
+            lastObservedOccupancyScopeKey = null
         }
-        if (contextOccupancyPollJob?.isActive == true) return
-        contextOccupancyPollJob = viewModelScope.launch(Dispatchers.IO) {
-            while (true) {
-                delay(10_000L)
-                val snap = _state.value
-                val aid = snap.selectedAgentId?.takeIf { !snap.isNewSessionMode && !it.startsWith("opt_") }
-                if (snap.selectedHostId == null || aid == null || snap.isActiveAgentPersonalAgent || !snap.isActiveAgentRunning) {
-                    break
+        syncContextOccupancyPolling()
+    }
+
+    internal fun invalidateContextOccupancy(
+        hostId: String? = null,
+        agentId: String? = null,
+        clearCached: Boolean = true,
+    ) {
+        val cur = _state.value
+        val matchesHost = hostId == null || cur.selectedHostId == hostId
+        val matchesAgent = agentId == null || cur.selectedAgentId == agentId
+        if (!matchesHost || !matchesAgent) return
+        resetContextOccupancyTracking(clearObservedScope = false)
+        if (clearCached && cur.contextOccupancy != null) {
+            _state.update { prev ->
+                val prevHostOk = hostId == null || prev.selectedHostId == hostId
+                val prevAgentOk = agentId == null || prev.selectedAgentId == agentId
+                if (prevHostOk && prevAgentOk && prev.contextOccupancy != null) {
+                    prev.copy(contextOccupancy = null)
+                } else {
+                    prev
                 }
-                refreshContextOccupancy(force = true)
             }
         }
     }
 
+    /**
+     * Parity-6 contract: ZERO background polling timers for context occupancy.
+     * Unconditionally cancels and clears any legacy polling job reference.
+     */
+    private fun syncContextOccupancyPolling() {
+        contextOccupancyPollJob?.cancel()
+        contextOccupancyPollJob = null
+    }
+
+    /**
+     * Parity-6 contract: context occupancy is fetched strictly ON-DEMAND (when opening the `•••`
+     * menu, opening `ContextOccupancyDetailSheet`, or tapping Refresh/Compact). This hook never
+     * initiates RPCs on timeline/host deltas; it only clears stale occupancy across scope switches.
+     */
     private fun observeContextOccupancySignals() {
         syncContextOccupancyPolling()
         val cur = _state.value
         val hostId = cur.selectedHostId
         val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode && !it.startsWith("opt_") }
-        if (hostId == null || agentId == null || cur.isActiveAgentPersonalAgent) {
-            lastObservedOccupancyScopeKey = null
-            lastObservedOccupancySeq = 0uL
-            lastObservedOccupancyRunning = false
-            return
+        val nextScope = if (hostId == null || agentId == null || cur.isActiveAgentPersonalAgent) {
+            null
+        } else {
+            "$hostId::$agentId"
         }
-        val scopeKey = "$hostId::$agentId"
-        val stageSeq = cur.agentStage
-            ?.takeIf { it.hostId == hostId && it.agent?.agentId == agentId }
-            ?.latestSeq
-            ?: 0uL
-        val latestSeq = maxOf(cur.activeAgent?.latestSeq ?: 0uL, stageSeq)
-        val running = cur.isActiveAgentRunning
-
-        val prevScope = lastObservedOccupancyScopeKey
-        val prevSeq = lastObservedOccupancySeq
-        val prevRunning = lastObservedOccupancyRunning
-        lastObservedOccupancyScopeKey = scopeKey
-        lastObservedOccupancySeq = latestSeq
-        lastObservedOccupancyRunning = running
-
-        val scopeChanged = scopeKey != prevScope
-        val settled = !scopeChanged && prevRunning && !running
-        val seqChanged = !scopeChanged && latestSeq != prevSeq
-        when {
-            scopeChanged || settled -> refreshContextOccupancy(force = true)
-            seqChanged -> refreshContextOccupancy(force = !running)
+        if (nextScope == lastObservedOccupancyScopeKey) return
+        lastObservedOccupancyScopeKey = nextScope
+        resetContextOccupancyTracking(clearObservedScope = false)
+        if (cur.contextOccupancy != null && (nextScope == null || cur.contextOccupancy.agentId != agentId)) {
+            _state.update { prev ->
+                val prevAgent = prev.selectedAgentId?.takeIf { !prev.isNewSessionMode && !it.startsWith("opt_") }
+                val prevScope = if (prev.selectedHostId == null || prevAgent == null || prev.isActiveAgentPersonalAgent) {
+                    null
+                } else {
+                    "${prev.selectedHostId}::$prevAgent"
+                }
+                if (prevScope == nextScope && prev.contextOccupancy != null && (nextScope == null || prev.contextOccupancy.agentId != agentId)) {
+                    prev.copy(contextOccupancy = null)
+                } else {
+                    prev
+                }
+            }
         }
     }
 
+    /**
+     * On-demand context occupancy fetch guarded by `(hostId, agentId, generation)` staleness checks
+     * and in-flight request deduplication.
+     */
     fun refreshContextOccupancy(force: Boolean = false) {
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return
         val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode } ?: return
         if (agentId.startsWith("opt_") || cur.isActiveAgentPersonalAgent) return
+        val scopeKey = "$hostId::$agentId"
         val nowMs = SystemClock.elapsedRealtime()
-        if (!force && (nowMs - lastContextOccupancyFetchMs) < 4_000L && cur.contextOccupancy?.agentId == agentId) {
+        if (!force &&
+            lastContextOccupancyScopeKey == scopeKey &&
+            (nowMs - lastContextOccupancyFetchMs) < 4_000L &&
+            cur.contextOccupancy?.agentId == agentId
+        ) {
             return
         }
-        lastContextOccupancyFetchMs = nowMs
+        if (!force && inFlightContextOccupancyScopeKey == scopeKey) {
+            return
+        }
+        inFlightContextOccupancyScopeKey = scopeKey
         val gen = contextOccupancyGeneration.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
-            val activeCore = core ?: return@launch
-            val breakdown = runCatching {
-                activeCore.getContextOccupancy(hostId, agentId)
-            }.getOrNull() ?: return@launch
-            if (contextOccupancyGeneration.get() != gen) return@launch
-            _state.update { prev ->
-                if (prev.selectedHostId != hostId || prev.isNewSessionMode || prev.selectedAgentId != agentId) {
-                    prev
-                } else {
-                    prev.copy(contextOccupancy = breakdown)
+            try {
+                val activeCore = core ?: coreReady.await() ?: return@launch
+                if (contextOccupancyGeneration.get() != gen) return@launch
+                val breakdown = runCatching {
+                    activeCore.getContextOccupancy(hostId, agentId)
+                }.getOrNull() ?: return@launch
+                if (contextOccupancyGeneration.get() != gen) return@launch
+                if (breakdown.agentId != agentId) return@launch
+                lastContextOccupancyScopeKey = scopeKey
+                lastContextOccupancyFetchMs = SystemClock.elapsedRealtime()
+                _state.update { prev ->
+                    if (prev.selectedHostId != hostId || prev.isNewSessionMode || prev.selectedAgentId != agentId) {
+                        prev
+                    } else {
+                        prev.copy(contextOccupancy = breakdown)
+                    }
+                }
+            } finally {
+                if (contextOccupancyGeneration.get() == gen) {
+                    inFlightContextOccupancyScopeKey = null
                 }
             }
         }
@@ -5967,15 +6016,14 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 runningAgentKeys.remove(qKey)
                 notifiedApprovalAgentKeys.remove(qKey)
                 drainingAgentKeys.remove(qKey)
+                OrbitNotificationHelper.cancelAgentNotifications(getApplication(), resolvedHostId, agentId)
                 val deletedScope = "$resolvedHostId::$agentId"
                 composerDraftsByScope.remove(deletedScope)
                 _state.update { prev ->
                     val cleanedQueues = prev.queuedPromptsByAgent - qKey
                     val cleanedExtras = prev.composerExtrasByScope - deletedScope
                     if (prev.selectedHostId == resolvedHostId && prev.selectedAgentId == agentId) {
-                        contextOccupancyGeneration.incrementAndGet()
-                        contextOccupancyPollJob?.cancel()
-                        contextOccupancyPollJob = null
+                        resetContextOccupancyTracking(clearObservedScope = true)
                         prev.copy(
                             selectedAgentId = null,
                             isNewSessionMode = true,
@@ -6629,13 +6677,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         pendingDeepLink = null
         val navGen = navigationGeneration.incrementAndGet()
         modelSelectionGeneration.incrementAndGet()
-        contextOccupancyGeneration.incrementAndGet()
         val usageGen = usageInsightsGeneration.incrementAndGet()
-        contextOccupancyPollJob?.cancel()
-        contextOccupancyPollJob = null
-        lastObservedOccupancyScopeKey = null
-        lastObservedOccupancySeq = 0uL
-        lastObservedOccupancyRunning = false
+        resetContextOccupancyTracking(clearObservedScope = true)
+        OrbitNotificationHelper.cancelAgentNotifications(getApplication(), cleanHost, cleanAgent)
 
         val prevScope = composerScopeKey(
             prevSnapshot.selectedHostId,
@@ -6696,7 +6740,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             runCatching { activeCore.openAgentTimeline(cleanHost, cleanAgent) }
             if (navigationGeneration.get() != navGen) return@launch
             reloadStageInternal(cleanHost, cleanAgent)
-            refreshContextOccupancy(force = true)
             runCatching { activeCore.refreshProviderModels(cleanHost, false) }
             runCatching { activeCore.refreshQuotas(cleanHost) }
             refreshUsageInsightsInternal(cleanHost, _state.value.usageInsightsDays, usageGen)

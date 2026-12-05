@@ -8,35 +8,47 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -44,9 +56,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
@@ -58,11 +77,14 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextIndent
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,13 +92,15 @@ import dev.orbit.android.R
 import dev.orbit.android.ui.theme.OrbitColors
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitRadius
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.OrbitTypographyScale
-import dev.orbit.android.ui.theme.parseHexColor
+import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
 import kotlinx.coroutines.delay
 import uniffi.orbit_ffi_uniffi.FfiDiagramKind
 import uniffi.orbit_ffi_uniffi.FfiHighlightedLine
+import uniffi.orbit_ffi_uniffi.FfiHighlightedToken
 import uniffi.orbit_ffi_uniffi.FfiInlineSpan
 import uniffi.orbit_ffi_uniffi.FfiRichBlock
 import uniffi.orbit_ffi_uniffi.FfiTableAlignment
@@ -99,52 +123,157 @@ val LocalMathLightboxHandler = staticCompositionLocalOf<((tex: String, mathMl: S
 private data class StyledTextCacheKey(
     val rowKey: String,
     val blockVersion: Int,
+    val contentLength: Int,
     val headingLevel: Int,
     val isDark: Boolean,
     val colorArgb: Int,
+    val primaryArgb: Int,
+    val subtleFillArgb: Int,
 )
 
 private data class CodeBlockCacheKey(
-    val codeHash: Int,
+    val contentKey: String,
     val codeLength: Int,
+    val language: String,
     val lineCount: Int,
+    val tokenDigest: Int,
     val isDark: Boolean,
-    val showLineNumbers: Boolean,
+    val defaultFgArgb: Int,
 )
 
+private const val INVALID_HEX_SENTINEL = Long.MIN_VALUE
+
+private fun estimateAnnotatedWeight(text: AnnotatedString): Int =
+    (text.length + text.spanStyles.size * 24 + text.paragraphStyles.size * 16).coerceAtLeast(1)
+
+private fun computeTokenDigest(lines: List<FfiHighlightedLine>): Int {
+    if (lines.isEmpty()) return 0
+    var hash = lines.size
+    val firstTokens = lines.first().tokens
+    hash = hash * 31 + firstTokens.size
+    firstTokens.firstOrNull()?.let { tok ->
+        hash = hash * 31 + tok.fgHex.hashCode()
+        hash = hash * 31 + (tok.lightFgHex?.hashCode() ?: 0)
+        hash = hash * 31 + tok.text.length
+    }
+    val lastTokens = lines.last().tokens
+    hash = hash * 31 + lastTokens.size
+    lastTokens.lastOrNull()?.let { tok ->
+        hash = hash * 31 + tok.fgHex.hashCode()
+        hash = hash * 31 + (tok.lightFgHex?.hashCode() ?: 0)
+        hash = hash * 31 + tok.text.hashCode()
+    }
+    if (lines.size > 2) {
+        val midTokens = lines[lines.size ushr 1].tokens
+        hash = hash * 31 + midTokens.size
+        midTokens.firstOrNull()?.let { tok ->
+            hash = hash * 31 + tok.fgHex.hashCode()
+            hash = hash * 31 + (tok.lightFgHex?.hashCode() ?: 0)
+        }
+    }
+    return hash
+}
+
+private fun countSpansChars(spans: List<FfiInlineSpan>): Int {
+    var total = 0
+    for (i in spans.indices) {
+        val sp = spans[i]
+        total += sp.mathUnicode?.takeIf { it.isNotBlank() }?.length ?: sp.text.length
+    }
+    return total
+}
+
+private fun countBlockChars(block: FfiRichBlock): Int = when (block) {
+    is FfiRichBlock.Heading -> countSpansChars(block.spans)
+    is FfiRichBlock.Paragraph -> countSpansChars(block.spans)
+    is FfiRichBlock.ListItem -> countSpansChars(block.spans)
+    is FfiRichBlock.BlockQuote -> countSpansChars(block.spans)
+    is FfiRichBlock.CodeBlock -> block.rawCode.length
+    is FfiRichBlock.MathBlock -> block.tex.length
+    is FfiRichBlock.Table,
+    FfiRichBlock.HorizontalRule -> 0
+}
+
+internal fun countCodeLines(block: FfiRichBlock.CodeBlock): Int {
+    if (block.lines.isNotEmpty()) return block.lines.size
+    val raw = block.rawCode
+    var count = 1
+    for (i in 0 until raw.length) {
+        if (raw[i] == '\n') count += 1
+    }
+    return count
+}
+
 /**
- * Bounded LRU `AnnotatedString` cache (`H-21`) keyed by `(rowKey, blockVersion, headingLevel, isDark)`
- * for zero-reparse scrolling across long conversations and large syntax-highlighted code blocks.
+ * Bounded weighted LRU `AnnotatedString` cache (`H-21`) keyed by content identity and active
+ * theme palette tokens for zero-reparse scrolling across long conversations and code blocks.
  */
 internal object OrbitStyledTextCache {
-    private const val MAX_PROSE_ENTRIES = 320
-    private const val MAX_CODE_ENTRIES = 128
+    private const val MAX_PROSE_WEIGHT = 256 * 1024
+    private const val MAX_CODE_WEIGHT = 512 * 1024
+    private const val MAX_SINGLE_PROSE_WEIGHT = MAX_PROSE_WEIGHT / 4
+    private const val MAX_SINGLE_CODE_WEIGHT = MAX_CODE_WEIGHT / 4
+    private const val MAX_HEX_CACHE_ENTRIES = 256
 
     private val lock = Any()
-    private val proseCache = LruCache<StyledTextCacheKey, AnnotatedString>(MAX_PROSE_ENTRIES)
-    private val codeCache = LruCache<CodeBlockCacheKey, AnnotatedString>(MAX_CODE_ENTRIES)
+    private val proseCache = object : LruCache<StyledTextCacheKey, AnnotatedString>(MAX_PROSE_WEIGHT) {
+        override fun sizeOf(key: StyledTextCacheKey, value: AnnotatedString): Int =
+            estimateAnnotatedWeight(value)
+    }
+    private val codeCache = object : LruCache<CodeBlockCacheKey, AnnotatedString>(MAX_CODE_WEIGHT) {
+        override fun sizeOf(key: CodeBlockCacheKey, value: AnnotatedString): Int =
+            estimateAnnotatedWeight(value)
+    }
+    private val hexColorCache = LruCache<String, Long>(MAX_HEX_CACHE_ENTRIES)
+
+    fun parseHexColorCached(hex: String?, fallback: Color): Color {
+        if (hex.isNullOrBlank()) return fallback
+        val cached = synchronized(lock) { hexColorCache.get(hex) }
+        if (cached != null) {
+            return if (cached == INVALID_HEX_SENTINEL) fallback else Color(cached)
+        }
+        val clean = hex.trim().removePrefix("#")
+        val parsed = if (clean.length == 6 || clean.length == 8) {
+            clean.toLongOrNull(16)?.let { raw ->
+                if (clean.length == 6) raw or 0xFF000000L else raw
+            } ?: INVALID_HEX_SENTINEL
+        } else {
+            INVALID_HEX_SENTINEL
+        }
+        synchronized(lock) { hexColorCache.put(hex, parsed) }
+        return if (parsed == INVALID_HEX_SENTINEL) fallback else Color(parsed)
+    }
 
     fun getOrBuildProse(
         rowKey: String,
         blockVersion: Int,
+        contentLength: Int,
         headingLevel: Int,
         isDark: Boolean,
         color: Color,
+        colors: OrbitColors,
+        skipCache: Boolean = false,
         builder: () -> AnnotatedString,
     ): AnnotatedString {
+        if (skipCache) return builder()
         val key = StyledTextCacheKey(
             rowKey = rowKey,
             blockVersion = blockVersion,
+            contentLength = contentLength,
             headingLevel = headingLevel,
             isDark = isDark,
             colorArgb = color.toArgb(),
+            primaryArgb = colors.primary.toArgb(),
+            subtleFillArgb = colors.subtleFill.toArgb(),
         )
         synchronized(lock) {
             proseCache.get(key)?.let { return it }
         }
         val built = builder()
-        synchronized(lock) {
-            proseCache.put(key, built)
+        if (estimateAnnotatedWeight(built) <= MAX_SINGLE_PROSE_WEIGHT) {
+            synchronized(lock) {
+                proseCache.put(key, built)
+            }
         }
         return built
     }
@@ -152,36 +281,144 @@ internal object OrbitStyledTextCache {
     fun getOrBuildCode(
         block: FfiRichBlock.CodeBlock,
         isDark: Boolean,
-        showLineNumbers: Boolean,
         defaultFg: Color,
-        gutterFg: Color,
+        tokenDigest: Int = computeTokenDigest(block.lines),
+        skipCache: Boolean = false,
     ): AnnotatedString {
+        if (skipCache) {
+            return buildCodeBlockAnnotatedString(
+                block = block,
+                isDark = isDark,
+                defaultFg = defaultFg,
+            )
+        }
+        val contentKey = block.contentHash.takeIf { it.isNotEmpty() } ?: block.rawCode
         val key = CodeBlockCacheKey(
-            codeHash = block.rawCode.hashCode() * 31 + block.language.hashCode(),
+            contentKey = contentKey,
             codeLength = block.rawCode.length,
+            language = block.language,
             lineCount = block.lines.size,
+            tokenDigest = tokenDigest,
             isDark = isDark,
-            showLineNumbers = showLineNumbers,
+            defaultFgArgb = defaultFg.toArgb(),
         )
         synchronized(lock) {
             codeCache.get(key)?.let { return it }
         }
         val built = buildCodeBlockAnnotatedString(
             block = block,
-            showLineNumbers = showLineNumbers,
+            isDark = isDark,
             defaultFg = defaultFg,
-            gutterFg = gutterFg,
         )
-        synchronized(lock) {
-            codeCache.put(key, built)
+        if (estimateAnnotatedWeight(built) <= MAX_SINGLE_CODE_WEIGHT) {
+            synchronized(lock) {
+                codeCache.put(key, built)
+            }
         }
         return built
+    }
+
+    fun trimMemory(fraction: Float = 0.5f) {
+        val ratio = fraction.coerceIn(0f, 1f)
+        synchronized(lock) {
+            proseCache.trimToSize((MAX_PROSE_WEIGHT * ratio).toInt())
+            codeCache.trimToSize((MAX_CODE_WEIGHT * ratio).toInt())
+            if (ratio == 0f) {
+                hexColorCache.evictAll()
+            }
+        }
     }
 
     fun clear() {
         synchronized(lock) {
             proseCache.evictAll()
             codeCache.evictAll()
+            hexColorCache.evictAll()
+        }
+    }
+}
+
+internal fun resolveHighlightTokenColor(
+    token: FfiHighlightedToken,
+    fallbackFg: Color,
+    isDark: Boolean,
+): Color {
+    if (isDark) {
+        return OrbitStyledTextCache.parseHexColorCached(token.fgHex, fallbackFg)
+    }
+    val lightHex = token.lightFgHex?.takeIf { it.isNotBlank() }
+    if (lightHex != null) {
+        return OrbitStyledTextCache.parseHexColorCached(lightHex, fallbackFg)
+    }
+    val darkColor = OrbitStyledTextCache.parseHexColorCached(token.fgHex, fallbackFg)
+    val luma = 0.299f * darkColor.red + 0.587f * darkColor.green + 0.114f * darkColor.blue
+    return when {
+        luma > 0.72f -> fallbackFg
+        luma > 0.48f -> Color(
+            red = (darkColor.red * 0.58f).coerceIn(0f, 1f),
+            green = (darkColor.green * 0.58f).coerceIn(0f, 1f),
+            blue = (darkColor.blue * 0.58f).coerceIn(0f, 1f),
+            alpha = darkColor.alpha,
+        )
+        else -> darkColor
+    }
+}
+
+private val OrbitBlockButtonRipple = ripple(bounded = true)
+
+/**
+ * Shared compact Material 3 icon/toggle button for Stage Markdown, Math, Code, and Diagram headers.
+ * Keeps a sleek `32.dp` visual circular surface centered inside a full `48.dp` hit target with
+ * bounded circular ripple and proper [Role.Button] / [Role.Switch] TalkBack semantics.
+ */
+@Composable
+internal fun OrbitBlockHeaderIconButton(
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+    isToggle: Boolean = false,
+    visualSize: Dp = 32.dp,
+    content: @Composable () -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val bgColor = if (active) colors.tonalContainer else Color.Transparent
+    val interactionModifier = if (isToggle) {
+        Modifier.toggleable(
+            value = active,
+            interactionSource = interactionSource,
+            indication = null,
+            role = Role.Switch,
+            onValueChange = { onClick() },
+        )
+    } else {
+        Modifier.clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            role = Role.Button,
+            onClick = onClick,
+        )
+    }
+    Box(
+        modifier = modifier
+            .sizeIn(minWidth = OrbitSpacing.touchTarget, minHeight = OrbitSpacing.touchTarget)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = contentDescription
+            }
+            .then(interactionModifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minWidth = visualSize, minHeight = visualSize)
+                .clip(CircleShape)
+                .background(bgColor, CircleShape)
+                .indication(interactionSource, OrbitBlockButtonRipple)
+                .padding(horizontal = OrbitSpacing.xs),
+            contentAlignment = Alignment.Center,
+        ) {
+            content()
         }
     }
 }
@@ -260,33 +497,55 @@ internal fun MarkdownSingleBlockRow(
 
     val openLink = rememberEffectiveLinkOpener()
     val openMath = LocalMathLightboxHandler.current
+    val latestOpenLink by rememberUpdatedState(openLink)
+    val latestOpenMath by rememberUpdatedState(openMath)
+    val hasMathHandler = openMath != null
+    val formulaFallbackLabel = stringResource(R.string.stage_w1_math_formula_pill)
+    val stableLinkCallback: (String) -> Unit = remember { { url: String -> latestOpenLink(url) } }
+    val stableMathCallback: ((String, String) -> Unit)? = remember(hasMathHandler) {
+        if (hasMathHandler) {
+            { tex: String, ml: String -> latestOpenMath?.invoke(tex, ml) ?: Unit }
+        } else {
+            null
+        }
+    }
 
     when (block) {
         is FfiRichBlock.Heading -> {
             val level = block.level.toInt()
             val interactive = remember(block.spans) { hasInteractiveSpans(block.spans) }
+            val contentLength = remember(block.spans) { countSpansChars(block.spans) }
             val styled = remember(
                 row.stableKey,
                 row.blockVersion,
+                contentLength,
                 level,
                 colors.isDark,
+                colors.primary,
+                colors.subtleFill,
                 textColor,
-                if (interactive) openLink else Unit,
-                if (interactive) openMath else Unit,
+                interactive,
+                hasMathHandler,
+                formulaFallbackLabel,
+                row.isTurnActive,
             ) {
                 if (!interactive) {
                     OrbitStyledTextCache.getOrBuildProse(
                         rowKey = row.stableKey,
                         blockVersion = row.blockVersion,
+                        contentLength = contentLength,
                         headingLevel = level,
                         isDark = colors.isDark,
                         color = textColor,
+                        colors = colors,
+                        skipCache = row.isTurnActive,
                     ) {
                         buildSingleProseBlockAnnotatedString(
                             block = block,
                             baseColor = textColor,
                             colors = colors,
                             typography = typography,
+                            formulaFallbackLabel = formulaFallbackLabel,
                             onOpenLink = null,
                             onOpenMath = null,
                         )
@@ -297,8 +556,9 @@ internal fun MarkdownSingleBlockRow(
                         baseColor = textColor,
                         colors = colors,
                         typography = typography,
-                        onOpenLink = openLink,
-                        onOpenMath = openMath,
+                        formulaFallbackLabel = formulaFallbackLabel,
+                        onOpenLink = stableLinkCallback,
+                        onOpenMath = stableMathCallback,
                     )
                 }
             }
@@ -307,34 +567,46 @@ internal fun MarkdownSingleBlockRow(
                     text = styled,
                     style = typography.body,
                     color = textColor,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { heading() },
                 )
             }
         }
 
         is FfiRichBlock.Paragraph -> {
             val interactive = remember(block.spans) { hasInteractiveSpans(block.spans) }
+            val contentLength = remember(block.spans) { countSpansChars(block.spans) }
             val styled = remember(
                 row.stableKey,
                 row.blockVersion,
+                contentLength,
                 colors.isDark,
+                colors.primary,
+                colors.subtleFill,
                 textColor,
-                if (interactive) openLink else Unit,
-                if (interactive) openMath else Unit,
+                interactive,
+                hasMathHandler,
+                formulaFallbackLabel,
+                row.isTurnActive,
             ) {
                 if (!interactive) {
                     OrbitStyledTextCache.getOrBuildProse(
                         rowKey = row.stableKey,
                         blockVersion = row.blockVersion,
+                        contentLength = contentLength,
                         headingLevel = 0,
                         isDark = colors.isDark,
                         color = textColor,
+                        colors = colors,
+                        skipCache = row.isTurnActive,
                     ) {
                         buildSingleProseBlockAnnotatedString(
                             block = block,
                             baseColor = textColor,
                             colors = colors,
                             typography = typography,
+                            formulaFallbackLabel = formulaFallbackLabel,
                             onOpenLink = null,
                             onOpenMath = null,
                         )
@@ -345,8 +617,9 @@ internal fun MarkdownSingleBlockRow(
                         baseColor = textColor,
                         colors = colors,
                         typography = typography,
-                        onOpenLink = openLink,
-                        onOpenMath = openMath,
+                        formulaFallbackLabel = formulaFallbackLabel,
+                        onOpenLink = stableLinkCallback,
+                        onOpenMath = stableMathCallback,
                     )
                 }
             }
@@ -368,33 +641,45 @@ internal fun MarkdownSingleBlockRow(
                         rowKey = row.stableKey,
                         blockVersion = row.blockVersion,
                         textColor = textColor,
-                        onOpenLink = openLink,
-                        onOpenMath = openMath,
+                        onOpenLink = stableLinkCallback,
+                        onOpenMath = stableMathCallback,
+                        formulaFallbackLabel = formulaFallbackLabel,
+                        isStreaming = row.isTurnActive,
                     )
                 }
             } else {
                 val interactive = remember(block.spans) { hasInteractiveSpans(block.spans) }
+                val contentLength = remember(block.spans) { countSpansChars(block.spans) }
                 val styled = remember(
                     row.stableKey,
                     row.blockVersion,
+                    contentLength,
                     colors.isDark,
+                    colors.primary,
+                    colors.subtleFill,
                     textColor,
-                    if (interactive) openLink else Unit,
-                    if (interactive) openMath else Unit,
+                    interactive,
+                    hasMathHandler,
+                    formulaFallbackLabel,
+                    row.isTurnActive,
                 ) {
                     if (!interactive) {
                         OrbitStyledTextCache.getOrBuildProse(
                             rowKey = row.stableKey,
                             blockVersion = row.blockVersion,
+                            contentLength = contentLength,
                             headingLevel = -1,
                             isDark = colors.isDark,
                             color = textColor,
+                            colors = colors,
+                            skipCache = row.isTurnActive,
                         ) {
                             buildSingleProseBlockAnnotatedString(
                                 block = block,
                                 baseColor = textColor,
                                 colors = colors,
                                 typography = typography,
+                                formulaFallbackLabel = formulaFallbackLabel,
                                 onOpenLink = null,
                                 onOpenMath = null,
                             )
@@ -405,8 +690,9 @@ internal fun MarkdownSingleBlockRow(
                             baseColor = textColor,
                             colors = colors,
                             typography = typography,
-                            onOpenLink = openLink,
-                            onOpenMath = openMath,
+                            formulaFallbackLabel = formulaFallbackLabel,
+                            onOpenLink = stableLinkCallback,
+                            onOpenMath = stableMathCallback,
                         )
                     }
                 }
@@ -427,8 +713,10 @@ internal fun MarkdownSingleBlockRow(
                     block = block,
                     rowKey = row.stableKey,
                     blockVersion = row.blockVersion,
-                    onOpenLink = openLink,
-                    onOpenMath = openMath,
+                    onOpenLink = stableLinkCallback,
+                    onOpenMath = stableMathCallback,
+                    formulaFallbackLabel = formulaFallbackLabel,
+                    isStreaming = row.isTurnActive,
                 )
             }
         }
@@ -438,9 +726,22 @@ internal fun MarkdownSingleBlockRow(
                 resolveCodeBlockDiagramKind(block)
             }
             if (diagramKind != null && LocalDiagramRenderer.current != null) {
-                DiagramBlockSurface(kind = diagramKind, block = block, modifier = modifier)
+                DiagramBlockSurface(
+                    kind = diagramKind,
+                    block = block,
+                    modifier = modifier,
+                    isStreaming = row.isTurnActive,
+                    enableSelection = true,
+                    stateKey = row.stableKey,
+                )
             } else {
-                CodeBlockSurface(block = block, modifier = modifier)
+                CodeBlockSurface(
+                    block = block,
+                    modifier = modifier,
+                    enableSelection = true,
+                    isStreaming = row.isTurnActive,
+                    stateKey = row.stableKey,
+                )
             }
         }
 
@@ -450,8 +751,10 @@ internal fun MarkdownSingleBlockRow(
                     block = block,
                     rowKeyPrefix = row.stableKey,
                     textColor = textColor,
-                    onOpenLink = openLink,
-                    onOpenMath = openMath,
+                    onOpenLink = stableLinkCallback,
+                    onOpenMath = stableMathCallback,
+                    formulaFallbackLabel = formulaFallbackLabel,
+                    isStreaming = row.isTurnActive,
                 )
             }
         }
@@ -460,8 +763,10 @@ internal fun MarkdownSingleBlockRow(
             MathBlockSurface(
                 block = block,
                 textColor = textColor,
-                onExpand = openMath?.let { handler -> { handler(block.tex, block.mathMl) } },
+                onExpand = openMath?.let { { latestOpenMath?.invoke(block.tex, block.mathMl) } },
                 modifier = modifier,
+                enableSelection = true,
+                stateKey = row.stableKey,
             )
         }
 
@@ -534,11 +839,25 @@ fun MarkdownBlocks(
     fallbackText: String = "",
     textColor: Color = OrbitTheme.colors.fgPrimary,
     modifier: Modifier = Modifier,
+    cacheKeyPrefix: String = "",
+    isStreaming: Boolean = false,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val openLink = rememberEffectiveLinkOpener()
     val openMath = LocalMathLightboxHandler.current
+    val latestOpenLink by rememberUpdatedState(openLink)
+    val latestOpenMath by rememberUpdatedState(openMath)
+    val hasMathHandler = openMath != null
+    val formulaFallbackLabel = stringResource(R.string.stage_w1_math_formula_pill)
+    val stableLinkCallback: (String) -> Unit = remember { { url: String -> latestOpenLink(url) } }
+    val stableMathCallback: ((String, String) -> Unit)? = remember(hasMathHandler) {
+        if (hasMathHandler) {
+            { tex: String, ml: String -> latestOpenMath?.invoke(tex, ml) ?: Unit }
+        } else {
+            null
+        }
+    }
 
     if (blocks.isEmpty()) {
         if (fallbackText.isNotBlank()) {
@@ -555,6 +874,7 @@ fun MarkdownBlocks(
     }
 
     val segments = remember(blocks) { groupMarkdownBlocks(blocks) }
+    val keyPrefix = if (cacheKeyPrefix.isNotEmpty()) "$cacheKeyPrefix:" else ""
 
     SelectionContainer {
         Column(
@@ -562,109 +882,163 @@ fun MarkdownBlocks(
             verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         ) {
             segments.forEachIndexed { segIdx, seg ->
-                when (seg) {
-                    is MarkdownRenderSegment.ProseRun -> {
-                        val interactive = remember(seg.blocks) { seg.blocks.any(::blockHasInteractiveSpans) }
-                        val version = remember(seg.blocks) { seg.blocks.hashCode() }
-                        val combined = remember(
-                            seg.blocks,
-                            textColor,
-                            colors.isDark,
-                            if (interactive) openLink else Unit,
-                            if (interactive) openMath else Unit,
-                        ) {
-                            if (!interactive) {
-                                OrbitStyledTextCache.getOrBuildProse(
-                                    rowKey = "prose-run:$segIdx:${seg.blocks.size}",
-                                    blockVersion = version,
-                                    headingLevel = 0,
-                                    isDark = colors.isDark,
-                                    color = textColor,
-                                ) {
+                key(segIdx, seg::class) {
+                    when (seg) {
+                        is MarkdownRenderSegment.ProseRun -> {
+                            val interactive = remember(seg.blocks) { seg.blocks.any(::blockHasInteractiveSpans) }
+                            val version = remember(seg.blocks) { seg.blocks.hashCode() }
+                            val contentLength = remember(seg.blocks) { seg.blocks.sumOf(::countBlockChars) }
+                            val singleHeading = if (seg.blocks.size == 1) {
+                                seg.blocks[0] as? FfiRichBlock.Heading
+                            } else {
+                                null
+                            }
+                            val combined = remember(
+                                keyPrefix,
+                                segIdx,
+                                seg.blocks,
+                                version,
+                                contentLength,
+                                textColor,
+                                colors.isDark,
+                                colors.primary,
+                                colors.subtleFill,
+                                interactive,
+                                hasMathHandler,
+                                formulaFallbackLabel,
+                                isStreaming,
+                            ) {
+                                if (!interactive) {
+                                    OrbitStyledTextCache.getOrBuildProse(
+                                        rowKey = "${keyPrefix}prose-run:$segIdx:${seg.blocks.size}",
+                                        blockVersion = version,
+                                        contentLength = contentLength,
+                                        headingLevel = singleHeading?.level?.toInt() ?: 0,
+                                        isDark = colors.isDark,
+                                        color = textColor,
+                                        colors = colors,
+                                        skipCache = isStreaming,
+                                    ) {
+                                        buildCombinedProseAnnotatedString(
+                                            blocks = seg.blocks,
+                                            baseColor = textColor,
+                                            colors = colors,
+                                            typography = typography,
+                                            formulaFallbackLabel = formulaFallbackLabel,
+                                            onOpenLink = null,
+                                            onOpenMath = null,
+                                        )
+                                    }
+                                } else {
                                     buildCombinedProseAnnotatedString(
                                         blocks = seg.blocks,
                                         baseColor = textColor,
                                         colors = colors,
                                         typography = typography,
-                                        onOpenLink = null,
-                                        onOpenMath = null,
+                                        formulaFallbackLabel = formulaFallbackLabel,
+                                        onOpenLink = stableLinkCallback,
+                                        onOpenMath = stableMathCallback,
                                     )
                                 }
+                            }
+                            Text(
+                                text = combined,
+                                style = typography.body,
+                                color = textColor,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (singleHeading != null) Modifier.semantics { heading() } else Modifier
+                                    ),
+                            )
+                        }
+
+                        is MarkdownRenderSegment.TaskListItem -> {
+                            val blockVersion = remember(seg.block) { seg.block.hashCode() }
+                            TaskListItemRow(
+                                item = seg.block,
+                                rowKey = "${keyPrefix}task:$segIdx",
+                                blockVersion = blockVersion,
+                                textColor = textColor,
+                                onOpenLink = stableLinkCallback,
+                                onOpenMath = stableMathCallback,
+                                formulaFallbackLabel = formulaFallbackLabel,
+                                isStreaming = isStreaming,
+                            )
+                        }
+
+                        is MarkdownRenderSegment.BlockQuote -> {
+                            val blockVersion = remember(seg.block) { seg.block.hashCode() }
+                            BlockQuoteRow(
+                                block = seg.block,
+                                rowKey = "${keyPrefix}bq:$segIdx",
+                                blockVersion = blockVersion,
+                                onOpenLink = stableLinkCallback,
+                                onOpenMath = stableMathCallback,
+                                formulaFallbackLabel = formulaFallbackLabel,
+                                isStreaming = isStreaming,
+                            )
+                        }
+
+                        is MarkdownRenderSegment.CodeBlock -> {
+                            val diagramKind = remember(
+                                seg.block.diagramKind,
+                                seg.block.language,
+                                seg.block.rawCode,
+                                seg.block.contentHash,
+                            ) {
+                                resolveCodeBlockDiagramKind(seg.block)
+                            }
+                            val segStateKey = "${keyPrefix}code:$segIdx"
+                            if (diagramKind != null && LocalDiagramRenderer.current != null) {
+                                DiagramBlockSurface(
+                                    kind = diagramKind,
+                                    block = seg.block,
+                                    isStreaming = isStreaming,
+                                    enableSelection = false,
+                                    stateKey = segStateKey,
+                                )
                             } else {
-                                buildCombinedProseAnnotatedString(
-                                    blocks = seg.blocks,
-                                    baseColor = textColor,
-                                    colors = colors,
-                                    typography = typography,
-                                    onOpenLink = openLink,
-                                    onOpenMath = openMath,
+                                CodeBlockSurface(
+                                    block = seg.block,
+                                    enableSelection = false,
+                                    isStreaming = isStreaming,
+                                    stateKey = segStateKey,
                                 )
                             }
                         }
-                        Text(
-                            text = combined,
-                            style = typography.body,
-                            color = textColor,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
 
-                    is MarkdownRenderSegment.TaskListItem -> {
-                        TaskListItemRow(
-                            item = seg.block,
-                            rowKey = "task:$segIdx",
-                            blockVersion = seg.block.hashCode(),
-                            textColor = textColor,
-                            onOpenLink = openLink,
-                            onOpenMath = openMath,
-                        )
-                    }
-
-                    is MarkdownRenderSegment.BlockQuote -> {
-                        BlockQuoteRow(
-                            block = seg.block,
-                            rowKey = "bq:$segIdx",
-                            blockVersion = seg.block.hashCode(),
-                            onOpenLink = openLink,
-                            onOpenMath = openMath,
-                        )
-                    }
-
-                    is MarkdownRenderSegment.CodeBlock -> {
-                        val diagramKind = remember(seg.block.diagramKind, seg.block.language, seg.block.rawCode, seg.block.contentHash) {
-                            resolveCodeBlockDiagramKind(seg.block)
+                        is MarkdownRenderSegment.Table -> {
+                            MarkdownTableSurface(
+                                block = seg.block,
+                                rowKeyPrefix = "${keyPrefix}tbl:$segIdx",
+                                textColor = textColor,
+                                onOpenLink = stableLinkCallback,
+                                onOpenMath = stableMathCallback,
+                                formulaFallbackLabel = formulaFallbackLabel,
+                                isStreaming = isStreaming,
+                            )
                         }
-                        if (diagramKind != null && LocalDiagramRenderer.current != null) {
-                            DiagramBlockSurface(kind = diagramKind, block = seg.block)
-                        } else {
-                            CodeBlockSurface(block = seg.block)
+
+                        is MarkdownRenderSegment.MathBlock -> {
+                            MathBlockSurface(
+                                block = seg.block,
+                                textColor = textColor,
+                                onExpand = openMath?.let {
+                                    { latestOpenMath?.invoke(seg.block.tex, seg.block.mathMl) }
+                                },
+                                enableSelection = false,
+                                stateKey = "${keyPrefix}math:$segIdx",
+                            )
                         }
-                    }
 
-                    is MarkdownRenderSegment.Table -> {
-                        MarkdownTableSurface(
-                            block = seg.block,
-                            rowKeyPrefix = "tbl:$segIdx",
-                            textColor = textColor,
-                            onOpenLink = openLink,
-                            onOpenMath = openMath,
-                        )
-                    }
-
-                    is MarkdownRenderSegment.MathBlock -> {
-                        MathBlockSurface(
-                            block = seg.block,
-                            textColor = textColor,
-                            onExpand = openMath?.let { handler -> { handler(seg.block.tex, seg.block.mathMl) } },
-                        )
-                    }
-
-                    MarkdownRenderSegment.HorizontalRule -> {
-                        HorizontalDivider(
-                            thickness = OrbitSpacing.hairline,
-                            color = colors.hairline,
-                            modifier = Modifier.padding(vertical = OrbitSpacing.xs),
-                        )
+                        MarkdownRenderSegment.HorizontalRule -> {
+                            HorizontalDivider(
+                                thickness = OrbitSpacing.hairline,
+                                color = colors.hairline,
+                                modifier = Modifier.padding(vertical = OrbitSpacing.xs),
+                            )
+                        }
                     }
                 }
             }
@@ -680,41 +1054,49 @@ private fun TaskListItemRow(
     textColor: Color,
     onOpenLink: (String) -> Unit,
     onOpenMath: ((String, String) -> Unit)?,
+    formulaFallbackLabel: String,
+    isStreaming: Boolean = false,
 ) {
     val colors = OrbitTheme.colors
     val checked = item.checked == true
     val nestedIndentDp = (item.depth.toInt().coerceAtMost(6) * 16).dp
+    val stateLabel = stringResource(
+        if (checked) R.string.w2_auto_status_completed else R.string.w2_auto_status_pending
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = nestedIndentDp),
+            .padding(start = nestedIndentDp)
+            .semantics { stateDescription = stateLabel },
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         verticalAlignment = Alignment.Top,
     ) {
-        val boxShape = RoundedCornerShape(4.dp)
-        Box(
-            modifier = Modifier
-                .padding(top = 3.dp)
-                .size(16.dp)
-                .clip(boxShape)
-                .background(
-                    if (checked) colors.primary else colors.subtleFill,
-                    boxShape,
-                )
-                .border(
-                    OrbitSpacing.hairline,
-                    if (checked) colors.primary else colors.hairline,
-                    boxShape,
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checked) {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.Check,
-                    contentDescription = null,
-                    tint = colors.onPrimary,
-                    size = 11.dp,
-                )
+        DisableSelection {
+            val boxShape = RoundedCornerShape(OrbitRadius.xs)
+            Box(
+                modifier = Modifier
+                    .padding(top = 3.dp)
+                    .size(16.dp)
+                    .clip(boxShape)
+                    .background(
+                        if (checked) colors.primary else colors.subtleFill,
+                        boxShape,
+                    )
+                    .border(
+                        OrbitSpacing.hairline,
+                        if (checked) colors.primary else colors.hairline,
+                        boxShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.Check,
+                        contentDescription = null,
+                        tint = colors.onPrimary,
+                        size = 11.dp,
+                    )
+                }
             }
         }
         RichSpanText(
@@ -724,6 +1106,8 @@ private fun TaskListItemRow(
             textColor = if (checked) colors.fgMuted else textColor,
             onOpenLink = onOpenLink,
             onOpenMath = onOpenMath,
+            formulaFallbackLabel = formulaFallbackLabel,
+            isStreaming = isStreaming,
             modifier = Modifier.weight(1f),
         )
     }
@@ -736,6 +1120,8 @@ private fun BlockQuoteRow(
     blockVersion: Int,
     onOpenLink: (String) -> Unit,
     onOpenMath: ((String, String) -> Unit)?,
+    formulaFallbackLabel: String,
+    isStreaming: Boolean = false,
 ) {
     val colors = OrbitTheme.colors
     Row(
@@ -757,6 +1143,8 @@ private fun BlockQuoteRow(
             textColor = colors.fgSecondary,
             onOpenLink = onOpenLink,
             onOpenMath = onOpenMath,
+            formulaFallbackLabel = formulaFallbackLabel,
+            isStreaming = isStreaming,
             modifier = Modifier
                 .weight(1f)
                 .padding(vertical = 2.dp),
@@ -770,12 +1158,15 @@ private fun MathBlockSurface(
     textColor: Color,
     onExpand: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    enableSelection: Boolean = true,
+    stateKey: Any = Unit,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    var copied by remember(block.tex) { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+    var copied by remember(stateKey) { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -784,7 +1175,9 @@ private fun MathBlockSurface(
         }
     }
 
-    val mathShape = RoundedCornerShape(12.dp)
+    val mathShape = RoundedCornerShape(OrbitRadius.lg)
+    val expandLabel = stringResource(R.string.stage_w1_math_expand)
+    val copyLabel = stringResource(if (copied) R.string.nav_copied else R.string.nav_copy)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -792,81 +1185,99 @@ private fun MathBlockSurface(
             .background(colors.code, mathShape)
             .border(OrbitSpacing.hairline, colors.hairline, mathShape),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = 5.dp, bottom = 5.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.stage_w1_math_label),
-                style = typography.metaMedium,
-                color = colors.fgMuted,
-            )
+        DisableSelection {
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = OrbitSpacing.touchTarget)
+                    .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                if (onExpand != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable {
+                Text(
+                    text = stringResource(R.string.stage_w1_math_label),
+                    style = typography.metaMedium,
+                    color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = OrbitSpacing.xs),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onExpand != null) {
+                        OrbitBlockHeaderIconButton(
+                            contentDescription = expandLabel,
+                            onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onExpand()
                             },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.Maximize2,
-                            contentDescription = stringResource(R.string.stage_w1_math_expand),
-                            tint = colors.fgMuted,
-                            size = 13.dp,
-                        )
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.Maximize2,
+                                contentDescription = null,
+                                tint = colors.fgSecondary,
+                                size = 14.dp,
+                            )
+                        }
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable {
+                    OrbitBlockHeaderIconButton(
+                        contentDescription = copyLabel,
+                        onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("LaTeX", block.tex))
                             copied = true
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                        contentDescription = stringResource(R.string.nav_copy),
-                        tint = if (copied) colors.directAdded else colors.fgMuted,
-                        size = 13.dp,
-                    )
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                            contentDescription = null,
+                            tint = if (copied) colors.directAdded else colors.fgSecondary,
+                            size = 14.dp,
+                        )
+                    }
                 }
             }
         }
         HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
+        val displayMath = remember(block.unicodeFallback, block.tex) {
+            block.unicodeFallback?.trim()?.takeIf { it.isNotEmpty() } ?: block.tex.trim()
+        }
+        val mathBodyStyle = if (!block.unicodeFallback.isNullOrBlank()) typography.body else typography.code
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(
                     if (onExpand != null) {
-                        Modifier.clickable { onExpand() }
+                        Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = expandLabel,
+                            onClick = onExpand,
+                        )
                     } else {
                         Modifier
                     }
                 )
-                .horizontalScroll(rememberScrollState())
+                .orbitHorizontalScrollDrawerArbitration(scrollState)
+                .horizontalScroll(scrollState)
                 .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
         ) {
-            Text(
-                text = block.unicodeFallback?.trim()?.takeIf { it.isNotEmpty() } ?: block.tex.trim(),
-                style = if (!block.unicodeFallback.isNullOrBlank()) typography.body else typography.code,
-                color = textColor,
-            )
+            if (enableSelection) {
+                SelectionContainer {
+                    Text(
+                        text = displayMath,
+                        style = mathBodyStyle,
+                        color = textColor,
+                    )
+                }
+            } else {
+                Text(
+                    text = displayMath,
+                    style = mathBodyStyle,
+                    color = textColor,
+                )
+            }
         }
     }
 }
@@ -886,6 +1297,7 @@ private fun buildSingleProseBlockAnnotatedString(
     baseColor: Color,
     colors: OrbitColors,
     typography: OrbitTypographyScale,
+    formulaFallbackLabel: String,
     onOpenLink: ((String) -> Unit)?,
     onOpenMath: ((String, String) -> Unit)?,
 ): AnnotatedString = buildAnnotatedString {
@@ -894,6 +1306,7 @@ private fun buildSingleProseBlockAnnotatedString(
         baseColor = baseColor,
         colors = colors,
         typography = typography,
+        formulaFallbackLabel = formulaFallbackLabel,
         onOpenLink = onOpenLink,
         onOpenMath = onOpenMath,
     )
@@ -904,6 +1317,7 @@ private fun buildCombinedProseAnnotatedString(
     baseColor: Color,
     colors: OrbitColors,
     typography: OrbitTypographyScale,
+    formulaFallbackLabel: String,
     onOpenLink: ((String) -> Unit)?,
     onOpenMath: ((String, String) -> Unit)?,
 ): AnnotatedString = buildAnnotatedString {
@@ -918,6 +1332,7 @@ private fun buildCombinedProseAnnotatedString(
             baseColor = baseColor,
             colors = colors,
             typography = typography,
+            formulaFallbackLabel = formulaFallbackLabel,
             onOpenLink = onOpenLink,
             onOpenMath = onOpenMath,
         )
@@ -929,6 +1344,7 @@ private fun AnnotatedString.Builder.appendProseBlock(
     baseColor: Color,
     colors: OrbitColors,
     typography: OrbitTypographyScale,
+    formulaFallbackLabel: String,
     onOpenLink: ((String) -> Unit)?,
     onOpenMath: ((String, String) -> Unit)?,
 ) {
@@ -951,6 +1367,7 @@ private fun AnnotatedString.Builder.appendProseBlock(
                         spans = block.spans,
                         baseColor = baseColor,
                         colors = colors,
+                        formulaFallbackLabel = formulaFallbackLabel,
                         onOpenLink = onOpenLink,
                         onOpenMath = onOpenMath,
                     )
@@ -964,6 +1381,7 @@ private fun AnnotatedString.Builder.appendProseBlock(
                     spans = block.spans,
                     baseColor = baseColor,
                     colors = colors,
+                    formulaFallbackLabel = formulaFallbackLabel,
                     onOpenLink = onOpenLink,
                     onOpenMath = onOpenMath,
                 )
@@ -984,13 +1402,20 @@ private fun AnnotatedString.Builder.appendProseBlock(
                 textIndent = TextIndent(firstLine = baseIndentSp, restLine = (depth * 16 + 16).sp),
             )
             withStyle(indentStyle) {
-                withStyle(SpanStyle(color = colors.fgSecondary, fontWeight = FontWeight.Medium)) {
+                withStyle(
+                    SpanStyle(
+                        color = colors.fgSecondary,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = if (block.ordered) "tnum" else null,
+                    )
+                ) {
                     append(prefix)
                 }
                 appendStyledSpans(
                     spans = block.spans,
                     baseColor = baseColor,
                     colors = colors,
+                    formulaFallbackLabel = formulaFallbackLabel,
                     onOpenLink = onOpenLink,
                     onOpenMath = onOpenMath,
                 )
@@ -1013,33 +1438,56 @@ private fun RichSpanText(
     textColor: Color,
     onOpenLink: (String) -> Unit,
     onOpenMath: ((String, String) -> Unit)?,
+    formulaFallbackLabel: String,
     modifier: Modifier = Modifier,
     style: TextStyle = OrbitTheme.typography.body,
+    isStreaming: Boolean = false,
 ) {
     val colors = OrbitTheme.colors
+    val latestOpenLink by rememberUpdatedState(onOpenLink)
+    val latestOpenMath by rememberUpdatedState(onOpenMath)
+    val hasMathHandler = onOpenMath != null
+    val stableLinkCallback: (String) -> Unit = remember { { url: String -> latestOpenLink(url) } }
+    val stableMathCallback: ((String, String) -> Unit)? = remember(hasMathHandler) {
+        if (hasMathHandler) {
+            { tex: String, ml: String -> latestOpenMath?.invoke(tex, ml) ?: Unit }
+        } else {
+            null
+        }
+    }
     val interactive = remember(spans) { hasInteractiveSpans(spans) }
+    val contentLength = remember(spans) { countSpansChars(spans) }
     val styled = remember(
         rowKey,
         blockVersion,
+        contentLength,
         spans,
         textColor,
         colors.isDark,
-        if (interactive) onOpenLink else Unit,
-        if (interactive) onOpenMath else Unit,
+        colors.primary,
+        colors.subtleFill,
+        interactive,
+        hasMathHandler,
+        formulaFallbackLabel,
+        isStreaming,
     ) {
         if (!interactive) {
             OrbitStyledTextCache.getOrBuildProse(
                 rowKey = rowKey,
                 blockVersion = blockVersion,
+                contentLength = contentLength,
                 headingLevel = -2,
                 isDark = colors.isDark,
                 color = textColor,
+                colors = colors,
+                skipCache = isStreaming,
             ) {
                 buildAnnotatedString {
                     appendStyledSpans(
                         spans = spans,
                         baseColor = textColor,
                         colors = colors,
+                        formulaFallbackLabel = formulaFallbackLabel,
                         onOpenLink = null,
                         onOpenMath = null,
                     )
@@ -1051,8 +1499,9 @@ private fun RichSpanText(
                     spans = spans,
                     baseColor = textColor,
                     colors = colors,
-                    onOpenLink = onOpenLink,
-                    onOpenMath = onOpenMath,
+                    formulaFallbackLabel = formulaFallbackLabel,
+                    onOpenLink = stableLinkCallback,
+                    onOpenMath = stableMathCallback,
                 )
             }
         }
@@ -1069,6 +1518,7 @@ private fun AnnotatedString.Builder.appendStyledSpans(
     spans: List<FfiInlineSpan>,
     baseColor: Color,
     colors: OrbitColors,
+    formulaFallbackLabel: String,
     onOpenLink: ((String) -> Unit)?,
     onOpenMath: ((String, String) -> Unit)?,
 ) {
@@ -1086,7 +1536,7 @@ private fun AnnotatedString.Builder.appendStyledSpans(
             )
             val tex = sp.text
             val ml = sp.mathMl.orEmpty()
-            val label = mathUnicodeText ?: tex.ifBlank { "fx" }
+            val label = mathUnicodeText ?: tex.ifBlank { formulaFallbackLabel }
             withLink(
                 LinkAnnotation.Clickable(
                     tag = "math:$tex",
@@ -1138,48 +1588,160 @@ private fun AnnotatedString.Builder.appendStyledSpans(
 
 private fun buildCodeBlockAnnotatedString(
     block: FfiRichBlock.CodeBlock,
-    showLineNumbers: Boolean,
+    isDark: Boolean,
     defaultFg: Color,
-    gutterFg: Color,
 ): AnnotatedString = buildAnnotatedString {
     if (block.lines.isEmpty()) {
-        val rawLines = block.rawCode.split('\n')
-        val digits = rawLines.size.toString().length.coerceAtLeast(2)
-        rawLines.forEachIndexed { idx, line ->
-            if (idx > 0) append('\n')
-            if (showLineNumbers) {
-                withStyle(SpanStyle(color = gutterFg)) {
-                    append("${(idx + 1).toString().padStart(digits)}  ")
-                }
-            }
-            withStyle(SpanStyle(color = defaultFg)) {
-                append(line)
-            }
+        withStyle(SpanStyle(color = defaultFg)) {
+            append(block.rawCode)
         }
         return@buildAnnotatedString
     }
 
-    val digits = block.lines.size.toString().length.coerceAtLeast(2)
     block.lines.forEachIndexed { idx, line ->
         if (idx > 0) append('\n')
-        if (showLineNumbers) {
-            withStyle(SpanStyle(color = gutterFg)) {
-                append("${(idx + 1).toString().padStart(digits)}  ")
+        line.tokens.forEach { tok ->
+            pushStyle(
+                SpanStyle(
+                    color = resolveHighlightTokenColor(tok, defaultFg, isDark),
+                    fontWeight = if (tok.bold) FontWeight.SemiBold else FontWeight.Normal,
+                    fontStyle = if (tok.italic) FontStyle.Italic else FontStyle.Normal,
+                )
+            )
+            append(tok.text)
+            pop()
+        }
+    }
+}
+
+private fun buildLineNumberGutterText(lineCount: Int): String {
+    if (lineCount <= 0) return ""
+    val digits = lineCount.toString().length.coerceAtLeast(2)
+    val sb = StringBuilder(lineCount * (digits + 1))
+    for (lineNo in 1..lineCount) {
+        if (lineNo > 1) sb.append('\n')
+        val label = lineNo.toString()
+        for (pad in label.length until digits) {
+            sb.append(' ')
+        }
+        sb.append(label)
+    }
+    return sb.toString()
+}
+
+/**
+ * Borderless, headerless code well with pinned non-selectable tabular line-number gutter and
+ * Parity-2 drawer-safe horizontal scrolling. Shared by [CodeBlockSurface] and [DiagramBlockSurface]
+ * (in Code / fallback mode) to avoid double-nested bordered cards.
+ */
+@Composable
+internal fun CodeBlockBody(
+    block: FfiRichBlock.CodeBlock,
+    showLineNumbers: Boolean,
+    modifier: Modifier = Modifier,
+    enableSelection: Boolean = true,
+    isStreaming: Boolean = false,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val scrollState = rememberScrollState()
+    val defaultCodeFg = colors.fgPrimary
+    val lineCount = remember(block.lines.size, block.rawCode) { countCodeLines(block) }
+    val tokenDigest = remember(block.lines) { computeTokenDigest(block.lines) }
+    val contentIdentity = if (block.contentHash.isNotEmpty()) block.contentHash else block.rawCode
+    val highlighted = remember(
+        contentIdentity,
+        block.rawCode.length,
+        block.language,
+        block.lines.size,
+        tokenDigest,
+        colors.isDark,
+        defaultCodeFg,
+        isStreaming,
+    ) {
+        OrbitStyledTextCache.getOrBuildCode(
+            block = block,
+            isDark = colors.isDark,
+            defaultFg = defaultCodeFg,
+            tokenDigest = tokenDigest,
+            skipCache = isStreaming,
+        )
+    }
+    val gutterText = remember(showLineNumbers, lineCount) {
+        if (!showLineNumbers) "" else buildLineNumberGutterText(lineCount)
+    }
+    val codeStyle = remember(typography.code) {
+        typography.code.copy(
+            lineHeight = 19.sp,
+            fontFamily = FontFamily.Monospace,
+            fontFeatureSettings = "tnum",
+        )
+    }
+    val hairlineColor = colors.hairline
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = OrbitSpacing.md),
+        verticalAlignment = Alignment.Top,
+    ) {
+        if (showLineNumbers && gutterText.isNotEmpty()) {
+            DisableSelection {
+                Text(
+                    text = gutterText,
+                    style = codeStyle,
+                    color = colors.fgTertiary,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clearAndSetSemantics {}
+                        .drawBehind {
+                            val strokePx = OrbitSpacing.hairline.toPx()
+                            val x = if (layoutDirection == LayoutDirection.Rtl) {
+                                strokePx * 0.5f
+                            } else {
+                                size.width - strokePx * 0.5f
+                            }
+                            drawLine(
+                                color = hairlineColor,
+                                start = Offset(x, 0f),
+                                end = Offset(x, size.height),
+                                strokeWidth = strokePx,
+                            )
+                        }
+                        .padding(start = OrbitSpacing.md, end = OrbitSpacing.sm),
+                )
             }
         }
-        if (line.tokens.isEmpty()) {
-            append("")
-        } else {
-            line.tokens.forEach { tok ->
-                pushStyle(
-                    SpanStyle(
-                        color = parseHexColor(tok.fgHex, defaultFg),
-                        fontWeight = if (tok.bold) FontWeight.SemiBold else FontWeight.Normal,
-                        fontStyle = if (tok.italic) FontStyle.Italic else FontStyle.Normal,
+        val startPad = if (showLineNumbers && gutterText.isNotEmpty()) OrbitSpacing.sm else OrbitSpacing.md
+        if (enableSelection) {
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .orbitHorizontalScrollDrawerArbitration(scrollState)
+                        .horizontalScroll(scrollState)
+                        .padding(start = startPad, end = OrbitSpacing.md),
+                ) {
+                    Text(
+                        text = highlighted,
+                        style = codeStyle,
+                        softWrap = false,
                     )
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .orbitHorizontalScrollDrawerArbitration(scrollState)
+                    .horizontalScroll(scrollState)
+                    .padding(start = startPad, end = OrbitSpacing.md),
+            ) {
+                Text(
+                    text = highlighted,
+                    style = codeStyle,
+                    softWrap = false,
                 )
-                append(tok.text)
-                pop()
             }
         }
     }
@@ -1189,13 +1751,30 @@ private fun buildCodeBlockAnnotatedString(
 internal fun CodeBlockSurface(
     block: FfiRichBlock.CodeBlock,
     modifier: Modifier = Modifier,
+    enableSelection: Boolean = true,
+    isStreaming: Boolean = false,
+    embedded: Boolean = false,
+    showLineNumbersOverride: Boolean? = null,
+    stateKey: Any = Unit,
 ) {
+    if (embedded) {
+        CodeBlockBody(
+            block = block,
+            showLineNumbers = showLineNumbersOverride ?: false,
+            modifier = modifier,
+            enableSelection = enableSelection,
+            isStreaming = isStreaming,
+        )
+        return
+    }
+
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    var copied by remember(block.rawCode) { mutableStateOf(false) }
-    var showLineNumbers by remember(block.rawCode) { mutableStateOf(false) }
+    var copied by remember(stateKey) { mutableStateOf(false) }
+    var showLineNumbers by remember(stateKey) { mutableStateOf(false) }
+    val effectiveLineNumbers = showLineNumbersOverride ?: showLineNumbers
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -1204,20 +1783,13 @@ internal fun CodeBlockSurface(
         }
     }
 
-    val shape = RoundedCornerShape(12.dp)
-    val defaultCodeFg = if (colors.isDark) Color(0xFFE6E8EE) else colors.fgPrimary
-    val lineCount = remember(block.lines.size, block.rawCode) {
-        if (block.lines.isNotEmpty()) block.lines.size else block.rawCode.count { it == '\n' } + 1
+    val shape = RoundedCornerShape(OrbitRadius.lg)
+    val lineCount = remember(block.lines.size, block.rawCode) { countCodeLines(block) }
+    val languageLabel = block.language.trim().ifEmpty {
+        stringResource(R.string.stage_w1_diagram_tab_code)
     }
-    val highlighted = remember(block.rawCode, block.lines.size, colors.isDark, showLineNumbers) {
-        OrbitStyledTextCache.getOrBuildCode(
-            block = block,
-            isDark = colors.isDark,
-            showLineNumbers = showLineNumbers,
-            defaultFg = defaultCodeFg,
-            gutterFg = colors.fgMuted,
-        )
-    }
+    val toggleLinesDesc = stringResource(R.string.stage_w1_code_toggle_line_numbers)
+    val copyDesc = stringResource(if (copied) R.string.nav_copied else R.string.nav_copy)
 
     Column(
         modifier = modifier
@@ -1226,101 +1798,222 @@ internal fun CodeBlockSurface(
             .background(colors.code, shape)
             .border(OrbitSpacing.hairline, colors.hairline, shape),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = 5.dp, bottom = 5.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        DisableSelection {
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = OrbitSpacing.touchTarget)
+                    .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             ) {
-                Text(
-                    text = block.language.ifBlank { "text" },
-                    style = typography.metaMedium,
-                    color = colors.fgMuted,
-                )
-                if (lineCount > 1) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = OrbitSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                ) {
                     Text(
-                        text = "· ${stringResource(R.string.stage_w1_code_lines_count, lineCount)}",
-                        style = typography.meta,
-                        color = colors.fgTertiary,
+                        text = languageLabel,
+                        style = typography.metaMedium,
+                        color = colors.fgSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                }
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (lineCount > 1) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(if (showLineNumbers) colors.subtleFill else Color.Transparent, CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showLineNumbers = !showLineNumbers
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    if (lineCount > 1) {
                         Text(
-                            text = "#",
-                            style = typography.codeMedium,
-                            color = if (showLineNumbers) colors.fgPrimary else colors.fgMuted,
+                            text = "· ${stringResource(R.string.stage_w1_code_lines_count, lineCount)}",
+                            style = typography.meta.copy(fontFeatureSettings = "tnum"),
+                            color = colors.fgTertiary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (lineCount > 1 && showLineNumbersOverride == null) {
+                        OrbitBlockHeaderIconButton(
+                            contentDescription = toggleLinesDesc,
+                            active = showLineNumbers,
+                            isToggle = true,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showLineNumbers = !showLineNumbers
+                            },
+                        ) {
+                            Text(
+                                text = "#",
+                                style = typography.codeMedium.copy(fontFeatureSettings = "tnum"),
+                                color = if (showLineNumbers) colors.fgPrimary else colors.fgSecondary,
+                                softWrap = false,
+                                maxLines = 1,
+                                modifier = Modifier.clearAndSetSemantics {},
+                            )
+                        }
+                    }
+                    OrbitBlockHeaderIconButton(
+                        contentDescription = copyDesc,
+                        onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("Code block", block.rawCode))
                             copied = true
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                        contentDescription = stringResource(R.string.nav_copy),
-                        tint = if (copied) colors.directAdded else colors.fgMuted,
-                        size = 14.dp,
-                    )
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                            contentDescription = null,
+                            tint = if (copied) colors.directAdded else colors.fgSecondary,
+                            size = 14.dp,
+                        )
+                    }
                 }
             }
         }
         HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
-
-        SelectionContainer {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(OrbitSpacing.md),
-            ) {
-                Text(
-                    text = highlighted,
-                    style = typography.code.copy(lineHeight = 19.sp),
-                )
-            }
-        }
+        CodeBlockBody(
+            block = block,
+            showLineNumbers = effectiveLineNumbers,
+            enableSelection = enableSelection,
+            isStreaming = isStreaming,
+        )
     }
 }
 
-private fun estimateTableColumnWidthsDp(block: FfiRichBlock.Table, colCount: Int): List<Dp> {
-    return List(colCount) { colIdx ->
-        var maxChars = block.headers.getOrNull(colIdx)?.spans?.sumOf { it.text.length } ?: 0
-        block.rows.forEach { row ->
-            val len = row.cells.getOrNull(colIdx)?.spans?.sumOf { it.text.length } ?: 0
-            if (len > maxChars) maxChars = len
+private fun isWideDisplayCodePoint(cp: Int): Boolean =
+    cp in 0x1100..0x115F ||
+        cp in 0x2600..0x27BF ||
+        cp in 0x2E80..0x33FF ||
+        cp in 0x3400..0x4DBF ||
+        cp in 0x4E00..0x9FFF ||
+        cp in 0xAC00..0xD7AF ||
+        cp in 0xF900..0xFAFF ||
+        cp in 0xFE30..0xFE4F ||
+        cp in 0xFF01..0xFF60 ||
+        cp in 0xFFE0..0xFFE6 ||
+        cp in 0x1F300..0x1FAFF ||
+        cp in 0x20000..0x2FA1F
+
+private fun measureCellDisplayUnits(spans: List<FfiInlineSpan>): Float {
+    var maxLine = 0f
+    var currentLine = 0f
+    for (sIdx in spans.indices) {
+        val sp = spans[sIdx]
+        val text = sp.mathUnicode?.takeIf { it.isNotBlank() } ?: sp.text
+        val weight = when {
+            sp.inlineCode -> 1.08f
+            sp.bold -> 1.05f
+            else -> 1f
         }
-        val estimated = (maxChars.coerceAtLeast(6) * 8 + 28).coerceIn(96, 256)
-        estimated.dp
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            i += Character.charCount(cp)
+            if (cp == '\n'.code) {
+                if (currentLine > maxLine) maxLine = currentLine
+                currentLine = 0f
+            } else {
+                currentLine += if (isWideDisplayCodePoint(cp)) 1.8f else weight
+            }
+        }
+    }
+    return if (currentLine > maxLine) currentLine else maxLine
+}
+
+private fun estimateTableColumnWidthsDp(
+    block: FfiRichBlock.Table,
+    colCount: Int,
+    fontScale: Float,
+    availableWidthDp: Float,
+): List<Dp> {
+    if (colCount <= 1) return listOf(availableWidthDp.dp)
+    val safeScale = fontScale.coerceAtLeast(1f)
+    val minCol = (84f * safeScale).coerceAtMost(availableWidthDp * 0.65f)
+    val maxCol = (256f * safeScale).coerceAtMost(availableWidthDp * 0.85f).coerceAtLeast(minCol)
+    val rawWidths = FloatArray(colCount) { colIdx ->
+        var maxUnits = block.headers.getOrNull(colIdx)?.spans?.let(::measureCellDisplayUnits) ?: 0f
+        for (rIdx in block.rows.indices) {
+            val units = block.rows[rIdx].cells.getOrNull(colIdx)?.spans?.let(::measureCellDisplayUnits) ?: 0f
+            if (units > maxUnits) maxUnits = units
+        }
+        (maxUnits.coerceAtLeast(5f) * 8f * safeScale + 28f).coerceIn(minCol, maxCol)
+    }
+    var sum = 0f
+    for (w in rawWidths) sum += w
+    if (sum in 1f..availableWidthDp) {
+        val extra = availableWidthDp - sum
+        var allocated = 0f
+        return List(colCount) { idx ->
+            val width = if (idx == colCount - 1) {
+                (availableWidthDp - allocated).coerceAtLeast(rawWidths[idx])
+            } else {
+                val expanded = rawWidths[idx] + extra * (rawWidths[idx] / sum)
+                allocated += expanded
+                expanded
+            }
+            width.dp
+        }
+    }
+    return List(colCount) { idx -> rawWidths[idx].dp }
+}
+
+@Composable
+private fun MarkdownTableCellBox(
+    cell: FfiTableCell?,
+    alignment: FfiTableAlignment,
+    widthDp: Dp,
+    isHeader: Boolean,
+    rowKeyPrefix: String,
+    rowIdx: Int,
+    colIndex: Int,
+    textColor: Color,
+    formulaFallbackLabel: String,
+    onOpenLink: (String) -> Unit,
+    onOpenMath: ((String, String) -> Unit)?,
+    isStreaming: Boolean,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val boxAlign = when (alignment) {
+        FfiTableAlignment.CENTER -> Alignment.Center
+        FfiTableAlignment.RIGHT -> Alignment.CenterEnd
+        else -> Alignment.CenterStart
+    }
+    val textAlign = when (alignment) {
+        FfiTableAlignment.CENTER -> TextAlign.Center
+        FfiTableAlignment.RIGHT -> TextAlign.End
+        else -> TextAlign.Start
+    }
+    val spans = cell?.spans.orEmpty()
+    val blockVersion = remember(spans) { spans.hashCode() }
+    val baseStyle = if (isHeader) typography.subheadSemiBold else typography.subhead
+    val cellStyle = remember(baseStyle, textAlign) {
+        baseStyle.copy(
+            textAlign = textAlign,
+            fontFeatureSettings = "tnum",
+        )
+    }
+    Box(
+        modifier = Modifier
+            .width(widthDp)
+            .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+        contentAlignment = boxAlign,
+    ) {
+        RichSpanText(
+            spans = spans,
+            rowKey = "$rowKeyPrefix:${if (isHeader) "h" else "r$rowIdx"}:c$colIndex",
+            blockVersion = blockVersion,
+            textColor = if (isHeader) colors.fgPrimary else textColor,
+            style = cellStyle,
+            formulaFallbackLabel = formulaFallbackLabel,
+            onOpenLink = onOpenLink,
+            onOpenMath = onOpenMath,
+            isStreaming = isStreaming,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
@@ -1331,140 +2024,168 @@ private fun MarkdownTableSurface(
     textColor: Color,
     onOpenLink: (String) -> Unit,
     onOpenMath: ((String, String) -> Unit)?,
+    formulaFallbackLabel: String,
+    isStreaming: Boolean = false,
 ) {
     val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
+    val density = LocalDensity.current
+    val fontScale = density.fontScale.coerceAtLeast(1f)
     val scrollState = rememberScrollState()
-    val colCount = maxOf(
-        block.headers.size,
-        block.rows.maxOfOrNull { it.cells.size } ?: 0,
-        1,
-    )
-    val colWidths = remember(block, colCount) { estimateTableColumnWidthsDp(block, colCount) }
-    val shape = RoundedCornerShape(OrbitSpacing.md)
+    val colCount = remember(block) {
+        maxOf(
+            block.headers.size,
+            block.rows.maxOfOrNull { it.cells.size } ?: 0,
+            1,
+        )
+    }
+    val shape = RoundedCornerShape(OrbitRadius.lg)
     val edgeFadeColor = colors.code
+    val hairlineColor = colors.hairline
 
-    @Composable
-    fun TableCellBox(
-        cell: FfiTableCell?,
-        isHeader: Boolean,
-        rowIdx: Int,
-        colIndex: Int,
-    ) {
-        val align = block.alignments.getOrNull(colIndex) ?: FfiTableAlignment.NONE
-        val boxAlign = when (align) {
-            FfiTableAlignment.CENTER -> Alignment.Center
-            FfiTableAlignment.RIGHT -> Alignment.CenterEnd
-            else -> Alignment.CenterStart
-        }
-        val spans = cell?.spans.orEmpty()
-        Box(
-            modifier = Modifier
-                .width(colWidths[colIndex])
-                .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
-            contentAlignment = boxAlign,
-        ) {
-            RichSpanText(
-                spans = spans,
-                rowKey = "$rowKeyPrefix:${if (isHeader) "h" else "r$rowIdx"}:c$colIndex",
-                blockVersion = spans.hashCode(),
-                textColor = if (isHeader) colors.fgPrimary else textColor,
-                style = if (isHeader) typography.subheadSemiBold else typography.subhead,
-                onOpenLink = onOpenLink,
-                onOpenMath = onOpenMath,
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val availableWidthDp = maxWidth.value.takeIf { it.isFinite() && it > 0f } ?: 320f
+        val colWidths = remember(block, colCount, fontScale, availableWidthDp) {
+            estimateTableColumnWidthsDp(
+                block = block,
+                colCount = colCount,
+                fontScale = fontScale,
+                availableWidthDp = availableWidthDp,
             )
         }
-    }
+        val totalWidthDp = remember(colWidths) {
+            var acc = 0f
+            for (i in colWidths.indices) acc += colWidths[i].value
+            acc.dp
+        }
+        val dividerOffsetsDp = remember(colWidths) {
+            if (colWidths.size <= 1) {
+                emptyList()
+            } else {
+                var running = 0f
+                List(colWidths.size - 1) { idx ->
+                    running += colWidths[idx].value
+                    running.dp
+                }
+            }
+        }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.code, shape)
-            .border(OrbitSpacing.hairline, colors.hairline, shape)
-            .drawWithContent {
-                drawContent()
-                val fadeWidthPx = 20.dp.toPx()
-                if (scrollState.canScrollBackward) {
-                    drawRect(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(edgeFadeColor.copy(alpha = 0.92f), Color.Transparent),
-                            startX = 0f,
-                            endX = fadeWidthPx,
-                        ),
-                        topLeft = Offset.Zero,
-                        size = Size(fadeWidthPx, size.height),
-                    )
-                }
-                if (scrollState.canScrollForward) {
-                    drawRect(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(Color.Transparent, edgeFadeColor.copy(alpha = 0.92f)),
-                            startX = size.width - fadeWidthPx,
-                            endX = size.width,
-                        ),
-                        topLeft = Offset(size.width - fadeWidthPx, 0f),
-                        size = Size(fadeWidthPx, size.height),
-                    )
-                }
-            },
-    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(scrollState),
-        ) {
-            Column(
-                modifier = Modifier.width(IntrinsicSize.Max),
-            ) {
-                if (block.headers.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .background(colors.subtleFill)
-                            .height(IntrinsicSize.Min),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        for (colIdx in 0 until colCount) {
-                            if (colIdx > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(OrbitSpacing.hairline)
-                                        .fillMaxHeight()
-                                        .background(colors.hairline)
+                .clip(shape)
+                .background(colors.code, shape)
+                .border(OrbitSpacing.hairline, hairlineColor, shape)
+                .drawWithCache {
+                    val fadeWidthPx = 20.dp.toPx().coerceAtMost(size.width * 0.25f)
+                    val leftBrush = Brush.horizontalGradient(
+                        colors = listOf(edgeFadeColor.copy(alpha = 0.94f), Color.Transparent),
+                        startX = 0f,
+                        endX = fadeWidthPx,
+                    )
+                    val rightBrush = Brush.horizontalGradient(
+                        colors = listOf(Color.Transparent, edgeFadeColor.copy(alpha = 0.94f)),
+                        startX = size.width - fadeWidthPx,
+                        endX = size.width,
+                    )
+                    onDrawWithContent {
+                        drawContent()
+                        if (fadeWidthPx > 0f) {
+                            if (scrollState.canScrollBackward) {
+                                drawRect(
+                                    brush = leftBrush,
+                                    topLeft = Offset.Zero,
+                                    size = Size(fadeWidthPx, size.height),
                                 )
                             }
-                            TableCellBox(
-                                cell = block.headers.getOrNull(colIdx),
-                                isHeader = true,
-                                rowIdx = -1,
-                                colIndex = colIdx,
-                            )
+                            if (scrollState.canScrollForward) {
+                                drawRect(
+                                    brush = rightBrush,
+                                    topLeft = Offset(size.width - fadeWidthPx, 0f),
+                                    size = Size(fadeWidthPx, size.height),
+                                )
+                            }
                         }
                     }
-                }
-                block.rows.forEachIndexed { rowIdx, row ->
-                    HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
-                    Row(
-                        modifier = Modifier
-                            .background(if (rowIdx % 2 == 1) colors.subtleFill.copy(alpha = 0.45f) else Color.Transparent)
-                            .height(IntrinsicSize.Min),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        for (colIdx in 0 until colCount) {
-                            if (colIdx > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(OrbitSpacing.hairline)
-                                        .fillMaxHeight()
-                                        .background(colors.hairline)
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .orbitHorizontalScrollDrawerArbitration(scrollState)
+                    .horizontalScroll(scrollState),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(totalWidthDp)
+                        .drawBehind {
+                            if (dividerOffsetsDp.isNotEmpty()) {
+                                val strokePx = OrbitSpacing.hairline.toPx()
+                                val isRtl = layoutDirection == LayoutDirection.Rtl
+                                for (i in dividerOffsetsDp.indices) {
+                                    val offsetPx = dividerOffsetsDp[i].toPx()
+                                    val x = if (isRtl) size.width - offsetPx else offsetPx
+                                    drawLine(
+                                        color = hairlineColor,
+                                        start = Offset(x, 0f),
+                                        end = Offset(x, size.height),
+                                        strokeWidth = strokePx,
+                                    )
+                                }
+                            }
+                        },
+                ) {
+                    if (block.headers.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.subtleFill),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            for (colIdx in 0 until colCount) {
+                                MarkdownTableCellBox(
+                                    cell = block.headers.getOrNull(colIdx),
+                                    alignment = block.alignments.getOrNull(colIdx) ?: FfiTableAlignment.NONE,
+                                    widthDp = colWidths[colIdx],
+                                    isHeader = true,
+                                    rowKeyPrefix = rowKeyPrefix,
+                                    rowIdx = -1,
+                                    colIndex = colIdx,
+                                    textColor = textColor,
+                                    formulaFallbackLabel = formulaFallbackLabel,
+                                    onOpenLink = onOpenLink,
+                                    onOpenMath = onOpenMath,
+                                    isStreaming = isStreaming,
                                 )
                             }
-                            TableCellBox(
-                                cell = row.cells.getOrNull(colIdx),
-                                isHeader = false,
-                                rowIdx = rowIdx,
-                                colIndex = colIdx,
+                        }
+                    }
+                    block.rows.forEachIndexed { rowIdx, row ->
+                        if (rowIdx > 0 || block.headers.isNotEmpty()) {
+                            HorizontalDivider(
+                                thickness = OrbitSpacing.hairline,
+                                color = hairlineColor,
                             )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            for (colIdx in 0 until colCount) {
+                                MarkdownTableCellBox(
+                                    cell = row.cells.getOrNull(colIdx),
+                                    alignment = block.alignments.getOrNull(colIdx) ?: FfiTableAlignment.NONE,
+                                    widthDp = colWidths[colIdx],
+                                    isHeader = false,
+                                    rowKeyPrefix = rowKeyPrefix,
+                                    rowIdx = rowIdx,
+                                    colIndex = colIdx,
+                                    textColor = textColor,
+                                    formulaFallbackLabel = formulaFallbackLabel,
+                                    onOpenLink = onOpenLink,
+                                    onOpenMath = onOpenMath,
+                                    isStreaming = isStreaming,
+                                )
+                            }
                         }
                     }
                 }
@@ -1473,17 +2194,20 @@ private fun MarkdownTableSurface(
     }
 }
 
-internal fun buildHighlightedLine(line: FfiHighlightedLine, fallbackFg: Color): AnnotatedString =
-    buildAnnotatedString {
-        line.tokens.forEach { tok ->
-            pushStyle(
-                SpanStyle(
-                    color = parseHexColor(tok.fgHex, fallbackFg),
-                    fontWeight = if (tok.bold) FontWeight.SemiBold else FontWeight.Normal,
-                    fontStyle = if (tok.italic) FontStyle.Italic else FontStyle.Normal,
-                )
+internal fun buildHighlightedLine(
+    line: FfiHighlightedLine,
+    fallbackFg: Color,
+    isDark: Boolean = true,
+): AnnotatedString = buildAnnotatedString {
+    line.tokens.forEach { tok ->
+        pushStyle(
+            SpanStyle(
+                color = resolveHighlightTokenColor(tok, fallbackFg, isDark),
+                fontWeight = if (tok.bold) FontWeight.SemiBold else FontWeight.Normal,
+                fontStyle = if (tok.italic) FontStyle.Italic else FontStyle.Normal,
             )
-            append(tok.text)
-            pop()
-        }
+        )
+        append(tok.text)
+        pop()
     }
+}

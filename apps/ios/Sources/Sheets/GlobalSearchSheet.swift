@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Global Cross-Host FTS5 + Remote Transcript Search sheet (`searchMessagesRemote` + local fallback).
+/// Global cross-host transcript search sheet (`searchMessagesRemote` + local fallback).
 struct GlobalSearchSheet: View {
     @ObservedObject var store: OrbitIosStore
 
@@ -9,226 +9,347 @@ struct GlobalSearchSheet: View {
     @State private var queryText: String = ""
     @State private var selectedHostFilter: String? = nil
     @State private var debounceTask: Task<Void, Never>? = nil
+    @State private var focusTask: Task<Void, Never>? = nil
+    @State private var localSearchToken: UInt64 = 0
     @State private var isDebouncing = false
+    @State private var isSearchPresented = false
+    @State private var hasHydratedOnAppear = false
+    @State private var isHydratingInitialQuery = false
 
     private var isSearching: Bool {
         isDebouncing || store.isSearchingGlobal
     }
 
-    private var displayedHits: [ConversationSearchHit] {
-        guard !isSearching, store.searchHostId == selectedHostFilter,
-              store.globalSearchQuery == queryText else { return [] }
+    private func resolvedHits(for trimmedQuery: String) -> [ConversationSearchHit] {
+        guard !trimmedQuery.isEmpty,
+              !isSearching,
+              store.searchHostId == selectedHostFilter,
+              store.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery else {
+            return []
+        }
         return store.globalSearchHits
     }
-    @FocusState private var isSearchFieldFocused: Bool
 
     var body: some View {
+        let hosts = store.hosts
+        let compactHostLabels = Dictionary(
+            hosts.map { ($0.hostId, OrbitFormatters.compactHostLabel(for: $0, in: hosts)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let trimmedQuery = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hits = resolvedHits(for: trimmedQuery)
+        let showFilterChips = hosts.count > 1
+        let showStats = !trimmedQuery.isEmpty && !isSearching
+            && store.searchHostId == selectedHostFilter
+            && store.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
+
         NavigationStack {
             VStack(spacing: 0) {
-                searchHeaderBar
-                OrbitHairline()
-                resultsContent
+                if showFilterChips || showStats {
+                    searchMetaBar(
+                        hosts: hosts,
+                        compactHostLabels: compactHostLabels,
+                        hitCount: hits.count,
+                        showFilterChips: showFilterChips,
+                        showStats: showStats
+                    )
+                    OrbitHairline()
+                }
+                resultsContent(
+                    trimmedQuery: trimmedQuery,
+                    hits: hits,
+                    hosts: hosts,
+                    compactHostLabels: compactHostLabels
+                )
             }
-            .background(palette.canvas.ignoresSafeArea())
+            .background(palette.groupedCanvas.ignoresSafeArea())
             .navigationTitle(OrbitL10n.tr("Global Search"))
             .navigationBarTitleDisplayMode(.inline)
+            .modifier(
+                GlobalSearchableModifier(
+                    text: $queryText,
+                    isPresented: $isSearchPresented,
+                    prompt: OrbitL10n.tr("Search all transcripts…")
+                )
+            )
+            .onSubmit(of: .search) {
+                triggerSearch(queryText, immediate: true)
+            }
+            .onChange(of: queryText) { next in
+                if isHydratingInitialQuery {
+                    isHydratingInitialQuery = false
+                    return
+                }
+                triggerSearch(next, immediate: false)
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(OrbitL10n.tr("Done")) { dismiss() }
-                        .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.primary)
+                    Button(OrbitL10n.tr("Done")) {
+                        OrbitHaptics.trigger(.selection)
+                        dismiss()
+                    }
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.primary)
                 }
             }
             .onAppear {
-                if !store.globalSearchQuery.isEmpty {
-                    let restored = store.globalSearchQuery
-                    if queryText == restored {
-                        triggerSearch(restored, immediate: true)
-                    } else {
-                        queryText = restored
-                    }
-                } else if !store.drawerSearchQuery.isEmpty {
-                    queryText = store.drawerSearchQuery
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    isSearchFieldFocused = true
-                }
+                hydrateOnAppearIfNeeded()
             }
             .onDisappear {
                 debounceTask?.cancel()
                 debounceTask = nil
+                focusTask?.cancel()
+                focusTask = nil
                 isDebouncing = false
             }
         }
     }
 
-    private var searchHeaderBar: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            HStack(spacing: OrbitSpacing.sm) {
-                Image(systemName: "magnifyingglass")
-                    .font(OrbitTypography.iconSmall)
-                    .foregroundStyle(palette.fgMuted)
+    private func hydrateOnAppearIfNeeded() {
+        guard !hasHydratedOnAppear else { return }
+        hasHydratedOnAppear = true
 
-                TextField(
-                    "",
-                    text: $queryText,
-                    prompt: Text(OrbitL10n.tr("Search all transcripts…"))
-                        .foregroundColor(palette.fgMuted.opacity(0.7))
-                )
-                .font(OrbitTypography.body(.regular))
-                .foregroundStyle(palette.fgPrimary)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .focused($isSearchFieldFocused)
-                .onSubmit {
-                    triggerSearch(queryText, immediate: true)
-                }
-                .onChange(of: queryText) { next in
-                    triggerSearch(next, immediate: false)
-                }
-
-                if isSearching {
-                    OrbitSpinnerRingView(color: palette.fgSecondary, size: 13)
-                } else if !queryText.isEmpty {
-                    Button {
-                        queryText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(OrbitTypography.iconSmall)
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .buttonStyle(.plain)
-                }
+        let storedQuery = store.globalSearchQuery
+        if !storedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let validStoredHost: String?
+            if let hid = store.searchHostId, store.hosts.contains(where: { $0.hostId == hid }) {
+                validStoredHost = hid
+            } else {
+                validStoredHost = nil
             }
-            .padding(.horizontal, OrbitSpacing.md)
-            .frame(height: 40)
-            .background(palette.recessed)
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
+            selectedHostFilter = validStoredHost
 
-            if store.hosts.count > 1 {
+            if queryText != storedQuery {
+                isHydratingInitialQuery = true
+                queryText = storedQuery
+            }
+
+            let matchesActiveSearch = store.searchHostId == validStoredHost
+            let hasLoadedSnapshot = !store.globalSearchHits.isEmpty
+                || store.globalSearchRemoteQueried > 0
+                || store.globalSearchRemoteFailed > 0
+            if !store.isSearchingGlobal && !(matchesActiveSearch && hasLoadedSnapshot) {
+                triggerSearch(storedQuery, immediate: true)
+            }
+            return
+        }
+
+        let drawerQuery = store.drawerSearchQuery
+        if !drawerQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if queryText != drawerQuery {
+                isHydratingInitialQuery = true
+                queryText = drawerQuery
+            }
+            triggerSearch(drawerQuery, immediate: true)
+            return
+        }
+
+        focusTask?.cancel()
+        focusTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            isSearchPresented = true
+        }
+    }
+
+    private func searchMetaBar(
+        hosts: [FfiHostCard],
+        compactHostLabels: [String: String],
+        hitCount: Int,
+        showFilterChips: Bool,
+        showStats: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+            if showFilterChips {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         hostFilterChip(title: OrbitL10n.tr("Global Fleet"), hostId: nil)
-                        ForEach(store.hosts, id: \.hostId) { host in
-                            hostFilterChip(title: host.displayName, hostId: host.hostId)
+                        ForEach(hosts, id: \.hostId) { host in
+                            let label = compactHostLabels[host.hostId]
+                                ?? OrbitFormatters.compactHostLabel(for: host, in: hosts)
+                            hostFilterChip(title: label, hostId: host.hostId)
                         }
                     }
+                    .padding(.horizontal, OrbitSpacing.lg)
                 }
             }
 
-            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSearching {
+            if showStats {
                 HStack(spacing: 6) {
-                    Text("\(displayedHits.count)")
+                    let hitText = hitCount == 1
+                        ? OrbitL10n.fmt("%d hit", hitCount)
+                        : OrbitL10n.fmt("%d hits", hitCount)
+                    Text(hitText)
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.fgPrimary)
-                    Text("hits")
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted)
+                        .monospacedDigit()
                     if store.globalSearchRemoteQueried > 0 {
                         Text("·")
                             .foregroundStyle(palette.fgFaint)
-                        Text("\(store.globalSearchRemoteQueried) remote queried")
+                            .accessibilityHidden(true)
+                        Text(OrbitL10n.fmt("%u remote queried", store.globalSearchRemoteQueried))
                             .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgMuted)
+                            .monospacedDigit()
                     }
                     if store.globalSearchRemoteFailed > 0 {
-                        Text("· \(store.globalSearchRemoteFailed) unreachable")
+                        Text("·")
+                            .foregroundStyle(palette.fgFaint)
+                            .accessibilityHidden(true)
+                        Text(OrbitL10n.fmt("%u unreachable", store.globalSearchRemoteFailed))
                             .font(OrbitTypography.meta(.medium))
                             .foregroundStyle(palette.warning)
+                            .monospacedDigit()
                     }
                 }
+                .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.bottom, OrbitSpacing.xs)
             }
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, OrbitSpacing.md)
+        .padding(.vertical, OrbitSpacing.xs)
+        .background(palette.groupedCanvas)
     }
 
     private func hostFilterChip(title: String, hostId: String?) -> some View {
         let selected = selectedHostFilter == hostId
         return Button {
-            store.hapticLight()
+            OrbitHaptics.trigger(.selection)
             guard selectedHostFilter != hostId else { return }
             selectedHostFilter = hostId
-            triggerSearch(queryText, immediate: true)
+            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerSearch(queryText, immediate: true)
+            }
         } label: {
             Text(title)
                 .font(OrbitTypography.meta(selected ? .semibold : .medium))
                 .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
                 .padding(.horizontal, 10)
                 .frame(height: 28)
                 .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder
-    private var resultsContent: some View {
-        if queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            VStack(spacing: OrbitSpacing.sm) {
-                Spacer()
-                Image(systemName: "text.magnifyingglass")
-                    .font(.system(size: 26, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                Text(OrbitL10n.tr("Search across all hosts"))
-                    .font(OrbitTypography.subhead(.semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                Text("Full-history FTS5 search across local cache and online daemons.")
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.fgMuted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, OrbitSpacing.xl)
-                Spacer()
+    private func resultsContent(
+        trimmedQuery: String,
+        hits: [ConversationSearchHit],
+        hosts: [FfiHostCard],
+        compactHostLabels: [String: String]
+    ) -> some View {
+        if trimmedQuery.isEmpty {
+            ScrollView(.vertical, showsIndicators: false) {
+                Group {
+                    if #available(iOS 17.0, *) {
+                        ContentUnavailableView(
+                            OrbitL10n.tr("Search across all hosts"),
+                            systemImage: "text.magnifyingglass",
+                            description: Text(OrbitL10n.tr("Search full conversation history across local cache and online hosts."))
+                        )
+                    } else {
+                        VStack(spacing: OrbitSpacing.sm) {
+                            Image(systemName: "text.magnifyingglass")
+                                .font(.system(size: 26, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
+                            Text(OrbitL10n.tr("Search across all hosts"))
+                                .font(OrbitTypography.subhead(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                            Text(OrbitL10n.tr("Search full conversation history across local cache and online hosts."))
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, OrbitSpacing.xl)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 64)
+                .padding(.horizontal, OrbitSpacing.lg)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollDismissesKeyboard(.interactively)
         } else if isSearching {
-            ProgressView(OrbitL10n.tr("Searching…"))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if displayedHits.isEmpty {
-            VStack(spacing: OrbitSpacing.sm) {
-                Spacer()
-                Text(OrbitL10n.tr("No matching results"))
-                    .font(OrbitTypography.subhead(.medium))
-                    .foregroundStyle(palette.fgSecondary)
-                Spacer()
+            ScrollView(.vertical, showsIndicators: false) {
+                ProgressView(OrbitL10n.tr("Searching…"))
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 88)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollDismissesKeyboard(.interactively)
+        } else if hits.isEmpty {
+            ScrollView(.vertical, showsIndicators: false) {
+                Group {
+                    if #available(iOS 17.0, *) {
+                        ContentUnavailableView(
+                            OrbitL10n.tr("No matching results"),
+                            systemImage: "magnifyingglass"
+                        )
+                    } else {
+                        VStack(spacing: OrbitSpacing.sm) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 24, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
+                            Text(OrbitL10n.tr("No matching results"))
+                                .font(OrbitTypography.subhead(.medium))
+                                .foregroundStyle(palette.fgSecondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 72)
+                .padding(.horizontal, OrbitSpacing.lg)
+            }
+            .scrollDismissesKeyboard(.interactively)
         } else {
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(spacing: OrbitSpacing.sm) {
-                    ForEach(Array(displayedHits.enumerated()), id: \.offset) { _, hit in
-                        hitCard(hit)
+                    ForEach(Array(hits.enumerated()), id: \.offset) { _, hit in
+                        let hostLabel = compactHostLabels[hit.hostId]
+                            ?? OrbitFormatters.compactHostLabel(
+                                hostId: hit.hostId,
+                                displayName: hit.hostName,
+                                in: hosts
+                            )
+                        hitCard(hit, hostLabel: hostLabel)
                     }
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.md)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
     }
 
-    private func hitCard(_ hit: ConversationSearchHit) -> some View {
-        Button {
-            store.hapticLight()
+    private func hitCard(_ hit: ConversationSearchHit, hostLabel: String) -> some View {
+        let titleText = hit.title.isEmpty ? hit.projectName : hit.title
+        let roleText = localizedRoleLabel(hit.role)
+        let updatedText = OrbitFormatters.relativeUpdatedTime(rfc3339: hit.updatedAtRfc3339)
+
+        return Button {
+            OrbitHaptics.trigger(.selection)
             dismiss()
             store.stageState.isStageHydrating = true
             store.selectAgent(hostId: hit.hostId, agentId: hit.agentId)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Text(hit.title.isEmpty ? hit.projectName : hit.title)
+                    Text(titleText)
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
 
-                    Text(hit.hostName)
-                        .font(.system(size: 10.5, weight: .medium))
+                    Text(hostLabel)
+                        .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(palette.subtleFill, in: Capsule())
@@ -241,33 +362,55 @@ struct GlobalSearchSheet: View {
                     .multilineTextAlignment(.leading)
 
                 HStack(spacing: 6) {
-                    Text(hit.role.capitalized)
-                        .font(.system(size: 10.5, weight: .medium))
+                    Text(roleText)
+                        .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgMuted)
+                        .fixedSize()
                     if !hit.projectName.isEmpty {
                         Text("·")
                             .foregroundStyle(palette.fgFaint)
+                            .accessibilityHidden(true)
                         Text(hit.projectName)
-                            .font(.system(size: 10.5, weight: .regular))
+                            .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    Spacer()
-                    Text(OrbitFormatters.relativeUpdatedTime(rfc3339: hit.updatedAtRfc3339))
-                        .font(.system(size: 10.5, weight: .regular))
-                        .foregroundStyle(palette.fgMuted)
+                    Spacer(minLength: 4)
+                    if !updatedText.isEmpty {
+                        Text(updatedText)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
                 }
             }
             .padding(OrbitSpacing.md)
-            .background(palette.elevated)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
+            .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
+            .orbitGroupedInsetCard(cornerRadius: 14)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func localizedRoleLabel(_ rawRole: String) -> String {
+        switch rawRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "user", "user_prompt":
+            return OrbitL10n.tr("User")
+        case "assistant", "assistant_message":
+            return OrbitL10n.tr("Assistant")
+        case "system":
+            return OrbitL10n.tr("System")
+        case "tool", "tool_call", "tool_result":
+            return OrbitL10n.tr("Tool")
+        case "thinking", "reasoning":
+            return OrbitL10n.tr("Thinking")
+        case "plan":
+            return OrbitL10n.tr("Plan")
+        default:
+            return rawRole.capitalized
+        }
     }
 
     private func highlightedSnippetText(_ raw: String) -> Text {
@@ -287,28 +430,59 @@ struct GlobalSearchSheet: View {
     private func triggerSearch(_ text: String, immediate: Bool = false) {
         debounceTask?.cancel()
         debounceTask = nil
+        localSearchToken &+= 1
+        let token = localSearchToken
         let hostId = selectedHostFilter
-        if immediate || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.isEmpty {
+            isDebouncing = false
+            if !store.globalSearchQuery.isEmpty || !store.globalSearchHits.isEmpty || store.isSearchingGlobal {
+                store.performGlobalSearch(query: "", hostId: hostId)
+            }
+            return
+        }
+
+        if immediate {
             isDebouncing = false
             store.performGlobalSearch(query: text, hostId: hostId)
             return
         }
 
-        // Invalidate the last submitted request as soon as the field changes.
-        if store.globalSearchQuery == text {
-            store.searchGeneration &+= 1
-        } else {
-            store.globalSearchQuery = text
-        }
-        store.isSearchingGlobal = false
-        let generation = store.searchGeneration
+        // Keep typing draft strictly in local `@State` during debounce to avoid
+        // broadcasting keystroke-level `ObservableObject` updates across the app.
         isDebouncing = true
         debounceTask = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: 240_000_000) } catch { return }
-            guard !Task.isCancelled, queryText == text, selectedHostFilter == hostId else { return }
+            guard !Task.isCancelled,
+                  localSearchToken == token,
+                  queryText == text,
+                  selectedHostFilter == hostId else { return }
             isDebouncing = false
-            guard store.searchGeneration == generation else { return }
             store.performGlobalSearch(query: text, hostId: hostId)
+        }
+    }
+}
+
+private struct GlobalSearchableModifier: ViewModifier {
+    @Binding var text: String
+    @Binding var isPresented: Bool
+    let prompt: String
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.searchable(
+                text: $text,
+                isPresented: $isPresented,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: Text(prompt)
+            )
+        } else {
+            content.searchable(
+                text: $text,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: Text(prompt)
+            )
         }
     }
 }

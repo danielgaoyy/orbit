@@ -294,7 +294,11 @@
     },
     {
       "name": "archived_subtitle_count",
-      "value": "%d archived on current host"
+      "value": "%d archived"
+    },
+    {
+      "name": "archived_subtitle_fleet_count",
+      "value": "%d archived across all hosts"
     },
     {
       "name": "archived_title",
@@ -1605,6 +1609,10 @@
       "value": "%d lines"
     },
     {
+      "name": "code_block_plain_text",
+      "value": "text"
+    },
+    {
       "name": "common_actionFailed",
       "value": "Action failed. Please try again."
     },
@@ -1933,6 +1941,54 @@
       "value": "%1$s / %2$s tokens"
     },
     {
+      "name": "context_picker_attach_action",
+      "value": "Attach"
+    },
+    {
+      "name": "context_picker_files_empty",
+      "value": "No matching workspace files indexed yet."
+    },
+    {
+      "name": "context_picker_section_commands",
+      "value": "Slash Commands"
+    },
+    {
+      "name": "context_picker_section_files",
+      "value": "Workspace Files (@file)"
+    },
+    {
+      "name": "context_picker_section_live",
+      "value": "Live Context"
+    },
+    {
+      "name": "context_picker_section_worktree",
+      "value": "Worktree Branch"
+    },
+    {
+      "name": "context_picker_set_branch",
+      "value": "Set"
+    },
+    {
+      "name": "context_picker_staged_diff",
+      "value": "Staged Index Diff"
+    },
+    {
+      "name": "context_picker_terminal_output",
+      "value": "Active PTY Terminal Output"
+    },
+    {
+      "name": "context_picker_title",
+      "value": "Attach Context"
+    },
+    {
+      "name": "context_picker_working_diff",
+      "value": "Working Tree Diff"
+    },
+    {
+      "name": "context_picker_worktree_placeholder",
+      "value": "Optional branch (e.g. feat/auth)"
+    },
+    {
       "name": "context_seg_free",
       "value": "Free"
     },
@@ -1969,6 +2025,38 @@
       "value": "Custom answer…"
     },
     {
+      "name": "decision_inspect_full_command",
+      "value": "Tap to inspect full command"
+    },
+    {
+      "name": "decision_permission_fallback_preview",
+      "value": "Tool execution requires approval"
+    },
+    {
+      "name": "decision_proposed_diff",
+      "value": "Proposed Diff"
+    },
+    {
+      "name": "decision_question_required",
+      "value": "Question Required"
+    },
+    {
+      "name": "decision_queue_counter",
+      "value": "%1$d of %2$d"
+    },
+    {
+      "name": "decision_submit_answers",
+      "value": "Submit Answers"
+    },
+    {
+      "name": "decision_submit_selection",
+      "value": "Submit Selection"
+    },
+    {
+      "name": "diagram_block_label",
+      "value": "Diagram"
+    },
+    {
       "name": "diagram_code_view",
       "value": "Code view"
     },
@@ -1991,6 +2079,10 @@
     {
       "name": "diagram_ready_summary",
       "value": "Rendered %1$s · %2$d × %3$d · Tap to inspect"
+    },
+    {
+      "name": "diagram_render_action",
+      "value": "Render"
     },
     {
       "name": "diagram_rendering",
@@ -2113,6 +2205,10 @@
       "value": "Medium"
     },
     {
+      "name": "effort_medium_short",
+      "value": "Med"
+    },
+    {
       "name": "effort_off",
       "value": "Off"
     },
@@ -2127,6 +2223,10 @@
     {
       "name": "effort_xhigh_short",
       "value": "XHigh"
+    },
+    {
+      "name": "export_copied_filename",
+      "value": "Copied %s"
     },
     {
       "name": "export_copy_action",
@@ -2545,6 +2645,10 @@
       "value": "Continue Rebase"
     },
     {
+      "name": "git_rebase_in_progress",
+      "value": "Rebase in progress"
+    },
+    {
       "name": "git_refresh_diff",
       "value": "Refresh Diff"
     },
@@ -2623,6 +2727,22 @@
     {
       "name": "git_working_tree_default",
       "value": "Working Tree"
+    },
+    {
+      "name": "goal_shelf_criteria_label",
+      "value": "Criteria (one per line)"
+    },
+    {
+      "name": "goal_shelf_criteria_placeholder",
+      "value": "Acceptance criteria…"
+    },
+    {
+      "name": "goal_shelf_dismiss_a11y",
+      "value": "Dismiss goal shelf"
+    },
+    {
+      "name": "goal_shelf_status_complete",
+      "value": "Goal Complete"
     },
     {
       "name": "handoff_allow_three_way",
@@ -2783,6 +2903,22 @@
     {
       "name": "header_subagent_parent",
       "value": "Subagent · %1$s"
+    },
+    {
+      "name": "lightbox_next_image_a11y",
+      "value": "Next image"
+    },
+    {
+      "name": "lightbox_pinch_zoom_diagram",
+      "value": "Pinch to zoom diagram"
+    },
+    {
+      "name": "lightbox_pinch_zoom_math",
+      "value": "Pinch to zoom formula"
+    },
+    {
+      "name": "lightbox_prev_image_a11y",
+      "value": "Previous image"
     },
     {
       "name": "math_block_label",
@@ -3089,6 +3225,10 @@
       "value": "Push Kit & Notifications"
     },
     {
+      "name": "router_agent_ready_badge",
+      "value": "Personal Agent"
+    },
+    {
       "name": "router_apply",
       "value": "Save Policy"
     },
@@ -3097,8 +3237,52 @@
       "value": "Enable Personal Agent"
     },
     {
+      "name": "router_host_score_summary",
+      "value": "Score %1$d · %2$s"
+    },
+    {
+      "name": "router_mesh_subtitle",
+      "value": "%1$d host(s) · %2$d mesh link(s)"
+    },
+    {
       "name": "router_mesh_title",
       "value": "Personal Agent & Mesh"
+    },
+    {
+      "name": "router_no_hosts",
+      "value": "No eligible Personal Agent hosts discovered yet."
+    },
+    {
+      "name": "router_no_mesh_peers",
+      "value": "No daemon-to-daemon mesh peers configured yet."
+    },
+    {
+      "name": "router_prereview_assist",
+      "value": "Assist"
+    },
+    {
+      "name": "router_prereview_label",
+      "value": "Pre-Review Policy"
+    },
+    {
+      "name": "router_prereview_medium_risk",
+      "value": "Medium Risk"
+    },
+    {
+      "name": "router_prereview_off",
+      "value": "Off"
+    },
+    {
+      "name": "router_scope_global_fleet",
+      "value": "Global Fleet"
+    },
+    {
+      "name": "router_scope_label",
+      "value": "Routing Scope"
+    },
+    {
+      "name": "router_scope_local_only",
+      "value": "Local Host Only"
     },
     {
       "name": "router_section_config",
@@ -4763,6 +4947,10 @@
     {
       "name": "stage_delivery_dropped",
       "value": "Dropped"
+    },
+    {
+      "name": "stage_delivery_failed",
+      "value": "Failed"
     },
     {
       "name": "stage_delivery_queued",

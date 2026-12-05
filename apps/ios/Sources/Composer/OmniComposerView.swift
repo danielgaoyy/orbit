@@ -16,23 +16,24 @@ struct OmniComposerView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var cursorOffset: Int = 0
+    @ScaledMetric(relativeTo: .body) private var composerBodyPointSize: CGFloat = 15
+    @State private var cursorUtf16Offset: Int = 0
     @State private var isPhotosPickerPresented: Bool = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isCameraPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
-    @State private var isPermissionPickerPresented: Bool = false
-    @State private var isSendBehaviorMenuPresented: Bool = false
-    @GestureState private var isSendBusyPressing: Bool = false
-    @State private var deliveryMenuFocusScope: DraftScope?
     @State private var isQueueExpanded = false
     @State private var isGoalEditorPresented = false
     @State private var isExtraDirsSheetPresented: Bool = false
     @State private var extraDirDraft: String = ""
-    @State private var cachedSlashCommands: [FfiSlashCommand] = []
+    @State private var cachedSlashTrigger: SlashTriggerMatch?
+    @State private var cachedMentionTrigger: MentionCache?
     @State private var mentionCache: MentionCache?
+    @State private var selectedAutocompleteIndex: Int?
+    @State private var dismissedTriggerSignature: String?
     @State private var isMounted = false
     @State private var pendingAttachmentImports: Set<UUID> = []
+    @State private var attachmentImportTasks: [UUID: Task<Void, Never>] = [:]
     @State private var photoPickerScope: DraftScope?
     @State private var cameraPickerScope: DraftScope?
     @State private var fileImporterScope: DraftScope?
@@ -122,10 +123,11 @@ struct OmniComposerView: View {
         OrbitFormatters.normalizePermissionMode(store.selectedMode)
     }
 
-    // MARK: - Inline `/` Slash & `@` Mention Detection
+    // MARK: - Inline `/` Slash & `@` Mention Detection (Cached Outside `body`)
 
-    private struct SlashTriggerMatch {
-        let tokenRange: Range<String.Index>
+    private struct SlashTriggerMatch: Equatable {
+        let rangeLocationUtf16: Int
+        let rangeLengthUtf16: Int
         let query: String
         let commands: [FfiSlashCommand]
     }
@@ -135,6 +137,12 @@ struct OmniComposerView: View {
         let draftScopeKey: String
         let activeCwd: String
         let workspaceId: String?
+
+        func sameScope(as other: MentionCacheKey) -> Bool {
+            draftScopeKey == other.draftScopeKey
+                && activeCwd == other.activeCwd
+                && workspaceId == other.workspaceId
+        }
     }
 
     private func mentionKey(query: String) -> MentionCacheKey {
@@ -144,20 +152,36 @@ struct OmniComposerView: View {
         )
     }
 
-    private struct MentionCache {
+    private struct MentionCache: Equatable {
         let key: MentionCacheKey
         let candidates: [FfiMentionCandidate]
     }
 
     private var clampedCursorUtf16: Int {
-        let text = composer.text
-        let safeOffset = min(max(0, cursorOffset), text.count)
-        let idx = text.index(text.startIndex, offsetBy: safeOffset)
-        return text.utf16.distance(from: text.utf16.startIndex, to: idx)
+        min(max(0, cursorUtf16Offset), composer.text.utf16.count)
     }
 
-    private var rawActiveTrigger: OrbitComposerTrigger? {
-        OrbitComposerLogic.findActiveTrigger(in: composer.text, cursorUtf16Offset: clampedCursorUtf16)
+    private func stringIndex(fromUtf16Offset utf16Offset: Int, in text: String) -> String.Index {
+        let clamped = min(max(0, utf16Offset), text.utf16.count)
+        var idx = text.utf16.index(text.utf16.startIndex, offsetBy: clamped)
+        while idx > text.utf16.startIndex && idx.samePosition(in: text) == nil {
+            idx = text.utf16.index(before: idx)
+        }
+        return idx.samePosition(in: text) ?? text.endIndex
+    }
+
+    private func triggerSignature(for trigger: OrbitComposerTrigger) -> String {
+        "\(trigger.kind.rawValue):\(trigger.rangeLocationUtf16):\(trigger.rangeLengthUtf16):\(trigger.query)"
+    }
+
+    private func currentRawActiveTrigger() -> OrbitComposerTrigger? {
+        guard composer.isFocused || store.hasDemoComposerLaunch else { return nil }
+        return OrbitComposerLogic.findActiveTrigger(in: composer.text, cursorUtf16Offset: clampedCursorUtf16)
+    }
+
+    private func currentActiveMentionKey() -> MentionCacheKey? {
+        guard let trigger = currentRawActiveTrigger(), trigger.kind == .mention else { return nil }
+        return mentionKey(query: trigger.query)
     }
 
     private var autocompleteMaxHeight: CGFloat {
@@ -168,7 +192,7 @@ struct OmniComposerView: View {
         if verticalSizeClass == .compact {
             return min(88, panelCap)
         }
-        if composer.text.contains("\n") || composer.text.count > 85 {
+        if composer.text.contains("\n") || composer.text.utf16.count > 85 {
             return min(116, panelCap)
         }
         return min(176, panelCap)
@@ -179,58 +203,88 @@ struct OmniComposerView: View {
     }
 
     private var isAutocompleteVisible: Bool {
-        activeSlashTrigger != nil || activeMentionTrigger != nil
+        cachedSlashTrigger != nil || cachedMentionTrigger != nil
     }
 
-    private var activeSlashTrigger: SlashTriggerMatch? {
-        guard (composer.isFocused || store.hasDemoComposerLaunch),
-              let trig = rawActiveTrigger, trig.kind == .slash,
-              !cachedSlashCommands.isEmpty,
-              let range = Range(NSRange(location: trig.rangeLocationUtf16, length: trig.rangeLengthUtf16), in: composer.text) else {
-            return nil
-        }
-        return SlashTriggerMatch(tokenRange: range, query: trig.query, commands: cachedSlashCommands)
+    private var activeAutocompleteCount: Int {
+        if let slash = cachedSlashTrigger { return slash.commands.count }
+        if let mention = cachedMentionTrigger { return mention.candidates.count }
+        return 0
     }
 
-    private var activeMentionKey: MentionCacheKey? {
-        guard (composer.isFocused || store.hasDemoComposerLaunch),
-              let trigger = rawActiveTrigger, trigger.kind == .mention else {
-            return nil
+    private func clampSelectedAutocompleteIndex(for count: Int) {
+        guard count > 0 else {
+            if selectedAutocompleteIndex != nil { selectedAutocompleteIndex = nil }
+            return
         }
-        return mentionKey(query: trigger.query)
+        if let current = selectedAutocompleteIndex {
+            if current >= count {
+                selectedAutocompleteIndex = 0
+            }
+        }
     }
 
-    private var activeMentionTrigger: MentionCache? {
-        guard let cache = mentionCache, cache.key == activeMentionKey, !cache.candidates.isEmpty,
-              OrbitTokenReplacementLogic.mentionRange(in: composer.text, caretUTF16Offset: clampedCursorUtf16) != nil else {
-            return nil
-        }
-        return cache
+    private func clearAutocompleteState(clearMentionCache: Bool) {
+        if cachedSlashTrigger != nil { cachedSlashTrigger = nil }
+        if cachedMentionTrigger != nil { cachedMentionTrigger = nil }
+        if clearMentionCache && mentionCache != nil { mentionCache = nil }
+        if selectedAutocompleteIndex != nil { selectedAutocompleteIndex = nil }
+        setAutocompleteActive(false)
     }
 
     private func refreshAutocompleteCache() {
         guard isMounted else { return }
-        defer { setAutocompleteActive(isAutocompleteVisible) }
-        guard composer.isFocused || store.hasDemoComposerLaunch else {
-            if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
-            mentionCache = nil
+        guard let trig = currentRawActiveTrigger() else {
+            dismissedTriggerSignature = nil
+            clearAutocompleteState(clearMentionCache: true)
             return
         }
-        guard let trig = rawActiveTrigger else {
-            if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
-            mentionCache = nil
-            return
-        }
-        switch trig.kind {
-        case .slash:
-            mentionCache = nil
-            guard trig.query.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else {
-                cachedSlashCommands = []
+
+        let signature = triggerSignature(for: trig)
+        if let dismissed = dismissedTriggerSignature {
+            if dismissed == signature {
+                clearAutocompleteState(clearMentionCache: false)
                 return
             }
-            cachedSlashCommands = store.filterSlashCommands(query: trig.query)
+            dismissedTriggerSignature = nil
+        }
+
+        switch trig.kind {
+        case .slash:
+            if cachedMentionTrigger != nil { cachedMentionTrigger = nil }
+            if mentionCache != nil { mentionCache = nil }
+            guard trig.query.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else {
+                if cachedSlashTrigger != nil { cachedSlashTrigger = nil }
+                selectedAutocompleteIndex = nil
+                setAutocompleteActive(false)
+                return
+            }
+            let commands = store.filterSlashCommands(query: trig.query)
+            guard !commands.isEmpty,
+                  Range(NSRange(location: trig.rangeLocationUtf16, length: trig.rangeLengthUtf16), in: composer.text) != nil else {
+                if cachedSlashTrigger != nil { cachedSlashTrigger = nil }
+                selectedAutocompleteIndex = nil
+                setAutocompleteActive(false)
+                return
+            }
+            let nextMatch = SlashTriggerMatch(
+                rangeLocationUtf16: trig.rangeLocationUtf16,
+                rangeLengthUtf16: trig.rangeLengthUtf16,
+                query: trig.query,
+                commands: commands
+            )
+            if cachedSlashTrigger?.query != nextMatch.query {
+                selectedAutocompleteIndex = nil
+            } else {
+                clampSelectedAutocompleteIndex(for: commands.count)
+            }
+            if cachedSlashTrigger != nextMatch {
+                cachedSlashTrigger = nextMatch
+            }
+            setAutocompleteActive(true)
+
         case .mention:
-            cachedSlashCommands = []
+            if cachedSlashTrigger != nil { cachedSlashTrigger = nil }
             if store.workspaceFilesList.isEmpty {
                 store.refreshWorkspaceFiles()
             }
@@ -238,13 +292,83 @@ struct OmniComposerView: View {
                 store.refreshGitReview()
             }
             let key = mentionKey(query: trig.query)
-            if mentionCache?.key != key { mentionCache = nil }
+            let hasValidRange = OrbitTokenReplacementLogic.mentionRange(
+                in: composer.text,
+                caretUTF16Offset: clampedCursorUtf16
+            ) != nil
+
+            // Stale-while-revalidate: retain same-scope results while ranking the next keystroke
+            // to avoid destroying and flickering the mention panel on every character.
+            if let existing = mentionCache, existing.key.sameScope(as: key) {
+                if hasValidRange && !existing.candidates.isEmpty {
+                    if cachedMentionTrigger != existing {
+                        cachedMentionTrigger = existing
+                    }
+                    clampSelectedAutocompleteIndex(for: existing.candidates.count)
+                    setAutocompleteActive(true)
+                } else {
+                    if cachedMentionTrigger != nil { cachedMentionTrigger = nil }
+                    selectedAutocompleteIndex = nil
+                    setAutocompleteActive(false)
+                }
+                if existing.key == key {
+                    return
+                }
+            } else {
+                mentionCache = nil
+                if cachedMentionTrigger != nil { cachedMentionTrigger = nil }
+                selectedAutocompleteIndex = nil
+                setAutocompleteActive(false)
+            }
+
             store.rankMentionCandidatesAsync(query: key.query, limit: 11) { candidates in
-                guard isMounted, activeMentionKey == key else { return }
-                mentionCache = MentionCache(key: key, candidates: candidates)
-                setAutocompleteActive(isAutocompleteVisible)
+                guard isMounted, currentActiveMentionKey() == key else { return }
+                let updated = MentionCache(key: key, candidates: candidates)
+                mentionCache = updated
+                let rangeStillValid = OrbitTokenReplacementLogic.mentionRange(
+                    in: composer.text,
+                    caretUTF16Offset: clampedCursorUtf16
+                ) != nil
+                if rangeStillValid && !candidates.isEmpty && dismissedTriggerSignature != signature {
+                    cachedMentionTrigger = updated
+                    clampSelectedAutocompleteIndex(for: candidates.count)
+                    setAutocompleteActive(true)
+                } else {
+                    cachedMentionTrigger = nil
+                    selectedAutocompleteIndex = nil
+                    setAutocompleteActive(false)
+                }
             }
         }
+    }
+
+    private func moveAutocompleteSelection(delta: Int) {
+        let count = activeAutocompleteCount
+        guard count > 0 else { return }
+        if let current = selectedAutocompleteIndex {
+            selectedAutocompleteIndex = (current + delta + count) % count
+        } else {
+            selectedAutocompleteIndex = delta >= 0 ? 0 : (count - 1)
+        }
+        OrbitHaptics.trigger(.selection)
+    }
+
+    private func confirmSelectedAutocomplete() {
+        if let slash = cachedSlashTrigger, !slash.commands.isEmpty {
+            let idx = selectedAutocompleteIndex.flatMap { slash.commands.indices.contains($0) ? $0 : nil } ?? 0
+            executeSlashCommand(slash.commands[idx], trigger: slash)
+        } else if let mention = cachedMentionTrigger, !mention.candidates.isEmpty {
+            let idx = selectedAutocompleteIndex.flatMap { mention.candidates.indices.contains($0) ? $0 : nil } ?? 0
+            OrbitHaptics.trigger(.selection)
+            executeMentionSelect(mention.candidates[idx], key: mention.key)
+        }
+    }
+
+    private func dismissAutocompletePanel() {
+        if let trig = currentRawActiveTrigger() {
+            dismissedTriggerSignature = triggerSignature(for: trig)
+        }
+        clearAutocompleteState(clearMentionCache: false)
     }
 
     private func setAutocompleteActive(_ active: Bool) {
@@ -253,14 +377,22 @@ struct OmniComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let slashMatch = activeSlashTrigger {
-                ComposerSlashCommandPanel(commands: slashMatch.commands, maxHeight: autocompleteMaxHeight) { cmd in
+            if let slashMatch = cachedSlashTrigger {
+                ComposerSlashCommandPanel(
+                    commands: slashMatch.commands,
+                    maxHeight: autocompleteMaxHeight,
+                    selectedIndex: selectedAutocompleteIndex
+                ) { cmd in
                     executeSlashCommand(cmd, trigger: slashMatch)
                 }
                 .padding(.top, autocompleteTopPadding)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if let mentionMatch = activeMentionTrigger {
-                ComposerMentionPanel(candidates: mentionMatch.candidates, maxHeight: autocompleteMaxHeight) { candidate in
+            } else if let mentionMatch = cachedMentionTrigger {
+                ComposerMentionPanel(
+                    candidates: mentionMatch.candidates,
+                    maxHeight: autocompleteMaxHeight,
+                    selectedIndex: selectedAutocompleteIndex
+                ) { candidate in
                     executeMentionSelect(candidate, key: mentionMatch.key)
                 }
                 .padding(.top, autocompleteTopPadding)
@@ -307,70 +439,87 @@ struct OmniComposerView: View {
                 }
         }
         .sheet(isPresented: $isExtraDirsSheetPresented) {
-            AnyView(
-                NavigationStack {
-                    List {
-                        Section(OrbitL10n.tr("Add Extra Context Folder")) {
-                            HStack {
-                                TextField(OrbitL10n.tr("/path/to/extra-repo"), text: $extraDirDraft)
-                                    .font(OrbitTypography.code(.regular))
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                Button(OrbitL10n.tr("Add")) {
-                                    let clean = extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !clean.isEmpty {
-                                        store.addExtraDirectory(clean)
-                                        extraDirDraft = ""
-                                    }
-                                }
-                                .disabled(extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                        }
-
-                        Section(OrbitL10n.fmt("Active Extra Directories (%d)", store.activeExtraDirs.count)) {
-                            if store.activeExtraDirs.isEmpty {
-                                Text(OrbitL10n.tr("No extra directories added for this session."))
-                                    .foregroundStyle(palette.fgMuted)
-                            } else {
-                                ForEach(store.activeExtraDirs, id: \.self) { dir in
-                                    HStack {
-                                        Text(dir)
-                                            .font(OrbitTypography.code(.regular))
-                                            .lineLimit(2)
-                                        Spacer()
-                                        Button(role: .destructive) {
-                                            store.removeExtraDirectory(dir)
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .foregroundStyle(palette.danger)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
+            NavigationStack {
+                List {
+                    Section(OrbitL10n.tr("Add Extra Context Folder")) {
+                        HStack {
+                            TextField(OrbitL10n.tr("/path/to/extra-repo"), text: $extraDirDraft)
+                                .font(OrbitTypography.code(.regular))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button(OrbitL10n.tr("Add")) {
+                                let clean = extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty {
+                                    store.addExtraDirectory(clean)
+                                    extraDirDraft = ""
                                 }
                             }
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .disabled(extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
-                    .navigationTitle(OrbitL10n.tr("Extra Directories"))
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button(OrbitL10n.tr("Done")) { isExtraDirsSheetPresented = false }
+
+                    Section {
+                        if store.activeExtraDirs.isEmpty {
+                            Text(OrbitL10n.tr("No extra directories added for this session."))
+                                .foregroundStyle(palette.fgMuted)
+                        } else {
+                            ForEach(store.activeExtraDirs, id: \.self) { dir in
+                                HStack(spacing: OrbitSpacing.sm) {
+                                    Text(dir)
+                                        .font(OrbitTypography.code(.regular))
+                                        .lineLimit(2)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Button(role: .destructive) {
+                                        store.removeExtraDirectory(dir)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .foregroundStyle(palette.danger)
+                                            .frame(
+                                                minWidth: OrbitSpacing.hitTarget,
+                                                minHeight: OrbitSpacing.hitTarget,
+                                                alignment: .trailing
+                                            )
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(OrbitL10n.fmt("Remove %@", dir))
+                                }
+                                .frame(minHeight: OrbitSpacing.hitTarget)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button(role: .destructive) {
+                                        store.removeExtraDirectory(dir)
+                                    } label: {
+                                        Label(OrbitL10n.tr("Remove"), systemImage: "trash")
+                                    }
+                                }
+                            }
                         }
+                    } header: {
+                        Text(OrbitL10n.fmt("Active Extra Directories (%d)", store.activeExtraDirs.count))
+                            .monospacedDigit()
                     }
                 }
-                .environment(\.orbitPalette, palette)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-            )
+                .listStyle(.insetGrouped)
+                .navigationTitle(OrbitL10n.tr("Extra Directories"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(OrbitL10n.tr("Done")) { isExtraDirsSheetPresented = false }
+                    }
+                }
+            }
+            .environment(\.orbitPalette, palette)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .fullScreenCover(isPresented: $isCameraPickerPresented) {
-            AnyView(
-                CameraPickerView { image in
-                    handleCapturedPhoto(image, scope: cameraPickerScope)
-                }
-                .ignoresSafeArea()
-            )
+            CameraPickerView { image in
+                handleCapturedPhoto(image, scope: cameraPickerScope)
+            }
+            .ignoresSafeArea()
         }
         .onChange(of: isComposerModalPresented) { presented in
             store.isComposerModalPresented = presented
@@ -397,28 +546,23 @@ struct OmniComposerView: View {
                 agentId: store.selectedAgentId,
                 store: store
             )
-            cursorOffset = composer.text.count
+            cursorUtf16Offset = composer.text.utf16.count
             refreshAutocompleteCache()
         }
         .onDisappear {
             isMounted = false
-            setAutocompleteActive(false)
+            cancelAllAttachmentImports(notifyScopeChange: false)
+            clearAutocompleteState(clearMentionCache: true)
             composer.flushSqliteDraftNow(store: store)
             voiceController.invalidate()
-            deliveryMenuFocusScope = nil
             store.isComposerModalPresented = false
         }
         .onChange(of: currentDraftScope) { _ in
-            setAutocompleteActive(false)
+            dismissedTriggerSignature = nil
+            clearAutocompleteState(clearMentionCache: true)
             voiceController.invalidate()
-            if !pendingAttachmentImports.isEmpty {
-                pendingAttachmentImports.removeAll()
-                showAttachmentScopeWarning()
-            }
-            mentionCache = nil
+            cancelAllAttachmentImports(notifyScopeChange: true)
             isQueueExpanded = false
-            deliveryMenuFocusScope = nil
-            isSendBehaviorMenuPresented = false
             refreshAutocompleteCache()
         }
         .onChange(of: store.activeQueuedPrompts.isEmpty) { isEmpty in
@@ -437,8 +581,9 @@ struct OmniComposerView: View {
             }
         }
         .onChange(of: composer.text) { newText in
-            if !composer.isFocused || cursorOffset > newText.count {
-                cursorOffset = newText.count
+            let utf16Len = newText.utf16.count
+            if !composer.isFocused || cursorUtf16Offset > utf16Len {
+                cursorUtf16Offset = utf16Len
             }
             promoteTrailingSpaceSlashDirectiveIfNeeded(in: newText)
             refreshAutocompleteCache()
@@ -449,28 +594,47 @@ struct OmniComposerView: View {
         .onChange(of: store.composerWorkspaceId) { _ in
             refreshAutocompleteCache()
         }
-        .onChange(of: cursorOffset) { _ in
+        .onChange(of: cursorUtf16Offset) { _ in
             refreshAutocompleteCache()
         }
     }
 
-    private func collapseStrippedToken(before: String, after: String) -> (text: String, cursor: Int) {
-        let cleanBefore = before.replacingOccurrences(of: "[ \\t]+$", with: "", options: .regularExpression)
-        let cleanAfter = after.replacingOccurrences(of: "^[ \\t]+", with: "", options: .regularExpression)
+    private func collapseStrippedToken(before: String, after: String) -> (text: String, cursorUtf16: Int) {
+        var beforeEnd = before.endIndex
+        while beforeEnd > before.startIndex {
+            let prev = before.index(before: beforeEnd)
+            let ch = before[prev]
+            if ch == " " || ch == "\t" {
+                beforeEnd = prev
+            } else {
+                break
+            }
+        }
+        var afterStart = after.startIndex
+        while afterStart < after.endIndex {
+            let ch = after[afterStart]
+            if ch == " " || ch == "\t" {
+                afterStart = after.index(after: afterStart)
+            } else {
+                break
+            }
+        }
+        let cleanBefore = before[..<beforeEnd]
+        let cleanAfter = after[afterStart...]
         if cleanBefore.isEmpty {
-            return (cleanAfter, 0)
+            return (String(cleanAfter), 0)
         }
         if cleanAfter.isEmpty {
-            return (cleanBefore, cleanBefore.count)
+            return (String(cleanBefore), cleanBefore.utf16.count)
         }
-        return ("\(cleanBefore) \(cleanAfter)", cleanBefore.count + 1)
+        return ("\(cleanBefore) \(cleanAfter)", cleanBefore.utf16.count + 1)
     }
 
     private func promoteTrailingSpaceSlashDirectiveIfNeeded(in text: String) {
         guard composer.slashDirective == nil, !text.isEmpty else { return }
-        let safeOffset = min(max(0, cursorOffset), text.count)
-        guard safeOffset > 0 else { return }
-        let endIdx = text.index(text.startIndex, offsetBy: safeOffset)
+        let safeUtf16 = min(max(0, cursorUtf16Offset), text.utf16.count)
+        guard safeUtf16 > 0 else { return }
+        let endIdx = stringIndex(fromUtf16Offset: safeUtf16, in: text)
         let before = String(text[..<endIdx])
         guard before.hasSuffix(" ") else { return }
 
@@ -493,18 +657,26 @@ struct OmniComposerView: View {
             after: String(text[endIdx...])
         )
         composer.text = collapsed.text
-        cursorOffset = collapsed.cursor
+        cursorUtf16Offset = collapsed.cursorUtf16
         store.applyQuickWorkflow(directive)
     }
 
     private func executeSlashCommand(_ cmd: FfiSlashCommand, trigger: SlashTriggerMatch) {
         let text = composer.text
+        guard let tokenRange = Range(
+            NSRange(location: trigger.rangeLocationUtf16, length: trigger.rangeLengthUtf16),
+            in: text
+        ) else {
+            clearAutocompleteState(clearMentionCache: false)
+            return
+        }
         let collapsed = collapseStrippedToken(
-            before: String(text[..<trigger.tokenRange.lowerBound]),
-            after: String(text[trigger.tokenRange.upperBound...])
+            before: String(text[..<tokenRange.lowerBound]),
+            after: String(text[tokenRange.upperBound...])
         )
         composer.text = collapsed.text
-        cursorOffset = collapsed.cursor
+        cursorUtf16Offset = collapsed.cursorUtf16
+        selectedAutocompleteIndex = nil
 
         switch cmd.id {
         case "plan":
@@ -513,7 +685,7 @@ struct OmniComposerView: View {
             composer.slashDirective = .plan
             if !remaining.isEmpty {
                 composer.text = remaining
-                cursorOffset = remaining.count
+                cursorUtf16Offset = remaining.utf16.count
             }
         case "review":
             store.applyQuickWorkflow(.review)
@@ -551,7 +723,7 @@ struct OmniComposerView: View {
             let remaining = collapsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !remaining.isEmpty {
                 composer.text = ""
-                cursorOffset = 0
+                cursorUtf16Offset = 0
                 store.openSideQuestion(prefillAndSubmit: remaining)
             } else {
                 store.openSideQuestion()
@@ -572,20 +744,27 @@ struct OmniComposerView: View {
 
     private func executeMentionSelect(_ candidate: FfiMentionCandidate, key: MentionCacheKey) {
         let text = composer.text
-        guard let cache = mentionCache, cache.key == key, activeMentionKey == key,
+        guard let currentKey = currentActiveMentionKey(),
+              currentKey.sameScope(as: key),
+              let cache = mentionCache,
+              cache.key.sameScope(as: key),
               cache.candidates.contains(candidate),
               let range = OrbitTokenReplacementLogic.mentionRange(in: text, caretUTF16Offset: clampedCursorUtf16),
               let tokenRange = Range(range, in: text) else { return }
         let beforeAt = String(text[..<tokenRange.lowerBound])
         let afterToken = String(text[tokenRange.upperBound...])
+        selectedAutocompleteIndex = nil
 
-        func insertInlineToken(_ token: String) {
+        func insertInlineToken(_ token: String, appendTrailingSpace: Bool = true) {
             let needsLeadingSpace = !beforeAt.isEmpty && !(beforeAt.last?.isWhitespace ?? true)
-            let needsTrailingSpace = afterToken.isEmpty || afterToken.first == " " || afterToken.first == "\t"
+            let needsTrailingSpace = appendTrailingSpace
+                && (afterToken.isEmpty || afterToken.first == " " || afterToken.first == "\t")
             let inserted = "\(needsLeadingSpace ? " " : "")\(token)\(needsTrailingSpace ? " " : "")"
-            let trimmedAfter = String(afterToken.drop(while: { $0 == " " || $0 == "\t" }))
+            let trimmedAfter = appendTrailingSpace
+                ? String(afterToken.drop(while: { $0 == " " || $0 == "\t" }))
+                : afterToken
             composer.text = "\(beforeAt)\(inserted)\(trimmedAfter)"
-            cursorOffset = beforeAt.count + inserted.count
+            cursorUtf16Offset = beforeAt.utf16.count + inserted.utf16.count
             store.requestComposerFocus()
         }
 
@@ -607,9 +786,12 @@ struct OmniComposerView: View {
             let token = candidate.tokenLabel.isEmpty ? "@staged-diff" : candidate.tokenLabel
             store.registerInlineMention(token: token, item: .gitDiff(staged: true, label: candidate.title))
             insertInlineToken(token)
-        case "peer", "all", "workspace_peer":
+        case "peer", "all", "workspace_peer", "folder", "web", "path_rule", "pr":
             let token = candidate.tokenLabel.isEmpty ? "@\(candidate.title)" : candidate.tokenLabel
             insertInlineToken(token)
+        case "folder_hint", "web_hint":
+            let token = candidate.tokenLabel.isEmpty ? "@\(candidate.title):" : candidate.tokenLabel
+            insertInlineToken(token, appendTrailingSpace: false)
         case "terminal":
             if let snap = store.captureTerminalSnapshotText() {
                 let token = candidate.tokenLabel.isEmpty ? "@terminal" : candidate.tokenLabel
@@ -618,7 +800,7 @@ struct OmniComposerView: View {
             } else {
                 let collapsed = collapseStrippedToken(before: beforeAt, after: afterToken)
                 composer.text = collapsed.text
-                cursorOffset = collapsed.cursor
+                cursorUtf16Offset = collapsed.cursorUtf16
                 store.requestComposerFocus()
                 store.showToast(OrbitL10n.tr("No active terminal output yet"))
             }
@@ -646,8 +828,10 @@ struct OmniComposerView: View {
                     HStack(spacing: OrbitSpacing.xs) {
                         Image(systemName: isQueueExpanded ? "chevron.down" : "chevron.right")
                             .font(OrbitTypography.iconMicro)
+                            .accessibilityHidden(true)
                         Text("\(OrbitL10n.tr("Queued")) (\(queuedList.count))")
                             .font(OrbitTypography.meta(.semibold))
+                            .monospacedDigit()
                             .fixedSize()
                         if !isQueueExpanded, let first = queuedList.first {
                             Text(first.summaryPreview)
@@ -656,7 +840,7 @@ struct OmniComposerView: View {
                         }
                     }
                     .foregroundStyle(palette.fgMuted)
-                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -669,7 +853,7 @@ struct OmniComposerView: View {
                         Text(OrbitL10n.tr("Flush All"))
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.danger)
-                            .frame(minHeight: 36)
+                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -685,8 +869,9 @@ struct OmniComposerView: View {
                         queuedPromptRows(queuedList, awaitingDecision: awaitingDecision, canSafelyFlush: canSafelyFlush)
                     }
                 }
-                .frame(maxHeight: min(maxListHeight, CGFloat(queuedList.count) * (OrbitSpacing.hitTarget + 1) - 1))
+                .frame(maxHeight: min(maxListHeight, CGFloat(queuedList.count) * (OrbitSpacing.hitTarget + 5) - 1))
                 .scrollDismissesKeyboard(.never)
+                .orbitSoftScrollEdgeEffect()
             }
         }
         .background(palette.elevated)
@@ -715,6 +900,7 @@ struct OmniComposerView: View {
                 Image(systemName: queuedList.count > 1 ? "line.3.horizontal" : "arrow.turn.down.right")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(queuedList.count > 1 ? palette.fgMuted : palette.fgFaint)
+                    .accessibilityHidden(true)
 
                 queuedImageThumbsStrip(for: item)
 
@@ -747,6 +933,7 @@ struct OmniComposerView: View {
                 if nonImageAttachments > 0 && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text("+\(nonImageAttachments)")
                         .font(OrbitTypography.code(.medium))
+                        .monospacedDigit()
                         .foregroundStyle(palette.fgMuted)
                         .padding(.horizontal, OrbitSpacing.xs + 2)
                         .padding(.vertical, 1.5)
@@ -756,32 +943,35 @@ struct OmniComposerView: View {
 
                 if queuedList.count > 1 {
                     Menu {
-                        if idx > 0 {
-                            Button {
-                                store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx - 1)
-                            } label: {
-                                Label(OrbitL10n.tr("Move Up"), systemImage: "arrow.up")
+                        Section(OrbitL10n.tr("Queue Options")) {
+                            if idx > 0 {
+                                Button {
+                                    store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx - 1)
+                                } label: {
+                                    Label(OrbitL10n.tr("Move Up"), systemImage: "arrow.up")
+                                }
                             }
-                        }
-                        if idx + 1 < queuedList.count {
-                            Button {
-                                store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx + 2)
-                            } label: {
-                                Label(OrbitL10n.tr("Move Down"), systemImage: "arrow.down")
-                            }
-                            Button {
-                                store.mergeQueuedPromptWithNext(item)
-                            } label: {
-                                Label(OrbitL10n.tr("Merge with Next"), systemImage: "arrow.triangle.merge")
+                            if idx + 1 < queuedList.count {
+                                Button {
+                                    store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx + 2)
+                                } label: {
+                                    Label(OrbitL10n.tr("Move Down"), systemImage: "arrow.down")
+                                }
+                                Button {
+                                    store.mergeQueuedPromptWithNext(item)
+                                } label: {
+                                    Label(OrbitL10n.tr("Merge with Next"), systemImage: "arrow.triangle.merge")
+                                }
                             }
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
-                            .frame(width: 28, height: OrbitSpacing.hitTarget)
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
+                    .menuOrder(.fixed)
                     .accessibilityLabel(OrbitL10n.tr("Queue Options"))
                 }
 
@@ -808,8 +998,8 @@ struct OmniComposerView: View {
                             Text(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgSecondary)
-                                .padding(.horizontal, OrbitSpacing.xs + 2)
-                                .frame(minWidth: 38, minHeight: OrbitSpacing.hitTarget)
+                                .padding(.horizontal, OrbitSpacing.xs)
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -824,8 +1014,8 @@ struct OmniComposerView: View {
                     Text(OrbitL10n.tr("Edit"))
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, OrbitSpacing.xs + 2)
-                        .frame(minWidth: 36, minHeight: OrbitSpacing.hitTarget)
+                        .padding(.horizontal, OrbitSpacing.xs)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -837,7 +1027,7 @@ struct OmniComposerView: View {
                     Image(systemName: "xmark")
                         .font(OrbitTypography.iconMicro)
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 36, height: OrbitSpacing.hitTarget)
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -845,6 +1035,7 @@ struct OmniComposerView: View {
             }
             .padding(.leading, OrbitSpacing.md)
             .padding(.trailing, OrbitSpacing.xs)
+            .padding(.vertical, 2)
             .frame(minHeight: OrbitSpacing.hitTarget)
         }
     }
@@ -884,6 +1075,7 @@ struct OmniComposerView: View {
                             Color.black.opacity(0.55)
                             Text("+\(overflowCount)")
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(Color.white)
                         }
                     }
@@ -956,17 +1148,20 @@ struct OmniComposerView: View {
                             Image(systemName: directive.icon)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.primary)
+                                .accessibilityHidden(true)
                             Text("/\(directive.rawValue)")
                                 .font(OrbitTypography.meta(.semibold))
                                 .foregroundStyle(palette.fgPrimary)
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(palette.subtleFill, in: Capsule())
                         .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -975,24 +1170,29 @@ struct OmniComposerView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.top, hasTrayItems ? OrbitSpacing.xs : OrbitSpacing.md)
-                .padding(.bottom, 2)
+                .padding(.top, hasTrayItems ? 0 : OrbitSpacing.xs)
             }
 
             // Auto-expanding 1..6 line native TextView
             ZStack(alignment: .topLeading) {
                 if composer.text.isEmpty {
                     Text(placeholderText)
-                        .font(OrbitTypography.body(.regular))
+                        .font(
+                            .system(
+                                size: min(composerBodyPointSize, ComposerTextView.maxScaledBodyPointSize),
+                                weight: .regular
+                            )
+                        )
                         .foregroundStyle(palette.fgMuted.opacity(0.58))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                         .padding(.top, 2)
                         .allowsHitTesting(false)
                 }
 
                 ComposerTextView(
                     text: $composer.text,
-                    cursorOffset: $cursorOffset,
+                    cursorOffset: $cursorUtf16Offset,
                     focusNonce: composer.focusNonce,
                     blurNonce: composer.blurNonce,
                     firstLineHeadIndent: 0,
@@ -1000,6 +1200,8 @@ struct OmniComposerView: View {
                     tintColor: UIColor(palette.primary),
                     maxLines: isAutocompleteVisible ? 4 : 6,
                     customMaxHeight: verticalSizeClass == .compact ? 64 : nil,
+                    cursorIsUtf16: true,
+                    isAutocompleteActive: isAutocompleteVisible,
                     onBackspaceAtStart: {
                         guard composer.slashDirective != nil else { return false }
                         composer.slashDirective = nil
@@ -1010,9 +1212,8 @@ struct OmniComposerView: View {
                         composer.isFocused = focused
                         DispatchQueue.main.async {
                             if !composer.isFocused && !store.hasDemoComposerLaunch {
-                                if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
-                                mentionCache = nil
-                                setAutocompleteActive(false)
+                                dismissedTriggerSignature = nil
+                                clearAutocompleteState(clearMentionCache: true)
                             } else if !composer.text.isEmpty {
                                 refreshAutocompleteCache()
                             }
@@ -1030,6 +1231,18 @@ struct OmniComposerView: View {
                             isImageHint: false
                         )
                         store.showToast(OrbitL10n.tr("Attached large paste as snippet"))
+                    },
+                    onAutocompleteMoveUp: {
+                        moveAutocompleteSelection(delta: -1)
+                    },
+                    onAutocompleteMoveDown: {
+                        moveAutocompleteSelection(delta: 1)
+                    },
+                    onAutocompleteConfirm: {
+                        confirmSelectedAutocomplete()
+                    },
+                    onAutocompleteDismiss: {
+                        dismissAutocompletePanel()
                     }
                 )
             }
@@ -1037,7 +1250,7 @@ struct OmniComposerView: View {
             .padding(.top, (hasTrayItems || composer.slashDirective != nil) ? OrbitSpacing.xs : OrbitSpacing.md)
             .padding(.bottom, 2)
 
-            // Bottom Control Bar — unified 32pt visual controls inside 44–48pt touch targets (H-22, H-27, H-29, H-31)
+            // Bottom Control Bar — unified 32pt visual controls inside 44–48pt touch targets (H-22, H-27, H-31)
             HStack(alignment: .center, spacing: 0) {
                 // [+] Native Attachment Menu (Photos / Camera / Files)
                 if store.selectedHostId == nil && !store.hasDemoStageOverlay {
@@ -1051,46 +1264,48 @@ struct OmniComposerView: View {
                     .accessibilityLabel(OrbitL10n.tr("Pair a Host to Attach Photos or Files"))
                 } else {
                     Menu {
-                        Button {
-                            store.hapticLight()
-                            photoPickerScope = currentDraftScope
-                            isPhotosPickerPresented = true
-                        } label: {
-                            Label(OrbitL10n.tr("Photos"), systemImage: "photo.on.rectangle")
-                        }
-
-                        Button {
-                            store.hapticLight()
-                            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                                cameraPickerScope = currentDraftScope
-                                isCameraPickerPresented = true
-                            } else {
-                                store.showToast(OrbitL10n.tr("Camera is unavailable on this device"))
+                        Section(OrbitL10n.tr("Attach")) {
+                            Button {
+                                store.hapticLight()
+                                photoPickerScope = currentDraftScope
+                                isPhotosPickerPresented = true
+                            } label: {
+                                Label(OrbitL10n.tr("Photos"), systemImage: "photo.on.rectangle")
                             }
-                        } label: {
-                            Label(OrbitL10n.tr("Camera"), systemImage: "camera")
+
+                            Button {
+                                store.hapticLight()
+                                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                                    cameraPickerScope = currentDraftScope
+                                    isCameraPickerPresented = true
+                                } else {
+                                    store.showToast(OrbitL10n.tr("Camera is unavailable on this device"))
+                                }
+                            } label: {
+                                Label(OrbitL10n.tr("Camera"), systemImage: "camera")
+                            }
+
+                            Button {
+                                store.hapticLight()
+                                fileImporterScope = currentDraftScope
+                                isFileImporterPresented = true
+                            } label: {
+                                Label(OrbitL10n.tr("Files"), systemImage: "folder")
+                            }
                         }
 
-                        Button {
-                            store.hapticLight()
-                            fileImporterScope = currentDraftScope
-                            isFileImporterPresented = true
-                        } label: {
-                            Label(OrbitL10n.tr("Files"), systemImage: "folder")
-                        }
-
-                        Divider()
-
-                        Button {
-                            store.hapticLight()
-                            isExtraDirsSheetPresented = true
-                        } label: {
-                            Label(
-                                store.activeExtraDirs.isEmpty
-                                    ? OrbitL10n.tr("Extra Directories")
-                                    : OrbitL10n.fmt("Extra Directories (%d)", store.activeExtraDirs.count),
-                                systemImage: "folder.badge.plus"
-                            )
+                        Section(OrbitL10n.tr("Workspace Context")) {
+                            Button {
+                                store.hapticLight()
+                                isExtraDirsSheetPresented = true
+                            } label: {
+                                Label(
+                                    store.activeExtraDirs.isEmpty
+                                        ? OrbitL10n.tr("Extra Directories")
+                                        : OrbitL10n.fmt("Extra Directories (%d)", store.activeExtraDirs.count),
+                                    systemImage: "folder.badge.plus"
+                                )
+                            }
                         }
                     } label: {
                         plusButtonLabel
@@ -1139,21 +1354,43 @@ struct OmniComposerView: View {
                                 store.fastModeEnabled ? palette.warning.opacity(0.14) : Color.clear,
                                 in: Circle()
                             )
-                            .frame(width: 38, height: Self.controlHitHeight)
+                            .frame(width: OrbitSpacing.hitTarget, height: Self.controlHitHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(store.fastModeEnabled ? OrbitL10n.tr("Fast mode on") : OrbitL10n.tr("Fast mode off"))
+                    .accessibilityAddTraits(store.fastModeEnabled ? .isSelected : [])
                 }
 
-                // [Context Occupancy Ring + % Pill] (H-29, hidden on new drafts & Personal Agent)
-                ContextOccupancyPillView(store: store)
-
+                // Native Access Permissions Menu (Parity-7; Context occupancy lives in header ••• Menu)
                 if !store.isActiveAgentPersonalAgent {
-                    Button {
-                        composer.requestBlur()
-                        store.hapticLight()
-                        isPermissionPickerPresented.toggle()
+                    Menu {
+                        Section(OrbitL10n.tr("Access Permissions")) {
+                            permissionMenuOption(
+                                mode: .default,
+                                title: OrbitL10n.tr("Always Ask"),
+                                subtitle: OrbitL10n.tr("Require approval before file edits and commands"),
+                                systemImage: "shield"
+                            )
+                            permissionMenuOption(
+                                mode: .acceptEdits,
+                                title: OrbitL10n.tr("Accept Edits"),
+                                subtitle: OrbitL10n.tr("Auto-approve file edits, ask before commands"),
+                                systemImage: "checkmark.shield"
+                            )
+                            permissionMenuOption(
+                                mode: .plan,
+                                title: OrbitL10n.tr("Plan Mode"),
+                                subtitle: OrbitL10n.tr("Draft and review a plan before making edits"),
+                                systemImage: "list.bullet.clipboard"
+                            )
+                            permissionMenuOption(
+                                mode: .fullAccess,
+                                title: OrbitL10n.tr("Full Access"),
+                                subtitle: OrbitL10n.tr("Edit files and run commands without prompts"),
+                                systemImage: "shield.slash"
+                            )
+                        }
                     } label: {
                         Image(systemName: OrbitFormatters.sessionModeIcon(normalizedPermissionMode))
                             .font(OrbitTypography.iconSmall)
@@ -1161,77 +1398,27 @@ struct OmniComposerView: View {
                                 normalizedPermissionMode == .fullAccess ? palette.warning : palette.fgSecondary
                             )
                             .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
-                            .frame(width: 38, height: Self.controlHitHeight)
+                            .frame(width: OrbitSpacing.hitTarget, height: Self.controlHitHeight)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.fmt("Access Permissions: %@", OrbitFormatters.sessionModeLabel(normalizedPermissionMode)))
-                    .orbitCompactPopover(
-                        isPresented: $isPermissionPickerPresented,
-                        arrowEdge: .bottom,
-                        palette: palette
-                    ) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            OrbitPopoverSectionHeader(title: OrbitL10n.tr("Access Permissions"))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                OrbitPopoverOptionRow(
-                                    title: OrbitL10n.tr("Always Ask"),
-                                    subtitle: OrbitL10n.tr("Require approval before file edits and commands"),
-                                    systemImage: "shield",
-                                    isSelected: normalizedPermissionMode == .default
-                                ) {
-                                    store.applySessionMode(.default)
-                                    isPermissionPickerPresented = false
-                                }
-
-                                OrbitPopoverOptionRow(
-                                    title: OrbitL10n.tr("Accept Edits"),
-                                    subtitle: OrbitL10n.tr("Auto-approve file edits, ask before commands"),
-                                    systemImage: "checkmark.shield",
-                                    isSelected: normalizedPermissionMode == .acceptEdits
-                                ) {
-                                    store.applySessionMode(.acceptEdits)
-                                    isPermissionPickerPresented = false
-                                }
-
-                                OrbitPopoverOptionRow(
-                                    title: OrbitL10n.tr("Plan Mode"),
-                                    subtitle: OrbitL10n.tr("Draft and review a plan before making edits"),
-                                    systemImage: "list.bullet.clipboard",
-                                    isSelected: normalizedPermissionMode == .plan
-                                ) {
-                                    store.applySessionMode(.plan)
-                                    isPermissionPickerPresented = false
-                                }
-
-                                OrbitPopoverOptionRow(
-                                    title: OrbitL10n.tr("Full Access"),
-                                    subtitle: OrbitL10n.tr("Edit files and run commands without prompts"),
-                                    systemImage: "shield.slash",
-                                    isSelected: normalizedPermissionMode == .fullAccess
-                                ) {
-                                    store.applySessionMode(.fullAccess)
-                                    isPermissionPickerPresented = false
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 10)
-                        .frame(width: 296)
-                    }
+                    .menuOrder(.fixed)
+                    .accessibilityLabel(
+                        OrbitL10n.fmt("Access Permissions: %@", OrbitFormatters.sessionModeLabel(normalizedPermissionMode))
+                    )
                 } else if store.isActiveAgentTurnBusy {
                     HStack(spacing: 4) {
                         HStack(spacing: 5) {
                             Circle()
                                 .fill(palette.fgMuted)
                                 .frame(width: 5, height: 5)
+                                .accessibilityHidden(true)
                             Text(OrbitL10n.tr("Working…"))
                                 .font(OrbitTypography.meta(.medium))
                         }
                         .foregroundStyle(palette.fgMuted)
                         .padding(.leading, 8)
                         .padding(.trailing, 4)
+                        .accessibilityElement(children: .combine)
 
                         Button {
                             store.interruptActiveAgent()
@@ -1241,7 +1428,7 @@ struct OmniComposerView: View {
                                 .foregroundStyle(palette.fgMuted)
                                 .frame(width: 24, height: 24)
                                 .background(palette.subtleFill, in: Circle())
-                                .frame(width: 36, height: Self.controlHitHeight)
+                                .frame(width: OrbitSpacing.hitTarget, height: Self.controlHitHeight)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1322,72 +1509,93 @@ struct OmniComposerView: View {
         case .sendBusy:
             let behavior = effectiveBusyDeliveryBehavior
             let isSteer = behavior == .steer
+            let awaitingDecision = store.isActiveAgentAwaitingDecision
             let label = isSteer ? OrbitL10n.tr("Steer Active Turn") : OrbitL10n.tr("Send Prompt")
-            ZStack {
-                Circle()
-                    .fill(palette.primary)
-                    .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                isSteer ? palette.accentSky : Color.clear,
-                                lineWidth: isSteer ? 1.75 : 0
+            let deliverySectionHeader: String = {
+                if let warning = attachmentSubmissionWarning {
+                    return warning
+                }
+                if awaitingDecision {
+                    return OrbitL10n.tr("Pending approval — follow-ups queue safely")
+                }
+                return OrbitL10n.tr("Delivery Mode")
+            }()
+            Menu {
+                Section(deliverySectionHeader) {
+                    Toggle(
+                        isOn: Binding(
+                            get: { behavior == .queue },
+                            set: { _ in selectDeliveryBehavior(.queue) }
+                        )
+                    ) {
+                        Text(OrbitL10n.tr("Queue"))
+                        Text(OrbitL10n.tr("Send automatically after current turn finishes"))
+                        Image(systemName: "arrow.up.to.line")
+                    }
+                    .disabled(!canSubmitAttachments)
+
+                    if !awaitingDecision {
+                        Toggle(
+                            isOn: Binding(
+                                get: { behavior == .steer },
+                                set: { _ in selectDeliveryBehavior(.steer) }
                             )
-                    )
+                        ) {
+                            Text(OrbitL10n.tr("Steer"))
+                            Text(OrbitL10n.tr("Guide the active run without interrupting"))
+                            Image(systemName: "arrow.right")
+                        }
+                        .disabled(!canSubmitAttachments)
+                    }
+                }
 
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.onPrimary)
-
-                if isSteer {
+                Section {
+                    Button(role: .destructive) {
+                        store.interruptActiveAgent()
+                    } label: {
+                        Text(OrbitL10n.tr("Stop generation"))
+                        Text(OrbitL10n.tr("Stop the active run and keep your draft"))
+                        Image(systemName: "stop.circle")
+                    }
+                }
+            } label: {
+                ZStack {
                     Circle()
-                        .fill(palette.accentSky)
-                        .frame(width: 7, height: 7)
+                        .fill(palette.primary)
+                        .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
                         .overlay(
                             Circle()
-                                .strokeBorder(palette.elevated, lineWidth: 1.5)
+                                .strokeBorder(
+                                    isSteer ? palette.accentSky : Color.clear,
+                                    lineWidth: isSteer ? 1.75 : 0
+                                )
                         )
-                        .offset(x: 11, y: -11)
+
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.onPrimary)
+
+                    if isSteer {
+                        Circle()
+                            .fill(palette.accentSky)
+                            .frame(width: 7, height: 7)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(palette.elevated, lineWidth: 1.5)
+                            )
+                            .offset(x: 11, y: -11)
+                    }
                 }
+                .opacity(canSubmitAttachments ? 1 : 0.45)
+                .frame(width: Self.rightActionHitSize, height: Self.rightActionHitSize)
+                .contentShape(Rectangle())
+            } primaryAction: {
+                submitBusyDraft(behavior)
             }
-            .opacity(canSubmitAttachments ? 1 : 0.45)
-            .scaleEffect(isSendBusyPressing ? 0.94 : 1)
-            .animation(reduceMotion ? nil : OrbitMotion.fast, value: isSendBusyPressing)
-            .frame(width: Self.rightActionHitSize, height: Self.rightActionHitSize)
-            .contentShape(Rectangle())
-            .gesture(
-                LongPressGesture(minimumDuration: 0.3, maximumDistance: 18)
-                    .updating($isSendBusyPressing) { current, state, _ in
-                        state = current
-                    }
-                    .exclusively(before: TapGesture())
-                    .onEnded { gesture in
-                        switch gesture {
-                        case .first(true):
-                            presentDeliveryMenu()
-                        case .second:
-                            submitBusyDraft(behavior)
-                        case .first(false):
-                            break
-                        }
-                    }
-            )
-            .accessibilityRepresentation {
-                Button(label) { submitBusyDraft(behavior) }
-                    .accessibilityHint(OrbitL10n.tr("Hold to choose Queue, Steer, or Stop"))
-                    .accessibilityAction(named: OrbitL10n.tr("Delivery Options")) {
-                        presentDeliveryMenu()
-                    }
-                    .accessibilityIdentifier("orbit.composer.primaryAction")
-            }
-            .orbitCompactPopover(
-                isPresented: $isSendBehaviorMenuPresented,
-                arrowEdge: .bottom,
-                palette: palette
-            ) {
-                sendBehaviorPopoverContent
-                    .onDisappear(perform: deliveryMenuDidDismiss)
-            }
+            .menuOrder(.fixed)
+            .accessibilityLabel(label)
+            .accessibilityHint(attachmentSubmissionWarning ?? OrbitL10n.tr("Hold to choose Queue, Steer, or Stop"))
+            .accessibilityIdentifier("orbit.composer.primaryAction")
 
         case .sendIdle:
             Button {
@@ -1407,14 +1615,15 @@ struct OmniComposerView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!canSubmitAttachments)
             .opacity(canSubmitAttachments ? 1 : 0.45)
             .accessibilityLabel(OrbitL10n.tr("Send Prompt"))
+            .accessibilityHint(attachmentSubmissionWarning ?? "")
             .accessibilityIdentifier("orbit.composer.primaryAction")
 
         case .voiceIdle:
+            let requiresHostPairing = store.selectedHostId == nil && !store.hasDemoStageOverlay && !store.isDemoChatMode
             Button {
-                if store.selectedHostId == nil && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+                if requiresHostPairing {
                     store.presentSheetSafely(.qrPair)
                 } else {
                     composer.requestBlur()
@@ -1447,127 +1656,45 @@ struct OmniComposerView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(OrbitL10n.tr("Voice Input"))
+            .accessibilityLabel(
+                requiresHostPairing
+                    ? OrbitL10n.tr("Pair a Host for Voice Input")
+                    : OrbitL10n.tr("Voice Input")
+            )
             .accessibilityIdentifier("orbit.composer.primaryAction")
         }
     }
 
+    private func permissionMenuOption(
+        mode: FfiSessionMode,
+        title: String,
+        subtitle: String,
+        systemImage: String
+    ) -> some View {
+        Toggle(
+            isOn: Binding(
+                get: { normalizedPermissionMode == mode },
+                set: { _ in
+                    store.hapticLight()
+                    store.applySessionMode(mode)
+                }
+            )
+        ) {
+            Text(title)
+            Text(subtitle)
+            Image(systemName: systemImage)
+        }
+    }
+
     private func submitBusyDraft(_ behavior: OrbitComposerDeliveryBehavior) {
-        guard !isSendBehaviorMenuPresented, checkAttachmentSubmission(), store.canSubmitComposer else { return }
+        guard checkAttachmentSubmission(), store.canSubmitComposer else { return }
         store.submitComposerWithDeliveryBehavior(behavior)
-    }
-
-    private func presentDeliveryMenu() {
-        guard !isSendBehaviorMenuPresented else { return }
-        deliveryMenuFocusScope = composer.isFocused ? currentDraftScope : nil
-        if composer.isFocused { composer.requestBlur() }
-        store.hapticMedium()
-        isSendBehaviorMenuPresented = true
-    }
-
-    private func deliveryMenuDidDismiss() {
-        let restoreFocus = deliveryMenuFocusScope == currentDraftScope
-        deliveryMenuFocusScope = nil
-        isSendBehaviorMenuPresented = false
-        if restoreFocus { composer.requestFocus() }
     }
 
     private func selectDeliveryBehavior(_ behavior: OrbitComposerDeliveryBehavior) {
         guard checkAttachmentSubmission(), store.canSubmitComposer else { return }
-        deliveryMenuFocusScope = nil
         store.setDefaultSendBehavior(behavior)
-        isSendBehaviorMenuPresented = false
         store.submitComposerWithDeliveryBehavior(behavior)
-    }
-
-    private var sendBehaviorPopoverContent: some View {
-        let awaitingDecision = store.isActiveAgentAwaitingDecision
-        let activeBehavior = effectiveBusyDeliveryBehavior
-
-        return VStack(alignment: .leading, spacing: 6) {
-            OrbitPopoverSectionHeader(
-                title: awaitingDecision ? OrbitL10n.tr("Queued") : OrbitL10n.tr("Delivery Mode")
-            )
-
-            VStack(alignment: .leading, spacing: 2) {
-                OrbitPopoverOptionRow(
-                    title: OrbitL10n.tr("Queue"),
-                    subtitle: OrbitL10n.tr("Send automatically after current turn finishes"),
-                    systemImage: "arrow.up.to.line",
-                    iconColor: palette.fgPrimary,
-                    isSelected: activeBehavior == .queue
-                ) {
-                    selectDeliveryBehavior(.queue)
-                }
-                .disabled(!canSubmitAttachments)
-                .opacity(canSubmitAttachments ? 1 : 0.45)
-
-                if !awaitingDecision {
-                    OrbitPopoverOptionRow(
-                        title: OrbitL10n.tr("Steer"),
-                        subtitle: OrbitL10n.tr("Guide the active run without interrupting"),
-                        systemImage: "arrow.right",
-                        iconColor: palette.accentSky,
-                        isSelected: activeBehavior == .steer
-                    ) {
-                        selectDeliveryBehavior(.steer)
-                    }
-                    .disabled(!canSubmitAttachments)
-                    .opacity(canSubmitAttachments ? 1 : 0.45)
-                } else {
-                    Text(OrbitL10n.tr("Pending approval — follow-ups queue safely"))
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                }
-            }
-
-            if let warning = attachmentSubmissionWarning {
-                Text(warning)
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(store.hasFailedAttachments ? palette.warning : palette.fgMuted)
-                    .padding(.horizontal, 10)
-            }
-
-            OrbitHairline()
-                .padding(.horizontal, 6)
-
-            Button {
-                deliveryMenuFocusScope = nil
-                isSendBehaviorMenuPresented = false
-                store.interruptActiveAgent()
-            } label: {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "stop.circle")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(palette.danger)
-                        .frame(width: 16, alignment: .center)
-                        .padding(.top, 2)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(OrbitL10n.tr("Stop generation"))
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(palette.danger)
-                            .lineLimit(1)
-
-                        Text(OrbitL10n.tr("Stop the active run and keep your draft"))
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(2)
-                    }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(minHeight: 46)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
-        .frame(width: 288)
     }
 
     private var plusButtonLabel: some View {
@@ -1575,11 +1702,23 @@ struct OmniComposerView: View {
             .font(OrbitTypography.icon)
             .foregroundStyle(palette.fgSecondary)
             .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
-            .frame(width: 40, height: Self.controlHitHeight)
+            .frame(width: OrbitSpacing.hitTarget, height: Self.controlHitHeight)
             .contentShape(Rectangle())
     }
 
     // MARK: - Attachment Pickers Processing
+
+    private func cancelAllAttachmentImports(notifyScopeChange: Bool) {
+        let hadPending = !pendingAttachmentImports.isEmpty || !attachmentImportTasks.isEmpty
+        for task in attachmentImportTasks.values {
+            task.cancel()
+        }
+        attachmentImportTasks.removeAll()
+        pendingAttachmentImports.removeAll()
+        if notifyScopeChange && hadPending {
+            showAttachmentScopeWarning()
+        }
+    }
 
     private func beginAttachmentImport(in scope: DraftScope) -> UUID? {
         guard scope == currentDraftScope else {
@@ -1591,10 +1730,15 @@ struct OmniComposerView: View {
         return id
     }
 
+    private func finishAttachmentImport(_ id: UUID) {
+        pendingAttachmentImports.remove(id)
+        attachmentImportTasks.removeValue(forKey: id)
+    }
+
     private func isCurrentAttachmentImport(_ id: UUID, in scope: DraftScope) -> Bool {
-        guard pendingAttachmentImports.contains(id) else { return false }
+        guard !Task.isCancelled, pendingAttachmentImports.contains(id) else { return false }
         guard scope == currentDraftScope else {
-            pendingAttachmentImports.remove(id)
+            finishAttachmentImport(id)
             showAttachmentScopeWarning()
             return false
         }
@@ -1611,8 +1755,8 @@ struct OmniComposerView: View {
         selectedPhotoItems = []
         guard let id = beginAttachmentImport(in: scope) else { return }
 
-        Task { @MainActor in
-            defer { pendingAttachmentImports.remove(id) }
+        let task = Task { @MainActor in
+            defer { finishAttachmentImport(id) }
             let timestamp = Int(Date().timeIntervalSince1970)
             for (index, item) in items.enumerated() {
                 guard isCurrentAttachmentImport(id, in: scope) else { return }
@@ -1625,7 +1769,7 @@ struct OmniComposerView: View {
                     }
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
                     let normalized = await Task.detached(priority: .userInitiated) {
-                        OrbitAttachmentNormalizer.normalizeImageData(data)
+                        OrbitAttachmentNormalizer.normalizeImageDataTyped(data)
                     }.value
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
                     guard let normalized else {
@@ -1634,28 +1778,31 @@ struct OmniComposerView: View {
                     }
                     let suffix = items.count > 1 ? "-\(index + 1)" : ""
                     store.attachImage(
-                        filename: "photo-\(timestamp)\(suffix).jpg",
+                        filename: "photo-\(timestamp)\(suffix).\(normalized.fileExtension)",
                         uploadData: normalized.uploadData,
                         previewData: normalized.previewData,
                         expectedHostId: scope.hostId,
                         expectedDraftScopeKey: scope.draftScopeKey
                     )
+                } catch is CancellationError {
+                    return
                 } catch {
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
                     store.showToast(OrbitL10n.fmt("Could not load photo: %@", error.localizedDescription), isWarning: true)
                 }
             }
         }
+        attachmentImportTasks[id] = task
     }
 
     private func handleCapturedPhoto(_ image: UIImage, scope pickerScope: DraftScope? = nil) {
         let scope = pickerScope ?? currentDraftScope
         guard let id = beginAttachmentImport(in: scope) else { return }
-        let filename = "camera-\(Int(Date().timeIntervalSince1970)).jpg"
-        Task { @MainActor in
-            defer { pendingAttachmentImports.remove(id) }
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let task = Task { @MainActor in
+            defer { finishAttachmentImport(id) }
             let normalized = await Task.detached(priority: .userInitiated) {
-                OrbitAttachmentNormalizer.normalizeImage(image)
+                OrbitAttachmentNormalizer.normalizeImageTyped(image)
             }.value
             guard isCurrentAttachmentImport(id, in: scope) else { return }
             guard let normalized else {
@@ -1663,13 +1810,14 @@ struct OmniComposerView: View {
                 return
             }
             store.attachImage(
-                filename: filename,
+                filename: "camera-\(timestamp).\(normalized.fileExtension)",
                 uploadData: normalized.uploadData,
                 previewData: normalized.previewData,
                 expectedHostId: scope.hostId,
                 expectedDraftScopeKey: scope.draftScopeKey
             )
         }
+        attachmentImportTasks[id] = task
     }
 
     private func handleImportedFiles(_ result: Result<[URL], Error>) {
@@ -1683,8 +1831,8 @@ struct OmniComposerView: View {
         }
         let scope = fileImporterScope ?? currentDraftScope
         guard !urls.isEmpty, let id = beginAttachmentImport(in: scope) else { return }
-        Task { @MainActor in
-            defer { pendingAttachmentImports.remove(id) }
+        let task = Task { @MainActor in
+            defer { finishAttachmentImport(id) }
             for url in urls {
                 guard isCurrentAttachmentImport(id, in: scope) else { return }
                 let filename = url.lastPathComponent.isEmpty ? "file.bin" : url.lastPathComponent
@@ -1693,14 +1841,14 @@ struct OmniComposerView: View {
                 do {
                     let file = try await Task.detached(priority: .userInitiated) {
                         let data = try Self.readBoundedAttachment(at: url)
-                        let image = isImage ? OrbitAttachmentNormalizer.normalizeImageData(data) : nil
+                        let image = isImage ? OrbitAttachmentNormalizer.normalizeImageDataTyped(data) : nil
                         return (data: data, image: image)
                     }.value
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
                     if let image = file.image {
                         let base = (filename as NSString).deletingPathExtension
                         store.attachImage(
-                            filename: base.isEmpty ? "image.jpg" : "\(base).jpg",
+                            filename: base.isEmpty ? "image.\(image.fileExtension)" : "\(base).\(image.fileExtension)",
                             uploadData: image.uploadData,
                             previewData: image.previewData,
                             expectedHostId: scope.hostId,
@@ -1714,6 +1862,8 @@ struct OmniComposerView: View {
                             isImageHint: false
                         )
                     }
+                } catch is CancellationError {
+                    return
                 } catch FileImportError.tooLarge {
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
                     store.showToast(OrbitL10n.fmt("%@ exceeds the 25 MiB limit", filename), isWarning: true)
@@ -1723,6 +1873,7 @@ struct OmniComposerView: View {
                 }
             }
         }
+        attachmentImportTasks[id] = task
     }
 
     private enum FileImportError: Error {
@@ -1752,10 +1903,19 @@ struct OmniComposerView: View {
     }
 
     // MARK: - Removable Context Chips Tray
+    // Backed by native `UIScrollView` (`ScrollView(.horizontal)`) so `DrawerEdgePanBridge`
+    // in `AdaptiveWorkspaceShell` arbitrates horizontal scroll vs drawer swipes via
+    // `OrbitDrawerGestureArbitration` (locking when scrolled past 0.5pt or on mid-gesture reversal).
 
     private var attachmentsTray: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: OrbitSpacing.xs) {
+        let hasStagedImage = composer.attachedContexts.contains { ctx in
+            if case .stagedImage = ctx { return true }
+            return false
+        }
+        let trayRowHeight: CGFloat = hasStagedImage ? 66 : OrbitSpacing.hitTarget
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: OrbitSpacing.xs) {
                 ForEach(composer.attachedContexts) { ctx in
                     let uploadState = store.composerUploadStates[ctx.id]
                     let failedMsg: String? = {
@@ -1778,21 +1938,29 @@ struct OmniComposerView: View {
                             }
                         )
                     case let .stagedFile(_, filename, _, sizeBytes, isUploading):
+                        let isFailed = failedMsg != nil
                         removableChip(
-                            icon: failedMsg != nil ? "exclamationmark.triangle" : ctx.icon,
+                            icon: isFailed ? "exclamationmark.triangle" : ctx.icon,
                             label: filename,
-                            detail: failedMsg != nil ? OrbitL10n.tr("Retry") : OrbitAttachmentNormalizer.formatByteCount(sizeBytes),
-                            isAccent: failedMsg != nil,
+                            detail: isFailed ? OrbitL10n.tr("Retry") : OrbitAttachmentNormalizer.formatByteCount(sizeBytes),
+                            trailingIcon: isFailed ? "arrow.clockwise" : "xmark",
+                            accessibilityLabelText: isFailed
+                                ? OrbitL10n.fmt("Retry uploading %@", filename)
+                                : OrbitL10n.fmt("Remove %@", filename),
+                            isAccent: isFailed,
                             isLoading: isUploading
                         ) {
-                            if failedMsg != nil {
+                            if isFailed {
                                 store.retryAttachmentUpload(contextId: ctx.id)
                             } else {
                                 store.removeContextItem(ctx)
                             }
                         }
+                        .accessibilityAction(named: OrbitL10n.tr("Remove")) {
+                            store.removeContextItem(ctx)
+                        }
                         .contextMenu {
-                            if failedMsg != nil {
+                            if isFailed {
                                 Button(OrbitL10n.tr("Retry Upload")) {
                                     store.retryAttachmentUpload(contextId: ctx.id)
                                 }
@@ -1831,10 +1999,11 @@ struct OmniComposerView: View {
                     }
                 }
             }
+            .frame(height: trayRowHeight)
             .padding(.horizontal, OrbitSpacing.md)
-            .padding(.top, OrbitSpacing.sm + 2)
-            .padding(.bottom, 2)
+            .padding(.vertical, 4)
         }
+        .orbitSoftScrollEdgeEffect()
     }
 
     private func imageThumbnailChip(
@@ -1846,7 +2015,7 @@ struct OmniComposerView: View {
         onRetry: (() -> Void)? = nil,
         onRemove: @escaping () -> Void
     ) -> some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .bottomLeading) {
             ComposerDataImageThumbnailView(
                 cacheKey: cacheKey,
                 data: previewData,
@@ -1878,23 +2047,33 @@ struct OmniComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.fmt("Retry uploading %@", filename))
+                    .accessibilityAction(named: OrbitL10n.tr("Remove"), onRemove)
                 }
             }
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(palette.hairline, lineWidth: 0.5)
             )
-
+        }
+        .frame(width: 66, height: 66, alignment: .bottomLeading)
+        .overlay(alignment: .topTrailing) {
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color.black.opacity(0.68))
-                    .padding(4)
+                    .foregroundStyle(.white, Color.black.opacity(0.72))
+                    .frame(width: 20, height: 20)
+                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget, alignment: .topTrailing)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(OrbitL10n.fmt("Remove %@", filename))
+        }
+        .contextMenu {
+            if failedError != nil, let onRetry {
+                Button(OrbitL10n.tr("Retry Upload"), action: onRetry)
+            }
+            Button(OrbitL10n.tr("Remove"), role: .destructive, action: onRemove)
         }
     }
 
@@ -1902,6 +2081,8 @@ struct OmniComposerView: View {
         icon: String,
         label: String,
         detail: String? = nil,
+        trailingIcon: String = "xmark",
+        accessibilityLabelText: String? = nil,
         isAccent: Bool,
         isLoading: Bool = false,
         onRemove: @escaping () -> Void
@@ -1911,9 +2092,11 @@ struct OmniComposerView: View {
                 if isLoading {
                     ProgressView()
                         .controlSize(.mini)
+                        .accessibilityHidden(true)
                 } else {
                     Image(systemName: icon)
                         .font(OrbitTypography.iconMicro)
+                        .accessibilityHidden(true)
                 }
                 Text(label)
                     .font(OrbitTypography.code(.medium))
@@ -1922,16 +2105,18 @@ struct OmniComposerView: View {
                 if let detail {
                     Text(detail)
                         .font(OrbitTypography.meta(.regular))
+                        .monospacedDigit()
                         .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
                 }
-                Image(systemName: "xmark")
+                Image(systemName: trailingIcon)
                     .font(OrbitTypography.iconMicro)
                     .opacity(0.75)
+                    .accessibilityHidden(true)
             }
             .foregroundStyle(isAccent ? palette.primary : palette.fgSecondary)
             .padding(.horizontal, OrbitSpacing.sm + 2)
-            .padding(.vertical, 5)
+            .padding(.vertical, 6)
             .background(isAccent ? palette.primary.opacity(0.12) : palette.subtleFill)
             .clipShape(Capsule())
             .overlay(
@@ -1942,7 +2127,7 @@ struct OmniComposerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(OrbitL10n.fmt("Remove %@", label))
+        .accessibilityLabel(accessibilityLabelText ?? OrbitL10n.fmt("Remove %@", label))
     }
 }
 
@@ -1952,18 +2137,30 @@ private struct ComposerModelTriggerLabel: View, Equatable {
     let effortDisplayLabel: String?
     let palette: OrbitPalette
 
+    @ScaledMetric(relativeTo: .subheadline) private var labelPointSize: CGFloat = 13.5
+
+    static func == (lhs: ComposerModelTriggerLabel, rhs: ComposerModelTriggerLabel) -> Bool {
+        lhs.provider == rhs.provider
+            && lhs.modelDisplayName == rhs.modelDisplayName
+            && lhs.effortDisplayLabel == rhs.effortDisplayLabel
+            && lhs.palette == rhs.palette
+    }
+
     var body: some View {
+        let fontSize = min(labelPointSize, 18)
         HStack(spacing: 6) {
             OrbitProviderIcon(provider: provider, size: 16)
 
             Text(modelDisplayName)
-                .font(.system(size: 13.5, weight: .regular))
+                .font(.system(size: fontSize, weight: .regular))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgPrimary.opacity(0.88))
                 .lineLimit(1)
+                .truncationMode(.tail)
 
             if let effortDisplayLabel {
                 Text(effortDisplayLabel)
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(.system(size: fontSize, weight: .regular))
                     .foregroundStyle(palette.fgPrimary.opacity(0.48))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -1972,11 +2169,11 @@ private struct ComposerModelTriggerLabel: View, Equatable {
             Image(systemName: "chevron.down")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(palette.fgPrimary.opacity(0.45))
+                .accessibilityHidden(true)
         }
         .padding(.leading, 2)
         .padding(.trailing, OrbitSpacing.sm)
-        .frame(height: 32)
-        .frame(minHeight: 44)
+        .frame(minHeight: OrbitSpacing.hitTarget)
         .contentShape(Rectangle())
     }
 }
@@ -1991,6 +2188,14 @@ private struct ComposerModelTriggerButton<PopoverContent: View>: View {
 
     @Environment(\.orbitPalette) private var palette
 
+    private var accessibilitySelectionValue: String {
+        var parts = [OrbitFormatters.providerLabel(provider), modelDisplayName]
+        if let effortDisplayLabel, !effortDisplayLabel.isEmpty {
+            parts.append(effortDisplayLabel)
+        }
+        return parts.joined(separator: ", ")
+    }
+
     var body: some View {
         Button(action: onTap) {
             ComposerModelTriggerLabel(
@@ -2004,6 +2209,7 @@ private struct ComposerModelTriggerButton<PopoverContent: View>: View {
         .buttonStyle(.plain)
         .layoutPriority(1)
         .accessibilityLabel(OrbitL10n.tr("Select Provider, Model, and Reasoning Effort"))
+        .accessibilityValue(accessibilitySelectionValue)
         .popover(
             isPresented: $isPresented,
             attachmentAnchor: .rect(.bounds),

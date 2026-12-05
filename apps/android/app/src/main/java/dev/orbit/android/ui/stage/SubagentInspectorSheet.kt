@@ -3,15 +3,27 @@ package dev.orbit.android.ui.stage
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,20 +40,24 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -57,13 +73,35 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
@@ -75,13 +113,28 @@ import dev.orbit.android.store.fetchScopedAgentStage
 import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.store.isSessionInFlight
 import dev.orbit.android.store.sendPromptWithBehavior
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
+import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
+import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMenuActionRow
+import dev.orbit.android.ui.theme.OrbitMenuDivider
+import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitProviderIcon
+import dev.orbit.android.ui.theme.OrbitRadius
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.orbitSubagentAvatarForSlug
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filter
@@ -94,6 +147,76 @@ import uniffi.orbit_ffi_uniffi.FfiProviderSubagentDescriptor
 import uniffi.orbit_ffi_uniffi.FfiProviderSubagentStatus
 import uniffi.orbit_ffi_uniffi.FfiStageTurn
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
+
+private val NoOpRewindHandler: (ULong, String) -> Unit = { _, _ -> }
+private val SteerActionRipple = ripple(bounded = true)
+private const val TIMELINE_EVENT_DEBOUNCE_MS = 120L
+private const val HOST_EVENT_DEBOUNCE_MS = 200L
+private const val PROVIDER_STALLED_CHECK_INTERVAL_MS = 15_000L
+private const val PROVIDER_STALLED_SILENCE_MS = 12_000L
+
+private fun computeTailTurnSignature(
+    turns: List<FfiStageTurn>,
+    tailRow: StageDisplayRow?,
+): String {
+    val lastTurn = turns.lastOrNull()
+    val turnSig = if (lastTurn == null) {
+        "empty"
+    } else {
+        buildString(64) {
+            append(turns.size)
+            append(':')
+            append(lastTurn.key)
+            append(':')
+            append(lastTurn.foldedSteps.size)
+            append(':')
+            append(lastTurn.liveSegments.size)
+            append(':')
+            append(lastTurn.displaySegments?.size ?: 0)
+            append(':')
+            append(lastTurn.notices.size)
+            append(':')
+            append(lastTurn.turnDiffs.size)
+            append(':')
+            append(lastTurn.latestVisibleProgressMs ?: 0L)
+            append(':')
+            append(lastTurn.latestActivityMs ?: 0L)
+            append(':')
+            append(lastTurn.workSummaryLiveLabel.length)
+            append(':')
+            append(lastTurn.workSummaryLiveDetail?.length ?: 0)
+            append(':')
+            append(lastTurn.footerReplyText?.length ?: 0)
+            append(':')
+            append(if (lastTurn.hasActiveItem) 1 else 0)
+            append(':')
+            append(lastTurn.completedAtMs ?: 0L)
+        }
+    }
+    val rowSig = when (tailRow) {
+        is StageDisplayRow.MarkdownBlock -> "mb:${tailRow.blockVersion}:${tailRow.fallbackText.length}"
+        is StageDisplayRow.Tool ->
+            "tl:${tailRow.item.status}:${tailRow.item.summaryTitle.length}:" +
+                "${tailRow.item.previewBody?.length ?: 0}:${tailRow.item.diffFiles.size}"
+        is StageDisplayRow.StepGroup ->
+            "sg:${tailRow.items.size}:${tailRow.workSummaryLiveLabel.length}:" +
+                "${tailRow.unrecoveredFailureCount}:${tailRow.isActive}"
+        is StageDisplayRow.Thinking -> "th:${tailRow.item.text.length}:${tailRow.isActive}"
+        is StageDisplayRow.AgentMessage ->
+            "am:${tailRow.message.text.length}:${tailRow.message.cleanText?.length ?: 0}:" +
+                "${tailRow.message.blocks.size}"
+        is StageDisplayRow.Notice -> "nt:${tailRow.notice.message.length}"
+        is StageDisplayRow.Diagram -> "dg:${tailRow.block.contentHash}:${tailRow.block.rawCode.length}"
+        is StageDisplayRow.ChangesBar -> "cb:${tailRow.diffs.size}"
+        is StageDisplayRow.TurnFooter -> "tf:${tailRow.replyText.length}:${tailRow.completedAtMs}"
+        is StageDisplayRow.Prompt -> "pr:${tailRow.anchorSeq}"
+        is StageDisplayRow.Wakeup -> "wk:${tailRow.label.length}"
+        is StageDisplayRow.Compaction -> "cp:${tailRow.label.length}"
+        is StageDisplayRow.Working -> "wg:${tailRow.label.length}"
+        null -> "none"
+    }
+    return "$turnSig|$rowSig"
+}
 
 @Immutable
 data class SubagentInspectorTarget(
@@ -126,10 +249,12 @@ data class SubagentInspectorTarget(
  * - Directly reuses `projectTurnsToStageRows` + `StageDisplayRowItem` (the exact same row renderer
  *   as `StreamStageScreen`) for BOTH Orbit-managed child subagents AND provider-native subagents
  *   (`fetchProviderSubagentTurns`).
- * - Surfaces Desktop-parity semantic context header, scoped `PlanReview` + `StickyDecisionBar`,
- *   and inline Steer bar for managed subagents without leaking global main-Stage state.
+ * - Surfaces a restrained semantic context header (at most 2 trailing circular M3 controls so
+ *   title/metadata stay legible on narrow phones and large font scales), scoped `PlanReview` +
+ *   `StickyDecisionBar`, and `OmniComposer`-parity inline Steer dock for managed subagents without
+ *   leaking global main-Stage state.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun SubagentInspectorSheet(
     target: SubagentInspectorTarget,
@@ -142,7 +267,14 @@ internal fun SubagentInspectorSheet(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
+    val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val composeHaptics = LocalHapticFeedback.current
+    val orbitHaptics = rememberOrbitHaptics()
     val uriHandler = LocalUriHandler.current
+    val externalLinkOpener = LocalExternalLinkOpener.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = key(target.scopeKey) { rememberLazyListState() }
@@ -153,11 +285,31 @@ internal fun SubagentInspectorSheet(
     var providerEmptyPrompt by remember(target.scopeKey) { mutableStateOf("") }
     var isLoading by remember(target.scopeKey) { mutableStateOf(true) }
     var manualRefreshNonce by remember(target.scopeKey) { mutableIntStateOf(0) }
-    var loadGeneration by remember(target.scopeKey) { mutableIntStateOf(0) }
-    var hasRetriedProviderEmpty by remember(target.scopeKey) { mutableStateOf(false) }
-    var wasTargetHostOnline by remember(target.scopeKey) { mutableStateOf<Boolean?>(null) }
     var steerText by remember(target.scopeKey) { mutableStateOf("") }
     var isSendingSteer by remember(target.scopeKey) { mutableStateOf(false) }
+    var actionsMenuExpanded by remember(target.scopeKey) { mutableStateOf(false) }
+
+    // Non-snapshot reload & gesture coordination state (zero composition invalidations).
+    val loadGeneration = remember(target.scopeKey) { AtomicInteger(0) }
+    val pendingSubscribe = remember(target.scopeKey) { AtomicBoolean(false) }
+    val hasRetriedProviderEmpty = remember(target.scopeKey) { AtomicBoolean(false) }
+    val wasTargetHostOnline = remember(target.scopeKey) { AtomicReference<Boolean?>(null) }
+    val lastEventReloadAtMs = remember(target.scopeKey) { AtomicLong(0L) }
+    val dismissedImeInCurrentDrag = remember(target.scopeKey) { AtomicBoolean(false) }
+    val reloadSignals = remember(target.scopeKey) { Channel<Unit>(Channel.CONFLATED) }
+
+    DisposableEffect(reloadSignals) {
+        onDispose { reloadSignals.close() }
+    }
+
+    val requestReload: (Boolean) -> Unit = remember(target.scopeKey, pendingSubscribe, reloadSignals) {
+        { subscribe ->
+            if (subscribe) {
+                pendingSubscribe.set(true)
+            }
+            reloadSignals.trySend(Unit)
+        }
+    }
 
     var galleryRequest by remember(target.scopeKey) { mutableStateOf<PromptGalleryRequest?>(null) }
     var mathLightbox by remember(target.scopeKey) { mutableStateOf<MathLightboxRequest?>(null) }
@@ -168,7 +320,9 @@ internal fun SubagentInspectorSheet(
 
     val targetHostDetail = ui.detailForHost(target.effectiveHostId)
     val parentHostDetail = ui.detailForHost(target.resolvedParentHostId)
-    val targetHostState = ui.hosts.firstOrNull { it.hostId == target.effectiveHostId }?.connectionState
+    val targetHostState = remember(ui.hosts, target.effectiveHostId) {
+        ui.hosts.firstOrNull { it.hostId == target.effectiveHostId }?.connectionState
+    }
     val isTargetHostOnline = targetHostState == FfiConnectionState.ONLINE_DIRECT ||
         targetHostState == FfiConnectionState.ONLINE_RELAY
     val isParentCurrentlySelected = target.resolvedParentHostId == ui.selectedHostId &&
@@ -203,6 +357,16 @@ internal fun SubagentInspectorSheet(
         managedChild?.cwd?.takeIf { it.isNotBlank() }
             ?: parentAgentCard?.cwd?.takeIf { it.isNotBlank() }
             ?: if (target.effectiveHostId == ui.selectedHostId) ui.activeCwd else ""
+    }
+    val workspaceMatchesActive = remember(
+        target.effectiveHostId,
+        ui.selectedHostId,
+        effectiveCwd,
+        ui.activeCwd,
+    ) {
+        target.effectiveHostId == ui.selectedHostId &&
+            effectiveCwd.isNotBlank() &&
+            OrbitFormatters.pathsEquivalent(effectiveCwd, ui.activeCwd)
     }
 
     val effectiveProvider = managedChild?.provider ?: parentAgentCard?.provider
@@ -283,15 +447,20 @@ internal fun SubagentInspectorSheet(
         }
     }
 
-    val remoteHostBadge = remember(target, ui.hosts, managedChildId) {
-        if (managedChildId == null) null
-        else {
+    val remoteHostBadge = remember(target.hostId, target.parentHostId, ui.hosts, managedChildId) {
+        if (managedChildId == null) {
+            null
+        } else {
             val childHost = target.hostId.trim()
             val parentHost = target.resolvedParentHostId
             if (childHost.isNotEmpty() && parentHost.isNotEmpty() && childHost != parentHost) {
-                ui.hosts.firstOrNull { it.hostId == childHost }?.let { h ->
-                    h.displayName.ifBlank { h.hostname }
-                } ?: childHost
+                val matched = ui.hosts.firstOrNull { it.hostId == childHost }
+                if (matched != null) {
+                    formatCompactHostCardLabel(matched, ui.hosts)
+                        .ifBlank { childHost.take(8) }
+                } else {
+                    childHost.take(8)
+                }
             } else {
                 null
             }
@@ -300,17 +469,25 @@ internal fun SubagentInspectorSheet(
 
     val latestIsRunning by rememberUpdatedState(isRunning)
     val latestIsParentCurrentlySelected by rememberUpdatedState(isParentCurrentlySelected)
+    val latestSanitizedFallbackPrompt by rememberUpdatedState(sanitizedFallbackPrompt)
+    val latestResolvedFallbackPrompt by rememberUpdatedState(resolvedFallbackPrompt)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestOnOpenDiffFile by rememberUpdatedState(onOpenDiffFile)
+    val latestWorkspaceMatchesActive by rememberUpdatedState(workspaceMatchesActive)
+    val latestEffectiveCwd by rememberUpdatedState(effectiveCwd)
+    val latestWorkspaceFiles by rememberUpdatedState(
+        if (workspaceMatchesActive) ui.workspaceFiles else emptyList(),
+    )
 
-    suspend fun reloadOnce(subscribe: Boolean) {
-        val gen = loadGeneration + 1
-        loadGeneration = gen
+    suspend fun executeReloadOnce(subscribe: Boolean) {
+        val gen = loadGeneration.incrementAndGet()
         if (managedChildId != null) {
             val loaded = store.fetchScopedAgentStage(
                 hostId = target.hostId,
                 agentId = managedChildId,
                 open = subscribe,
             )
-            if (gen != loadGeneration) return
+            if (gen != loadGeneration.get()) return
             if (loaded != null && (loaded.turns.isNotEmpty() || scopedStage?.turns.isNullOrEmpty())) {
                 scopedStage = loaded
             }
@@ -320,30 +497,28 @@ internal fun SubagentInspectorSheet(
                 hostId = target.resolvedParentHostId,
                 parentAgentId = target.parentAgentId,
                 subagentId = providerSubagentId,
-                fallbackPrompt = sanitizedFallbackPrompt,
+                fallbackPrompt = latestSanitizedFallbackPrompt,
                 open = subscribe,
             )
-            if (gen != loadGeneration) return
+            if (gen != loadGeneration.get()) return
             if (isProjectedProviderSubagentPromptOnly(turns, providerSubagentId)) {
                 if (providerTurns.isEmpty()) {
                     val synthetic = (turns.firstOrNull()?.userPrompt as? FfiTimelineItem.UserPrompt)
                         ?.text?.trim().orEmpty()
-                    providerEmptyPrompt = synthetic.ifEmpty { resolvedFallbackPrompt }
-                } else if (!subscribe && !hasRetriedProviderEmpty) {
-                    hasRetriedProviderEmpty = true
-                    reloadOnce(subscribe = true)
+                    providerEmptyPrompt = synthetic.ifEmpty { latestResolvedFallbackPrompt }
+                } else if (!subscribe && hasRetriedProviderEmpty.compareAndSet(false, true)) {
+                    executeReloadOnce(subscribe = true)
                     return
                 }
             } else if (turns.isEmpty()) {
                 if (providerTurns.isEmpty()) {
-                    providerEmptyPrompt = resolvedFallbackPrompt
-                } else if (!subscribe && !hasRetriedProviderEmpty) {
-                    hasRetriedProviderEmpty = true
-                    reloadOnce(subscribe = true)
+                    providerEmptyPrompt = latestResolvedFallbackPrompt
+                } else if (!subscribe && hasRetriedProviderEmpty.compareAndSet(false, true)) {
+                    executeReloadOnce(subscribe = true)
                     return
                 }
             } else {
-                hasRetriedProviderEmpty = false
+                hasRetriedProviderEmpty.set(false)
                 providerEmptyPrompt = ""
                 providerTurns = turns
             }
@@ -353,7 +528,7 @@ internal fun SubagentInspectorSheet(
                     agentId = target.parentAgentId,
                     open = false,
                 )
-                if (gen != loadGeneration) return
+                if (gen != loadGeneration.get()) return
                 if (loadedParent != null) {
                     parentFallbackStage = loadedParent
                 }
@@ -364,60 +539,90 @@ internal fun SubagentInspectorSheet(
         }
     }
 
+    // Single conflated sequential reload processor (OR-merges subscribe=true so background
+    // event refreshes never discard an active subscription request; lifecycle-aware).
+    LaunchedEffect(target.scopeKey, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                reloadSignals.receiveCatching().getOrNull() ?: break
+                val shouldSubscribe = pendingSubscribe.getAndSet(false)
+                try {
+                    executeReloadOnce(subscribe = shouldSubscribe)
+                    lastEventReloadAtMs.set(SystemClock.elapsedRealtime())
+                } catch (ce: CancellationException) {
+                    if (shouldSubscribe) {
+                        pendingSubscribe.set(true)
+                    }
+                    reloadSignals.trySend(Unit)
+                    throw ce
+                }
+            }
+        }
+    }
+
     // Initial load & manual refresh
     LaunchedEffect(target.scopeKey, manualRefreshNonce) {
         if (manualRefreshNonce == 0) {
             isLoading = true
         }
-        hasRetriedProviderEmpty = false
-        reloadOnce(subscribe = true)
+        hasRetriedProviderEmpty.set(false)
+        requestReload(true)
     }
 
     // Re-subscribe when the target host reconnects after a drop
     LaunchedEffect(target.scopeKey, isTargetHostOnline) {
-        val prev = wasTargetHostOnline
-        wasTargetHostOnline = isTargetHostOnline
+        val prev = wasTargetHostOnline.getAndSet(isTargetHostOnline)
         if (prev == false && isTargetHostOnline) {
-            hasRetriedProviderEmpty = false
-            reloadOnce(subscribe = true)
+            hasRetriedProviderEmpty.set(false)
+            requestReload(true)
         }
     }
 
     // Live updates driven by Core TimelineChanged events for this scoped subagent (or parent for provider-native)
-    LaunchedEffect(target.scopeKey, managedChildId, providerSubagentId) {
-        store.timelineChangeEvents
-            .filter { (hId, aId) ->
-                when {
-                    managedChildId != null -> hId == target.hostId && aId == managedChildId
-                    providerSubagentId != null -> hId == target.resolvedParentHostId && aId == target.parentAgentId
-                    else -> false
+    LaunchedEffect(target.scopeKey, managedChildId, providerSubagentId, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            store.timelineChangeEvents
+                .filter { (hId, aId) ->
+                    when {
+                        managedChildId != null -> hId == target.hostId && aId == managedChildId
+                        providerSubagentId != null -> hId == target.resolvedParentHostId && aId == target.parentAgentId
+                        else -> false
+                    }
                 }
-            }
-            .conflate()
-            .collect {
-                delay(120L)
-                reloadOnce(subscribe = false)
-            }
+                .conflate()
+                .collect {
+                    delay(TIMELINE_EVENT_DEBOUNCE_MS)
+                    requestReload(false)
+                }
+        }
     }
 
     // Live descriptor updates for provider-native subagents
-    LaunchedEffect(target.scopeKey, providerSubagentId) {
+    LaunchedEffect(target.scopeKey, providerSubagentId, lifecycleOwner) {
         if (providerSubagentId == null) return@LaunchedEffect
-        store.hostChangeEvents
-            .filter { it == target.resolvedParentHostId }
-            .conflate()
-            .collect {
-                delay(200L)
-                reloadOnce(subscribe = false)
-            }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            store.hostChangeEvents
+                .filter { it == target.resolvedParentHostId }
+                .conflate()
+                .collect {
+                    delay(HOST_EVENT_DEBOUNCE_MS)
+                    requestReload(false)
+                }
+        }
     }
 
-    // Calm fallback refresh while a provider-native subagent is running
-    LaunchedEffect(target.scopeKey, providerSubagentId, isRunning) {
-        if (providerSubagentId == null || !isRunning) return@LaunchedEffect
-        while (true) {
-            delay(2_500L)
-            reloadOnce(subscribe = false)
+    // Stalled-stream safety net: fires ONLY when a provider-native subagent is actively running
+    // on an online host in the foreground and no event-driven reload occurred for >= 12s.
+    LaunchedEffect(target.scopeKey, providerSubagentId, isRunning, isTargetHostOnline, lifecycleOwner) {
+        if (providerSubagentId == null || !isRunning || !isTargetHostOnline) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(PROVIDER_STALLED_CHECK_INTERVAL_MS)
+                val lastAt = lastEventReloadAtMs.get()
+                if (lastAt > 0L && SystemClock.elapsedRealtime() - lastAt >= PROVIDER_STALLED_SILENCE_MS) {
+                    requestReload(false)
+                }
+            }
         }
     }
 
@@ -505,47 +710,121 @@ internal fun SubagentInspectorSheet(
             .collect { (inProgress, canForward) ->
                 if (inProgress) {
                     pinnedToBottom = !canForward
-                } else if (!canForward) {
-                    pinnedToBottom = true
+                } else {
+                    dismissedImeInCurrentDrag.set(false)
+                    if (!canForward) {
+                        pinnedToBottom = true
+                    }
                 }
             }
     }
-    val tailBlockVersion = (stageRows.lastOrNull() as? StageDisplayRow.MarkdownBlock)?.blockVersion ?: 0
+    val tailRow = stageRows.lastOrNull()
+    val tailTurnSignature = remember(displayTurns, tailRow) {
+        computeTailTurnSignature(displayTurns, tailRow)
+    }
     val streamScrollKey = remember(
         scopedStage?.latestSeq,
         stageRows.size,
-        stageRows.lastOrNull()?.stableKey,
-        tailBlockVersion,
+        tailRow?.stableKey,
+        tailTurnSignature,
     ) {
-        "${scopedStage?.latestSeq ?: 0uL}:${stageRows.size}:${stageRows.lastOrNull()?.stableKey.orEmpty()}:$tailBlockVersion"
+        "${scopedStage?.latestSeq ?: 0uL}:${stageRows.size}:${tailRow?.stableKey.orEmpty()}:$tailTurnSignature"
     }
     LaunchedEffect(target.scopeKey, streamScrollKey) {
-        if (pinnedToBottom && stageRows.isNotEmpty()) {
+        if (pinnedToBottom && !listState.isScrollInProgress && stageRows.isNotEmpty()) {
             listState.scrollToItem(stageRows.lastIndex, scrollOffset = 100_000)
+        }
+    }
+
+    // Dismiss keyboard on unconsumed taps or genuine user-initiated scroll inside the transcript (`H-61`).
+    val dismissKeyboardOnCanvasTap = remember(view, focusManager, keyboardController, dismissedImeInCurrentDrag) {
+        Modifier.pointerInput(view, focusManager, keyboardController, dismissedImeInCurrentDrag) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+                if (down.isConsumed) return@awaitEachGesture
+                val up = waitForUpOrCancellation(pass = PointerEventPass.Final)
+                dismissedImeInCurrentDrag.set(false)
+                if (up != null && !up.isConsumed) {
+                    focusManager.clearFocus()
+                    val imeVisible = ViewCompat.getRootWindowInsets(view)
+                        ?.isVisible(WindowInsetsCompat.Type.ime())
+                        ?: true
+                    if (imeVisible) {
+                        keyboardController?.hide()
+                    }
+                }
+            }
+        }
+    }
+    val transcriptNestedScrollConnection = remember(
+        view,
+        focusManager,
+        keyboardController,
+        listState,
+        dismissedImeInCurrentDrag,
+    ) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    if (abs(available.y) > 2f && dismissedImeInCurrentDrag.compareAndSet(false, true)) {
+                        val imeVisible = ViewCompat.getRootWindowInsets(view)
+                            ?.isVisible(WindowInsetsCompat.Type.ime())
+                            ?: true
+                        if (imeVisible) {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        }
+                    }
+                    if (available.y > 0f && listState.canScrollBackward) {
+                        pinnedToBottom = false
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    (consumed.y < 0f || available.y < 0f) &&
+                    !listState.canScrollForward
+                ) {
+                    pinnedToBottom = true
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                dismissedImeInCurrentDrag.set(false)
+                return Velocity.Zero
+            }
         }
     }
 
     val toolbarArgb = colors.canvas.toArgb()
     val stageLinkHandler: (String) -> Unit = remember(
-        effectiveCwd,
         target.effectiveHostId,
         uriHandler,
+        externalLinkOpener,
         context,
         colors.isDark,
         toolbarArgb,
         store,
     ) {
         { rawHref ->
+            val cwdSnapshot = latestEffectiveCwd
             openStageLink(
                 rawHref = rawHref,
-                activeCwd = effectiveCwd,
-                workspaceFiles = emptyList(),
+                activeCwd = cwdSnapshot,
+                workspaceFiles = latestWorkspaceFiles,
                 uriHandler = uriHandler,
                 onOpenWorkspaceFile = { path, startLine, endLine ->
                     if (target.effectiveHostId.isNotBlank()) {
                         inlineFilePreview = StageFilePreviewRequest(
                             hostId = target.effectiveHostId,
-                            cwd = effectiveCwd,
+                            cwd = cwdSnapshot,
                             path = path,
                             startLine = startLine,
                             endLine = endLine,
@@ -558,15 +837,121 @@ internal fun SubagentInspectorSheet(
                     store.showToast(context.getString(R.string.stage_w1_copied_link))
                 },
                 onOpenExternalUrl = { url ->
-                    openExternalLink(
-                        context = context,
-                        rawUrl = url,
-                        isDark = colors.isDark,
-                        toolbarColorArgb = toolbarArgb,
-                        mode = OrbitExternalLinkMode.SMART,
-                    )
+                    externalLinkOpener?.invoke(url, OrbitExternalLinkMode.SMART)
+                        ?: openExternalLink(
+                            context = context,
+                            rawUrl = url,
+                            isDark = colors.isDark,
+                            toolbarColorArgb = toolbarArgb,
+                            mode = OrbitExternalLinkMode.SMART,
+                        )
                 },
             )
+        }
+    }
+
+    // Hoisted & remembered CompositionLocal and StageDisplayRowItem callbacks so typing in
+    // steerText or flipping canScrollForward never invalidates visible transcript rows.
+    val mathLightboxHandler: (String, String) -> Unit = remember(target.scopeKey) {
+        { tex, mathMl ->
+            mathLightbox = MathLightboxRequest(tex = tex, mathMl = mathMl)
+        }
+    }
+    val onOpenImageGallery: (List<PromptGalleryItem>, Int) -> Unit = remember(
+        target.effectiveHostId,
+        effectiveCwd,
+    ) {
+        { items, idx ->
+            if (target.effectiveHostId.isNotBlank()) {
+                galleryRequest = PromptGalleryRequest(
+                    hostId = target.effectiveHostId,
+                    cwd = effectiveCwd,
+                    items = items,
+                    initialIndex = idx,
+                )
+            }
+        }
+    }
+    val onCopyPrompt: (String) -> Unit = remember(context, store) {
+        { text ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
+            store.showToast(context.getString(R.string.stage_w1_copied_prompt))
+        }
+    }
+    val onCopyReply: (String) -> Unit = remember(context, store) {
+        { replyText ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
+            store.showToast(context.getString(R.string.stage_w1_copied_reply))
+        }
+    }
+    val onOpenDiffFileRow: (String) -> Unit = remember(target.effectiveHostId, effectiveCwd) {
+        { filePath ->
+            val openDiff = latestOnOpenDiffFile
+            if (openDiff != null && latestWorkspaceMatchesActive) {
+                latestOnDismiss()
+                openDiff(filePath)
+            } else if (target.effectiveHostId.isNotBlank()) {
+                inlineFilePreview = StageFilePreviewRequest(
+                    hostId = target.effectiveHostId,
+                    cwd = effectiveCwd,
+                    path = filePath,
+                    startLine = null,
+                    endLine = null,
+                )
+            }
+        }
+    }
+    val onQuoteDiffLine: (String, String, String) -> Unit = remember(
+        managedChildId,
+        isManagedArchived,
+        context,
+        store,
+    ) {
+        { path, lineLabel, content ->
+            val shortPath = OrbitFormatters.shortPath(path)
+            val formatted = buildString {
+                append("> `").append(shortPath).append(':').append(lineLabel).append("`\n")
+                append("> ").append(content.trim())
+            }
+            if (managedChildId != null && !isManagedArchived) {
+                steerText = if (steerText.isBlank()) {
+                    "$formatted\n"
+                } else {
+                    "${steerText.trimEnd()}\n$formatted\n"
+                }
+                store.showToast(
+                    "${context.getString(R.string.w2_tools_term_quote)} $shortPath:$lineLabel",
+                )
+            } else {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("quoted_diff", formatted))
+                store.showToast(context.getString(R.string.header_copied_quote))
+            }
+        }
+    }
+    val onInterruptDeliver: (() -> Unit)? = remember(
+        managedChildId,
+        isManagedArchived,
+        target.hostId,
+        store,
+    ) {
+        if (managedChildId != null && !isManagedArchived) {
+            {
+                store.interruptAgentAndContinue(
+                    hostIdOverride = target.hostId,
+                    agentIdOverride = managedChildId,
+                )
+            }
+        } else {
+            null
+        }
+    }
+    val onOpenSourceAgent: (String, String) -> Unit = remember(store) {
+        { hId, aId ->
+            latestOnDismiss()
+            store.selectHostAndAgent(hId, aId)
         }
     }
 
@@ -575,6 +960,7 @@ internal fun SubagentInspectorSheet(
         if (isManagedArchived) return
         val clean = steerText.trim()
         if (clean.isEmpty() || isSendingSteer) return
+        orbitHaptics.perform(OrbitHapticTier.ACTION)
         isSendingSteer = true
         steerText = ""
         val behavior = if (isRunning) FfiActiveTurnBehavior.STEER else FfiActiveTurnBehavior.QUEUE
@@ -593,7 +979,7 @@ internal fun SubagentInspectorSheet(
             } else if (outcome.isStale) {
                 if (steerText.isBlank()) steerText = clean
             } else {
-                reloadOnce(subscribe = false)
+                requestReload(false)
             }
         }
     }
@@ -603,494 +989,565 @@ internal fun SubagentInspectorSheet(
         sheetState = sheetState,
         containerColor = colors.canvas,
         contentColor = colors.fgPrimary,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
         CompositionLocalProvider(
             LocalStageLinkHandler provides stageLinkHandler,
-            LocalMathLightboxHandler provides { tex, mathMl ->
-                mathLightbox = MathLightboxRequest(tex = tex, mathMl = mathMl)
-            },
+            LocalMathLightboxHandler provides mathLightboxHandler,
         ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.92f)
-                .navigationBarsPadding()
-                .imePadding(),
-        ) {
-            // Desktop-parity semantic context header
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    .fillMaxHeight(0.92f)
+                    .navigationBarsPadding()
+                    .imePadding(),
             ) {
-                OrbitSubagentAvatar(
-                    seed = target.effectiveAgentId,
-                    size = 28.dp,
-                    assetOverride = orbitSubagentAvatarForSlug(target.avatarSlug),
-                    statusDotColor = statusDotColor,
-                )
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = target.title.ifBlank { target.effectiveAgentId },
-                        style = typography.subheadSemiBold,
-                        color = colors.fgPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (effectiveProvider != null) {
-                            OrbitProviderIcon(provider = effectiveProvider, size = 12.dp)
-                        }
-                        if (runtimeMetaSummary.isNotBlank()) {
-                            Text(
-                                text = runtimeMetaSummary,
-                                style = typography.meta,
-                                color = colors.fgSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                        }
-                        managedChild?.worktreeBranch?.takeIf { it.isNotBlank() }?.let { branch ->
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(colors.subtleFill)
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                OrbitLucideIcon(
-                                    iconRes = OrbitLucideIcons.GitBranch,
-                                    contentDescription = null,
-                                    tint = colors.fgMuted,
-                                    size = 10.dp,
-                                )
-                                Text(
-                                    text = branch,
-                                    style = typography.code,
-                                    color = colors.fgMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 96.dp),
-                                )
-                            }
-                        }
-                        if (!remoteHostBadge.isNullOrBlank()) {
-                            Text(
-                                text = remoteHostBadge,
-                                style = typography.meta,
-                                color = colors.fgMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(colors.subtleFill)
-                                    .padding(horizontal = 5.dp, vertical = 1.dp)
-                                    .widthIn(max = 88.dp),
-                            )
-                        }
-                    }
-                    if (statusLabel.isNotBlank()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            if (statusDotColor != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(statusDotColor),
-                                )
-                            }
-                            Text(
-                                text = statusLabel,
-                                style = typography.meta,
-                                color = if (!isManagedArchived && managedChild?.isAwaitingPermission == true) colors.warning else colors.fgMuted,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-
-                val stopChildId = if (canStopManaged) managedChildId else null
-                if (stopChildId != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(colors.dangerRemoved.copy(alpha = 0.12f), CircleShape)
-                            .clickable {
-                                store.interruptAgent(target.hostId, stopChildId)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.CircleStop,
-                            contentDescription = stringResource(R.string.composer_stop),
-                            tint = colors.dangerRemoved,
-                            size = 15.dp,
-                        )
-                    }
-                }
-
-                if (managedChildId != null && onFocusManagedChild != null && !isAlreadyFocused) {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 44.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill, CircleShape)
-                            .clickable {
-                                onDismiss()
-                                onFocusManagedChild(target.hostId, managedChildId)
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.subagent_open_thread),
-                            style = typography.metaMedium,
-                            color = colors.primary,
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable { manualRefreshNonce += 1 },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.RefreshCw,
-                        contentDescription = stringResource(R.string.nav_refresh),
-                        tint = colors.fgSecondary,
-                        size = 15.dp,
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.nav_close),
-                        tint = colors.fgSecondary,
-                        size = 15.dp,
-                    )
-                }
-            }
-
-            HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
-
-            // Unified Main-Stage Conversation Stream
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            ) {
-                if (stageRows.isEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = OrbitSpacing.xl),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        if (isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.fgMuted,
-                            )
-                            Spacer(modifier = Modifier.height(OrbitSpacing.sm))
-                            Text(
-                                text = stringResource(R.string.subagent_loading),
-                                style = typography.meta,
-                                color = colors.fgMuted,
-                            )
-                        } else if (providerEmptyPrompt.isNotBlank()) {
-                            SelectionContainer {
-                                Text(
-                                    text = providerEmptyPrompt,
-                                    style = typography.body,
-                                    color = colors.fgSecondary,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(rememberScrollState()),
-                                )
-                            }
-                        } else if (isRunning) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.primary,
-                            )
-                            Spacer(modifier = Modifier.height(OrbitSpacing.sm))
-                            Text(
-                                text = stringResource(R.string.stage_w1_working),
-                                style = typography.subhead,
-                                color = colors.fgSecondary,
-                            )
-                        } else {
-                            OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.Users,
-                                contentDescription = null,
-                                tint = colors.fgMuted,
-                                size = 26.dp,
-                            )
-                            Spacer(modifier = Modifier.height(OrbitSpacing.sm))
-                            Text(
-                                text = stringResource(R.string.subagent_empty_messages),
-                                style = typography.subhead,
-                                color = colors.fgMuted,
-                            )
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            start = OrbitSpacing.lg,
-                            end = OrbitSpacing.lg,
-                            top = OrbitSpacing.md,
-                            bottom = OrbitSpacing.lg,
-                        ),
-                        verticalArrangement = Arrangement.Top,
-                    ) {
-                        items(
-                            items = stageRows,
-                            key = { it.stableKey },
-                            contentType = { it.contentType },
-                        ) { row ->
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = row.topSpacingDp),
-                            ) {
-                                StageDisplayRowItem(
-                                    row = row,
-                                    hostId = target.effectiveHostId,
-                                    agentId = target.effectiveAgentId,
-                                    activeCwd = effectiveCwd,
-                                    store = store,
-                                    allowRewind = false,
-                                    onOpenImageGallery = { items, idx ->
-                                        if (target.effectiveHostId.isNotBlank()) {
-                                            galleryRequest = PromptGalleryRequest(
-                                                hostId = target.effectiveHostId,
-                                                cwd = effectiveCwd,
-                                                items = items,
-                                                initialIndex = idx,
-                                            )
-                                        }
-                                    },
-                                    onOpenFileBadge = { path -> stageLinkHandler(path) },
-                                    onCopyPrompt = { text ->
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
-                                        store.showToast(context.getString(R.string.stage_w1_copied_prompt))
-                                    },
-                                    onCopyReply = { replyText ->
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
-                                        store.showToast(context.getString(R.string.stage_w1_copied_reply))
-                                    },
-                                    onRequestRewind = { _, _ -> },
-                                    onOpenDiffFile = { filePath ->
-                                        if (
-                                            onOpenDiffFile != null &&
-                                            target.effectiveHostId == ui.selectedHostId &&
-                                            effectiveCwd.isNotBlank() &&
-                                            OrbitFormatters.pathsEquivalent(effectiveCwd, ui.activeCwd)
-                                        ) {
-                                            onDismiss()
-                                            onOpenDiffFile(filePath)
-                                        } else if (target.effectiveHostId.isNotBlank()) {
-                                            inlineFilePreview = StageFilePreviewRequest(
-                                                hostId = target.effectiveHostId,
-                                                cwd = effectiveCwd,
-                                                path = filePath,
-                                                startLine = null,
-                                                endLine = null,
-                                            )
-                                        }
-                                    },
-                                    onQuoteDiffLine = { path, lineLabel, content ->
-                                        val shortPath = OrbitFormatters.shortPath(path)
-                                        val formatted = buildString {
-                                            append("> `").append(shortPath).append(':').append(lineLabel).append("`\n")
-                                            append("> ").append(content.trim())
-                                        }
-                                        if (managedChildId != null && !isManagedArchived) {
-                                            steerText = if (steerText.isBlank()) {
-                                                "$formatted\n"
-                                            } else {
-                                                "${steerText.trimEnd()}\n$formatted\n"
-                                            }
-                                            store.showToast(
-                                                "${context.getString(R.string.w2_tools_term_quote)} $shortPath:$lineLabel",
-                                            )
-                                        } else {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            cm?.setPrimaryClip(ClipData.newPlainText("quoted_diff", formatted))
-                                            store.showToast(context.getString(R.string.header_copied_quote))
-                                        }
-                                    },
-                                    onInterruptDeliver = if (managedChildId != null && !isManagedArchived) {
-                                        {
-                                            store.interruptAgentAndContinue(
-                                                hostIdOverride = target.hostId,
-                                                agentIdOverride = managedChildId,
-                                            )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onOpenSourceAgent = { hId, aId ->
-                                        onDismiss()
-                                        store.selectHostAndAgent(hId, aId)
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    if (canScrollForward) {
-                        OrbitJumpToBottomButton(
-                            isRunning = isRunning,
-                            onClick = {
-                                pinnedToBottom = true
-                                coroutineScope.launch {
-                                    if (stageRows.isNotEmpty()) {
-                                        listState.animateScrollToItem(
-                                            stageRows.lastIndex,
-                                            scrollOffset = 100_000,
-                                        )
-                                    }
-                                }
-                            },
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = OrbitSpacing.sm),
-                        )
-                    }
-                }
-            }
-
-            // Scoped Plan Review & Permission / Question Decision Bar
-            // (own gates for managed children; parent fallback gates for active provider-native subagents)
-            if (decisionStage != null && decisionHostId.isNotBlank() && decisionAgentId.isNotBlank()) {
-                pendingPlanSpec?.let { plan ->
-                    PlanReview(
-                        plan = plan,
-                        store = store,
-                        hostIdOverride = decisionHostId,
-                        agentIdOverride = decisionAgentId,
-                    )
-                }
-                if (nonPlanPermissions.isNotEmpty() || pendingQuestions.isNotEmpty()) {
-                    StickyDecisionBar(
-                        pendingPermissions = nonPlanPermissions,
-                        pendingQuestions = pendingQuestions,
-                        onResolvePermission = { reqId, decision ->
-                            store.resolvePermissionForHost(
-                                hostId = decisionHostId,
-                                agentId = decisionAgentId,
-                                requestId = reqId,
-                                decision = decision,
-                            )
-                        },
-                        onAnswerQuestion = { reqId, answers ->
-                            store.answerQuestionForHost(
-                                hostId = decisionHostId,
-                                agentId = decisionAgentId,
-                                requestId = reqId,
-                                answers = answers,
-                            )
-                        },
-                    )
-                }
-            }
-
-            // Scoped Steer / Message input for active/idle (non-archived) managed subagents
-            if (managedChildId != null && !isManagedArchived) {
-                HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
-
+                // Restrained semantic context header (at most 2 trailing circular M3 icon controls)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                ) {
-                    OutlinedTextField(
-                        value = steerText,
-                        onValueChange = { steerText = it },
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.subagent_steer_placeholder),
-                                style = typography.subhead,
-                                color = colors.fgMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        singleLine = false,
-                        maxLines = 4,
-                        textStyle = typography.subhead.copy(color = colors.fgPrimary),
-                        shape = RoundedCornerShape(22.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = colors.borderDefault,
-                            unfocusedBorderColor = colors.hairline,
-                            focusedContainerColor = colors.subtleFill,
-                            unfocusedContainerColor = colors.subtleFill,
+                        .padding(
+                            start = OrbitSpacing.lg,
+                            end = OrbitSpacing.md,
+                            top = OrbitSpacing.xs,
+                            bottom = OrbitSpacing.xs,
                         ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { submitSteer() }),
-                        modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                ) {
+                    OrbitSubagentAvatar(
+                        seed = target.effectiveAgentId,
+                        size = 28.dp,
+                        assetOverride = orbitSubagentAvatarForSlug(target.avatarSlug),
+                        statusDotColor = statusDotColor,
+                        modifier = Modifier.clearAndSetSemantics {},
                     )
-                    val canSend = steerText.isNotBlank() && !isSendingSteer
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (canSend) colors.primary else colors.subtleFill,
-                                CircleShape,
-                            )
-                            .clickable(enabled = canSend) { submitSteer() },
-                        contentAlignment = Alignment.Center,
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.Send,
-                            contentDescription = stringResource(R.string.composer_send),
-                            tint = if (canSend) colors.onPrimary else colors.fgMuted,
-                            size = 16.dp,
+                        Text(
+                            text = target.title.ifBlank { target.effectiveAgentId },
+                            style = typography.subheadSemiBold,
+                            color = colors.fgPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val worktreeBranch = managedChild?.worktreeBranch?.takeIf { it.isNotBlank() }
+                        val hasMetaRow = effectiveProvider != null ||
+                            runtimeMetaSummary.isNotBlank() ||
+                            worktreeBranch != null ||
+                            !remoteHostBadge.isNullOrBlank()
+                        if (hasMetaRow) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                if (effectiveProvider != null || runtimeMetaSummary.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier.align(Alignment.CenterVertically),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        if (effectiveProvider != null) {
+                                            OrbitProviderIcon(provider = effectiveProvider, size = 12.dp)
+                                        }
+                                        if (runtimeMetaSummary.isNotBlank()) {
+                                            Text(
+                                                text = runtimeMetaSummary,
+                                                style = typography.meta,
+                                                color = colors.fgSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (worktreeBranch != null) {
+                                    val chipShape = RoundedCornerShape(OrbitRadius.xs)
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterVertically)
+                                            .clip(chipShape)
+                                            .background(colors.subtleFill, chipShape)
+                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        OrbitLucideIcon(
+                                            iconRes = OrbitLucideIcons.GitBranch,
+                                            contentDescription = null,
+                                            tint = colors.fgSecondary,
+                                            size = 10.dp,
+                                        )
+                                        Text(
+                                            text = worktreeBranch,
+                                            style = typography.code,
+                                            color = colors.fgSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.MiddleEllipsis,
+                                            modifier = Modifier.widthIn(max = 96.dp),
+                                        )
+                                    }
+                                }
+                                if (!remoteHostBadge.isNullOrBlank()) {
+                                    val chipShape = RoundedCornerShape(OrbitRadius.xs)
+                                    Text(
+                                        text = remoteHostBadge,
+                                        style = typography.meta,
+                                        color = colors.fgSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis,
+                                        modifier = Modifier
+                                            .align(Alignment.CenterVertically)
+                                            .clip(chipShape)
+                                            .background(colors.subtleFill, chipShape)
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            .widthIn(max = 88.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (statusLabel.isNotBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (statusDotColor != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(statusDotColor),
+                                    )
+                                }
+                                Text(
+                                    text = statusLabel,
+                                    style = typography.meta,
+                                    color = if (!isManagedArchived && managedChild?.isAwaitingPermission == true) {
+                                        colors.warning
+                                    } else {
+                                        colors.fgSecondary
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box {
+                            FilledTonalIconButton(
+                                onClick = {
+                                    orbitHaptics.perform(OrbitHapticTier.SELECTION)
+                                    actionsMenuExpanded = true
+                                },
+                                shape = CircleShape,
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = if (actionsMenuExpanded) {
+                                        colors.tonalContainerHigh
+                                    } else {
+                                        colors.tonalContainer
+                                    },
+                                    contentColor = if (actionsMenuExpanded) {
+                                        colors.fgPrimary
+                                    } else {
+                                        colors.fgSecondary
+                                    },
+                                ),
+                            ) {
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.Ellipsis,
+                                    contentDescription = stringResource(R.string.nav_more_actions),
+                                    size = OrbitSpacing.iconSm,
+                                )
+                            }
+
+                            OrbitCompactDropdownMenu(
+                                expanded = actionsMenuExpanded,
+                                onDismissRequest = { actionsMenuExpanded = false },
+                                width = 224.dp,
+                            ) {
+                                if (managedChildId != null && onFocusManagedChild != null && !isAlreadyFocused) {
+                                    OrbitMenuActionRow(
+                                        title = stringResource(R.string.subagent_open_thread),
+                                        lucideIconRes = OrbitLucideIcons.ArrowUpRight,
+                                        onClick = {
+                                            actionsMenuExpanded = false
+                                            onDismiss()
+                                            onFocusManagedChild(target.hostId, managedChildId)
+                                        },
+                                    )
+                                }
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.nav_refresh),
+                                    lucideIconRes = OrbitLucideIcons.RefreshCw,
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        manualRefreshNonce += 1
+                                    },
+                                )
+                                val stopChildId = if (canStopManaged) managedChildId else null
+                                if (stopChildId != null) {
+                                    OrbitMenuDivider()
+                                    OrbitMenuActionRow(
+                                        title = stringResource(R.string.composer_stop),
+                                        lucideIconRes = OrbitLucideIcons.CircleStop,
+                                        isDestructive = true,
+                                        onClick = {
+                                            actionsMenuExpanded = false
+                                            store.interruptAgent(target.hostId, stopChildId)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                orbitHaptics.perform(OrbitHapticTier.SELECTION)
+                                onDismiss()
+                            },
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = colors.tonalContainer,
+                                contentColor = colors.fgSecondary,
+                            ),
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.X,
+                                contentDescription = stringResource(R.string.nav_close),
+                                size = OrbitSpacing.iconSm,
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
+
+                // Unified Main-Stage Conversation Stream
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                ) {
+                    if (stageRows.isEmpty()) {
+                        if (!isLoading && providerEmptyPrompt.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(dismissKeyboardOnCanvasTap)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.lg),
+                                contentAlignment = Alignment.TopStart,
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        text = providerEmptyPrompt,
+                                        style = typography.body,
+                                        color = colors.fgSecondary,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(dismissKeyboardOnCanvasTap)
+                                    .padding(horizontal = OrbitSpacing.xl),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                if (isLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.fgSecondary,
+                                    )
+                                    Spacer(modifier = Modifier.height(OrbitSpacing.sm))
+                                    Text(
+                                        text = stringResource(R.string.subagent_loading),
+                                        style = typography.meta,
+                                        color = colors.fgSecondary,
+                                    )
+                                } else if (isRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.primary,
+                                    )
+                                    Spacer(modifier = Modifier.height(OrbitSpacing.sm))
+                                    Text(
+                                        text = stringResource(R.string.stage_w1_working),
+                                        style = typography.subhead,
+                                        color = colors.fgSecondary,
+                                    )
+                                } else {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.Users,
+                                        contentDescription = null,
+                                        tint = colors.fgSecondary,
+                                        size = 26.dp,
+                                    )
+                                    Spacer(modifier = Modifier.height(OrbitSpacing.sm))
+                                    Text(
+                                        text = stringResource(R.string.subagent_empty_messages),
+                                        style = typography.subhead,
+                                        color = colors.fgSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(dismissKeyboardOnCanvasTap)
+                                .nestedScroll(transcriptNestedScrollConnection),
+                            contentPadding = PaddingValues(
+                                start = OrbitSpacing.lg,
+                                end = OrbitSpacing.lg,
+                                top = OrbitSpacing.md,
+                                bottom = OrbitSpacing.lg,
+                            ),
+                            verticalArrangement = Arrangement.Top,
+                        ) {
+                            items(
+                                items = stageRows,
+                                key = { it.stableKey },
+                                contentType = { it.contentType },
+                            ) { row ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = row.topSpacingDp),
+                                ) {
+                                    StageDisplayRowItem(
+                                        row = row,
+                                        hostId = target.effectiveHostId,
+                                        agentId = target.effectiveAgentId,
+                                        activeCwd = effectiveCwd,
+                                        store = store,
+                                        allowRewind = false,
+                                        onOpenImageGallery = onOpenImageGallery,
+                                        onOpenFileBadge = stageLinkHandler,
+                                        onCopyPrompt = onCopyPrompt,
+                                        onCopyReply = onCopyReply,
+                                        onRequestRewind = NoOpRewindHandler,
+                                        onOpenDiffFile = onOpenDiffFileRow,
+                                        onQuoteDiffLine = onQuoteDiffLine,
+                                        onInterruptDeliver = onInterruptDeliver,
+                                        onOpenSourceAgent = onOpenSourceAgent,
+                                    )
+                                }
+                            }
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = canScrollForward,
+                            enter = fadeIn(OrbitMotion.uiSpecCurrent<Float>()),
+                            exit = fadeOut(OrbitMotion.exitSpecCurrent<Float>()),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = OrbitSpacing.xs),
+                        ) {
+                            OrbitJumpToBottomButton(
+                                isRunning = isRunning,
+                                onClick = {
+                                    composeHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    pinnedToBottom = true
+                                    coroutineScope.launch {
+                                        if (stageRows.isNotEmpty()) {
+                                            listState.animateScrollToItem(
+                                                stageRows.lastIndex,
+                                                scrollOffset = 100_000,
+                                            )
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // Scoped Plan Review & Permission / Question Decision Bar
+                // (own gates for managed children; parent fallback gates for active provider-native subagents)
+                if (decisionStage != null && decisionHostId.isNotBlank() && decisionAgentId.isNotBlank()) {
+                    pendingPlanSpec?.let { plan ->
+                        Box(modifier = Modifier.padding(horizontal = OrbitSpacing.xs)) {
+                            PlanReview(
+                                plan = plan,
+                                store = store,
+                                hostIdOverride = decisionHostId,
+                                agentIdOverride = decisionAgentId,
+                            )
+                        }
+                    }
+                    if (nonPlanPermissions.isNotEmpty() || pendingQuestions.isNotEmpty()) {
+                        StickyDecisionBar(
+                            pendingPermissions = nonPlanPermissions,
+                            pendingQuestions = pendingQuestions,
+                            onResolvePermission = { reqId, decision ->
+                                store.resolvePermissionForHost(
+                                    hostId = decisionHostId,
+                                    agentId = decisionAgentId,
+                                    requestId = reqId,
+                                    decision = decision,
+                                )
+                            },
+                            onAnswerQuestion = { reqId, answers ->
+                                store.answerQuestionForHost(
+                                    hostId = decisionHostId,
+                                    agentId = decisionAgentId,
+                                    requestId = reqId,
+                                    answers = answers,
+                                )
+                            },
                         )
                     }
                 }
+
+                // Scoped Steer / Message dock matching OmniComposer surface, radius & 16dp horizontal edge
+                if (managedChildId != null && !isManagedArchived) {
+                    val hasDraft = steerText.isNotBlank()
+                    val showStopSlot = !hasDraft && !isSendingSteer && canStopManaged
+                    val canTriggerAction = (hasDraft && !isSendingSteer) || showStopSlot
+                    val actionContentDesc = stringResource(
+                        if (showStopSlot) R.string.composer_stop else R.string.composer_send,
+                    )
+                    val actionBg = when {
+                        showStopSlot -> colors.dangerBg
+                        hasDraft || isSendingSteer -> colors.primary
+                        else -> colors.tonalContainer
+                    }
+                    val actionFg = when {
+                        showStopSlot -> colors.dangerRemoved
+                        hasDraft || isSendingSteer -> colors.onPrimary
+                        else -> colors.fgMuted
+                    }
+                    val actionInteractionSource = remember { MutableInteractionSource() }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.sm),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(OrbitRadius.composer),
+                            color = colors.elevated,
+                            tonalElevation = 0.dp,
+                            shadowElevation = if (colors.isDark) 3.dp else 4.dp,
+                            border = BorderStroke(1.dp, colors.borderDefault),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = OrbitSpacing.lg, end = OrbitSpacing.xs),
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                            ) {
+                                BasicTextField(
+                                    value = steerText,
+                                    onValueChange = { steerText = it },
+                                    enabled = !isSendingSteer,
+                                    singleLine = false,
+                                    maxLines = 4,
+                                    textStyle = typography.subhead.copy(color = colors.fgPrimary),
+                                    cursorBrush = SolidColor(colors.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                    keyboardActions = KeyboardActions(onSend = { submitSteer() }),
+                                    modifier = Modifier.weight(1f),
+                                    decorationBox = { innerTextField ->
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = OrbitSpacing.touchTarget)
+                                                .padding(vertical = 12.dp),
+                                            contentAlignment = Alignment.CenterStart,
+                                        ) {
+                                            if (steerText.isEmpty()) {
+                                                Text(
+                                                    text = stringResource(R.string.subagent_steer_placeholder),
+                                                    style = typography.subhead,
+                                                    color = colors.fgMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            innerTextField()
+                                        }
+                                    },
+                                )
+
+                                // Single stationary circular action slot (34dp circle inside 48dp M3 touch target)
+                                Box(
+                                    modifier = Modifier
+                                        .size(OrbitSpacing.touchTarget)
+                                        .semantics(mergeDescendants = true) {
+                                            contentDescription = actionContentDesc
+                                        }
+                                        .clickable(
+                                            interactionSource = actionInteractionSource,
+                                            indication = null,
+                                            enabled = canTriggerAction,
+                                            role = Role.Button,
+                                        ) {
+                                            if (showStopSlot) {
+                                                orbitHaptics.perform(OrbitHapticTier.WARNING)
+                                                store.interruptAgent(target.hostId, managedChildId)
+                                            } else {
+                                                submitSteer()
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(actionBg, CircleShape)
+                                            .indication(actionInteractionSource, SteerActionRipple),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        when {
+                                            isSendingSteer -> {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(14.dp),
+                                                    strokeWidth = 1.8.dp,
+                                                    color = actionFg,
+                                                )
+                                            }
+                                            showStopSlot -> {
+                                                OrbitLucideIcon(
+                                                    iconRes = OrbitLucideIcons.Square,
+                                                    contentDescription = null,
+                                                    tint = actionFg,
+                                                    size = 12.dp,
+                                                )
+                                            }
+                                            else -> {
+                                                OrbitLucideIcon(
+                                                    iconRes = OrbitLucideIcons.ArrowUp,
+                                                    contentDescription = null,
+                                                    tint = actionFg,
+                                                    size = OrbitSpacing.iconSm,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
         }
     }
 

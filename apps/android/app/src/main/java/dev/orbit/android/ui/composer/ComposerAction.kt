@@ -10,24 +10,20 @@ import android.speech.SpeechRecognizer
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -39,20 +35,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerInputChange
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.onLongClick
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -62,16 +49,21 @@ import dev.orbit.android.R
 import dev.orbit.android.store.ComposerActionReducer
 import dev.orbit.android.store.ComposerRightActionState
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
+import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMenuActionRow
 import dev.orbit.android.ui.theme.OrbitMenuDivider
 import dev.orbit.android.ui.theme.OrbitMenuOptionRow
 import dev.orbit.android.ui.theme.OrbitMenuSectionHeader
+import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.ProvideOrbitLongPressConfiguration
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import uniffi.orbit_ffi_uniffi.FfiActiveTurnBehavior
 
-internal const val COMPOSER_LONG_PRESS_DURATION_MS = 300L
+internal const val COMPOSER_LONG_PRESS_DURATION_MS: Long = OrbitMotion.LONG_PRESS_DURATION_MS
 
 enum class VoiceNavigation(val phrase: Int) {
     OVERVIEW(R.string.voice_open_overview),
@@ -104,6 +96,7 @@ internal fun isBenignSpeechError(error: Int): Boolean =
  *
  * Recognition supplies an editable draft. Sending always requires a separate user gesture.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ComposerAction(
     hasDraft: Boolean,
@@ -119,9 +112,10 @@ internal fun ComposerAction(
     onSubmitWithBehavior: ((FfiActiveTurnBehavior) -> Unit)? = null,
 ) {
     val colors = OrbitTheme.colors
+    val onErrorColor = MaterialTheme.colorScheme.onError
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
 
     val navigate by rememberUpdatedState(onNavigate)
     val dictated by rememberUpdatedState(onDictated)
@@ -271,7 +265,12 @@ internal fun ComposerAction(
         ComposerRightActionState.RECORDING_STOP ->
             if (recording) R.string.composer_voice_stop else R.string.composer_voice_cancel
         ComposerRightActionState.STOP -> R.string.composer_stop
-        ComposerRightActionState.QUEUE -> R.string.composer_queue
+        ComposerRightActionState.QUEUE ->
+            if (effectiveBehavior == FfiActiveTurnBehavior.STEER) {
+                R.string.composer_delivery_steer_title
+            } else {
+                R.string.composer_queue
+            }
         ComposerRightActionState.SEND -> R.string.composer_send
     }
     val actionLabel = stringResource(actionLabelRes)
@@ -281,7 +280,7 @@ internal fun ComposerAction(
         if (!enabled) return
         when (action) {
             ComposerRightActionState.VOICE -> {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.perform(OrbitHapticTier.SELECTION)
                 if (
                     ContextCompat.checkSelfPermission(
                         context,
@@ -294,7 +293,7 @@ internal fun ComposerAction(
                 }
             }
             ComposerRightActionState.RECORDING_STOP -> {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.perform(OrbitHapticTier.SELECTION)
                 if (recording) {
                     recording = false
                     listening(false)
@@ -304,12 +303,12 @@ internal fun ComposerAction(
                 }
             }
             ComposerRightActionState.STOP -> {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                haptics.perform(OrbitHapticTier.WARNING)
                 latestOnInterrupt()
             }
             ComposerRightActionState.QUEUE -> {
                 if (deliveryMenuExpanded) return
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.perform(OrbitHapticTier.SELECTION)
                 val behaviorSubmit = latestOnSubmitWithBehavior
                 if (behaviorSubmit != null) {
                     behaviorSubmit(effectiveBehavior)
@@ -318,7 +317,7 @@ internal fun ComposerAction(
                 }
             }
             ComposerRightActionState.SEND -> {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.perform(OrbitHapticTier.SELECTION)
                 latestOnSubmit()
             }
         }
@@ -327,217 +326,169 @@ internal fun ComposerAction(
     val latestPerformShortTap by rememberUpdatedState<() -> Unit> { performShortTap() }
     val latestTriggerLongPress by rememberUpdatedState<() -> Unit> {
         if (enabled && supportsDeliveryMenu) {
-            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             deliveryMenuExpanded = true
         }
     }
-
-    Box(contentAlignment = Alignment.Center) {
-        val touchModifier = if (supportsDeliveryMenu) {
-            Modifier
-                .minimumInteractiveComponentSize()
-                .size(48.dp)
-                .clip(CircleShape)
-                .pointerInput(enabled, supportsDeliveryMenu) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        if (!enabled) return@awaitEachGesture
-                        val touchSlop = viewConfiguration.touchSlop
-                        var cancelled = false
-                        var upChange: PointerInputChange? = null
-
-                        val completedBeforeTimeout = withTimeoutOrNull(COMPOSER_LONG_PRESS_DURATION_MS) {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id }
-                                if (change == null) {
-                                    cancelled = true
-                                    break
-                                }
-                                if (!change.pressed) {
-                                    if (change.isConsumed) {
-                                        cancelled = true
-                                    } else {
-                                        upChange = change
-                                    }
-                                    break
-                                }
-                                if (
-                                    change.isConsumed ||
-                                    (change.position - down.position).getDistance() > touchSlop
-                                ) {
-                                    cancelled = true
-                                    break
-                                }
-                            }
-                            Unit
-                        }
-
-                        if (completedBeforeTimeout == null && !cancelled) {
-                            latestTriggerLongPress()
-                            waitForUpOrCancellation()
-                        } else if (!cancelled && upChange != null) {
-                            upChange?.consume()
-                            latestPerformShortTap()
-                        }
-                    }
+    val interactionSource = remember { MutableInteractionSource() }
+    val innerRipple = remember(action, enabled, colors.onPrimary, onErrorColor) {
+        when (action) {
+            ComposerRightActionState.QUEUE, ComposerRightActionState.SEND ->
+                if (enabled) {
+                    ripple(bounded = true, radius = 16.dp, color = colors.onPrimary)
+                } else {
+                    ripple(bounded = true, radius = 16.dp)
                 }
-                .semantics(mergeDescendants = true) {
-                    contentDescription = actionLabel
-                    role = Role.Button
-                    onClick(label = actionLabel) {
-                        latestPerformShortTap()
-                        true
-                    }
-                    onLongClick(label = longPressA11y) {
-                        latestTriggerLongPress()
-                        true
-                    }
-                }
-        } else {
-            Modifier
-                .minimumInteractiveComponentSize()
-                .size(48.dp)
-                .clip(CircleShape)
-                .clickable(
-                    enabled = enabled,
-                    role = Role.Button,
-                    onClickLabel = actionLabel,
-                    onClick = { latestPerformShortTap() },
-                )
-                .semantics(mergeDescendants = true) {
-                    contentDescription = actionLabel
-                    role = Role.Button
-                }
+            ComposerRightActionState.RECORDING_STOP ->
+                ripple(bounded = true, radius = 16.dp, color = onErrorColor)
+            ComposerRightActionState.STOP, ComposerRightActionState.VOICE ->
+                ripple(bounded = true, radius = 16.dp)
         }
+    }
 
-        Box(
-            modifier = touchModifier,
-            contentAlignment = Alignment.Center,
-        ) {
-            // Strictly ONE stationary 32.dp circular control inside the 48.dp hit target
-            when (action) {
-                ComposerRightActionState.RECORDING_STOP -> {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(colors.dangerRemoved, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
+    ProvideOrbitLongPressConfiguration(OrbitMotion.LONG_PRESS_DURATION_MS) {
+        Box(contentAlignment = Alignment.Center) {
+            val touchModifier = if (supportsDeliveryMenu) {
+                Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(OrbitSpacing.touchTarget)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = actionLabel
+                    }
+                    .combinedClickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        enabled = enabled,
+                        onClickLabel = actionLabel,
+                        role = Role.Button,
+                        onLongClickLabel = longPressA11y,
+                        onLongClick = { latestTriggerLongPress() },
+                        onClick = { latestPerformShortTap() },
+                    )
+            } else {
+                Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(OrbitSpacing.touchTarget)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = actionLabel
+                    }
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        enabled = enabled,
+                        onClickLabel = actionLabel,
+                        role = Role.Button,
+                        onClick = { latestPerformShortTap() },
+                    )
+            }
+
+            Box(
+                modifier = touchModifier,
+                contentAlignment = Alignment.Center,
+            ) {
+                // Strictly ONE stationary 32.dp circular control inside the 48.dp hit target
+                when (action) {
+                    ComposerRightActionState.RECORDING_STOP -> {
                         Box(
                             modifier = Modifier
-                                .size(10.dp)
-                                .clip(RoundedCornerShape(2.5.dp))
-                                .background(Color.White, RoundedCornerShape(2.5.dp)),
-                        )
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(colors.dangerRemoved, CircleShape)
+                                .indication(interactionSource, innerRipple),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(RoundedCornerShape(2.5.dp))
+                                    .background(onErrorColor, RoundedCornerShape(2.5.dp)),
+                            )
+                        }
                     }
-                }
 
-                ComposerRightActionState.STOP -> {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill, CircleShape)
-                            .border(OrbitSpacing.hairline, colors.hairline, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    ComposerRightActionState.STOP -> {
                         Box(
                             modifier = Modifier
-                                .size(11.dp)
-                                .clip(RoundedCornerShape(2.5.dp))
-                                .background(colors.dangerRemoved, RoundedCornerShape(2.5.dp)),
-                        )
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(colors.subtleFill, CircleShape)
+                                .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
+                                .indication(interactionSource, innerRipple),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(11.dp)
+                                    .clip(RoundedCornerShape(2.5.dp))
+                                    .background(colors.dangerRemoved, RoundedCornerShape(2.5.dp)),
+                            )
+                        }
                     }
-                }
 
-                ComposerRightActionState.QUEUE, ComposerRightActionState.SEND -> {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (enabled) colors.primary else colors.subtleFill,
-                                CircleShape,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.ArrowUp,
-                            contentDescription = null,
-                            tint = if (enabled) colors.onPrimary else colors.fgMuted,
-                            size = 16.dp,
-                        )
+                    ComposerRightActionState.QUEUE, ComposerRightActionState.SEND -> {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (enabled) colors.primary else colors.subtleFill,
+                                    CircleShape,
+                                )
+                                .indication(interactionSource, innerRipple),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.ArrowUp,
+                                contentDescription = null,
+                                tint = if (enabled) colors.onPrimary else colors.fgMuted,
+                                size = 16.dp,
+                            )
+                        }
                     }
-                }
 
-                ComposerRightActionState.VOICE -> {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill, CircleShape)
-                            .border(OrbitSpacing.hairline, colors.hairline, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.Mic,
-                            contentDescription = null,
-                            tint = if (enabled) colors.fgPrimary else colors.fgMuted,
-                            size = 15.dp,
-                        )
+                    ComposerRightActionState.VOICE -> {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(colors.subtleFill, CircleShape)
+                                .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
+                                .indication(interactionSource, innerRipple),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.Mic,
+                                contentDescription = null,
+                                tint = if (enabled) colors.fgPrimary else colors.fgMuted,
+                                size = 15.dp,
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        // 300ms Long-Press Delivery & Stop Generation Menu (send_busy only)
-        if (supportsDeliveryMenu) {
-            OrbitCompactDropdownMenu(
-                expanded = deliveryMenuExpanded,
-                onDismissRequest = { deliveryMenuExpanded = false },
-                width = 276.dp,
-            ) {
-                OrbitMenuSectionHeader(
-                    title = stringResource(
-                        if (isAwaitingPermission) R.string.composer_delivery_waiting_queue
-                        else R.string.composer_delivery_header
-                    ),
-                )
+            // 300ms Long-Press Delivery & Stop Generation Menu (send_busy only)
+            if (supportsDeliveryMenu) {
+                OrbitCompactDropdownMenu(
+                    expanded = deliveryMenuExpanded,
+                    onDismissRequest = { deliveryMenuExpanded = false },
+                    width = 276.dp,
+                ) {
+                    OrbitMenuSectionHeader(
+                        title = stringResource(
+                            if (isAwaitingPermission) R.string.composer_delivery_waiting_queue
+                            else R.string.composer_delivery_header
+                        ),
+                    )
 
-                OrbitMenuOptionRow(
-                    title = stringResource(R.string.composer_delivery_queue_title),
-                    subtitle = stringResource(R.string.composer_delivery_queue_hint),
-                    selected = effectiveBehavior == FfiActiveTurnBehavior.QUEUE,
-                    leading = {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.ArrowUpToLine,
-                            contentDescription = null,
-                            tint = if (effectiveBehavior == FfiActiveTurnBehavior.QUEUE) {
-                                colors.fgPrimary
-                            } else {
-                                colors.fgSecondary
-                            },
-                            size = 15.dp,
-                        )
-                    },
-                    onClick = {
-                        deliveryMenuExpanded = false
-                        latestOnSubmitWithBehavior?.invoke(FfiActiveTurnBehavior.QUEUE)
-                    },
-                )
-
-                if (!isAwaitingPermission) {
                     OrbitMenuOptionRow(
-                        title = stringResource(R.string.composer_delivery_steer_title),
-                        subtitle = stringResource(R.string.composer_delivery_steer_hint),
-                        selected = effectiveBehavior == FfiActiveTurnBehavior.STEER,
+                        title = stringResource(R.string.composer_delivery_queue_title),
+                        subtitle = stringResource(R.string.composer_delivery_queue_hint),
+                        selected = effectiveBehavior == FfiActiveTurnBehavior.QUEUE,
                         leading = {
                             OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.ArrowRight,
+                                iconRes = OrbitLucideIcons.ArrowUpToLine,
                                 contentDescription = null,
-                                tint = if (effectiveBehavior == FfiActiveTurnBehavior.STEER) {
+                                tint = if (effectiveBehavior == FfiActiveTurnBehavior.QUEUE) {
                                     colors.fgPrimary
                                 } else {
                                     colors.fgSecondary
@@ -547,83 +498,49 @@ internal fun ComposerAction(
                         },
                         onClick = {
                             deliveryMenuExpanded = false
-                            latestOnSubmitWithBehavior?.invoke(FfiActiveTurnBehavior.STEER)
+                            latestOnSubmitWithBehavior?.invoke(FfiActiveTurnBehavior.QUEUE)
                         },
                     )
-                }
 
-                if (running) {
-                    OrbitMenuDivider()
-                    ComposerMenuDestructiveRow(
-                        title = stringResource(R.string.composer_delivery_stop_only),
-                        subtitle = stringResource(R.string.composer_delivery_stop_only_hint),
-                        iconRes = OrbitLucideIcons.CircleStop,
-                        onClick = {
-                            deliveryMenuExpanded = false
-                            latestOnInterrupt()
-                        },
-                    )
+                    if (!isAwaitingPermission) {
+                        OrbitMenuOptionRow(
+                            title = stringResource(R.string.composer_delivery_steer_title),
+                            subtitle = stringResource(R.string.composer_delivery_steer_hint),
+                            selected = effectiveBehavior == FfiActiveTurnBehavior.STEER,
+                            leading = {
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.ArrowRight,
+                                    contentDescription = null,
+                                    tint = if (effectiveBehavior == FfiActiveTurnBehavior.STEER) {
+                                        colors.fgPrimary
+                                    } else {
+                                        colors.fgSecondary
+                                    },
+                                    size = 15.dp,
+                                )
+                            },
+                            onClick = {
+                                deliveryMenuExpanded = false
+                                latestOnSubmitWithBehavior?.invoke(FfiActiveTurnBehavior.STEER)
+                            },
+                        )
+                    }
+
+                    if (running) {
+                        OrbitMenuDivider()
+                        OrbitMenuActionRow(
+                            title = stringResource(R.string.composer_delivery_stop_only),
+                            subtitle = stringResource(R.string.composer_delivery_stop_only_hint),
+                            lucideIconRes = OrbitLucideIcons.CircleStop,
+                            isDestructive = true,
+                            onClick = {
+                                deliveryMenuExpanded = false
+                                latestOnInterrupt()
+                            },
+                        )
+                    }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun ComposerMenuDestructiveRow(
-    title: String,
-    subtitle: String,
-    iconRes: Int,
-    onClick: () -> Unit,
-) {
-    val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
-    val rowShape = RoundedCornerShape(10.dp)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp)
-            .clip(rowShape)
-            .clickable {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                onClick()
-            }
-            .heightIn(min = 46.dp)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier.size(18.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            OrbitLucideIcon(
-                iconRes = iconRes,
-                contentDescription = null,
-                tint = colors.dangerRemoved,
-                size = 16.dp,
-            )
-        }
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
-        ) {
-            Text(
-                text = title,
-                style = typography.subheadMedium,
-                color = colors.dangerRemoved,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = subtitle,
-                style = typography.meta,
-                color = colors.fgMuted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }

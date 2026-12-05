@@ -294,7 +294,11 @@
     },
     {
       "name": "archived_subtitle_count",
-      "value": "当前主机共 %d 条已归档"
+      "value": "共 %d 条已归档"
+    },
+    {
+      "name": "archived_subtitle_fleet_count",
+      "value": "全部主机共 %d 条已归档"
     },
     {
       "name": "archived_title",
@@ -1605,6 +1609,10 @@
       "value": "%d 行"
     },
     {
+      "name": "code_block_plain_text",
+      "value": "纯文本"
+    },
+    {
       "name": "common_actionFailed",
       "value": "操作失败，请稍后重试。"
     },
@@ -1933,6 +1941,54 @@
       "value": "%1$s / %2$s tokens"
     },
     {
+      "name": "context_picker_attach_action",
+      "value": "附加"
+    },
+    {
+      "name": "context_picker_files_empty",
+      "value": "暂无已索引的匹配工作区文件。"
+    },
+    {
+      "name": "context_picker_section_commands",
+      "value": "斜杠命令"
+    },
+    {
+      "name": "context_picker_section_files",
+      "value": "工作区文件 (@file)"
+    },
+    {
+      "name": "context_picker_section_live",
+      "value": "实时上下文"
+    },
+    {
+      "name": "context_picker_section_worktree",
+      "value": "Worktree 分支"
+    },
+    {
+      "name": "context_picker_set_branch",
+      "value": "设置"
+    },
+    {
+      "name": "context_picker_staged_diff",
+      "value": "暂存区变更 Diff"
+    },
+    {
+      "name": "context_picker_terminal_output",
+      "value": "当前 PTY 终端输出"
+    },
+    {
+      "name": "context_picker_title",
+      "value": "附加上下文"
+    },
+    {
+      "name": "context_picker_working_diff",
+      "value": "工作区变更 Diff"
+    },
+    {
+      "name": "context_picker_worktree_placeholder",
+      "value": "可选分支（如 feat/auth）"
+    },
+    {
       "name": "context_seg_free",
       "value": "可用空间"
     },
@@ -1969,6 +2025,38 @@
       "value": "输入自定义回答…"
     },
     {
+      "name": "decision_inspect_full_command",
+      "value": "点击查看完整命令"
+    },
+    {
+      "name": "decision_permission_fallback_preview",
+      "value": "工具执行需要审批"
+    },
+    {
+      "name": "decision_proposed_diff",
+      "value": "建议变更"
+    },
+    {
+      "name": "decision_question_required",
+      "value": "需要回答问题"
+    },
+    {
+      "name": "decision_queue_counter",
+      "value": "%1$d / %2$d"
+    },
+    {
+      "name": "decision_submit_answers",
+      "value": "提交回答"
+    },
+    {
+      "name": "decision_submit_selection",
+      "value": "提交选择"
+    },
+    {
+      "name": "diagram_block_label",
+      "value": "图表"
+    },
+    {
       "name": "diagram_code_view",
       "value": "代码视图"
     },
@@ -1991,6 +2079,10 @@
     {
       "name": "diagram_ready_summary",
       "value": "已渲染 %1$s · %2$d × %3$d · 点击全屏查看"
+    },
+    {
+      "name": "diagram_render_action",
+      "value": "渲染"
     },
     {
       "name": "diagram_rendering",
@@ -2113,6 +2205,10 @@
       "value": "中"
     },
     {
+      "name": "effort_medium_short",
+      "value": "中"
+    },
+    {
       "name": "effort_off",
       "value": "关闭"
     },
@@ -2127,6 +2223,10 @@
     {
       "name": "effort_xhigh_short",
       "value": "超高"
+    },
+    {
+      "name": "export_copied_filename",
+      "value": "已复制 %s"
     },
     {
       "name": "export_copy_action",
@@ -2545,6 +2645,10 @@
       "value": "继续变基"
     },
     {
+      "name": "git_rebase_in_progress",
+      "value": "正在变基"
+    },
+    {
       "name": "git_refresh_diff",
       "value": "刷新 Diff"
     },
@@ -2623,6 +2727,22 @@
     {
       "name": "git_working_tree_default",
       "value": "工作区"
+    },
+    {
+      "name": "goal_shelf_criteria_label",
+      "value": "验收条件（每行一条）"
+    },
+    {
+      "name": "goal_shelf_criteria_placeholder",
+      "value": "输入验收条件…"
+    },
+    {
+      "name": "goal_shelf_dismiss_a11y",
+      "value": "关闭目标栏"
+    },
+    {
+      "name": "goal_shelf_status_complete",
+      "value": "目标已完成"
     },
     {
       "name": "handoff_allow_three_way",
@@ -2783,6 +2903,22 @@
     {
       "name": "header_subagent_parent",
       "value": "子代理 · %1$s"
+    },
+    {
+      "name": "lightbox_next_image_a11y",
+      "value": "下一张图片"
+    },
+    {
+      "name": "lightbox_pinch_zoom_diagram",
+      "value": "双指捏合缩放图表"
+    },
+    {
+      "name": "lightbox_pinch_zoom_math",
+      "value": "双指捏合缩放公式"
+    },
+    {
+      "name": "lightbox_prev_image_a11y",
+      "value": "上一张图片"
     },
     {
       "name": "math_block_label",
@@ -3089,6 +3225,10 @@
       "value": "推送与通知"
     },
     {
+      "name": "router_agent_ready_badge",
+      "value": "个人代理"
+    },
+    {
       "name": "router_apply",
       "value": "保存策略"
     },
@@ -3097,8 +3237,52 @@
       "value": "启用个人代理"
     },
     {
+      "name": "router_host_score_summary",
+      "value": "评分 %1$d · %2$s"
+    },
+    {
+      "name": "router_mesh_subtitle",
+      "value": "%1$d 台主机 · %2$d 条互联链路"
+    },
+    {
       "name": "router_mesh_title",
       "value": "个人代理与互联"
+    },
+    {
+      "name": "router_no_hosts",
+      "value": "暂未发现可用的个人代理主机。"
+    },
+    {
+      "name": "router_no_mesh_peers",
+      "value": "尚未配置主机间直连节点。"
+    },
+    {
+      "name": "router_prereview_assist",
+      "value": "辅助建议"
+    },
+    {
+      "name": "router_prereview_label",
+      "value": "预审策略"
+    },
+    {
+      "name": "router_prereview_medium_risk",
+      "value": "中等风险"
+    },
+    {
+      "name": "router_prereview_off",
+      "value": "关闭"
+    },
+    {
+      "name": "router_scope_global_fleet",
+      "value": "全机群"
+    },
+    {
+      "name": "router_scope_label",
+      "value": "调度范围"
+    },
+    {
+      "name": "router_scope_local_only",
+      "value": "仅当前主机"
     },
     {
       "name": "router_section_config",
@@ -4763,6 +4947,10 @@
     {
       "name": "stage_delivery_dropped",
       "value": "已丢弃"
+    },
+    {
+      "name": "stage_delivery_failed",
+      "value": "投递失败"
     },
     {
       "name": "stage_delivery_queued",

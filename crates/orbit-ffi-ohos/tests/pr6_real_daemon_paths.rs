@@ -123,6 +123,7 @@ impl LiveTestDaemon {
         let offer = orbit_crypto::PairingOffer {
             host_id: host_id.clone(),
             hostname: "TestHost".into(),
+            label: None,
             daemon_pubkey_b64: pubkey,
             direct_endpoints: vec![format!("ws://{addr}/ws")],
             relay_url: None,

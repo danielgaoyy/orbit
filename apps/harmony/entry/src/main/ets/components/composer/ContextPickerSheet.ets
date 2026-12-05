@@ -1,36 +1,95 @@
 import { SlashCommandDto, slashCommandSymbol } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitInputModifier,
+  OrbitSearchIconModifier,
   OrbitTokens,
   orbitButtonSubhead,
   orbitInputMono,
+  orbitInteractiveRowBg,
   orbitSearchIcons,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitIcon, OrbitSectionHeader, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
+import {
+  OrbitIcon,
+  OrbitSectionHeader,
+  OrbitSheetHeader,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
+} from '../common/OrbitCommonControls';
+
+const CONTEXT_FILE_FILTER_DEBOUNCE_MS: number = 80;
+
+interface ContextSlashCommandRow {
+  cmd: SlashCommandDto;
+  cleanDescription: string;
+}
 
 @ComponentV2
 export struct ContextPickerSheet {
   @Local fileQuery: string = '';
+  @Local debouncedFileQuery: string = '';
   @Local worktreeDraft: string = '';
 
-  private navPathStack: NavPathStack = new NavPathStack();
-  private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly worktreeInputMod: OrbitInputModifier = orbitInputMono(
+    ORBIT_COLOR.fgPrimary,
+    ORBIT_COLOR.fgMuted,
+    ORBIT_COLOR.listCard
+  );
+  private readonly searchIconsMod: OrbitSearchIconModifier = orbitSearchIcons(ORBIT_COLOR);
+  private fileFilterTimerId: number = -1;
+
+  aboutToDisappear(): void {
+    this.clearFileFilterTimer();
+  }
+
+  private clearFileFilterTimer(): void {
+    if (this.fileFilterTimerId !== -1) {
+      clearTimeout(this.fileFilterTimerId);
+      this.fileFilterTimerId = -1;
+    }
+  }
+
+  private scheduleFileFilter(nextQuery: string): void {
+    this.fileQuery = nextQuery;
+    this.clearFileFilterTimer();
+    const trimmed = nextQuery.trim();
+    if (trimmed.length === 0) {
+      this.debouncedFileQuery = '';
+      return;
+    }
+    this.fileFilterTimerId = setTimeout((): void => {
+      this.fileFilterTimerId = -1;
+      this.debouncedFileQuery = nextQuery;
+    }, CONTEXT_FILE_FILTER_DEBOUNCE_MS);
+  }
 
   @Computed
-  get slashCommands(): SlashCommandDto[] {
-    return this.store.slashCommands;
+  get slashCommandRows(): ContextSlashCommandRow[] {
+    const cmds = this.store.slashCommands;
+    const out: ContextSlashCommandRow[] = [];
+    for (let i = 0; i < cmds.length; i++) {
+      const cmd = cmds[i];
+      out.push({
+        cmd: cmd,
+        cleanDescription: cmd.description.replace(/`/g, '')
+      });
+    }
+    return out;
   }
 
   @Computed
   get filteredFiles(): string[] {
-    const q = this.fileQuery.trim().toLowerCase();
+    const q = this.debouncedFileQuery.trim().toLowerCase();
+    const files = this.store.workspaceFiles;
     const out: string[] = [];
-    for (let i = 0; i < this.store.workspaceFiles.length; i++) {
-      const f = this.store.workspaceFiles[i];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
       if (q.length === 0 || f.toLowerCase().indexOf(q) >= 0) {
         out.push(f);
         if (out.length >= 200) {
@@ -45,7 +104,7 @@ export struct ContextPickerSheet {
   private renderLiveContextRow(
     badge: string,
     badgeColor: ResourceColor,
-    label: string,
+    label: ResourceStr,
     onTap: () => void
   ) {
     ListItem() {
@@ -53,26 +112,37 @@ export struct ContextPickerSheet {
         Row({ space: OrbitTokens.SPACE_MD }) {
           Text(badge)
             .attributeModifier(orbitTextMono(badgeColor, FontWeight.Bold))
-            .width(80)
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+            .maxLines(1)
+            .constraintSize({ minWidth: 80 })
+            .flexShrink(0)
           Text(label)
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_plus'),
-            iconSize: 16,
-            iconColor: this.store.palette.accentPrimary
-          })
+          SymbolGlyph($r('sys.symbol.plus'))
+            .fontSize(16)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([ORBIT_COLOR.accentPrimary])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .flexShrink(0)
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-      .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-      .backgroundColor(Color.Transparent)
-      .onClick(() => {
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_LG,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick((): void => {
         dismissHarmonyKeyboard(this.getUIContext());
         onTap();
       })
@@ -80,115 +150,132 @@ export struct ContextPickerSheet {
   }
 
   build() {
-    Navigation(this.navPathStack) {
+    Column({ space: 0 }) {
+      OrbitSheetHeader({
+        title: $r('app.string.context_picker_title'),
+        onClose: (): void => {
+          this.store.showContextPickerSheet = false;
+        }
+      })
+
       List() {
         // 1. Live Context
         ListItem() {
-          OrbitSectionHeader({ title: 'Live Context', isFirst: true })
+          OrbitSectionHeader({ title: $r('app.string.context_picker_section_live'), isFirst: true })
         }
 
         ListItemGroup() {
           this.renderLiveContextRow(
             '@diff',
-            this.store.palette.statusDirect,
-            'Working Tree Diff',
-            () => {
+            ORBIT_COLOR.statusDirect,
+            $r('app.string.context_picker_working_diff'),
+            (): void => {
               this.store.attachWorkingTreeDiffBadge();
               this.store.showContextPickerSheet = false;
             }
           )
           this.renderLiveContextRow(
             '@staged',
-            this.store.palette.accentPrimary,
-            'Staged Index Diff',
-            () => {
+            ORBIT_COLOR.accentPrimary,
+            $r('app.string.context_picker_staged_diff'),
+            (): void => {
               this.store.attachStagedDiffBadge();
               this.store.showContextPickerSheet = false;
             }
           )
           this.renderLiveContextRow(
             '@terminal',
-            this.store.palette.statusRelay,
-            'Active PTY Terminal Output',
-            () => {
+            ORBIT_COLOR.statusRelay,
+            $r('app.string.context_picker_terminal_output'),
+            (): void => {
               this.store.attachTerminalOutputBadge();
               this.store.showContextPickerSheet = false;
             }
           )
         }
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
-          color: this.store.palette.hairline,
+          color: ORBIT_COLOR.hairline,
           startMargin: OrbitTokens.SPACE_LG,
           endMargin: OrbitTokens.SPACE_LG
         })
 
         if (this.store.selectedAgentId.length === 0) {
           ListItem() {
-            OrbitSectionHeader({ title: 'Worktree Branch' })
+            OrbitSectionHeader({ title: $r('app.string.context_picker_section_worktree') })
           }
 
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
               TextInput({
-                placeholder: 'Optional branch (e.g. feat/auth)',
+                placeholder: $r('app.string.context_picker_worktree_placeholder'),
                 text: this.worktreeDraft.length > 0 ? this.worktreeDraft : this.store.worktreeBranch
               })
-                .attributeModifier(
-                  orbitInputMono(
-                    this.store.palette.fgPrimary,
-                    this.store.palette.fgMuted,
-                    this.store.palette.listCard
-                  )
-                )
-                .height(OrbitTokens.HIT_MIN)
+                .attributeModifier(this.worktreeInputMod)
+                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_MD,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
                 .borderRadius(OrbitTokens.RADIUS_MD)
                 .layoutWeight(1)
-                .onChange((v: string) => {
+                .onChange((v: string): void => {
                   this.worktreeDraft = v;
                 })
 
-              Button('Set')
+              Button($r('app.string.context_picker_set_branch'))
                 .attributeModifier(
-                  orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                  orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                 )
-                .height(OrbitTokens.HIT_MIN)
+                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                .padding({
+                  left: OrbitTokens.SPACE_LG,
+                  right: OrbitTokens.SPACE_LG,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .onClick(() => {
+                .onClick((): void => {
                   dismissHarmonyKeyboard(this.getUIContext());
+                  this.store.triggerHapticPreset('selection');
                   this.store.worktreeBranch = this.worktreeDraft.trim();
                   this.store.showContextPickerSheet = false;
                 })
             }
             .width('100%')
+            .alignItems(VerticalAlign.Center)
           }
         }
 
         // 2. Slash Commands
         ListItem() {
-          OrbitSectionHeader({ title: 'Slash Commands' })
+          OrbitSectionHeader({ title: $r('app.string.context_picker_section_commands') })
         }
 
         ListItemGroup() {
-          ForEach(
-            this.slashCommands,
-            (cmd: SlashCommandDto) => {
+          Repeat<ContextSlashCommandRow>(this.slashCommandRows)
+            .each((ri: RepeatItem<ContextSlashCommandRow>) => {
               ListItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Row({ space: OrbitTokens.SPACE_MD }) {
                     OrbitIcon({
-                      icon: slashCommandSymbol(cmd.id),
+                      icon: slashCommandSymbol(ri.item.cmd.id),
                       iconSize: 16,
-                      iconColor: this.store.palette.accentPrimary
+                      iconColor: ORBIT_COLOR.accentPrimary
                     })
                     Column({ space: 2 }) {
-                      Text(cmd.command)
-                        .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
-                      Text(cmd.description)
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+                      Text(ri.item.cmd.command)
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(ri.item.cleanDescription)
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                     }
@@ -206,53 +293,54 @@ export struct ContextPickerSheet {
                   top: OrbitTokens.SPACE_SM,
                   bottom: OrbitTokens.SPACE_SM
                 })
-                .backgroundColor(Color.Transparent)
-                .onClick(() => {
+                .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick((): void => {
                   dismissHarmonyKeyboard(this.getUIContext());
-                  this.store.executeSlashCommand(cmd);
+                  this.store.executeSlashCommand(ri.item.cmd);
                   this.store.showContextPickerSheet = false;
                 })
               }
-            },
-            (cmd: SlashCommandDto) => cmd.id
-          )
+            })
+            .key((row: ContextSlashCommandRow): string => row.cmd.id)
+            .virtualScroll({ totalCount: this.slashCommandRows.length })
         }
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
-          color: this.store.palette.hairline,
+          color: ORBIT_COLOR.hairline,
           startMargin: OrbitTokens.SPACE_LG,
           endMargin: OrbitTokens.SPACE_LG
         })
 
         // 3. Workspace Files (@file)
         ListItem() {
-          OrbitSectionHeader({ title: 'Workspace Files (@file)' })
+          OrbitSectionHeader({ title: $r('app.string.context_picker_section_files') })
         }
 
         ListItem() {
-          Search({ value: this.fileQuery, placeholder: 'Filter files in workspace…' })
-            .attributeModifier(orbitSearchIcons(this.store.palette))
+          Search({ value: this.fileQuery, placeholder: $r('app.string.files_search_placeholder') })
+            .attributeModifier(this.searchIconsMod)
             .width('100%')
-            .height(OrbitTokens.HIT_COMPACT)
-            .backgroundColor(this.store.palette.listCard)
-            .placeholderColor(this.store.palette.fgMuted)
-            .fontColor(this.store.palette.fgPrimary)
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .backgroundColor(ORBIT_COLOR.listCard)
+            .placeholderColor(ORBIT_COLOR.fgMuted)
+            .fontColor(ORBIT_COLOR.fgPrimary)
             .textFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
             .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD_RES })
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .margin({ bottom: OrbitTokens.SPACE_SM })
-            .onChange((val: string) => {
-              this.fileQuery = val;
+            .onChange((val: string): void => {
+              this.scheduleFileFilter(val);
             })
         }
 
         if (this.filteredFiles.length === 0) {
           ListItem() {
-            Text('No matching workspace files indexed yet.')
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            Text($r('app.string.context_picker_files_empty'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
               .padding({
                 left: OrbitTokens.SPACE_XS,
                 top: OrbitTokens.SPACE_SM,
@@ -267,43 +355,54 @@ export struct ContextPickerSheet {
                   Button({ type: ButtonType.Normal, stateEffect: true }) {
                     Row({ space: OrbitTokens.SPACE_SM }) {
                       Text(`@${ri.item}`)
-                        .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .ellipsisMode(EllipsisMode.CENTER)
                         .layoutWeight(1)
-                      Text('Attach')
-                        .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
+                      Text($r('app.string.context_picker_attach_action'))
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+                        .maxLines(1)
+                        .flexShrink(0)
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
                   }
                   .width('100%')
                   .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                  .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-                  .backgroundColor(Color.Transparent)
-                  .onClick(() => {
+                  .padding({
+                    left: OrbitTokens.SPACE_LG,
+                    right: OrbitTokens.SPACE_LG,
+                    top: OrbitTokens.SPACE_SM,
+                    bottom: OrbitTokens.SPACE_SM
+                  })
+                  .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+                  .hoverEffect(HoverEffect.Highlight)
+                  .onClick((): void => {
                     dismissHarmonyKeyboard(this.getUIContext());
                     this.store.attachFileBadge(ri.item);
                     this.store.showContextPickerSheet = false;
                   })
                 }
               })
-              .key((filePath: string) => filePath)
-              .virtualScroll()
+              .key((filePath: string): string => filePath)
+              .virtualScroll({ totalCount: this.filteredFiles.length })
           }
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
           .clip(true)
           .divider({
             strokeWidth: OrbitTokens.HAIRLINE,
-            color: this.store.palette.hairline,
+            color: ORBIT_COLOR.hairline,
             startMargin: OrbitTokens.SPACE_LG,
             endMargin: OrbitTokens.SPACE_LG
           })
         }
       }
       .width('100%')
-      .height('100%')
+      .layoutWeight(1)
+      .cachedCount(8)
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
@@ -323,12 +422,8 @@ export struct ContextPickerSheet {
         }
       )
     }
-    .title('Attach Context')
-    .titleMode(NavigationTitleMode.Mini)
-    .hideBackButton(true)
-    .mode(NavigationMode.Stack)
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.groupedCanvas)
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
   }
 }

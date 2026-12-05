@@ -27,6 +27,7 @@ fn pair_offline_host(facade: &OhosCoreFacade, host_id: &str, secret: &str) -> St
     let offer = orbit_crypto::PairingOffer {
         host_id: host_id.into(),
         hostname: format!("Host-{host_id}"),
+        label: None,
         daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: vec!["ws://192.168.10.25:19999/ws".into()],
         relay_url: Some("wss://relay.example.invalid".into()),

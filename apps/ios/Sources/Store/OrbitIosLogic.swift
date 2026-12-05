@@ -435,7 +435,11 @@ public enum OrbitAgentLogic {
         if lower.hasPrefix("waiting") || lower == "background task" {
             return true
         }
-        return lower.range(of: #"^running\s*\(.*background task"#, options: [.regularExpression, .caseInsensitive]) != nil
+        guard lower.hasPrefix("running") else { return false }
+        let rest = lower.dropFirst("running".count).drop(while: { $0.isWhitespace })
+        guard rest.hasPrefix("(") else { return false }
+        let firstLine = rest.prefix(while: { $0 != "\n" && $0 != "\r" })
+        return firstLine.contains("background task")
     }
 
     /// True only when the agent has an active foreground turn/execution, excluding idle background-waiting states.
@@ -493,12 +497,23 @@ public enum OrbitAgentLogic {
         return cleanRaw
     }
 
+    private static func hasCaseInsensitiveWordPrefix(_ text: String, prefix: String) -> Bool {
+        guard let range = text.range(of: prefix, options: [.caseInsensitive, .anchored]) else {
+            return false
+        }
+        if range.upperBound == text.endIndex {
+            return true
+        }
+        let next = text[range.upperBound]
+        return !(next.isLetter || next.isNumber || next == "_")
+    }
+
     /// Returns true when a wakeup segment represents a transient `Waiting for ...` state.
     public static func isWaitingWakeupLabel(_ label: String?) -> Bool {
         guard let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return false
         }
-        return trimmed.range(of: #"^waiting for\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        return hasCaseInsensitiveWordPrefix(trimmed, prefix: "waiting for")
     }
 
     /// Returns true when a wakeup segment should be hidden from the main conversation stream
@@ -508,7 +523,7 @@ public enum OrbitAgentLogic {
             return true
         }
         return isWaitingWakeupLabel(trimmed)
-            || trimmed.range(of: #"^resumed from background task\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            || hasCaseInsensitiveWordPrefix(trimmed, prefix: "resumed from background task")
             || trimmed.hasPrefix("已从后台任务恢复")
             || trimmed.hasPrefix("バックグラウンドタスクから再開")
     }
@@ -1461,14 +1476,19 @@ public enum OrbitPlanApprovalLogic {
     }
 
     public static func extractCodexProposedPlan(from text: String) -> String? {
-        let lower = text.lowercased()
-        guard let openRange = lower.range(of: "<proposed_plan"),
-              let closeTagStart = lower.range(of: "</proposed_plan>", range: openRange.upperBound..<lower.endIndex),
-              let openEnd = text[openRange.lowerBound..<text.endIndex].firstIndex(of: ">") else {
+        guard let openRange = text.range(of: "<proposed_plan", options: .caseInsensitive),
+              let openEnd = text[openRange.upperBound..<text.endIndex].firstIndex(of: ">") else {
             return nil
         }
         let bodyStart = text.index(after: openEnd)
-        guard bodyStart <= closeTagStart.lowerBound else { return nil }
+        guard bodyStart <= text.endIndex,
+              let closeTagStart = text.range(
+                  of: "</proposed_plan>",
+                  options: .caseInsensitive,
+                  range: bodyStart..<text.endIndex
+              ) else {
+            return nil
+        }
         let body = String(text[bodyStart..<closeTagStart.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         return body.isEmpty ? nil : body
     }
@@ -1478,11 +1498,20 @@ public enum OrbitPlanApprovalLogic {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
             if trimmed.hasPrefix("#") {
-                let heading = trimmed
-                    .drop(while: { $0 == "#" })
-                    .trimmingCharacters(in: .whitespaces)
-                    .replacingOccurrences(of: #"\s*#+\s*$"#, with: "", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespaces)
+                var slice = trimmed.drop(while: { $0 == "#" })
+                while let first = slice.first, first.isWhitespace {
+                    slice = slice.dropFirst()
+                }
+                while let last = slice.last, last.isWhitespace {
+                    slice = slice.dropLast()
+                }
+                while let last = slice.last, last == "#" {
+                    slice = slice.dropLast()
+                }
+                while let last = slice.last, last.isWhitespace {
+                    slice = slice.dropLast()
+                }
+                let heading = String(slice)
                 if !heading.isEmpty {
                     return heading.count > 96 ? String(heading.prefix(95)) + "…" : heading
                 }
@@ -2158,27 +2187,32 @@ public enum OrbitTerminalScrollbackLogic {
 }
 
 public enum OrbitMathFormatter {
-    private static let symbolReplacements: [(String, String)] = [
-        ("\\infty", "∞"), ("\\partial", "∂"), ("\\nabla", "∇"),
-        ("\\sum", "∑"), ("\\prod", "∏"), ("\\int", "∫"),
-        ("\\sqrt", "√"), ("\\pm", "±"), ("\\mp", "∓"),
-        ("\\times", "×"), ("\\cdot", "·"), ("\\div", "÷"),
-        ("\\leq", "≤"), ("\\le", "≤"), ("\\geq", "≥"), ("\\ge", "≥"),
-        ("\\neq", "≠"), ("\\ne", "≠"), ("\\approx", "≈"), ("\\equiv", "≡"),
-        ("\\propto", "∝"), ("\\rightarrow", "→"), ("\\leftarrow", "←"),
-        ("\\leftrightarrow", "↔"), ("\\Rightarrow", "⇒"), ("\\Leftrightarrow", "⇔"),
-        ("\\to", "→"), ("\\in", "∈"), ("\\notin", "∉"),
-        ("\\subset", "⊂"), ("\\subseteq", "⊆"), ("\\cup", "∪"), ("\\cap", "∩"),
-        ("\\forall", "∀"), ("\\exists", "∃"),
-        ("\\alpha", "α"), ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"),
-        ("\\epsilon", "ε"), ("\\varepsilon", "ε"), ("\\zeta", "ζ"), ("\\eta", "η"),
-        ("\\theta", "θ"), ("\\lambda", "λ"), ("\\mu", "μ"), ("\\nu", "ν"),
-        ("\\xi", "ξ"), ("\\pi", "π"), ("\\rho", "ρ"), ("\\sigma", "σ"),
-        ("\\tau", "τ"), ("\\phi", "φ"), ("\\varphi", "φ"), ("\\chi", "χ"),
-        ("\\psi", "ψ"), ("\\omega", "ω"),
-        ("\\Gamma", "Γ"), ("\\Delta", "Δ"), ("\\Theta", "Θ"), ("\\Lambda", "Λ"),
-        ("\\Sigma", "∑"), ("\\Phi", "Φ"), ("\\Psi", "Ψ"), ("\\Omega", "Ω"),
-        ("\\left", ""), ("\\right", ""), ("\\,", " "), ("\\;", " "), ("\\quad", "  ")
+    private static let commandSymbols: [String: String] = [
+        "infty": "∞", "partial": "∂", "nabla": "∇",
+        "sum": "∑", "prod": "∏", "int": "∫",
+        "sqrt": "√", "pm": "±", "mp": "∓",
+        "times": "×", "cdot": "·", "div": "÷",
+        "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥",
+        "neq": "≠", "ne": "≠", "approx": "≈", "equiv": "≡",
+        "propto": "∝", "rightarrow": "→", "leftarrow": "←",
+        "leftrightarrow": "↔", "Rightarrow": "⇒", "Leftrightarrow": "⇔",
+        "to": "→", "in": "∈", "notin": "∉",
+        "subset": "⊂", "subseteq": "⊆", "cup": "∪", "cap": "∩",
+        "forall": "∀", "exists": "∃",
+        "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ",
+        "epsilon": "ε", "varepsilon": "ε", "zeta": "ζ", "eta": "η",
+        "theta": "θ", "lambda": "λ", "mu": "μ", "nu": "ν",
+        "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ",
+        "tau": "τ", "phi": "φ", "varphi": "φ", "chi": "χ",
+        "psi": "ψ", "omega": "ω",
+        "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ",
+        "Sigma": "∑", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+        "left": "", "right": "", "quad": "  ",
+        ",": " ", ";": " "
+    ]
+
+    private static let textCommandNames: Set<String> = [
+        "operatorname", "mathbf", "mathrm", "text"
     ]
 
     private static let superscripts: [Character: Character] = [
@@ -2195,79 +2229,166 @@ public enum OrbitMathFormatter {
         "i": "ᵢ", "j": "ⱼ", "k": "ₖ", "n": "ₙ", "x": "ₓ"
     ]
 
+    private static let superscriptValues: Set<Character> = Set(superscripts.values)
+    private static let subscriptValues: Set<Character> = Set(subscripts.values)
+
     /// Converts common LaTeX inline/display formulas into clean Unicode math typography
     /// without rendering raw backslashes or brace noise.
     public static func format(_ rawTex: String) -> String {
         var text = rawTex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return text }
 
-        // Expand \frac{num}{den}, \text{...}, and \sqrt{arg} before replacing single tokens
-        text = replaceFrac(text)
-        text = replaceTextCommands(text)
-        text = text.replacingOccurrences(of: "\\sqrt{", with: "√(")
-
-        for (latex, unicode) in symbolReplacements {
-            text = text.replacingOccurrences(of: latex, with: unicode)
+        if text.contains("\\") {
+            // Expand \frac{num}{den} and \text{...} before single-pass command replacement.
+            text = replaceFrac(text)
+            text = replaceTextCommands(text)
+            text = replaceSymbols(text)
         }
 
-        text = replaceScripts(text, marker: "^", table: superscripts)
-        text = replaceScripts(text, marker: "_", table: subscripts)
-        text = text.replacingOccurrences(of: "{", with: "(")
-        text = text.replacingOccurrences(of: "}", with: ")")
-        // Simplify trivial "(x)" single-char groups left from _{i} / ^{2}
-        while let range = text.range(of: "  ") {
-            text.replaceSubrange(range, with: " ")
+        if text.contains("^") {
+            text = replaceScripts(text, marker: "^", table: superscripts, scriptValues: superscriptValues)
+        }
+        if text.contains("_") {
+            text = replaceScripts(text, marker: "_", table: subscripts, scriptValues: subscriptValues)
+        }
+        if text.contains("{") || text.contains("}") {
+            text = text.replacingOccurrences(of: "{", with: "(")
+            text = text.replacingOccurrences(of: "}", with: ")")
+        }
+
+        if text.contains("  ") {
+            var collapsed = ""
+            collapsed.reserveCapacity(text.count)
+            var previousWasSpace = false
+            for ch in text {
+                if ch == " " {
+                    if !previousWasSpace {
+                        collapsed.append(ch)
+                        previousWasSpace = true
+                    }
+                } else {
+                    collapsed.append(ch)
+                    previousWasSpace = false
+                }
+            }
+            text = collapsed
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func replaceTextCommands(_ input: String) -> String {
-        let commands = ["\\operatorname", "\\mathbf", "\\mathrm", "\\text"]
-        var out = input
-        for cmd in commands {
-            var searchStart = out.startIndex
-            while searchStart < out.endIndex,
-                  let cmdRange = out.range(of: cmd, range: searchStart..<out.endIndex) {
-                var idx = cmdRange.upperBound
-                while idx < out.endIndex && out[idx].isWhitespace {
-                    idx = out.index(after: idx)
+    private static func replaceSymbols(_ input: String) -> String {
+        guard input.contains("\\") else { return input }
+        var out = ""
+        out.reserveCapacity(input.count)
+        var i = input.startIndex
+        while i < input.endIndex {
+            let ch = input[i]
+            if ch == "\\" {
+                let next = input.index(after: i)
+                guard next < input.endIndex else {
+                    out.append(ch)
+                    break
                 }
-                guard idx < out.endIndex && out[idx] == "{",
-                      let grp = extractBracedGroup(in: out, from: idx) else {
-                    searchStart = cmdRange.upperBound
+                let first = input[next]
+                if first.isASCII && first.isLetter {
+                    var end = input.index(after: next)
+                    while end < input.endIndex, input[end].isASCII && input[end].isLetter {
+                        end = input.index(after: end)
+                    }
+                    let name = String(input[next..<end])
+                    if let replacement = commandSymbols[name] {
+                        out.append(contentsOf: replacement)
+                    } else {
+                        out.append(contentsOf: input[i..<end])
+                    }
+                    i = end
+                    continue
+                } else if let replacement = commandSymbols[String(first)] {
+                    out.append(contentsOf: replacement)
+                    i = input.index(after: next)
                     continue
                 }
-                var replacement = grp.content
-                if cmdRange.lowerBound > out.startIndex {
-                    let prev = out[out.index(before: cmdRange.lowerBound)]
-                    if !prev.isWhitespace && !replacement.isEmpty {
-                        replacement = " " + replacement
-                    }
-                }
-                let lowerOffset = out.distance(from: out.startIndex, to: cmdRange.lowerBound)
-                out.replaceSubrange(cmdRange.lowerBound..<grp.nextIndex, with: replacement)
-                let nextOffset = min(out.count, lowerOffset + replacement.count)
-                searchStart = out.index(out.startIndex, offsetBy: nextOffset)
             }
+            out.append(ch)
+            i = input.index(after: i)
+        }
+        return out
+    }
+
+    private static func replaceTextCommands(_ input: String) -> String {
+        guard input.contains("\\") else { return input }
+        var out = ""
+        out.reserveCapacity(input.count)
+        var i = input.startIndex
+        while i < input.endIndex {
+            let ch = input[i]
+            if ch == "\\" {
+                let next = input.index(after: i)
+                if next < input.endIndex, input[next].isASCII && input[next].isLetter {
+                    var end = input.index(after: next)
+                    while end < input.endIndex, input[end].isASCII && input[end].isLetter {
+                        end = input.index(after: end)
+                    }
+                    let name = String(input[next..<end])
+                    if textCommandNames.contains(name) {
+                        var idx = end
+                        while idx < input.endIndex && input[idx].isWhitespace {
+                            idx = input.index(after: idx)
+                        }
+                        if idx < input.endIndex && input[idx] == "{",
+                           let grp = extractBracedGroup(in: input, from: idx) {
+                            let inner = replaceTextCommands(grp.content)
+                            if let prev = out.last, !prev.isWhitespace && !inner.isEmpty {
+                                out.append(" ")
+                            }
+                            out.append(contentsOf: inner)
+                            i = grp.nextIndex
+                            continue
+                        }
+                    }
+                    out.append(contentsOf: input[i..<end])
+                    i = end
+                    continue
+                }
+            }
+            out.append(ch)
+            i = input.index(after: i)
         }
         return out
     }
 
     private static func replaceFrac(_ input: String) -> String {
-        var out = input
-        while let fracRange = out.range(of: "\\frac") {
-            var idx = fracRange.upperBound
-            while idx < out.endIndex && out[idx].isWhitespace {
-                idx = out.index(after: idx)
-            }
-            guard let num = extractBracedGroup(in: out, from: idx),
-                  let den = extractBracedGroup(in: out, from: num.nextIndex) else {
-                out.replaceSubrange(fracRange, with: "")
+        guard input.contains("\\frac") else { return input }
+        var out = ""
+        out.reserveCapacity(input.count)
+        var searchStart = input.startIndex
+        while searchStart < input.endIndex,
+              let fracRange = input.range(of: "\\frac", range: searchStart..<input.endIndex) {
+            if fracRange.upperBound < input.endIndex,
+               input[fracRange.upperBound].isASCII && input[fracRange.upperBound].isLetter {
+                out.append(contentsOf: input[searchStart..<fracRange.upperBound])
+                searchStart = fracRange.upperBound
                 continue
             }
-            let numStr = num.content.count <= 3 ? num.content : "(\(num.content))"
-            let denStr = den.content.count <= 3 ? den.content : "(\(den.content))"
-            out.replaceSubrange(fracRange.lowerBound..<den.nextIndex, with: "\(numStr)/\(denStr)")
+            out.append(contentsOf: input[searchStart..<fracRange.lowerBound])
+            var idx = fracRange.upperBound
+            while idx < input.endIndex && input[idx].isWhitespace {
+                idx = input.index(after: idx)
+            }
+            guard let num = extractBracedGroup(in: input, from: idx),
+                  let den = extractBracedGroup(in: input, from: num.nextIndex) else {
+                searchStart = fracRange.upperBound
+                continue
+            }
+            let numExpanded = replaceFrac(num.content)
+            let denExpanded = replaceFrac(den.content)
+            let numStr = (numExpanded.count <= 3 && !numExpanded.contains("/")) ? numExpanded : "(\(numExpanded))"
+            let denStr = (denExpanded.count <= 3 && !denExpanded.contains("/")) ? denExpanded : "(\(denExpanded))"
+            out.append(contentsOf: "\(numStr)/\(denStr)")
+            searchStart = den.nextIndex
+        }
+        if searchStart < input.endIndex {
+            out.append(contentsOf: input[searchStart..<input.endIndex])
         }
         return out
     }
@@ -2300,9 +2421,15 @@ public enum OrbitMathFormatter {
         return nil
     }
 
-    private static func replaceScripts(_ input: String, marker: Character, table: [Character: Character]) -> String {
-        let scriptValues = Set(table.values)
+    private static func replaceScripts(
+        _ input: String,
+        marker: Character,
+        table: [Character: Character],
+        scriptValues: Set<Character>
+    ) -> String {
+        guard input.contains(marker) else { return input }
         var out = ""
+        out.reserveCapacity(input.count)
         var i = input.startIndex
         while i < input.endIndex {
             let ch = input[i]
@@ -2311,7 +2438,7 @@ public enum OrbitMathFormatter {
                 if nextIdx < input.endIndex {
                     if input[nextIdx] == "{" {
                         if let grp = extractBracedGroup(in: input, from: nextIdx) {
-                            let inner = replaceScripts(grp.content, marker: marker, table: table)
+                            let inner = replaceScripts(grp.content, marker: marker, table: table, scriptValues: scriptValues)
                             let converted: [Character?] = inner.map { c in
                                 if let m = table[c] { return m }
                                 if scriptValues.contains(c) { return c }
@@ -3312,5 +3439,501 @@ public enum OrbitHeaderDisplayLogic {
             showsOverviewButton: true,
             isCwdUnset: false
         )
+    }
+}
+
+// MARK: - Compact Host Label & Collision-Safe Disambiguation (Parity-4/5)
+
+public struct OrbitHostLabelInput: Equatable, Hashable, Sendable {
+    public let hostId: String
+    public let displayName: String
+    public let hostname: String
+    public let fallbackEndpoint: String?
+
+    public init(
+        hostId: String,
+        displayName: String,
+        hostname: String = "",
+        fallbackEndpoint: String? = nil
+    ) {
+        self.hostId = hostId
+        self.displayName = displayName
+        self.hostname = hostname
+        self.fallbackEndpoint = fallbackEndpoint
+    }
+}
+
+public enum OrbitHostLabelLogic {
+    private static let maxFullFqdnLength = 24
+    private static let minFqdnLabelCount = 3
+    private static let minKeptPrefixLength = 2
+    private static let localSuffix = ".local"
+
+    /// Compacts a single host label by preferring trimmed `displayName` over `hostname`,
+    /// stripping trailing case-insensitive `.local` when the prefix has at least 2 characters,
+    /// and conservatively shortening multi-label FQDNs longer than 24 characters with >= 3 dot labels.
+    /// Raw IPv4/IPv6 addresses and names containing `:` or whitespace are returned verbatim (trimmed).
+    public static func compactLabel(displayName: String, hostname: String = "") -> String {
+        let trimmedDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = !trimmedDisplay.isEmpty
+            ? trimmedDisplay
+            : hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        return compactSingle(raw)
+    }
+
+    /// Computes collision-safe compact labels keyed by `hostId` across a fleet of paired hosts.
+    /// When distinct hosts collapse to the same compacted label (case-insensitively), keeps the
+    /// minimal distinguishing DNS labels (stripping shared trailing domain labels) or falls back
+    /// to a unique endpoint suffix (`OrbitEndpointLogic.disambiguationSuffix`) / short `#hostId` tag.
+    public static func disambiguatedLabels(for hosts: [OrbitHostLabelInput]) -> [String: String] {
+        guard !hosts.isEmpty else { return [:] }
+
+        var uniqueHosts: [OrbitHostLabelInput] = []
+        uniqueHosts.reserveCapacity(hosts.count)
+        var seenHostIds: Set<String> = []
+        seenHostIds.reserveCapacity(hosts.count)
+        for host in hosts {
+            if seenHostIds.insert(host.hostId).inserted {
+                uniqueHosts.append(host)
+            }
+        }
+
+        let rawNames = uniqueHosts.map(rawPrimaryName(for:))
+        let baseLabels = rawNames.map(compactSingle(_:))
+
+        if uniqueHosts.count == 1 {
+            return [uniqueHosts[0].hostId: baseLabels[0]]
+        }
+
+        var labels = baseLabels
+
+        // Pass 1: Resolve collisions introduced by `.local` stripping or FQDN compaction via DNS labels.
+        var baseBuckets: [String: [Int]] = [:]
+        baseBuckets.reserveCapacity(uniqueHosts.count)
+        for index in uniqueHosts.indices {
+            baseBuckets[baseLabels[index].lowercased(), default: []].append(index)
+        }
+
+        for key in baseBuckets.keys.sorted() {
+            guard let indices = baseBuckets[key], indices.count > 1 else { continue }
+            let bucketSet = Set(indices)
+            var outsideLower: Set<String> = []
+            for idx in uniqueHosts.indices where !bucketSet.contains(idx) {
+                outsideLower.insert(labels[idx].lowercased())
+                outsideLower.insert(rawNames[idx].lowercased())
+            }
+
+            var proposed: [Int: String] = [:]
+            proposed.reserveCapacity(indices.count)
+            for idx in indices {
+                let raw = rawNames[idx]
+                let base = baseLabels[idx]
+                guard raw != base, isCompactableHostname(raw) else {
+                    proposed[idx] = base
+                    continue
+                }
+                let rawLower = raw.lowercased()
+                let distinctPeers = indices.compactMap { peerIdx -> String? in
+                    guard peerIdx != idx else { return nil }
+                    let peerRaw = rawNames[peerIdx]
+                    guard !peerRaw.isEmpty, peerRaw.lowercased() != rawLower else { return nil }
+                    return peerRaw
+                }
+                guard !distinctPeers.isEmpty else {
+                    proposed[idx] = base
+                    continue
+                }
+                proposed[idx] = stripSharedTrailingDomainLabels(raw, peers: distinctPeers)
+            }
+
+            for idx in indices {
+                let candidate = proposed[idx] ?? baseLabels[idx]
+                let lower = candidate.lowercased()
+                let hasDistinctRawCollision = indices.contains { peerIdx in
+                    peerIdx != idx
+                        && rawNames[peerIdx].lowercased() != rawNames[idx].lowercased()
+                        && (proposed[peerIdx] ?? baseLabels[peerIdx]).lowercased() == lower
+                }
+                if outsideLower.contains(lower) || hasDistinctRawCollision {
+                    labels[idx] = rawNames[idx]
+                } else {
+                    labels[idx] = candidate
+                }
+            }
+        }
+
+        // Pass 2: Resolve any remaining collisions (identical display names or raw names) via endpoint or `#hostId`.
+        var finalBuckets: [String: [Int]] = [:]
+        finalBuckets.reserveCapacity(uniqueHosts.count)
+        for index in uniqueHosts.indices {
+            let key = labels[index].lowercased()
+            if !key.isEmpty {
+                finalBuckets[key, default: []].append(index)
+            }
+        }
+
+        for key in finalBuckets.keys.sorted() {
+            guard let indices = finalBuckets[key], indices.count > 1 else { continue }
+            let bucketSet = Set(indices)
+            var outsideLower: Set<String> = []
+            for idx in uniqueHosts.indices where !bucketSet.contains(idx) {
+                outsideLower.insert(labels[idx].lowercased())
+            }
+
+            let endpointCandidates = indices.compactMap { idx -> (Int, String)? in
+                guard let suffix = endpointDisambiguationLabel(for: uniqueHosts[idx]) else {
+                    return nil
+                }
+                return (idx, "\(labels[idx]) · \(suffix)")
+            }
+
+            if endpointCandidates.count == indices.count {
+                let lowered = endpointCandidates.map { $0.1.lowercased() }
+                let uniqueInBucket = Set(lowered).count == lowered.count
+                let clashesOutside = lowered.contains(where: { outsideLower.contains($0) })
+                if uniqueInBucket && !clashesOutside {
+                    for (idx, value) in endpointCandidates {
+                        labels[idx] = value
+                    }
+                    continue
+                }
+            }
+
+            let tags = uniqueShortHostIdTags(
+                for: indices.map { uniqueHosts[$0].hostId },
+                baseLabels: indices.map { labels[$0] },
+                forbiddenLower: outsideLower
+            )
+            for (offset, idx) in indices.enumerated() {
+                let tag = tags[offset]
+                if !tag.isEmpty {
+                    labels[idx] = "\(labels[idx]) #\(tag)"
+                }
+            }
+        }
+
+        var result: [String: String] = [:]
+        result.reserveCapacity(uniqueHosts.count)
+        for idx in uniqueHosts.indices {
+            result[uniqueHosts[idx].hostId] = labels[idx]
+        }
+        return result
+    }
+
+    /// Returns the compact, collision-safe display label for `host` within `allHosts`.
+    public static func label(for host: OrbitHostLabelInput, among allHosts: [OrbitHostLabelInput]) -> String {
+        if allHosts.isEmpty {
+            return compactSingle(rawPrimaryName(for: host))
+        }
+        if allHosts.count == 1 && allHosts[0].hostId == host.hostId {
+            return compactSingle(rawPrimaryName(for: host))
+        }
+        if let existingIndex = allHosts.firstIndex(where: { $0.hostId == host.hostId }) {
+            if allHosts[existingIndex] == host {
+                return disambiguatedLabels(for: allHosts)[host.hostId] ?? compactSingle(rawPrimaryName(for: host))
+            }
+            var adjusted = allHosts
+            adjusted[existingIndex] = host
+            return disambiguatedLabels(for: adjusted)[host.hostId] ?? compactSingle(rawPrimaryName(for: host))
+        }
+        var combined = allHosts
+        combined.append(host)
+        return disambiguatedLabels(for: combined)[host.hostId] ?? compactSingle(rawPrimaryName(for: host))
+    }
+
+    private static func rawPrimaryName(for host: OrbitHostLabelInput) -> String {
+        let display = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !display.isEmpty { return display }
+        let name = host.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        return host.hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isCompactableHostname(_ clean: String) -> Bool {
+        guard !clean.isEmpty else { return false }
+        if clean.contains(":") || clean.contains(where: { $0.isWhitespace }) {
+            return false
+        }
+        return !isIPv4Address(clean)
+    }
+
+    private static func compactSingle(_ clean: String) -> String {
+        guard isCompactableHostname(clean) else { return clean }
+
+        var working = clean
+        if let localRange = working.range(of: localSuffix, options: [.caseInsensitive, .anchored, .backwards]) {
+            let prefix = working[..<localRange.lowerBound]
+            if prefix.count >= minKeptPrefixLength && !prefix.hasSuffix(".") {
+                working = String(prefix)
+            }
+        }
+
+        if working.count > maxFullFqdnLength {
+            let parts = working.split(separator: ".", omittingEmptySubsequences: false)
+            if parts.count >= minFqdnLabelCount,
+               parts.allSatisfy({ !$0.isEmpty }),
+               let first = parts.first,
+               first.count >= minKeptPrefixLength {
+                return String(first)
+            }
+        }
+        return working
+    }
+
+    private static func stripSharedTrailingDomainLabels(_ target: String, peers: [String]) -> String {
+        let targetParts = target.split(separator: ".", omittingEmptySubsequences: false)
+        guard targetParts.count > 1, targetParts.allSatisfy({ !$0.isEmpty }) else {
+            return target
+        }
+        var sharedSuffixCount = targetParts.count - 1
+        for peer in peers {
+            let peerParts = peer.split(separator: ".", omittingEmptySubsequences: false)
+            guard peerParts.count > 1, peerParts.allSatisfy({ !$0.isEmpty }) else {
+                return target
+            }
+            let maxComparable = min(sharedSuffixCount, peerParts.count - 1)
+            var matched = 0
+            while matched < maxComparable,
+                  targetParts[targetParts.count - 1 - matched].lowercased()
+                    == peerParts[peerParts.count - 1 - matched].lowercased() {
+                matched += 1
+            }
+            sharedSuffixCount = matched
+            if sharedSuffixCount == 0 {
+                return target
+            }
+        }
+        let kept = targetParts.prefix(targetParts.count - sharedSuffixCount).joined(separator: ".")
+        return kept.count >= minKeptPrefixLength ? kept : target
+    }
+
+    private static func endpointDisambiguationLabel(for host: OrbitHostLabelInput) -> String? {
+        guard let raw = host.fallbackEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let normalized = raw.contains("://") ? raw : "http://\(raw)"
+        guard let url = URL(string: normalized),
+              let parsedHost = url.host,
+              !parsedHost.isEmpty else {
+            return nil
+        }
+        if let port = url.port, (1...Int(UInt16.max)).contains(port) {
+            return OrbitEndpointLogic.disambiguationSuffix(
+                hostId: host.hostId,
+                remotePort: UInt16(port),
+                directEndpoints: [normalized]
+            )
+        }
+        return parsedHost
+    }
+
+    private static func uniqueShortHostIdTags(
+        for hostIds: [String],
+        baseLabels: [String],
+        forbiddenLower: Set<String>
+    ) -> [String] {
+        let cleaned = hostIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        func isValid(_ tags: [String]) -> Bool {
+            guard tags.allSatisfy({ !$0.isEmpty }) else { return false }
+            var seen: Set<String> = []
+            seen.reserveCapacity(tags.count)
+            for (index, tag) in tags.enumerated() {
+                let fullLower = "\(baseLabels[index]) #\(tag)".lowercased()
+                if forbiddenLower.contains(fullLower) || !seen.insert(fullLower).inserted {
+                    return false
+                }
+            }
+            return true
+        }
+
+        let prefix4 = cleaned.map { String($0.prefix(4)) }
+        if isValid(prefix4) { return prefix4 }
+
+        if cleaned.allSatisfy({ $0.count >= 4 }) {
+            let suffix4 = cleaned.map { String($0.suffix(4)) }
+            if isValid(suffix4) { return suffix4 }
+        }
+
+        let maxLen = cleaned.map(\.count).max() ?? 0
+        for length in [6, 8, 12, 16, maxLen] where length > 4 {
+            let candidate = cleaned.map { String($0.prefix(length)) }
+            if isValid(candidate) { return candidate }
+        }
+
+        return cleaned
+    }
+
+    private static func isIPv4Address(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for part in parts {
+            guard !part.isEmpty,
+                  part.count <= 3,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let val = Int(part),
+                  (0...255).contains(val) else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+// MARK: - Drawer Swipe vs Horizontal Scroll Gesture Arbitration (Parity-2)
+
+public enum OrbitDrawerPanLock: Equatable, Sendable {
+    case undecided
+    case allowDrawer
+    case lockToHorizontalScroll
+}
+
+public enum OrbitDrawerGestureArbitration {
+    public static let leftEdgeEpsilon: Double = 0.5
+    private static let horizontalDominanceRatio: Double = 1.15
+
+    /// Evaluates the opening pan gesture at touch-start / first movement:
+    /// - When a competing horizontal scroller is scrolled past `leftEdgeEpsilon` (`> 0.5pt`), locks the
+    ///   entire gesture to horizontal scroll so mid-stroke reversals past `0` never yank the drawer open.
+    /// - When the user first swipes deeper into the horizontal scroller (`forwardDx < -0.5`), locks the
+    ///   entire gesture to horizontal scroll even if the finger later reverses without lifting.
+    /// - When resting at the leading edge (`<= 0.5pt`) with a fresh forward horizontal swipe
+    ///   (`forwardDx > 0 && |dx| > |dy| * 1.15`), allows the sidebar drawer to open.
+    public static func evaluateOpenStart(
+        hasHorizontalScroller: Bool,
+        scrollerLeadingOffset: Double,
+        dx: Double,
+        dy: Double,
+        isRTL: Bool = false
+    ) -> OrbitDrawerPanLock {
+        guard dx.isFinite, dy.isFinite else { return .undecided }
+        let forwardDx = isRTL ? -dx : dx
+        let isHorizontalDominant = abs(dx) > abs(dy) * horizontalDominanceRatio
+
+        guard hasHorizontalScroller else {
+            return (forwardDx > 0 && isHorizontalDominant) ? .allowDrawer : .undecided
+        }
+        if !scrollerLeadingOffset.isFinite || scrollerLeadingOffset > leftEdgeEpsilon {
+            return .lockToHorizontalScroll
+        }
+        if forwardDx < -leftEdgeEpsilon {
+            return .lockToHorizontalScroll
+        }
+        if forwardDx > 0 && isHorizontalDominant && scrollerLeadingOffset <= leftEdgeEpsilon {
+            return .allowDrawer
+        }
+        return .undecided
+    }
+
+    /// Symmetric arbitration rule for closing an already-open sidebar drawer over a horizontal scroller.
+    public static func evaluateCloseStart(
+        hasHorizontalScroller: Bool,
+        scrollerTrailingOffset: Double,
+        dx: Double,
+        dy: Double,
+        isRTL: Bool = false
+    ) -> OrbitDrawerPanLock {
+        guard dx.isFinite, dy.isFinite else { return .undecided }
+        let forwardDx = isRTL ? -dx : dx
+        let backwardDx = -forwardDx
+        let isHorizontalDominant = abs(dx) > abs(dy) * horizontalDominanceRatio
+
+        guard hasHorizontalScroller else {
+            return (backwardDx > 0 && isHorizontalDominant) ? .allowDrawer : .undecided
+        }
+        if !scrollerTrailingOffset.isFinite || scrollerTrailingOffset > leftEdgeEpsilon {
+            return .lockToHorizontalScroll
+        }
+        if backwardDx < -leftEdgeEpsilon {
+            return .lockToHorizontalScroll
+        }
+        if backwardDx > 0 && isHorizontalDominant && scrollerTrailingOffset <= leftEdgeEpsilon {
+            return .allowDrawer
+        }
+        return .undecided
+    }
+
+    /// Returns `true` when `locationX` lies within the interactive drawer edge band
+    /// expanded by the corresponding physical safe-area inset (notch / Dynamic Island in landscape).
+    /// In LTR (`isRTL == false`), checks `[0, safeAreaLeading + edgeWidth]`.
+    /// In RTL (`isRTL == true`), checks `[containerWidth - (safeAreaTrailing + edgeWidth), containerWidth]`.
+    public static func isWithinSafeEdge(
+        locationX: Double,
+        containerWidth: Double,
+        safeAreaLeading: Double,
+        safeAreaTrailing: Double,
+        edgeWidth: Double,
+        isRTL: Bool = false
+    ) -> Bool {
+        guard locationX.isFinite,
+              containerWidth.isFinite,
+              safeAreaLeading.isFinite,
+              safeAreaTrailing.isFinite,
+              edgeWidth.isFinite,
+              containerWidth > 0,
+              edgeWidth > 0,
+              locationX >= 0,
+              locationX <= containerWidth else {
+            return false
+        }
+        if isRTL {
+            let inset = max(0, safeAreaTrailing)
+            return locationX >= max(0, containerWidth - (inset + edgeWidth))
+        }
+        let inset = max(0, safeAreaLeading)
+        return locationX <= min(containerWidth, inset + edgeWidth)
+    }
+}
+
+// MARK: - Context Window Occupancy Logic (Parity-6)
+
+public enum OrbitOccupancyTier: Equatable, Sendable {
+    case normal
+    case warning
+    case critical
+}
+
+public enum OrbitContextOccupancyLogic {
+    public static let warningThreshold: Double = 70.0
+    public static let criticalThreshold: Double = 90.0
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    /// Classifies raw occupancy percentage: `>= 90` critical, `>= 70` warning, else normal.
+    public static func tier(forPercent percent: Double) -> OrbitOccupancyTier {
+        guard percent.isFinite else { return .normal }
+        if percent >= criticalThreshold { return .critical }
+        if percent >= warningThreshold { return .warning }
+        return .normal
+    }
+
+    /// Rounds and clamps `percent` safely into `0...100`. Non-finite `NaN` yields `0`.
+    public static func clampedPercent(_ percent: Double) -> Int {
+        guard !percent.isNaN else { return 0 }
+        if percent <= 0 { return 0 }
+        if percent >= 100 { return 100 }
+        return Int(percent.rounded())
+    }
+
+    /// Returns an SF Symbol name available since iOS 16.0 matching the occupancy tier.
+    public static func symbolName(forPercent percent: Double) -> String {
+        switch tier(forPercent: percent) {
+        case .critical:
+            return "gauge.high"
+        case .warning:
+            return "gauge.medium"
+        case .normal:
+            return "gauge.low"
+        }
+    }
+
+    /// Formats a token count compactly using POSIX decimal punctuation (e.g. `850`, `12.4k`, `1.2M`).
+    public static func formatTokenCount(_ tokens: UInt64) -> String {
+        if tokens >= 999_950 {
+            return String(format: "%.1fM", locale: posixLocale, Double(tokens) / 1_000_000.0)
+        }
+        if tokens >= 1_000 {
+            return String(format: "%.1fk", locale: posixLocale, Double(tokens) / 1_000.0)
+        }
+        return "\(tokens)"
     }
 }

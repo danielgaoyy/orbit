@@ -8,37 +8,42 @@ import {
 } from '../../model/stores/OrbitSidePanelStore';
 import {
   OrbitTokens,
+  orbitInteractiveRowBg,
   orbitTextMeta,
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
 import { OrbitIcon } from '../common/OrbitCommonControls';
 
+export function isSidePanelKindSystemSymbol(kind: OrbitSidePanelKind): boolean {
+  return kind !== 'terminal';
+}
+
 export function resolveSidePanelKindSymbol(kind: OrbitSidePanelKind): Resource {
   if (kind === 'review') {
-    return $r('app.media.ic_lucide_file_diff');
+    return $r('sys.symbol.difference');
   }
   if (kind === 'files') {
-    return $r('app.media.ic_lucide_file');
+    return $r('sys.symbol.folder');
   }
   if (kind === 'file') {
-    return $r('app.media.ic_lucide_file_code_2');
+    return $r('sys.symbol.code_square');
   }
   if (kind === 'terminal') {
     return $r('app.media.ic_lucide_square_terminal');
   }
   if (kind === 'board') {
-    return $r('app.media.ic_lucide_file_text');
+    return $r('sys.symbol.doc_text');
   }
   if (kind === 'side_question') {
-    return $r('app.media.ic_lucide_message_circle_question');
+    return $r('sys.symbol.questionmark_circle');
   }
   if (kind === 'subagent') {
-    return $r('app.media.ic_lucide_users');
+    return $r('sys.symbol.person_2');
   }
   if (kind === 'peer') {
-    return $r('app.media.ic_lucide_columns_2');
+    return $r('sys.symbol.rectangle_split_1x2');
   }
-  return $r('app.media.ic_lucide_layout_list');
+  return $r('sys.symbol.list_bullet_square');
 }
 
 export function resolveSidePanelKindTitleRes(kind: OrbitSidePanelKind): Resource | null {
@@ -76,6 +81,18 @@ export struct OrbitSidePanelTabBar {
   @Local private sidePanelStore: OrbitSidePanelStore = orbitRuntime().sidePanelStore;
   private tabScroller: Scroller = new Scroller();
   private lastScrolledActiveTabId: string = '';
+  private scrollTimerId: number = -1;
+
+  private clearScrollTimer(): void {
+    if (this.scrollTimerId !== -1) {
+      clearTimeout(this.scrollTimerId);
+      this.scrollTimerId = -1;
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.clearScrollTimer();
+  }
 
   @Computed
   get tabs(): OrbitSidePanelTab[] {
@@ -90,7 +107,12 @@ export struct OrbitSidePanelTabBar {
   @Monitor('sidePanelStore.stateRevision')
   onSidePanelTabsChanged(_mon: IMonitor): void {
     const activeId = this.activeTabId;
-    if (activeId.length === 0 || activeId === this.lastScrolledActiveTabId) {
+    if (activeId.length === 0) {
+      this.clearScrollTimer();
+      this.lastScrolledActiveTabId = '';
+      return;
+    }
+    if (activeId === this.lastScrolledActiveTabId) {
       return;
     }
     this.lastScrolledActiveTabId = activeId;
@@ -101,10 +123,15 @@ export struct OrbitSidePanelTabBar {
         break;
       }
     }
+    this.clearScrollTimer();
     if (idx < 0) {
       return;
     }
-    setTimeout(() => {
+    this.scrollTimerId = setTimeout((): void => {
+      this.scrollTimerId = -1;
+      if (this.tabs.length === 0) {
+        return;
+      }
       try {
         if (idx === 0) {
           this.tabScroller.scrollEdge(Edge.Start);
@@ -134,29 +161,57 @@ export struct OrbitSidePanelTabBar {
     return tab.title;
   }
 
+  private resolveTabAccessibilityTitle(tab: OrbitSidePanelTab): string {
+    const label: ResourceStr = this.resolveTabDisplayLabel(tab);
+    if (typeof label === 'string') {
+      return label;
+    }
+    return this.store.resolveResourceText(label, tab.title);
+  }
+
   private isTabUnseen(tabId: string): boolean {
     return this.store.sidePanelStore.activeSnapshot.unseenTabIds.indexOf(tabId) >= 0;
   }
 
   build() {
     Column({ space: 0 }) {
-      Row({ space: OrbitTokens.SPACE_XS }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
         Stack({ alignContent: Alignment.End }) {
           Scroll(this.tabScroller) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
+            Row({ space: OrbitTokens.SPACE_SM }) {
               ForEach(
                 this.tabs,
-                (tab: OrbitSidePanelTab) => {
+                (tab: OrbitSidePanelTab): void => {
                   Row({ space: OrbitTokens.SPACE_XS }) {
-                    OrbitIcon({
-                      icon: tab.kind === 'file' && tab.path !== null && tab.path.trim().length > 0
-                        ? resolveSemanticFileSymbol(basenameOfPath(tab.path))
-                        : resolveSidePanelKindSymbol(tab.kind),
-                      iconSize: 13,
-                      iconColor: this.activeTabId === tab.tabId
-                        ? this.store.palette.iconPrimary
-                        : this.store.palette.iconSecondary
-                    })
+                    if (tab.kind === 'file' && tab.path !== null && tab.path.trim().length > 0) {
+                      OrbitIcon({
+                        icon: resolveSemanticFileSymbol(basenameOfPath(tab.path)),
+                        iconSize: 13,
+                        iconColor: this.activeTabId === tab.tabId
+                          ? this.store.palette.iconPrimary
+                          : this.store.palette.iconSecondary
+                      })
+                    } else if (isSidePanelKindSystemSymbol(tab.kind)) {
+                      SymbolGlyph(resolveSidePanelKindSymbol(tab.kind))
+                        .fontSize(14)
+                        .minFontScale(1)
+                        .maxFontScale(1)
+                        .fontColor([
+                          this.activeTabId === tab.tabId
+                            ? this.store.palette.iconPrimary
+                            : this.store.palette.iconSecondary
+                        ])
+                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                        .flexShrink(0)
+                    } else {
+                      OrbitIcon({
+                        icon: resolveSidePanelKindSymbol(tab.kind),
+                        iconSize: 13,
+                        iconColor: this.activeTabId === tab.tabId
+                          ? this.store.palette.iconPrimary
+                          : this.store.palette.iconSecondary
+                      })
+                    }
 
                     Text(this.resolveTabDisplayLabel(tab))
                       .attributeModifier(
@@ -182,36 +237,47 @@ export struct OrbitSidePanelTabBar {
 
                     if (tab.closable) {
                       Button({ type: ButtonType.Circle, stateEffect: true }) {
-                        OrbitIcon({
-                          icon: $r('app.media.ic_lucide_x'),
-                          iconSize: 11,
-                          iconColor: this.store.palette.fgMuted
-                        })
+                        SymbolGlyph($r('sys.symbol.xmark'))
+                          .fontSize(12)
+                          .minFontScale(1)
+                          .maxFontScale(1)
+                          .fontColor([this.store.palette.fgMuted])
+                          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                       }
-                      .width(28)
-                      .height(28)
-                      .responseRegion({ x: -6, y: -6, width: 40, height: 40 })
+                      .width(OrbitTokens.CONTROL_PILL_MD)
+                      .height(OrbitTokens.CONTROL_PILL_MD)
+                      .responseRegion({
+                        x: -4,
+                        y: -4,
+                        width: OrbitTokens.HIT_COMPACT,
+                        height: OrbitTokens.HIT_COMPACT
+                      })
                       .padding(0)
                       .backgroundColor(Color.Transparent)
-                      .accessibilityText($r('app.string.a11y_close_tab', tab.title))
-                      .onClick(() => {
+                      .accessibilityText(
+                        $r('app.string.a11y_close_tab', this.resolveTabAccessibilityTitle(tab))
+                      )
+                      .onClick((): void => {
                         this.store.sidePanelStore.close(tab.tabId);
-                        this.store.triggerHaptic('selection');
+                        this.store.triggerHapticPreset('selection');
                       })
                     }
                   }
-                  .constraintSize({ minHeight: 36 })
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                   .padding({
-                    left: OrbitTokens.SPACE_SM,
-                    right: tab.closable ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_SM,
+                    left: OrbitTokens.SPACE_MD,
+                    right: tab.closable ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_MD,
                     top: OrbitTokens.SPACE_XS,
                     bottom: OrbitTokens.SPACE_XS
                   })
                   .borderRadius(OrbitTokens.RADIUS_XL)
-                  .backgroundColor(
-                    this.activeTabId === tab.tabId
-                      ? this.store.palette.elevated
-                      : this.store.palette.subtleSurface
+                  .attributeModifier(
+                    orbitInteractiveRowBg(
+                      this.activeTabId === tab.tabId
+                        ? this.store.palette.elevated
+                        : this.store.palette.subtleSurface,
+                      this.store.palette.headerBtnPressed
+                    )
                   )
                   .border({
                     width: OrbitTokens.HAIRLINE,
@@ -220,9 +286,10 @@ export struct OrbitSidePanelTabBar {
                       : Color.Transparent
                   })
                   .alignItems(VerticalAlign.Center)
-                  .onClick(() => {
+                  .accessibilitySelected(this.activeTabId === tab.tabId)
+                  .onClick((): void => {
                     this.store.sidePanelStore.activate(tab.tabId);
-                    this.store.triggerHaptic('selection');
+                    this.store.triggerHapticPreset('selection');
                   })
                 },
                 (tab: OrbitSidePanelTab): string => tab.tabId
@@ -255,13 +322,17 @@ export struct OrbitSidePanelTabBar {
 
         // Pinned `+` Launchpad button (always reachable regardless of open tab count)
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_plus'),
-            iconSize: 15,
-            iconColor: this.activeTabId.length === 0
-              ? this.store.palette.onAccent
-              : this.store.palette.iconPrimary
-          })
+          SymbolGlyph($r('sys.symbol.plus'))
+            .fontSize(OrbitTokens.MENU_SYMBOL_SIZE)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontWeight(FontWeight.Medium)
+            .fontColor([
+              this.activeTabId.length === 0
+                ? this.store.palette.onAccent
+                : this.store.palette.iconPrimary
+            ])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -272,17 +343,19 @@ export struct OrbitSidePanelTabBar {
             : this.store.palette.subtleSurface
         )
         .accessibilityText($r('app.string.a11y_open_panel_launchpad'))
-        .onClick(() => {
+        .accessibilitySelected(this.activeTabId.length === 0)
+        .onClick((): void => {
           this.store.sidePanelStore.openLaunchpad();
-          this.store.triggerHaptic('selection');
+          this.store.triggerHapticPreset('selection');
         })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
-          })
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(OrbitTokens.MENU_SYMBOL_SIZE)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([this.store.palette.iconPrimary])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -290,7 +363,7 @@ export struct OrbitSidePanelTabBar {
         .backgroundColor(this.store.palette.subtleSurface)
         .margin({ right: OrbitTokens.SPACE_MD })
         .accessibilityText($r('app.string.a11y_close_side_panel'))
-        .onClick(() => {
+        .onClick((): void => {
           this.onClosePanel();
         })
       }

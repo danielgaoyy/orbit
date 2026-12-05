@@ -4,6 +4,7 @@ import {
   BriefingDecisionDto,
   BriefingHostDto,
   BriefingWaitItemDto,
+  HostDetailDto,
   PersonalAgentActivityEntryDto,
   PersonalAgentBriefingDto,
   formatProviderLabel
@@ -14,19 +15,27 @@ import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitPersonalAgentStore } from '../../model/stores/OrbitPersonalAgentStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
+  orbitInteractiveRowBg,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitDisclosureChevron, OrbitIcon, OrbitSpinner } from '../common/OrbitCommonControls';
+import {
+  OrbitDisclosureChevron,
+  OrbitHeaderIconButton,
+  OrbitSheetHeader,
+  OrbitSpinner
+} from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
+  buildProviderModelLabelIndex,
   resolveAgentEffortDisplay,
   resolveAgentFallbackLabel,
-  resolveCompactAgentModelLabel
+  resolveCompactAgentModelLabelFromIndex
 } from '../common/OrbitAgentListItem';
 import {
   OrbitAvatarSeedKeyed,
@@ -50,21 +59,637 @@ import {
   selectConfirmedArchivableWorkers,
   snapshotBatchApprovalTargets
 } from './PersonalAgentBriefingModel';
-import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
+import {
+  OrbitPullRefreshController,
+  settleSettingsPullRefreshWork
+} from '../settings/OrbitSettingsNavModel';
 
 const DEFAULT_VISIBLE_WORKERS: number = 5;
 const DEFAULT_VISIBLE_WAITING: number = 3;
 const DEFAULT_VISIBLE_ACTIVITY: number = 5;
+
+const HIT_ICON_36_REGION: Rectangle = {
+  x: -2,
+  y: -2,
+  width: OrbitTokens.HIT_COMPACT,
+  height: OrbitTokens.HIT_COMPACT
+};
+
+const HIT_PILL_32_REGION: Rectangle = {
+  x: 0,
+  y: -4,
+  width: '100%',
+  height: OrbitTokens.HIT_COMPACT
+};
+
+const HIT_PILL_36_REGION: Rectangle = {
+  x: 0,
+  y: -2,
+  width: '100%',
+  height: OrbitTokens.HIT_COMPACT
+};
 
 interface BriefingAvatarSeedItem extends OrbitAvatarSeedKeyed {
   readonly key: string;
   readonly agentId: string;
 }
 
+interface BriefingHostLookupIndex {
+  readonly agentsByHost: Map<string, Map<string, AgentCardDto>>;
+  readonly modelIndexByHost: Map<string, Map<string, Map<string, string>>>;
+}
+
+interface ProjectedNeedsYouItem {
+  readonly key: string;
+  readonly decision: BriefingDecisionDto;
+  readonly title: string;
+  readonly status: string;
+  readonly tone: string;
+  readonly characterId: string;
+  readonly provider: string;
+  readonly modelLabel: string;
+  readonly effortLabel: string;
+  readonly agentLabel: string;
+  readonly statusLabel: Resource;
+  readonly secondaryMeta: string;
+  readonly elapsedText: ResourceStr;
+  readonly riskLevelTrimmed: string;
+  readonly riskBadgeLabel: Resource;
+  readonly riskBadgeFg: ResourceColor;
+  readonly riskBadgeBg: ResourceColor;
+  readonly summaryText: string;
+  readonly hasRecommendation: boolean;
+  readonly recIsDeny: boolean;
+  readonly recReasonText: string;
+  readonly hasPermissionActions: boolean;
+  readonly isPlan: boolean;
+}
+
+interface ProjectedBriefingWorkerItem {
+  readonly rowKey: string;
+  readonly hostId: string;
+  readonly agentId: string;
+  readonly title: string;
+  readonly status: string;
+  readonly characterId: string;
+  readonly provider: string;
+  readonly modelLabel: string;
+  readonly effortLabel: string;
+  readonly agentLabel: string;
+  readonly secondaryMeta: string;
+  readonly elapsedText: ResourceStr;
+  readonly indentLevel: number;
+  readonly depth: number;
+}
+
+interface ProjectedWaitingItem {
+  readonly key: string;
+  readonly item: BriefingWaitItemDto;
+  readonly symbol: Resource;
+  readonly iconColor: ResourceColor;
+  readonly hasCountdown: boolean;
+  readonly countdownText: ResourceStr;
+  readonly detailText: string;
+}
+
+interface ProjectedActivityItem {
+  readonly key: string;
+  readonly entryKey: string;
+  readonly entry: PersonalAgentActivityEntryDto;
+  readonly isDeny: boolean;
+  readonly elapsedText: ResourceStr;
+  readonly actorLabel: Resource;
+  readonly reasonText: string;
+  readonly expandable: boolean;
+  readonly hasAgentLink: boolean;
+}
+
+interface BriefingFlatRow {
+  readonly key: string;
+  readonly kind: string;
+  readonly topGapVp: number;
+  readonly needsYou: ProjectedNeedsYouItem | null;
+  readonly worker: ProjectedBriefingWorkerItem | null;
+  readonly waiting: ProjectedWaitingItem | null;
+  readonly activity: ProjectedActivityItem | null;
+  readonly sectionId: string;
+  readonly expanded: boolean;
+  readonly hiddenCount: number;
+}
+
+function makeFlatRow(
+  key: string,
+  kind: string,
+  topGapVp: number,
+  needsYou: ProjectedNeedsYouItem | null = null,
+  worker: ProjectedBriefingWorkerItem | null = null,
+  waiting: ProjectedWaitingItem | null = null,
+  activity: ProjectedActivityItem | null = null,
+  sectionId: string = '',
+  expanded: boolean = false,
+  hiddenCount: number = 0
+): BriefingFlatRow {
+  return {
+    key: key,
+    kind: kind,
+    topGapVp: topGapVp,
+    needsYou: needsYou,
+    worker: worker,
+    waiting: waiting,
+    activity: activity,
+    sectionId: sectionId,
+    expanded: expanded,
+    hiddenCount: hiddenCount
+  };
+}
+
+function isHighRiskLevel(riskLevel: string | null): boolean {
+  if (riskLevel === null) {
+    return false;
+  }
+  const lower = riskLevel.trim().toLowerCase();
+  return lower === 'high' || lower === 'critical';
+}
+
+function resolveRiskBadgeResource(riskLevel: string | null): Resource {
+  const lower = (riskLevel ?? '').trim().toLowerCase();
+  if (lower === 'critical') {
+    return $r('app.string.approval_criticalRisk');
+  }
+  if (lower === 'high') {
+    return $r('app.string.approval_highRisk');
+  }
+  if (lower === 'medium') {
+    return $r('app.string.approval_mediumRisk');
+  }
+  return $r('app.string.briefing_lowRisk');
+}
+
+function resolveRiskBadgeTextColor(riskLevel: string | null): ResourceColor {
+  const lower = (riskLevel ?? '').trim().toLowerCase();
+  if (lower === 'critical' || lower === 'high') {
+    return ORBIT_COLOR.statusDanger;
+  }
+  if (lower === 'medium') {
+    return ORBIT_COLOR.statusWarning;
+  }
+  return ORBIT_COLOR.statusDirect;
+}
+
+function resolveRiskBadgeBgColor(riskLevel: string | null): ResourceColor {
+  const lower = (riskLevel ?? '').trim().toLowerCase();
+  if (lower === 'critical' || lower === 'high') {
+    return ORBIT_COLOR.statusDangerSoft;
+  }
+  if (lower === 'medium') {
+    return ORBIT_COLOR.statusWarningSoft;
+  }
+  return ORBIT_COLOR.statusDirectSoft;
+}
+
+function resolveActorLabelResource(actor: string): Resource {
+  if (actor === 'personal_agent') {
+    return $r('app.string.briefing_actorPersonalAgent');
+  }
+  if (actor === 'guardian_tier1') {
+    return $r('app.string.briefing_actorGuardian');
+  }
+  return $r('app.string.briefing_actorRule');
+}
+
+function resolveBriefingTemplateId(row: BriefingFlatRow): string {
+  if (
+    row.kind === 'needs_you_card' ||
+    row.kind === 'worker_row' ||
+    row.kind === 'waiting_row' ||
+    row.kind === 'activity_row' ||
+    row.kind === 'show_more'
+  ) {
+    return row.kind;
+  }
+  return '';
+}
+
+@ComponentV2
+struct BriefingNeedsYouCardView {
+  @Param @Require item: ProjectedNeedsYouItem;
+  @Event onOpenSession: () => void = (): void => {};
+  @Event onOpenDiff: () => void = (): void => {};
+  @Event onResolveDecision: (decision: string) => void = (_decision: string): void => {};
+  @Event onOpenAction: () => void = (): void => {};
+
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  aboutToRecycle(): void {}
+
+  build() {
+    Column({ space: OrbitTokens.SPACE_SM }) {
+      OrbitAgentListItem({
+        variant: 'row',
+        compactHeader: true,
+        title: this.item.title,
+        status: this.item.status,
+        tone: this.item.tone,
+        characterId: this.item.characterId,
+        avatarSeedKey: this.item.decision.agent_id,
+        provider: this.item.provider,
+        modelLabel: this.item.modelLabel,
+        effortLabel: this.item.effortLabel,
+        agentLabel: this.item.agentLabel,
+        statusLabel: this.item.statusLabel,
+        secondaryMeta: this.item.secondaryMeta,
+        titleTrailingText: this.item.elapsedText,
+        surfaceColor: ORBIT_COLOR.listCard,
+        triggerHaptic: true,
+        onItemClick: (): void => {
+          this.onOpenSession();
+        }
+      })
+
+      Column({ space: OrbitTokens.SPACE_SM }) {
+        if (this.item.riskLevelTrimmed.length > 0) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Text(this.item.riskBadgeLabel)
+              .attributeModifier(orbitTextMeta(this.item.riskBadgeFg, FontWeight.Medium))
+              .padding({
+                left: OrbitTokens.SPACE_SM,
+                right: OrbitTokens.SPACE_SM,
+                top: OrbitTokens.SPACE_MICRO,
+                bottom: OrbitTokens.SPACE_MICRO
+              })
+              .borderRadius(OrbitTokens.RADIUS_XS)
+              .backgroundColor(this.item.riskBadgeBg)
+          }
+          .width('100%')
+        }
+
+        if (this.item.summaryText.length > 0) {
+          Text(this.item.summaryText)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+
+        if (this.item.hasRecommendation) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            SymbolGlyph($r('sys.symbol.AI_person'))
+              .fontSize(13)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontWeight(FontWeight.Normal)
+              .fontColor([ORBIT_COLOR.iconPrimary])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+              .accessibilityLevel('no')
+
+            Column({ space: OrbitTokens.SPACE_MICRO }) {
+              Text(
+                this.item.recIsDeny
+                  ? $r('app.string.briefing_paRecommendDeny')
+                  : $r('app.string.briefing_paRecommendAllow')
+              )
+                .attributeModifier(
+                  orbitTextMeta(
+                    this.item.recIsDeny ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.statusDirect,
+                    FontWeight.Medium
+                  )
+                )
+              if (this.item.recReasonText.length > 0) {
+                Text(this.item.recReasonText)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding(OrbitTokens.SPACE_SM)
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .backgroundColor(ORBIT_COLOR.recessed)
+          .alignItems(VerticalAlign.Top)
+        }
+
+        Flex({
+          wrap: FlexWrap.Wrap,
+          justifyContent: FlexAlign.End,
+          space: {
+            main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+            cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+          }
+        }) {
+          Button($r('app.string.briefing_openDiffPreview'), { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface))
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .responseRegion(HIT_PILL_36_REGION)
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick((): void => {
+              this.onOpenDiff();
+            })
+
+          if (this.item.hasPermissionActions) {
+            Button($r('app.string.approval_deny'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.statusDangerSoft))
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
+              .responseRegion(HIT_PILL_36_REGION)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick((): void => {
+                this.onResolveDecision('deny');
+              })
+
+            Button($r('app.string.approval_allow'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
+              .responseRegion(HIT_PILL_36_REGION)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick((): void => {
+                this.onResolveDecision('allow');
+              })
+          }
+
+          Button(
+            this.item.isPlan
+              ? $r('app.string.briefing_reviewAction')
+              : $r('app.string.briefing_viewAction'),
+            { type: ButtonType.Capsule, stateEffect: true }
+          )
+            .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .responseRegion(HIT_PILL_36_REGION)
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick((): void => {
+              this.onOpenAction();
+            })
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .padding(OrbitTokens.SPACE_MD)
+    .borderRadius(OrbitTokens.RADIUS_XL)
+    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+@ComponentV2
+struct BriefingWaitingRowView {
+  @Param @Require row: ProjectedWaitingItem;
+  @Event onSelect: () => void = (): void => {};
+
+  aboutToRecycle(): void {}
+
+  build() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      SymbolGlyph(this.row.symbol)
+        .fontSize(14)
+        .minFontScale(1)
+        .maxFontScale(1)
+        .fontWeight(FontWeight.Normal)
+        .fontColor([this.row.iconColor])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .flexShrink(0)
+        .accessibilityLevel('no')
+
+      Column({ space: OrbitTokens.SPACE_MICRO }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Text(this.row.item.title)
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          if (this.row.hasCountdown) {
+            Text(this.row.countdownText)
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
+              .flexShrink(0)
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.row.detailText.length > 0) {
+          Text(this.row.detailText)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_SM,
+      right: OrbitTokens.SPACE_SM,
+      top: OrbitTokens.SPACE_SM,
+      bottom: OrbitTokens.SPACE_SM
+    })
+    .borderRadius(OrbitTokens.RADIUS_MD)
+    .attributeModifier(orbitInteractiveRowBg(ORBIT_COLOR.recessed, ORBIT_COLOR.headerBtnPressed, true))
+    .hoverEffect(HoverEffect.Highlight)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .onClick((): void => {
+      this.onSelect();
+    })
+  }
+}
+
+@ComponentV2
+struct BriefingActivityRowView {
+  @Param @Require row: ProjectedActivityItem;
+  @Param isExpanded: boolean = false;
+  @Param reducedMotion: boolean = false;
+  @Event onToggleExpand: () => void = (): void => {};
+  @Event onOpenSession: () => void = (): void => {};
+
+  aboutToRecycle(): void {}
+
+  @Builder
+  private renderInner() {
+    SymbolGlyph(this.row.isDeny ? $r('sys.symbol.xmark') : $r('sys.symbol.checkmark'))
+      .fontSize(13)
+      .minFontScale(1)
+      .maxFontScale(1)
+      .fontWeight(FontWeight.Medium)
+      .fontColor([this.row.isDeny ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.statusDirect])
+      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      .margin({ top: OrbitTokens.SPACE_MICRO })
+      .flexShrink(0)
+      .accessibilityLevel('no')
+
+    Column({ space: OrbitTokens.SPACE_MICRO }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        Text(this.row.entry.agent_title)
+          .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        Text(this.row.elapsedText)
+          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgFaint))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .flexShrink(0)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(this.row.entry.summary)
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        Text(
+          this.row.isDeny
+            ? $r('app.string.briefing_decisionDenied')
+            : $r('app.string.briefing_decisionAllowed')
+        )
+          .attributeModifier(
+            orbitTextMeta(
+              this.row.isDeny ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.statusDirect,
+              FontWeight.Medium
+            )
+          )
+          .maxLines(1)
+          .flexShrink(0)
+
+        Text('·') // i18n-ignore
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+          .flexShrink(0)
+          .accessibilityLevel('no')
+
+        Text(this.row.actorLabel)
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+    .alignItems(HorizontalAlign.Start)
+    .layoutWeight(1)
+
+    if (this.row.hasAgentLink) {
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.arrow_up_right'))
+          .fontSize(13)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontWeight(FontWeight.Normal)
+          .fontColor([ORBIT_COLOR.fgMuted])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .accessibilityLevel('no')
+      }
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .padding(0)
+      .responseRegion(HIT_ICON_36_REGION)
+      .backgroundColor(Color.Transparent)
+      .hoverEffect(HoverEffect.Highlight)
+      .accessibilityText($r('app.string.briefing_openSession'))
+      .flexShrink(0)
+      .onClick((): void => {
+        this.onOpenSession();
+      })
+    }
+  }
+
+  build() {
+    if (this.row.expandable) {
+      Column({ space: OrbitTokens.SPACE_XS }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          this.renderInner()
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Top)
+
+        if (this.isExpanded) {
+          Text(this.row.reasonText)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .padding({ left: OrbitTokens.SPACE_SECTION, top: OrbitTokens.SPACE_MICRO })
+            .width('100%')
+            .transition(OrbitTheme.disclosureTransition(this.reducedMotion))
+        }
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_SM,
+        right: OrbitTokens.SPACE_XS,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .attributeModifier(
+        orbitInteractiveRowBg(
+          this.isExpanded ? ORBIT_COLOR.recessed : Color.Transparent,
+          ORBIT_COLOR.headerBtnPressed,
+          true
+        )
+      )
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick((): void => {
+        this.onToggleExpand();
+      })
+    } else {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        this.renderInner()
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_SM,
+        right: OrbitTokens.SPACE_XS,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .backgroundColor(Color.Transparent)
+      .hoverEffect(HoverEffect.None)
+      .alignItems(VerticalAlign.Top)
+    }
+  }
+}
+
 @ComponentV2
 export struct PersonalAgentBriefingPanel {
   @Param embedded: boolean = false;
-  @Event onClose: () => void = () => {};
+  @Event onClose: () => void = (): void => {};
 
   @Local private awayBannerDismissed: boolean = false;
   @Local private showAllInProgress: boolean = false;
@@ -80,14 +705,15 @@ export struct PersonalAgentBriefingPanel {
   @Local private expandedActivityKeys: string[] = [];
   @Local private isRefreshing: boolean = false;
   @Local private batchApproving: boolean = false;
+  @Local private timeAnchorMs: number = Date.now();
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private personalAgentStore: OrbitPersonalAgentStore = orbitRuntime().personalAgentStore;
   private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
-  private refreshTimerId: number = -1;
 
   aboutToAppear(): void {
+    this.timeAnchorMs = Date.now();
     // Reuse fresh briefing without scheduling a trailing duplicate RPC when entering PA + mounting panel.
     this.store.ensureFreshPersonalAgentBriefing();
     const pa = this.personalAgentRef;
@@ -103,10 +729,6 @@ export struct PersonalAgentBriefingPanel {
     // MUST ONLY clean up local component timers and NEVER overwrite `sinceLastVisitMs`.
     this.pullRefreshCtrl.unmount();
     this.isRefreshing = false;
-    if (this.refreshTimerId !== -1) {
-      clearTimeout(this.refreshTimerId);
-      this.refreshTimerId = -1;
-    }
   }
 
   @Monitor('fleetStore.selectedHostId', 'personalAgentStore.primaryRouterHostId')
@@ -117,9 +739,19 @@ export struct PersonalAgentBriefingPanel {
     }
   }
 
+  @Monitor('personalAgentStore.briefing', 'personalAgentStore.activity', 'fleetStore.hostDetailRevision')
+  onBriefingSnapshotUpdated(_mon: IMonitor): void {
+    this.timeAnchorMs = Date.now();
+  }
+
+  @Computed
+  get bodyHorizontalPad(): number {
+    return this.embedded ? OrbitTokens.SPACE_MD : OrbitTokens.SPACE_LG;
+  }
+
   @Computed
   get briefingData(): PersonalAgentBriefingDto | null {
-    return this.store.briefing;
+    return this.personalAgentStore.briefing;
   }
 
   @Computed
@@ -128,8 +760,8 @@ export struct PersonalAgentBriefingPanel {
     if (pa !== null && pa.host_id.length > 0 && pa.agent_id.length > 0) {
       return { hostId: pa.host_id, agentId: pa.agent_id };
     }
-    if (this.store.selectedHostId.length > 0 && this.store.selectedAgentId.length > 0) {
-      return { hostId: this.store.selectedHostId, agentId: this.store.selectedAgentId };
+    if (this.fleetStore.selectedHostId.length > 0 && this.store.selectedAgentId.length > 0) {
+      return { hostId: this.fleetStore.selectedHostId, agentId: this.store.selectedAgentId };
     }
     return null;
   }
@@ -159,13 +791,38 @@ export struct PersonalAgentBriefingPanel {
   }
 
   @Computed
+  get hostLookupIndex(): BriefingHostLookupIndex {
+    const _rev = this.fleetStore.hostDetailRevision;
+    const agentsByHost = new Map<string, Map<string, AgentCardDto>>();
+    const modelIndexByHost = new Map<string, Map<string, Map<string, string>>>();
+    if (_rev < 0) {
+      return { agentsByHost: agentsByHost, modelIndexByHost: modelIndexByHost };
+    }
+    const allDetails = this.fleetStore.getAllCachedHostDetails();
+    allDetails.forEach((detail: HostDetailDto, hostId: string): void => {
+      const agentMap = new Map<string, AgentCardDto>();
+      const agents = detail.agents ?? [];
+      for (let i = 0; i < agents.length; i += 1) {
+        agentMap.set(agents[i].agent_id, agents[i]);
+      }
+      agentsByHost.set(hostId, agentMap);
+      modelIndexByHost.set(hostId, buildProviderModelLabelIndex(detail.provider_catalogs ?? []));
+    });
+    return { agentsByHost: agentsByHost, modelIndexByHost: modelIndexByHost };
+  }
+
+  @Computed
   get partitionedWorkers(): PartitionedBriefingWorkers {
+    const _rev = this.fleetStore.hostDetailRevision;
     const b = this.briefingData;
+    const hostDetails = _rev >= 0
+      ? this.fleetStore.getAllCachedHostDetails()
+      : new Map<string, HostDetailDto>();
     return partitionBriefingWorkers(
       b !== null ? b.missions : [],
       b !== null ? b.other_active : [],
       this.needsYouItems,
-      this.store.fleetStore.getAllCachedHostDetails(),
+      hostDetails,
       b !== null ? (b.waiting ?? []) : []
     );
   }
@@ -193,7 +850,7 @@ export struct PersonalAgentBriefingPanel {
   @Computed
   get filteredActivity(): PersonalAgentActivityEntryDto[] {
     return filterActivityForPersonalAgent(
-      this.store.personalAgentActivity,
+      this.personalAgentStore.activity,
       this.briefingData,
       this.personalAgentRef
     );
@@ -204,7 +861,7 @@ export struct PersonalAgentBriefingPanel {
     return computeSinceLastVisitSummary(
       this.briefingData,
       this.filteredActivity,
-      this.store.personalAgentStore.sinceLastVisitMs
+      this.personalAgentStore.sinceLastVisitMs
     );
   }
 
@@ -241,13 +898,410 @@ export struct PersonalAgentBriefingPanel {
     );
   }
 
-  private resolveCharacterId(hostId: string, agentId: string): string {
-    const asset = this.characterByKey.get(briefingWorkerKey(hostId, agentId));
-    return asset !== undefined ? asset.id : '';
+  private lookupAgentCard(index: BriefingHostLookupIndex, hostId: string, agentId: string): AgentCardDto | null {
+    const map = index.agentsByHost.get(hostId);
+    if (map === undefined) {
+      return null;
+    }
+    return map.get(agentId) ?? null;
   }
 
-  private resolveLiveAgent(hostId: string, agentId: string): AgentCardDto | null {
-    const detail = this.store.fleetStore.getCachedHostDetail(hostId);
+  private lookupModelLabel(
+    index: BriefingHostLookupIndex,
+    hostId: string,
+    agent: AgentCardDto | null
+  ): string {
+    if (agent === null) {
+      return '';
+    }
+    const modelMap = index.modelIndexByHost.get(hostId);
+    return resolveCompactAgentModelLabelFromIndex(
+      agent,
+      modelMap !== undefined ? modelMap : new Map<string, Map<string, string>>()
+    );
+  }
+
+  private projectWorkerList(
+    prefix: string,
+    items: readonly PartitionedBriefingWorker[],
+    index: BriefingHostLookupIndex,
+    charMap: Map<string, OrbitSubagentAvatarAsset>,
+    multiHost: boolean,
+    nowMs: number
+  ): ProjectedBriefingWorkerItem[] {
+    const out: ProjectedBriefingWorkerItem[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      const w = item.worker;
+      const live = this.lookupAgentCard(index, w.host_id, w.agent_id);
+      const asset = charMap.get(briefingWorkerKey(w.host_id, w.agent_id));
+      const trimmedTitle = w.title.trim();
+      const fallbackLabel = resolveAgentFallbackLabel(live);
+      out.push({
+        rowKey: `${prefix}_${item.key}`,
+        hostId: w.host_id,
+        agentId: w.agent_id,
+        title: trimmedTitle.length > 0 ? trimmedTitle : w.agent_id,
+        status: item.status,
+        characterId: asset !== undefined ? asset.id : '',
+        provider: live !== null ? live.provider : w.provider,
+        modelLabel: this.lookupModelLabel(index, w.host_id, live),
+        effortLabel: resolveAgentEffortDisplay(live),
+        agentLabel: fallbackLabel.length > 0 ? fallbackLabel : formatProviderLabel(w.provider),
+        secondaryMeta: multiHost && (item.parentHostId === null || w.host_id !== item.parentHostId)
+          ? w.host_name
+          : '',
+        elapsedText: formatBriefingElapsedResource(w.updated_at_ms, nowMs),
+        indentLevel: item.indentLevel,
+        depth: item.depth
+      });
+    }
+    return out;
+  }
+
+  @Computed
+  get projectedNeedsYou(): ProjectedNeedsYouItem[] {
+    const list = this.needsYouItems;
+    if (list.length === 0) {
+      return [];
+    }
+    const index = this.hostLookupIndex;
+    const charMap = this.characterByKey;
+    const multiHost = this.hostItems.length > 1;
+    const nowMs = this.timeAnchorMs;
+    const out: ProjectedNeedsYouItem[] = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const dec = list[i];
+      const live = this.lookupAgentCard(index, dec.host_id, dec.agent_id);
+      const asset = charMap.get(briefingWorkerKey(dec.host_id, dec.agent_id));
+      const trimmedTitle = dec.agent_title.trim();
+      const riskTrim = dec.risk_level !== null ? dec.risk_level.trim() : '';
+      const isDanger = dec.kind === 'error' || isHighRiskLevel(dec.risk_level);
+      const rec = dec.router_recommendation;
+      const recReason = (rec !== null && rec.reason !== undefined && rec.reason !== null)
+        ? rec.reason.trim()
+        : '';
+      out.push({
+        key: `ny_${dec.key}`,
+        decision: dec,
+        title: trimmedTitle.length > 0 ? trimmedTitle : dec.agent_id,
+        status: dec.kind === 'error' ? 'failed' : 'awaiting_permission',
+        tone: isDanger ? 'danger' : 'warning',
+        characterId: asset !== undefined ? asset.id : '',
+        provider: live !== null ? live.provider : '',
+        modelLabel: this.lookupModelLabel(index, dec.host_id, live),
+        effortLabel: resolveAgentEffortDisplay(live),
+        agentLabel: resolveAgentFallbackLabel(live),
+        statusLabel: dec.kind === 'plan'
+          ? $r('app.string.briefing_planReviewBadge')
+          : (dec.kind === 'error'
+            ? $r('app.string.briefing_errorBadge')
+            : $r('app.string.overview_subagentApprovalRequired')),
+        secondaryMeta: multiHost ? dec.host_name : '',
+        elapsedText: formatBriefingElapsedResource(dec.updated_at_ms, nowMs),
+        riskLevelTrimmed: riskTrim,
+        riskBadgeLabel: resolveRiskBadgeResource(dec.risk_level),
+        riskBadgeFg: resolveRiskBadgeTextColor(dec.risk_level),
+        riskBadgeBg: resolveRiskBadgeBgColor(dec.risk_level),
+        summaryText: dec.summary.trim(),
+        hasRecommendation: rec !== null,
+        recIsDeny: rec !== null && rec.decision === 'deny',
+        recReasonText: recReason,
+        hasPermissionActions: dec.kind === 'permission' && dec.request_id !== null && dec.request_id.length > 0,
+        isPlan: dec.kind === 'plan'
+      });
+    }
+    return out;
+  }
+
+  @Computed
+  get projectedMissionWorkers(): ProjectedBriefingWorkerItem[] {
+    return this.projectWorkerList(
+      'prog_m',
+      this.inProgressPage.visibleMissionWorkers,
+      this.hostLookupIndex,
+      this.characterByKey,
+      this.hostItems.length > 1,
+      this.timeAnchorMs
+    );
+  }
+
+  @Computed
+  get projectedOtherWorkers(): ProjectedBriefingWorkerItem[] {
+    return this.projectWorkerList(
+      'prog_o',
+      this.inProgressPage.visibleOtherWorkers,
+      this.hostLookupIndex,
+      this.characterByKey,
+      this.hostItems.length > 1,
+      this.timeAnchorMs
+    );
+  }
+
+  @Computed
+  get projectedVisibleCompletedWorkers(): ProjectedBriefingWorkerItem[] {
+    const all = this.partitionedWorkers.completedWorkers;
+    const slice = this.showAllCompleted || all.length <= DEFAULT_VISIBLE_WORKERS
+      ? all
+      : all.slice(0, DEFAULT_VISIBLE_WORKERS);
+    return this.projectWorkerList(
+      'done',
+      slice,
+      this.hostLookupIndex,
+      this.characterByKey,
+      this.hostItems.length > 1,
+      this.timeAnchorMs
+    );
+  }
+
+  @Computed
+  get projectedVisibleWaiting(): ProjectedWaitingItem[] {
+    const all = this.waitingItems;
+    const limit = this.showAllWaiting ? all.length : Math.min(all.length, DEFAULT_VISIBLE_WAITING);
+    const nowMs = this.timeAnchorMs;
+    const out: ProjectedWaitingItem[] = [];
+    for (let i = 0; i < limit; i += 1) {
+      const item = all[i];
+      const hasCountdown = item.due_at_ms !== null && item.due_at_ms > 0;
+      const symbol = item.kind === 'timer'
+        ? $r('sys.symbol.alarm')
+        : (item.kind === 'goal' ? $r('sys.symbol.dart_target') : $r('sys.symbol.clock'));
+      const iconColor = item.kind === 'goal'
+        ? ORBIT_COLOR.statusDirect
+        : (item.kind === 'timer' ? ORBIT_COLOR.statusInfo : ORBIT_COLOR.fgMuted);
+      out.push({
+        key: `wait_${item.key}`,
+        item: item,
+        symbol: symbol,
+        iconColor: iconColor,
+        hasCountdown: hasCountdown,
+        countdownText: hasCountdown && item.due_at_ms !== null
+          ? formatWaitCountdownResource(item.due_at_ms, nowMs)
+          : '',
+        detailText: item.detail.trim()
+      });
+    }
+    return out;
+  }
+
+  @Computed
+  get projectedVisibleActivity(): ProjectedActivityItem[] {
+    const all = this.filteredActivity;
+    const limit = this.showAllActivity ? all.length : Math.min(all.length, DEFAULT_VISIBLE_ACTIVITY);
+    const nowMs = this.timeAnchorMs;
+    const out: ProjectedActivityItem[] = [];
+    for (let i = 0; i < limit; i += 1) {
+      const entry = all[i];
+      const reasonText = entry.reason.trim();
+      const entryKey = `${entry.seq}:${entry.timestamp_ms}`;
+      out.push({
+        key: `act_${entry.seq}_${entry.timestamp_ms}`,
+        entryKey: entryKey,
+        entry: entry,
+        isDeny: entry.decision.trim().toLowerCase() === 'deny',
+        elapsedText: formatBriefingElapsedResource(entry.timestamp_ms, nowMs),
+        actorLabel: resolveActorLabelResource(entry.actor),
+        reasonText: reasonText,
+        expandable: reasonText.length > 0,
+        hasAgentLink: entry.agent_id !== undefined && entry.agent_id !== null && entry.agent_id.length > 0
+      });
+    }
+    return out;
+  }
+
+  @Computed
+  get hasAnyWorkSection(): boolean {
+    return (
+      this.needsYouItems.length > 0 ||
+      this.partitionedWorkers.inProgressCount > 0 ||
+      this.waitingItems.length > 0 ||
+      this.partitionedWorkers.completedWorkers.length > 0 ||
+      this.filteredActivity.length > 0
+    );
+  }
+
+  @Computed
+  get flatBriefingRows(): BriefingFlatRow[] {
+    const rows: BriefingFlatRow[] = [];
+    const nextSectionGap = (): number => (rows.length === 0 ? 0 : OrbitTokens.SPACE_MD);
+
+    if (!this.awayBannerDismissed && this.sinceLastVisit.hasSummary) {
+      rows.push(makeFlatRow('away_banner', 'away_banner', 0));
+    }
+
+    if (this.projectedNeedsYou.length > 0) {
+      rows.push(makeFlatRow('hdr_needs_you', 'hdr_needs_you', nextSectionGap()));
+      if (!this.collapsedNeedsYou) {
+        const list = this.projectedNeedsYou;
+        for (let i = 0; i < list.length; i += 1) {
+          rows.push(makeFlatRow(list[i].key, 'needs_you_card', OrbitTokens.SPACE_SM, list[i]));
+        }
+      }
+    }
+
+    if (this.partitionedWorkers.inProgressCount > 0) {
+      rows.push(makeFlatRow('hdr_in_progress', 'hdr_in_progress', nextSectionGap()));
+      if (!this.collapsedInProgress) {
+        const missionList = this.projectedMissionWorkers;
+        for (let i = 0; i < missionList.length; i += 1) {
+          rows.push(
+            makeFlatRow(
+              missionList[i].rowKey,
+              'worker_row',
+              i === 0 ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_MICRO,
+              null,
+              missionList[i]
+            )
+          );
+        }
+        const otherList = this.projectedOtherWorkers;
+        if (otherList.length > 0) {
+          if (missionList.length > 0) {
+            rows.push(makeFlatRow('lbl_other_active', 'other_active_label', OrbitTokens.SPACE_SM));
+          }
+          for (let i = 0; i < otherList.length; i += 1) {
+            rows.push(
+              makeFlatRow(
+                otherList[i].rowKey,
+                'worker_row',
+                i === 0 && missionList.length === 0 ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_MICRO,
+                null,
+                otherList[i]
+              )
+            );
+          }
+        }
+        if (this.inProgressPage.showToggle) {
+          rows.push(
+            makeFlatRow(
+              'more_in_progress',
+              'show_more',
+              OrbitTokens.SPACE_XS,
+              null,
+              null,
+              null,
+              null,
+              'in_progress',
+              this.showAllInProgress,
+              this.inProgressPage.hiddenCount
+            )
+          );
+        }
+      }
+    }
+
+    if (this.waitingItems.length > 0) {
+      rows.push(makeFlatRow('hdr_waiting', 'hdr_waiting', nextSectionGap()));
+      if (!this.collapsedWaiting) {
+        const list = this.projectedVisibleWaiting;
+        for (let i = 0; i < list.length; i += 1) {
+          rows.push(makeFlatRow(list[i].key, 'waiting_row', OrbitTokens.SPACE_XS, null, null, list[i]));
+        }
+        if (this.waitingItems.length > DEFAULT_VISIBLE_WAITING) {
+          rows.push(
+            makeFlatRow(
+              'more_waiting',
+              'show_more',
+              OrbitTokens.SPACE_XS,
+              null,
+              null,
+              null,
+              null,
+              'waiting',
+              this.showAllWaiting,
+              this.waitingItems.length - DEFAULT_VISIBLE_WAITING
+            )
+          );
+        }
+      }
+    }
+
+    if (this.partitionedWorkers.completedWorkers.length > 0) {
+      rows.push(makeFlatRow('hdr_completed', 'hdr_completed', nextSectionGap()));
+      if (!this.collapsedCompleted) {
+        const list = this.projectedVisibleCompletedWorkers;
+        for (let i = 0; i < list.length; i += 1) {
+          rows.push(
+            makeFlatRow(
+              list[i].rowKey,
+              'worker_row',
+              i === 0 ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_MICRO,
+              null,
+              list[i]
+            )
+          );
+        }
+        if (this.partitionedWorkers.completedWorkers.length > DEFAULT_VISIBLE_WORKERS) {
+          rows.push(
+            makeFlatRow(
+              'more_completed',
+              'show_more',
+              OrbitTokens.SPACE_XS,
+              null,
+              null,
+              null,
+              null,
+              'completed',
+              this.showAllCompleted,
+              this.partitionedWorkers.completedWorkers.length - DEFAULT_VISIBLE_WORKERS
+            )
+          );
+        }
+      }
+    }
+
+    if (this.filteredActivity.length > 0) {
+      rows.push(makeFlatRow('hdr_handled', 'hdr_handled', nextSectionGap()));
+      if (!this.collapsedHandled) {
+        const list = this.projectedVisibleActivity;
+        for (let i = 0; i < list.length; i += 1) {
+          rows.push(
+            makeFlatRow(
+              list[i].key,
+              'activity_row',
+              OrbitTokens.SPACE_XS,
+              null,
+              null,
+              null,
+              list[i]
+            )
+          );
+        }
+        if (this.filteredActivity.length > DEFAULT_VISIBLE_ACTIVITY) {
+          rows.push(
+            makeFlatRow(
+              'more_activity',
+              'show_more',
+              OrbitTokens.SPACE_XS,
+              null,
+              null,
+              null,
+              null,
+              'activity',
+              this.showAllActivity,
+              this.filteredActivity.length - DEFAULT_VISIBLE_ACTIVITY
+            )
+          );
+        }
+      }
+    }
+
+    if (!this.hasAnyWorkSection && this.hostItems.length <= 1) {
+      rows.push(makeFlatRow('all_quiet', 'all_quiet', nextSectionGap()));
+    }
+
+    if (this.hostItems.length > 1) {
+      rows.push(makeFlatRow('hdr_hosts', 'hdr_hosts', nextSectionGap()));
+      if (!this.collapsedHosts) {
+        rows.push(makeFlatRow('hosts_wrap', 'hosts_wrap', OrbitTokens.SPACE_XS));
+      }
+    }
+
+    return rows;
+  }
+
+  private resolveLiveAgentDirect(hostId: string, agentId: string): AgentCardDto | null {
+    const detail = this.fleetStore.getCachedHostDetail(hostId);
     if (detail === null) {
       return null;
     }
@@ -259,72 +1313,12 @@ export struct PersonalAgentBriefingPanel {
     return null;
   }
 
-  private resolveModelLabel(hostId: string, agent: AgentCardDto | null): string {
-    const detail = this.store.fleetStore.getCachedHostDetail(hostId);
-    const catalogs = detail !== null ? detail.provider_catalogs : [];
-    return resolveCompactAgentModelLabel(agent, catalogs);
-  }
-
-  private isHighRisk(riskLevel: string | null): boolean {
-    if (riskLevel === null) {
-      return false;
-    }
-    const lower = riskLevel.toLowerCase();
-    return lower === 'high' || lower === 'critical';
-  }
-
-  private riskBadgeResource(riskLevel: string | null): Resource {
-    const lower = (riskLevel ?? '').toLowerCase();
-    if (lower === 'critical') {
-      return $r('app.string.approval_criticalRisk');
-    }
-    if (lower === 'high') {
-      return $r('app.string.approval_highRisk');
-    }
-    if (lower === 'medium') {
-      return $r('app.string.approval_mediumRisk');
-    }
-    return $r('app.string.briefing_lowRisk');
-  }
-
-  private riskBadgeTextColor(riskLevel: string | null): ResourceColor {
-    const lower = (riskLevel ?? '').toLowerCase();
-    if (lower === 'critical' || lower === 'high') {
-      return this.store.palette.statusDanger;
-    }
-    if (lower === 'medium') {
-      return this.store.palette.statusWarning;
-    }
-    return this.store.palette.statusDirect;
-  }
-
-  private riskBadgeBgColor(riskLevel: string | null): ResourceColor {
-    const lower = (riskLevel ?? '').toLowerCase();
-    if (lower === 'critical' || lower === 'high') {
-      return this.store.palette.statusDangerSoft;
-    }
-    if (lower === 'medium') {
-      return this.store.palette.statusWarningSoft;
-    }
-    return this.store.palette.statusDirectSoft;
-  }
-
-  private actorLabelResource(actor: string): Resource {
-    if (actor === 'personal_agent') {
-      return $r('app.string.briefing_actorPersonalAgent');
-    }
-    if (actor === 'guardian_tier1') {
-      return $r('app.string.briefing_actorGuardian');
-    }
-    return $r('app.string.briefing_actorRule');
-  }
-
   private isActivityExpanded(key: string): boolean {
     return this.expandedActivityKeys.indexOf(key) >= 0;
   }
 
   private toggleActivityExpanded(key: string): void {
-    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
       if (this.isActivityExpanded(key)) {
         this.expandedActivityKeys = this.expandedActivityKeys.filter((k: string): boolean => k !== key);
       } else {
@@ -334,20 +1328,87 @@ export struct PersonalAgentBriefingPanel {
     this.store.triggerHapticPreset('selection');
   }
 
+  private toggleNeedsYouCollapsed(): void {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
+      this.collapsedNeedsYou = !this.collapsedNeedsYou;
+    });
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private toggleInProgressCollapsed(): void {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
+      this.collapsedInProgress = !this.collapsedInProgress;
+    });
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private toggleWaitingCollapsed(): void {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
+      this.collapsedWaiting = !this.collapsedWaiting;
+    });
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private toggleCompletedCollapsed(): void {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
+      this.collapsedCompleted = !this.collapsedCompleted;
+    });
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private toggleHandledCollapsed(): void {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
+      this.collapsedHandled = !this.collapsedHandled;
+    });
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private toggleHostsCollapsed(): void {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
+      this.collapsedHosts = !this.collapsedHosts;
+    });
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private toggleShowAll(sectionId: string): void {
+    this.store.triggerHapticPreset('selection');
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
+      if (sectionId === 'in_progress') {
+        this.showAllInProgress = !this.showAllInProgress;
+      } else if (sectionId === 'waiting') {
+        this.showAllWaiting = !this.showAllWaiting;
+      } else if (sectionId === 'completed') {
+        this.showAllCompleted = !this.showAllCompleted;
+      } else if (sectionId === 'activity') {
+        this.showAllActivity = !this.showAllActivity;
+      }
+    });
+  }
+
   private handleRefresh(): void {
-    const scope = `${this.store.selectedHostId}::${this.store.primaryRouterHostId}`;
+    const scope = `${this.fleetStore.selectedHostId}::${this.personalAgentStore.primaryRouterHostId}`;
     const pa = this.personalAgentRef;
-    this.store.triggerHaptic('selection');
+    const activityHostId = pa !== null ? pa.hostId : this.personalAgentStore.primaryRouterHostId;
     void this.pullRefreshCtrl.run(
       scope,
       async (): Promise<void> => {
-        this.store.refreshPersonalAgentBriefing(true);
-        if (pa !== null) {
-          this.store.refreshPersonalAgentActivity(pa.hostId, 50, null, true);
-        } else if (this.store.primaryRouterHostId.length > 0) {
-          this.store.refreshPersonalAgentActivity(this.store.primaryRouterHostId, 50, null, true);
-        }
-        await this.store.pullRefreshFleetAsync();
+        await settleSettingsPullRefreshWork(
+          async (): Promise<void> => {
+            this.store.refreshPersonalAgentBriefing(true);
+            const tasks: Promise<void>[] = [this.store.pullRefreshFleetAsync()];
+            if (activityHostId.length > 0) {
+              tasks.push(
+                this.store.refreshPersonalAgentActivity(activityHostId, 50, null, true)
+                  .then((): void => {})
+                  .catch((_err: Object): void => {})
+              );
+            }
+            await Promise.all<void>(tasks);
+            this.timeAnchorMs = Date.now();
+          },
+          160,
+          10000
+        );
       },
       (refreshing: boolean): void => {
         this.isRefreshing = refreshing;
@@ -361,21 +1422,22 @@ export struct PersonalAgentBriefingPanel {
     if (count <= 0 || this.batchApproving) {
       return;
     }
+    this.store.triggerHapticPreset('selection');
     this.getUIContext().showAlertDialog({
       title: $r('app.string.briefing_confirmBatchTitle', count),
       message: $r('app.string.briefing_confirmBatchMessage'),
       autoCancel: true,
       primaryButton: {
         value: $r('app.string.common_cancel'),
-        fontColor: this.store.palette.fgSecondary,
-        action: () => {
+        fontColor: ORBIT_COLOR.fgSecondary,
+        action: (): void => {
           // User canceled batch approval
         }
       },
       secondaryButton: {
         value: $r('app.string.common_confirm'),
-        fontColor: this.store.palette.accentPrimary,
-        action: () => {
+        fontColor: ORBIT_COLOR.accentPrimary,
+        action: (): void => {
           this.batchApproving = true;
           this.store.approveSafeBatchPermissions(frozenTargets).finally((): void => {
             this.batchApproving = false;
@@ -398,10 +1460,11 @@ export struct PersonalAgentBriefingPanel {
   }
 
   private async openDecisionDiffPreview(decision: BriefingDecisionDto): Promise<void> {
-    let liveAg = this.resolveLiveAgent(decision.host_id, decision.agent_id);
+    this.store.triggerHapticPreset('selection');
+    let liveAg = this.resolveLiveAgentDirect(decision.host_id, decision.agent_id);
     if (liveAg === null && decision.host_id.length > 0) {
-      await this.store.fleetStore.reloadHostAsync(decision.host_id);
-      liveAg = this.resolveLiveAgent(decision.host_id, decision.agent_id);
+      await this.fleetStore.reloadHostAsync(decision.host_id);
+      liveAg = this.resolveLiveAgentDirect(decision.host_id, decision.agent_id);
     }
     const targetCwd = liveAg !== null ? liveAg.cwd : '';
     const trimmedCwdCheck = targetCwd.trim();
@@ -422,1177 +1485,1206 @@ export struct PersonalAgentBriefingPanel {
   private handleArchiveDone(): void {
     const verified = selectConfirmedArchivableWorkers(
       this.partitionedWorkers.archivableCompletedWorkers,
-      this.store.briefing,
-      this.store.fleetStore.getAllCachedHostDetails()
+      this.personalAgentStore.briefing,
+      this.fleetStore.getAllCachedHostDetails()
     );
+    if (verified.length === 0) {
+      this.store.triggerHapticPreset('selection');
+      return;
+    }
     for (let i = 0; i < verified.length; i += 1) {
       const item = verified[i];
       this.store.archiveAgentOnHost(item.worker.host_id, item.worker.agent_id);
     }
-    if (verified.length > 0) {
-      this.store.refreshPersonalAgentBriefing(true);
-    }
+    this.store.refreshPersonalAgentBriefing(true);
   }
 
   @Builder
   private renderAwayBanner() {
-    if (!this.awayBannerDismissed && this.sinceLastVisit.hasSummary) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_bot'),
-          iconSize: 14,
-          iconColor: this.store.palette.iconPrimary
-        })
-          .flexShrink(0)
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      SymbolGlyph($r('sys.symbol.AI_person'))
+        .fontSize(15)
+        .minFontScale(1)
+        .maxFontScale(1)
+        .fontWeight(FontWeight.Normal)
+        .fontColor([ORBIT_COLOR.iconPrimary])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .flexShrink(0)
+        .accessibilityLevel('no')
 
-        Text(
-          this.sinceLastVisit.completed > 0 && this.sinceLastVisit.autoHandled > 0
-            ? $r(
-              'app.string.briefing_whileAwayBoth',
-              this.sinceLastVisit.completed,
-              this.sinceLastVisit.autoHandled
-            )
-            : (this.sinceLastVisit.completed > 0
-              ? $r('app.string.briefing_whileAwayCompletedOnly', this.sinceLastVisit.completed)
-              : $r('app.string.briefing_whileAwayHandledOnly', this.sinceLastVisit.autoHandled))
-        )
-          .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
-          .layoutWeight(1)
+      Text(
+        this.sinceLastVisit.completed > 0 && this.sinceLastVisit.autoHandled > 0
+          ? $r(
+            'app.string.briefing_whileAwayBoth',
+            this.sinceLastVisit.completed,
+            this.sinceLastVisit.autoHandled
+          )
+          : (this.sinceLastVisit.completed > 0
+            ? $r('app.string.briefing_whileAwayCompletedOnly', this.sinceLastVisit.completed)
+            : $r('app.string.briefing_whileAwayHandledOnly', this.sinceLastVisit.autoHandled))
+      )
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+        .fontFeature('"tnum" 1')
+        .layoutWeight(1)
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 11,
-            iconColor: this.store.palette.fgMuted
-          })
-        }
-        .width(26)
-        .height(26)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText($r('app.string.common_close'))
-        .onClick(() => {
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.xmark'))
+          .fontSize(12)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontWeight(FontWeight.Medium)
+          .fontColor([ORBIT_COLOR.fgMuted])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .accessibilityLevel('no')
+      }
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .padding(0)
+      .responseRegion(HIT_ICON_36_REGION)
+      .backgroundColor(Color.Transparent)
+      .hoverEffect(HoverEffect.Highlight)
+      .accessibilityText($r('app.string.common_close'))
+      .flexShrink(0)
+      .onClick((): void => {
+        this.store.triggerHapticPreset('selection');
+        OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, (): void => {
           this.awayBannerDismissed = true;
-          const pa = this.personalAgentRef;
-          if (pa !== null) {
-            this.store.markPersonalAgentVisitedNow(pa.hostId, pa.agentId);
-          }
-        })
-      }
-      .width('100%')
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_SM, top: 8, bottom: 8 })
-      .borderRadius(OrbitTokens.RADIUS_MD)
-      .attributeModifier(OrbitTheme.recessedWell(this.store.palette))
-      .alignItems(VerticalAlign.Center)
-    }
-  }
-
-  @Builder
-  private renderDecisionFooter(decision: BriefingDecisionDto) {
-    Column({ space: OrbitTokens.SPACE_SM }) {
-      if (decision.risk_level !== null && decision.risk_level.trim().length > 0) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          Text(this.riskBadgeResource(decision.risk_level))
-            .attributeModifier(
-              orbitTextMeta(this.riskBadgeTextColor(decision.risk_level), FontWeight.Medium)
-            )
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-            .borderRadius(OrbitTokens.RADIUS_XS)
-            .backgroundColor(this.riskBadgeBgColor(decision.risk_level))
+        });
+        const pa = this.personalAgentRef;
+        if (pa !== null) {
+          this.store.markPersonalAgentVisitedNow(pa.hostId, pa.agentId);
         }
-        .width('100%')
-      }
-
-      if (decision.summary.trim().length > 0) {
-        Text(decision.summary.trim())
-          .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-      }
-
-      if (decision.router_recommendation !== null) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_bot'),
-            iconSize: 12,
-            iconColor: this.store.palette.iconPrimary
-          })
-            .flexShrink(0)
-
-          Column({ space: 2 }) {
-            Text(
-              decision.router_recommendation.decision === 'deny'
-                ? $r('app.string.briefing_paRecommendDeny')
-                : $r('app.string.briefing_paRecommendAllow')
-            )
-              .attributeModifier(
-                orbitTextMeta(
-                  decision.router_recommendation.decision === 'deny'
-                    ? this.store.palette.statusDanger
-                    : this.store.palette.statusDirect,
-                  FontWeight.Medium
-                )
-              )
-            if (
-              decision.router_recommendation.reason !== undefined &&
-              decision.router_recommendation.reason !== null &&
-              decision.router_recommendation.reason.trim().length > 0
-            ) {
-              Text(decision.router_recommendation.reason.trim())
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-        }
-        .width('100%')
-        .padding(OrbitTokens.SPACE_SM)
-        .borderRadius(OrbitTokens.RADIUS_SM)
-        .attributeModifier(OrbitTheme.recessedWell(this.store.palette))
-        .alignItems(VerticalAlign.Top)
-      }
-
-      // Action strip: Diff preview + Deny + Allow + Open
-      Flex({
-        wrap: FlexWrap.Wrap,
-        justifyContent: FlexAlign.End,
-        space: { main: LengthMetrics.vp(OrbitTokens.SPACE_SM), cross: LengthMetrics.vp(OrbitTokens.SPACE_SM) }
-      }) {
-        Button($r('app.string.briefing_openDiffPreview'), { type: ButtonType.Capsule, stateEffect: true })
-          .attributeModifier(
-            orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
-          )
-          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-          .onClick(() => {
-            this.openDecisionDiffPreview(decision);
-          })
-
-        if (
-          decision.kind === 'permission' &&
-          decision.request_id !== null &&
-          decision.request_id.length > 0
-        ) {
-          Button($r('app.string.approval_deny'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
-            )
-            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-            .onClick(() => {
-              this.store.resolveBriefingDecision(decision, 'deny');
-            })
-
-          Button($r('app.string.approval_allow'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-            )
-            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-            .onClick(() => {
-              this.store.resolveBriefingDecision(decision, 'allow');
-            })
-        }
-
-        Button(
-          decision.kind === 'plan'
-            ? $r('app.string.briefing_reviewAction')
-            : $r('app.string.briefing_viewAction'),
-          { type: ButtonType.Capsule, stateEffect: true }
-        )
-          .attributeModifier(
-            orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
-          )
-          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-          .onClick(() => {
-            this.openWorkerSession(
-              decision.host_id,
-              decision.agent_id,
-              decision.kind === 'permission' ? 'permission_required' : '',
-              decision.request_id ?? ''
-            );
-          })
-      }
-      .width('100%')
+      })
     }
     .width('100%')
-    .alignItems(HorizontalAlign.Start)
+    .padding({
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_XS,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .borderRadius(OrbitTokens.RADIUS_MD)
+    .attributeModifier(OrbitTheme.recessedWell(ORBIT_COLOR))
+    .alignItems(VerticalAlign.Center)
+    .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
   }
 
   @Builder
-  private renderNeedsYouSection() {
-    if (this.needsYouItems.length > 0) {
-      Column({ space: OrbitTokens.SPACE_SM }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          Row()
-            .width(OrbitTokens.DOT_SIZE)
-            .height(OrbitTokens.DOT_SIZE)
-            .borderRadius(3)
-            .backgroundColor(this.store.palette.statusWarning)
-            .flexShrink(0)
+  private renderNeedsYouHeader() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        Row()
+          .width(OrbitTokens.DOT_SIZE)
+          .height(OrbitTokens.DOT_SIZE)
+          .borderRadius(3)
+          .backgroundColor(ORBIT_COLOR.statusWarning)
+          .flexShrink(0)
 
-          Text($r('app.string.briefing_needsYouTitle'))
-            .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Medium))
-            .maxLines(1)
+        Text($r('app.string.briefing_needsYouTitle'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
 
-          Text(`${this.needsYouItems.length}`)
-            .attributeModifier(orbitTextMono(this.store.palette.statusWarning, FontWeight.Medium))
-            .maxLines(1)
+        Text(`${this.needsYouItems.length}`)
+          .attributeModifier(orbitTextMono(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .flexShrink(0)
+      }
+      .layoutWeight(1)
+      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+      .padding({
+        left: OrbitTokens.SPACE_XS,
+        right: OrbitTokens.SPACE_XS,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .borderRadius(OrbitTokens.RADIUS_SM)
+      .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed, true))
+      .hoverEffect(HoverEffect.Highlight)
+      .alignItems(VerticalAlign.Center)
+      .accessibilityGroup(true)
+      .accessibilityDescription(
+        this.collapsedNeedsYou
+          ? $r('app.string.briefing_expandSection')
+          : $r('app.string.briefing_collapseSection')
+      )
+      .onClick((): void => {
+        this.toggleNeedsYouCollapsed();
+      })
 
-          Blank()
-
-          if (this.batchEligibleItems.length > 0) {
-            Button(
-              $r('app.string.briefing_approveAll', this.batchEligibleItems.length),
-              { type: ButtonType.Capsule, stateEffect: true }
-            )
-              .attributeModifier(
-                orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-              )
-              .constraintSize({ minHeight: 28 })
-              .padding({ left: 10, right: 10 })
-              .enabled(!this.batchApproving)
-              .onClick(() => {
-                this.confirmBatchApprove();
-              })
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        if (this.batchEligibleItems.length > 0) {
+          Button({ type: ButtonType.Capsule, stateEffect: true }) {
+            Text($r('app.string.briefing_approveAll', this.batchEligibleItems.length))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.onAccent, FontWeight.Medium))
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitDisclosureChevron({
-              expanded: !this.collapsedNeedsYou,
-              iconSize: 11,
-              slotSize: 16,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText(
-            this.collapsedNeedsYou
-              ? $r('app.string.briefing_expandSection')
-              : $r('app.string.briefing_collapseSection')
-          )
-          .onClick(() => {
-            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-              this.collapsedNeedsYou = !this.collapsedNeedsYou;
-            });
-            this.store.triggerHapticPreset('selection');
+          .backgroundColor(ORBIT_COLOR.accentPrimaryFill)
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .responseRegion(HIT_PILL_32_REGION)
+          .hoverEffect(HoverEffect.Highlight)
+          .enabled(!this.batchApproving)
+          .opacity(this.batchApproving ? 0.55 : 1)
+          .onClick((): void => {
+            this.confirmBatchApprove();
           })
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
 
-        if (!this.collapsedNeedsYou) {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            ForEach(
-              this.needsYouItems,
-              (decision: BriefingDecisionDto) => {
-                Column({ space: OrbitTokens.SPACE_SM }) {
-                  OrbitAgentListItem({
-                    variant: 'row',
-                    compactHeader: true,
-                    title: decision.agent_title.trim().length > 0
-                      ? decision.agent_title.trim()
-                      : decision.agent_id,
-                    status: decision.kind === 'error' ? 'failed' : 'awaiting_permission',
-                    tone: (decision.kind === 'error' || this.isHighRisk(decision.risk_level))
-                      ? 'danger'
-                      : 'warning',
-                    characterId: this.resolveCharacterId(decision.host_id, decision.agent_id),
-                    avatarSeedKey: decision.agent_id,
-                    provider: this.resolveLiveAgent(decision.host_id, decision.agent_id)?.provider ?? '',
-                    modelLabel: this.resolveModelLabel(
-                      decision.host_id,
-                      this.resolveLiveAgent(decision.host_id, decision.agent_id)
-                    ),
-                    effortLabel: resolveAgentEffortDisplay(
-                      this.resolveLiveAgent(decision.host_id, decision.agent_id)
-                    ),
-                    agentLabel: resolveAgentFallbackLabel(
-                      this.resolveLiveAgent(decision.host_id, decision.agent_id)
-                    ),
-                    statusLabel: decision.kind === 'plan'
-                      ? $r('app.string.briefing_planReviewBadge')
-                      : (decision.kind === 'error'
-                        ? $r('app.string.briefing_errorBadge')
-                        : $r('app.string.overview_subagentApprovalRequired')),
-                    secondaryMeta: this.hostItems.length > 1 ? decision.host_name : '',
-                    titleTrailingText: formatBriefingElapsedResource(decision.updated_at_ms, Date.now()),
-                    onItemClick: () => {
-                      this.openWorkerSession(
-                        decision.host_id,
-                        decision.agent_id,
-                        decision.kind === 'permission' ? 'permission_required' : '',
-                        decision.request_id ?? ''
-                      );
-                    }
-                  })
-
-                  this.renderDecisionFooter(decision)
-                }
-                .width('100%')
-                .padding(OrbitTokens.SPACE_MD)
-                .borderRadius(OrbitTokens.RADIUS_LG)
-                .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
-                .border(
-                  (decision.kind === 'error' || this.isHighRisk(decision.risk_level))
-                    ? { width: 1, color: this.store.palette.statusDanger }
-                    : { width: 1, color: this.store.palette.statusWarning }
-                )
-                .alignItems(HorizontalAlign.Start)
-              },
-              (decision: BriefingDecisionDto): string => `ny_${decision.key}`
-            )
-          }
-          .width('100%')
-          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
+          OrbitDisclosureChevron({
+            expanded: !this.collapsedNeedsYou,
+            iconSize: 12,
+            slotSize: 16,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
         }
+        .width(OrbitTokens.CONTROL_SM)
+        .height(OrbitTokens.CONTROL_SM)
+        .padding(0)
+        .responseRegion(HIT_ICON_36_REGION)
+        .backgroundColor(Color.Transparent)
+        .hoverEffect(HoverEffect.Highlight)
+        .accessibilityText(
+          this.collapsedNeedsYou
+            ? $r('app.string.briefing_expandSection')
+            : $r('app.string.briefing_collapseSection')
+        )
+        .onClick((): void => {
+          this.toggleNeedsYouCollapsed();
+        })
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .clip(true)
+      .flexShrink(0)
+      .alignItems(VerticalAlign.Center)
     }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
-  private renderWorkerRowItem(item: PartitionedBriefingWorker) {
-    OrbitAgentListItem({
-      variant: 'row',
-      title: item.worker.title.trim().length > 0 ? item.worker.title.trim() : item.worker.agent_id,
-      status: item.status,
-      characterId: this.resolveCharacterId(item.worker.host_id, item.worker.agent_id),
-      avatarSeedKey: item.worker.agent_id,
-      provider: this.resolveLiveAgent(item.worker.host_id, item.worker.agent_id)?.provider ?? item.worker.provider,
-      modelLabel: this.resolveModelLabel(
-        item.worker.host_id,
-        this.resolveLiveAgent(item.worker.host_id, item.worker.agent_id)
-      ),
-      effortLabel: resolveAgentEffortDisplay(
-        this.resolveLiveAgent(item.worker.host_id, item.worker.agent_id)
-      ),
-      agentLabel: resolveAgentFallbackLabel(
-        this.resolveLiveAgent(item.worker.host_id, item.worker.agent_id)
-      ) || formatProviderLabel(item.worker.provider),
-      secondaryMeta: this.hostItems.length > 1 &&
-        (item.parentHostId === null || item.worker.host_id !== item.parentHostId)
-        ? item.worker.host_name
-        : '',
-      titleTrailingText: formatBriefingElapsedResource(item.worker.updated_at_ms, Date.now()),
-      indentLevel: item.indentLevel,
-      depth: item.depth,
-      onItemClick: () => {
-        this.openWorkerSession(item.worker.host_id, item.worker.agent_id);
+  private renderInProgressHeader() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      if (this.collapsedInProgress) {
+        OrbitSpinner({
+          spinnerSize: 12,
+          tone: 'secondary'
+        })
       }
+
+      Text($r('app.string.briefing_inProgressTitle'))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .flexShrink(1)
+
+      Text(`${this.partitionedWorkers.inProgressCount}`)
+        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgFaint))
+        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+
+      Blank()
+
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitDisclosureChevron({
+          expanded: !this.collapsedInProgress,
+          iconSize: 12,
+          slotSize: 16,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
+      }
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .flexShrink(0)
+    }
+    .width('100%')
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_XS,
+      right: 0,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .borderRadius(OrbitTokens.RADIUS_SM)
+    .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed, true))
+    .hoverEffect(HoverEffect.Highlight)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityDescription(
+      this.collapsedInProgress
+        ? $r('app.string.briefing_expandSection')
+        : $r('app.string.briefing_collapseSection')
+    )
+    .onClick((): void => {
+      this.toggleInProgressCollapsed();
     })
   }
 
   @Builder
-  private renderInProgressSection() {
-    if (this.partitionedWorkers.inProgressCount > 0) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          if (this.collapsedInProgress) {
-            OrbitSpinner({
-              spinnerSize: 12,
-              tone: 'secondary'
-            })
-          }
+  private renderWaitingHeader() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      SymbolGlyph($r('sys.symbol.alarm'))
+        .fontSize(13)
+        .minFontScale(1)
+        .maxFontScale(1)
+        .fontWeight(FontWeight.Normal)
+        .fontColor([ORBIT_COLOR.statusInfo])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .flexShrink(0)
+        .accessibilityLevel('no')
 
-          Text($r('app.string.briefing_inProgressTitle'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-            .maxLines(1)
+      Text($r('app.string.briefing_waitingTitle'))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .flexShrink(1)
 
-          Text(`${this.partitionedWorkers.inProgressCount}`)
-            .attributeModifier(orbitTextMono(this.store.palette.fgFaint))
-            .maxLines(1)
+      Text(`${this.waitingItems.length}`)
+        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgFaint))
+        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
 
-          Blank()
+      Blank()
 
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitDisclosureChevron({
-              expanded: !this.collapsedInProgress,
-              iconSize: 11,
-              slotSize: 16,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText(
-            this.collapsedInProgress
-              ? $r('app.string.briefing_expandSection')
-              : $r('app.string.briefing_collapseSection')
-          )
-          .onClick(() => {
-            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-              this.collapsedInProgress = !this.collapsedInProgress;
-            });
-            this.store.triggerHapticPreset('selection');
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (!this.collapsedInProgress) {
-          Column({ space: 2 }) {
-            ForEach(
-              this.inProgressPage.visibleMissionWorkers,
-              (item: PartitionedBriefingWorker) => {
-                this.renderWorkerRowItem(item)
-              },
-              (item: PartitionedBriefingWorker): string => `prog_m_${item.key}`
-            )
-
-            if (this.inProgressPage.visibleOtherWorkers.length > 0) {
-              if (this.inProgressPage.visibleMissionWorkers.length > 0) {
-                Text($r('app.string.briefing_otherActiveLabel'))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgFaint, FontWeight.Medium))
-                  .padding({ left: 8, top: 6, bottom: 2 })
-              }
-              ForEach(
-                this.inProgressPage.visibleOtherWorkers,
-                (item: PartitionedBriefingWorker) => {
-                  this.renderWorkerRowItem(item)
-                },
-                (item: PartitionedBriefingWorker): string => `prog_o_${item.key}`
-              )
-            }
-
-            if (this.inProgressPage.showToggle) {
-              Button(
-                this.showAllInProgress
-                  ? $r('app.string.common_showLess')
-                  : $r('app.string.common_showMore', this.inProgressPage.hiddenCount),
-                { type: ButtonType.Normal, stateEffect: true }
-              )
-                .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
-                .constraintSize({ minHeight: 30 })
-                .onClick(() => {
-                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-                    this.showAllInProgress = !this.showAllInProgress;
-                  });
-                })
-            }
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
-        }
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitDisclosureChevron({
+          expanded: !this.collapsedWaiting,
+          iconSize: 12,
+          slotSize: 16,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .clip(true)
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .flexShrink(0)
     }
-  }
-
-  @Builder
-  private renderWaitingSection() {
-    if (this.waitingItems.length > 0) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_alarm_clock'),
-            iconSize: 12,
-            iconColor: this.store.palette.statusInfo
-          })
-            .flexShrink(0)
-
-          Text($r('app.string.briefing_waitingTitle'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-            .maxLines(1)
-
-          Text(`${this.waitingItems.length}`)
-            .attributeModifier(orbitTextMono(this.store.palette.fgFaint))
-            .maxLines(1)
-
-          Blank()
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitDisclosureChevron({
-              expanded: !this.collapsedWaiting,
-              iconSize: 11,
-              slotSize: 16,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText(
-            this.collapsedWaiting
-              ? $r('app.string.briefing_expandSection')
-              : $r('app.string.briefing_collapseSection')
-          )
-          .onClick(() => {
-            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-              this.collapsedWaiting = !this.collapsedWaiting;
-            });
-            this.store.triggerHapticPreset('selection');
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (!this.collapsedWaiting) {
-          Column({ space: 4 }) {
-            ForEach(
-              this.showAllWaiting
-                ? this.waitingItems
-                : this.waitingItems.slice(0, DEFAULT_VISIBLE_WAITING),
-              (item: BriefingWaitItemDto) => {
-                Row({ space: OrbitTokens.SPACE_SM }) {
-                  OrbitIcon({
-                    icon: item.kind === 'timer'
-                      ? $r('app.media.ic_lucide_alarm_clock')
-                      : (item.kind === 'goal' ? $r('app.media.ic_lucide_target') : $r('app.media.ic_lucide_clock')),
-                    iconSize: 13,
-                    iconColor: item.kind === 'goal'
-                      ? this.store.palette.statusDirect
-                      : (item.kind === 'timer' ? this.store.palette.statusInfo : this.store.palette.fgMuted)
-                  })
-                    .flexShrink(0)
-
-                  Column({ space: 2 }) {
-                    Row({ space: OrbitTokens.SPACE_SM }) {
-                      Text(item.title)
-                        .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .layoutWeight(1)
-
-                      if (item.due_at_ms !== null && item.due_at_ms > 0) {
-                        Text(formatWaitCountdownResource(item.due_at_ms, Date.now()))
-                          .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
-                          .maxLines(1)
-                          .flexShrink(0)
-                      }
-                    }
-                    .width('100%')
-
-                    if (item.detail.trim().length > 0) {
-                      Text(item.detail.trim())
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    }
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-                }
-                .width('100%')
-                .constraintSize({ minHeight: 40 })
-                .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-                .borderRadius(OrbitTokens.RADIUS_MD)
-                .backgroundColor(this.store.palette.recessed)
-                .alignItems(VerticalAlign.Center)
-                .onClick(() => {
-                  const pa = this.personalAgentRef;
-                  if (pa !== null && item.host_id === pa.hostId && item.agent_id === pa.agentId) {
-                    if (!this.embedded) {
-                      this.onClose();
-                    }
-                    this.store.openAutomationsSheet();
-                  } else {
-                    this.openWorkerSession(item.host_id, item.agent_id);
-                  }
-                })
-              },
-              (item: BriefingWaitItemDto): string => `wait_${item.key}`
-            )
-
-            if (this.waitingItems.length > DEFAULT_VISIBLE_WAITING) {
-              Button(
-                this.showAllWaiting
-                  ? $r('app.string.common_showLess')
-                  : $r('app.string.common_showMore', this.waitingItems.length - DEFAULT_VISIBLE_WAITING),
-                { type: ButtonType.Normal, stateEffect: true }
-              )
-                .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
-                .constraintSize({ minHeight: 30 })
-                .onClick(() => {
-                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-                    this.showAllWaiting = !this.showAllWaiting;
-                  });
-                })
-            }
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
-        }
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .clip(true)
-    }
-  }
-
-  @Builder
-  private renderCompletedSection() {
-    if (this.partitionedWorkers.completedWorkers.length > 0) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          Text($r('app.string.briefing_completedTitle'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-            .maxLines(1)
-
-          Text(`${this.partitionedWorkers.completedWorkers.length}`)
-            .attributeModifier(orbitTextMono(this.store.palette.fgFaint))
-            .maxLines(1)
-
-          Blank()
-
-          if (this.partitionedWorkers.archivableCompletedWorkers.length > 0) {
-            Button($r('app.string.overview_archiveDone'), { type: ButtonType.Normal, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, Color.Transparent))
-              .constraintSize({ minHeight: 28 })
-              .padding({ left: 8, right: 8 })
-              .onClick(() => {
-                this.handleArchiveDone();
-              })
-          }
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitDisclosureChevron({
-              expanded: !this.collapsedCompleted,
-              iconSize: 11,
-              slotSize: 16,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText(
-            this.collapsedCompleted
-              ? $r('app.string.briefing_expandSection')
-              : $r('app.string.briefing_collapseSection')
-          )
-          .onClick(() => {
-            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-              this.collapsedCompleted = !this.collapsedCompleted;
-            });
-            this.store.triggerHapticPreset('selection');
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (!this.collapsedCompleted) {
-          Column({ space: 2 }) {
-            ForEach(
-              this.showAllCompleted
-                ? this.partitionedWorkers.completedWorkers
-                : this.partitionedWorkers.completedWorkers.slice(0, DEFAULT_VISIBLE_WORKERS),
-              (item: PartitionedBriefingWorker) => {
-                this.renderWorkerRowItem(item)
-              },
-              (item: PartitionedBriefingWorker): string => `done_${item.key}`
-            )
-
-            if (this.partitionedWorkers.completedWorkers.length > DEFAULT_VISIBLE_WORKERS) {
-              Button(
-                this.showAllCompleted
-                  ? $r('app.string.common_showLess')
-                  : $r(
-                    'app.string.common_showMore',
-                    this.partitionedWorkers.completedWorkers.length - DEFAULT_VISIBLE_WORKERS
-                  ),
-                { type: ButtonType.Normal, stateEffect: true }
-              )
-                .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
-                .constraintSize({ minHeight: 30 })
-                .onClick(() => {
-                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-                    this.showAllCompleted = !this.showAllCompleted;
-                  });
-                })
-            }
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
-        }
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .clip(true)
-    }
-  }
-
-  @Builder
-  private renderHandledForYouSection() {
-    if (this.filteredActivity.length > 0) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          Text($r('app.string.briefing_handledForYouTitle'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-            .maxLines(1)
-
-          Text(`${this.filteredActivity.length}`)
-            .attributeModifier(orbitTextMono(this.store.palette.fgFaint))
-            .maxLines(1)
-
-          Blank()
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitDisclosureChevron({
-              expanded: !this.collapsedHandled,
-              iconSize: 11,
-              slotSize: 16,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText(
-            this.collapsedHandled
-              ? $r('app.string.briefing_expandSection')
-              : $r('app.string.briefing_collapseSection')
-          )
-          .onClick(() => {
-            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-              this.collapsedHandled = !this.collapsedHandled;
-            });
-            this.store.triggerHapticPreset('selection');
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (!this.collapsedHandled) {
-          Column({ space: 4 }) {
-            ForEach(
-              this.showAllActivity
-                ? this.filteredActivity
-                : this.filteredActivity.slice(0, DEFAULT_VISIBLE_ACTIVITY),
-              (entry: PersonalAgentActivityEntryDto) => {
-                Column({ space: 4 }) {
-                  Row({ space: 8 }) {
-                    OrbitIcon({
-                      icon: entry.decision.toLowerCase() === 'deny'
-                        ? $r('app.media.ic_lucide_x')
-                        : $r('app.media.ic_lucide_check'),
-                      iconSize: 12,
-                      iconColor: entry.decision.toLowerCase() === 'deny'
-                        ? this.store.palette.statusDanger
-                        : this.store.palette.statusDirect
-                    })
-                      .flexShrink(0)
-
-                    Column({ space: 2 }) {
-                      Row({ space: OrbitTokens.SPACE_SM }) {
-                        Text(entry.agent_title)
-                          .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .layoutWeight(1)
-
-                        Text(formatBriefingElapsedResource(entry.timestamp_ms, Date.now()))
-                          .attributeModifier(orbitTextMono(this.store.palette.fgFaint))
-                          .maxLines(1)
-                          .flexShrink(0)
-                      }
-                      .width('100%')
-
-                      Text(entry.summary)
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-                      Row({ space: 4 }) {
-                        Text(
-                          entry.decision.toLowerCase() === 'deny'
-                            ? $r('app.string.briefing_decisionDenied')
-                            : $r('app.string.briefing_decisionAllowed')
-                        )
-                          .attributeModifier(
-                            orbitTextMeta(
-                              entry.decision.toLowerCase() === 'deny'
-                                ? this.store.palette.statusDanger
-                                : this.store.palette.statusDirect,
-                              FontWeight.Medium
-                            )
-                          )
-
-                        Text('·') // i18n-ignore
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-
-                        Text(this.actorLabelResource(entry.actor))
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                          .maxLines(1)
-                      }
-                    }
-                    .alignItems(HorizontalAlign.Start)
-                    .layoutWeight(1)
-
-                    if (
-                      entry.agent_id !== undefined &&
-                      entry.agent_id !== null &&
-                      entry.agent_id.length > 0
-                    ) {
-                      Button({ type: ButtonType.Circle, stateEffect: true }) {
-                        OrbitIcon({
-                          icon: $r('app.media.ic_lucide_arrow_up_right'),
-                          iconSize: 12,
-                          iconColor: this.store.palette.fgMuted
-                        })
-                      }
-                      .width(28)
-                      .height(28)
-                      .padding(0)
-                      .backgroundColor(Color.Transparent)
-                      .accessibilityText($r('app.string.briefing_openSession'))
-                      .onClick(() => {
-                        const targetHost = (entry.host_id !== undefined && entry.host_id !== null && entry.host_id.length > 0)
-                          ? entry.host_id
-                          : (this.personalAgentRef?.hostId ?? this.store.selectedHostId);
-                        if (entry.agent_id !== undefined && entry.agent_id !== null) {
-                          this.openWorkerSession(targetHost, entry.agent_id);
-                        }
-                      })
-                    }
-                  }
-                  .width('100%')
-                  .alignItems(VerticalAlign.Top)
-                  .onClick(() => {
-                    if (entry.reason.trim().length > 0) {
-                      this.toggleActivityExpanded(`${entry.seq}:${entry.timestamp_ms}`);
-                    }
-                  })
-
-                  if (
-                    entry.reason.trim().length > 0 &&
-                    this.isActivityExpanded(`${entry.seq}:${entry.timestamp_ms}`)
-                  ) {
-                    Text(entry.reason.trim())
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                      .padding({ left: 20, top: 2 })
-                      .width('100%')
-                      .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
-                  }
-                }
-                .width('100%')
-                .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-                .borderRadius(OrbitTokens.RADIUS_MD)
-                .backgroundColor(
-                  this.isActivityExpanded(`${entry.seq}:${entry.timestamp_ms}`)
-                    ? this.store.palette.recessed
-                    : Color.Transparent
-                )
-              },
-              (entry: PersonalAgentActivityEntryDto): string => `act_${entry.seq}_${entry.timestamp_ms}`
-            )
-
-            if (this.filteredActivity.length > DEFAULT_VISIBLE_ACTIVITY) {
-              Button(
-                this.showAllActivity
-                  ? $r('app.string.common_showLess')
-                  : $r('app.string.common_showMore', this.filteredActivity.length - DEFAULT_VISIBLE_ACTIVITY),
-                { type: ButtonType.Normal, stateEffect: true }
-              )
-                .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
-                .constraintSize({ minHeight: 30 })
-                .onClick(() => {
-                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-                    this.showAllActivity = !this.showAllActivity;
-                  });
-                })
-            }
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
-        }
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .clip(true)
-    }
-  }
-
-  @Builder
-  private renderHostsSection() {
-    if (this.hostItems.length > 1) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          Text($r('app.string.briefing_hostsTitle'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-            .maxLines(1)
-
-          Blank()
-
-          Text(
-            $r(
-              'app.string.briefing_hostsOnlineSummary',
-              this.briefingData?.counts.hosts_online ?? 0,
-              this.briefingData?.counts.hosts_total ?? this.hostItems.length
-            )
-          )
-            .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
-            .maxLines(1)
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitDisclosureChevron({
-              expanded: !this.collapsedHosts,
-              iconSize: 11,
-              slotSize: 16,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText(
-            this.collapsedHosts
-              ? $r('app.string.briefing_expandSection')
-              : $r('app.string.briefing_collapseSection')
-          )
-          .onClick(() => {
-            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
-              this.collapsedHosts = !this.collapsedHosts;
-            });
-            this.store.triggerHapticPreset('selection');
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (!this.collapsedHosts) {
-          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
-            ForEach(
-              this.hostItems,
-              (host: BriefingHostDto) => {
-                Row({ space: OrbitTokens.SPACE_SM }) {
-                  Row()
-                    .width(6)
-                    .height(6)
-                    .borderRadius(3)
-                    .backgroundColor(
-                      host.online ? this.store.palette.statusDirect : this.store.palette.fgMuted
-                    )
-                    .flexShrink(0)
-
-                  Text(host.name)
-                    .attributeModifier(
-                      orbitTextMeta(
-                        host.is_personal_agent_host
-                          ? this.store.palette.fgPrimary
-                          : this.store.palette.fgSecondary,
-                        host.is_personal_agent_host ? FontWeight.Medium : FontWeight.Normal
-                      )
-                    )
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: 120 })
-
-                  if (host.is_personal_agent_host) {
-                    OrbitIcon({
-                      icon: $r('app.media.ic_lucide_bot'),
-                      iconSize: 11,
-                      iconColor: this.store.palette.iconPrimary
-                    })
-                      .flexShrink(0)
-                  }
-                }
-                .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                .borderRadius(OrbitTokens.RADIUS_XS)
-                .backgroundColor(
-                  host.is_personal_agent_host
-                    ? this.store.palette.recessed
-                    : this.store.palette.listCard
-                )
-                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-                .alignItems(VerticalAlign.Center)
-                .onClick(() => {
-                  if (!this.embedded) {
-                    this.onClose();
-                  }
-                  this.store.selectHost(host.host_id);
-                })
-              },
-              (host: BriefingHostDto): string => `bhost_${host.host_id}`
-            )
-          }
-          .width('100%')
-          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
-        }
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .clip(true)
-    }
-  }
-
-  private hasAnyWorkSection(): boolean {
-    return (
-      this.needsYouItems.length > 0 ||
-      this.partitionedWorkers.inProgressCount > 0 ||
-      this.waitingItems.length > 0 ||
-      this.partitionedWorkers.completedWorkers.length > 0 ||
-      this.filteredActivity.length > 0
-    );
-  }
-
-  @Builder
-  private renderBriefingScrollBody() {
-    Scroll() {
-      Column({ space: OrbitTokens.SPACE_MD }) {
-        this.renderAwayBanner()
-        this.renderNeedsYouSection()
-        this.renderInProgressSection()
-        this.renderWaitingSection()
-        this.renderCompletedSection()
-        this.renderHandledForYouSection()
-
-        if (!this.hasAnyWorkSection() && this.hostItems.length <= 1) {
-          Text($r('app.string.briefing_allQuiet'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .width('100%')
-            .textAlign(TextAlign.Center)
-            .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_XL })
-        }
-
-        this.renderHostsSection()
-      }
-      .width('100%')
-      .padding({
-        left: OrbitTokens.SPACE_MD,
-        right: OrbitTokens.SPACE_MD,
-        top: OrbitTokens.SPACE_MD,
-        bottom: this.embedded
-          ? OrbitTokens.SPACE_XL
-          : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
-      .alignItems(HorizontalAlign.Start)
-    }
-    .align(Alignment.TopStart)
     .width('100%')
-    .height('100%')
-    .scrollBar(BarState.Auto)
-    .edgeEffect(this.embedded ? EdgeEffect.Spring : EdgeEffect.None)
-    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_XS,
+      right: 0,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .borderRadius(OrbitTokens.RADIUS_SM)
+    .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed, true))
+    .hoverEffect(HoverEffect.Highlight)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityDescription(
+      this.collapsedWaiting
+        ? $r('app.string.briefing_expandSection')
+        : $r('app.string.briefing_collapseSection')
+    )
+    .onClick((): void => {
+      this.toggleWaitingCollapsed();
+    })
+  }
+
+  @Builder
+  private renderCompletedHeader() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        Text($r('app.string.briefing_completedTitle'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+
+        Text(`${this.partitionedWorkers.completedWorkers.length}`)
+          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgFaint))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .flexShrink(0)
+      }
+      .layoutWeight(1)
+      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+      .padding({
+        left: OrbitTokens.SPACE_XS,
+        right: OrbitTokens.SPACE_XS,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .borderRadius(OrbitTokens.RADIUS_SM)
+      .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed, true))
+      .hoverEffect(HoverEffect.Highlight)
+      .alignItems(VerticalAlign.Center)
+      .accessibilityGroup(true)
+      .accessibilityDescription(
+        this.collapsedCompleted
+          ? $r('app.string.briefing_expandSection')
+          : $r('app.string.briefing_collapseSection')
+      )
+      .onClick((): void => {
+        this.toggleCompletedCollapsed();
+      })
+
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        if (this.partitionedWorkers.archivableCompletedWorkers.length > 0) {
+          Button($r('app.string.overview_archiveDone'), { type: ButtonType.Normal, stateEffect: true })
+            .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, Color.Transparent))
+            .borderRadius(OrbitTokens.RADIUS_SM)
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+            .padding({
+              left: OrbitTokens.SPACE_SM,
+              right: OrbitTokens.SPACE_SM,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .responseRegion(HIT_PILL_32_REGION)
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick((): void => {
+              this.handleArchiveDone();
+            })
+        }
+
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
+          OrbitDisclosureChevron({
+            expanded: !this.collapsedCompleted,
+            iconSize: 12,
+            slotSize: 16,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
+        }
+        .width(OrbitTokens.CONTROL_SM)
+        .height(OrbitTokens.CONTROL_SM)
+        .padding(0)
+        .responseRegion(HIT_ICON_36_REGION)
+        .backgroundColor(Color.Transparent)
+        .hoverEffect(HoverEffect.Highlight)
+        .accessibilityText(
+          this.collapsedCompleted
+            ? $r('app.string.briefing_expandSection')
+            : $r('app.string.briefing_collapseSection')
+        )
+        .onClick((): void => {
+          this.toggleCompletedCollapsed();
+        })
+      }
+      .flexShrink(0)
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private renderHandledHeader() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      Text($r('app.string.briefing_handledForYouTitle'))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .flexShrink(1)
+
+      Text(`${this.filteredActivity.length}`)
+        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgFaint))
+        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+
+      Blank()
+
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitDisclosureChevron({
+          expanded: !this.collapsedHandled,
+          iconSize: 12,
+          slotSize: 16,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
+      }
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .flexShrink(0)
+    }
+    .width('100%')
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_XS,
+      right: 0,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .borderRadius(OrbitTokens.RADIUS_SM)
+    .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed, true))
+    .hoverEffect(HoverEffect.Highlight)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityDescription(
+      this.collapsedHandled
+        ? $r('app.string.briefing_expandSection')
+        : $r('app.string.briefing_collapseSection')
+    )
+    .onClick((): void => {
+      this.toggleHandledCollapsed();
+    })
+  }
+
+  @Builder
+  private renderHostsHeader() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      Text($r('app.string.briefing_hostsTitle'))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .flexShrink(1)
+
+      Blank()
+
+      Text(
+        $r(
+          'app.string.briefing_hostsOnlineSummary',
+          this.briefingData?.counts.hosts_online ?? 0,
+          this.briefingData?.counts.hosts_total ?? this.hostItems.length
+        )
+      )
+        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
+        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitDisclosureChevron({
+          expanded: !this.collapsedHosts,
+          iconSize: 12,
+          slotSize: 16,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
+      }
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .flexShrink(0)
+    }
+    .width('100%')
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_XS,
+      right: 0,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .borderRadius(OrbitTokens.RADIUS_SM)
+    .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed, true))
+    .hoverEffect(HoverEffect.Highlight)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityDescription(
+      this.collapsedHosts
+        ? $r('app.string.briefing_expandSection')
+        : $r('app.string.briefing_collapseSection')
+    )
+    .onClick((): void => {
+      this.toggleHostsCollapsed();
+    })
+  }
+
+  @Builder
+  private renderHostsWrap() {
+    Flex({
+      wrap: FlexWrap.Wrap,
+      space: {
+        main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+        cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+      }
+    }) {
+      ForEach(
+        this.hostItems,
+        (host: BriefingHostDto): void => {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Row()
+              .width(OrbitTokens.DOT_SIZE)
+              .height(OrbitTokens.DOT_SIZE)
+              .borderRadius(3)
+              .backgroundColor(
+                host.online ? ORBIT_COLOR.statusDirect : ORBIT_COLOR.fgMuted
+              )
+              .flexShrink(0)
+
+            Text(host.name)
+              .attributeModifier(
+                orbitTextMeta(
+                  host.is_personal_agent_host
+                    ? ORBIT_COLOR.fgPrimary
+                    : ORBIT_COLOR.fgSecondary,
+                  host.is_personal_agent_host ? FontWeight.Medium : FontWeight.Normal
+                )
+              )
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .ellipsisMode(EllipsisMode.CENTER)
+              .constraintSize({ maxWidth: 120 })
+
+            if (host.is_personal_agent_host) {
+              SymbolGlyph($r('sys.symbol.AI_person'))
+                .fontSize(12)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontWeight(FontWeight.Normal)
+                .fontColor([ORBIT_COLOR.iconPrimary])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+                .accessibilityLevel('no')
+            }
+          }
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .responseRegion(HIT_PILL_36_REGION)
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .attributeModifier(
+            orbitInteractiveRowBg(
+              host.is_personal_agent_host ? ORBIT_COLOR.subtleSurface : ORBIT_COLOR.recessed,
+              ORBIT_COLOR.headerBtnPressed,
+              true
+            )
+          )
+          .border({
+            width: OrbitTokens.HAIRLINE,
+            color: host.is_personal_agent_host ? ORBIT_COLOR.borderDefault : ORBIT_COLOR.hairline
+          })
+          .hoverEffect(HoverEffect.Highlight)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .onClick((): void => {
+            this.store.triggerHapticPreset('selection');
+            if (!this.embedded) {
+              this.onClose();
+            }
+            this.store.selectHost(host.host_id);
+          })
+        },
+        (host: BriefingHostDto): string => `bhost_${host.host_id}`
+      )
+    }
+    .width('100%')
+  }
+
+  private openWaitingItem(row: ProjectedWaitingItem): void {
+    this.store.triggerHapticPreset('selection');
+    const pa = this.personalAgentRef;
+    if (pa !== null && row.item.host_id === pa.hostId && row.item.agent_id === pa.agentId) {
+      if (!this.embedded) {
+        this.onClose();
+      }
+      this.store.openAutomationsSheet();
+    } else {
+      this.openWorkerSession(row.item.host_id, row.item.agent_id);
+    }
+  }
+
+  private openActivitySession(entry: PersonalAgentActivityEntryDto): void {
+    this.store.triggerHapticPreset('selection');
+    const targetHost = (entry.host_id !== undefined && entry.host_id !== null && entry.host_id.length > 0)
+      ? entry.host_id
+      : (this.personalAgentRef?.hostId ?? this.fleetStore.selectedHostId);
+    if (entry.agent_id !== undefined && entry.agent_id !== null) {
+      this.openWorkerSession(targetHost, entry.agent_id);
+    }
   }
 
   build() {
     Column({ space: 0 }) {
-      // Header bar
-      Row({ space: OrbitTokens.SPACE_XS }) {
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_bot'),
-          iconSize: 15,
-          iconColor: this.store.palette.iconPrimary
-        })
-          .flexShrink(0)
-
-        Text($r('app.string.briefing_title'))
-          .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
-          .maxLines(1)
-          .layoutWeight(1)
-
-        if (!this.embedded) {
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_refresh_cw'),
-              iconSize: 15,
-              iconColor: this.store.palette.iconSecondary
-            })
-          }
-          .width(OrbitTokens.HIT_COMPACT)
-          .height(OrbitTokens.HIT_COMPACT)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText($r('app.string.action_refresh'))
-          .onClick(() => {
-            this.handleRefresh();
-          })
-        }
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_settings_2'),
-            iconSize: 16,
-            iconColor: this.store.palette.iconSecondary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText($r('app.string.briefing_openSettings'))
-        .onClick(() => {
-          if (!this.embedded) {
+      // Header bar: canonical OrbitSheetHeader in modal sheet mode, compact flat rail header when embedded.
+      if (!this.embedded) {
+        OrbitSheetHeader({
+          title: $r('app.string.briefing_title'),
+          onClose: (): void => {
             this.onClose();
           }
-          this.store.openRouterMeshSheet();
-        })
+        }) {
+          if (this.isRefreshing) {
+            Stack({ alignContent: Alignment.Center }) {
+              OrbitSpinner({
+                spinnerSize: 16,
+                tone: 'secondary'
+              })
+            }
+            .width(OrbitTokens.HIT_COMPACT)
+            .height(OrbitTokens.HIT_COMPACT)
+            .borderRadius(OrbitTokens.HIT_COMPACT / 2)
+            .backgroundColor(ORBIT_COLOR.subtleSurface)
+            .enabled(false)
+            .accessibilityText($r('app.string.action_refresh'))
+          } else {
+            OrbitHeaderIconButton({
+              symbol: $r('sys.symbol.arrow_clockwise'),
+              iconSize: 18,
+              iconColor: ORBIT_COLOR.iconSecondary,
+              accessibilityLabel: $r('app.string.action_refresh'),
+              buttonSize: OrbitTokens.HIT_COMPACT,
+              showFallbackBorder: false,
+              triggerHaptic: false,
+              onAction: (): void => {
+                this.handleRefresh();
+              }
+            })
+          }
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.slider_horizontal_2'),
+            iconSize: 18,
+            iconColor: ORBIT_COLOR.iconSecondary,
+            accessibilityLabel: $r('app.string.briefing_openSettings'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            showFallbackBorder: false,
+            onAction: (): void => {
+              this.onClose();
+              this.store.openRouterMeshSheet();
+            }
           })
         }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.briefing_hideBriefing'))
-        .onClick(() => {
-          this.onClose();
-        })
-      }
-      .width('100%')
-      .constraintSize({ minHeight: 48 })
-      .padding({
-        left: OrbitTokens.SPACE_MD,
-        right: OrbitTokens.SPACE_MD,
-        top: OrbitTokens.SPACE_SM,
-        bottom: OrbitTokens.SPACE_SM
-      })
-      .alignItems(VerticalAlign.Center)
+      } else {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          SymbolGlyph($r('sys.symbol.AI_person'))
+            .fontSize(16)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontWeight(FontWeight.Normal)
+            .fontColor([ORBIT_COLOR.iconPrimary])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .flexShrink(0)
+            .accessibilityLevel('no')
 
-      Divider()
-        .strokeWidth(OrbitTokens.HAIRLINE)
-        .color(this.store.palette.hairline)
+          Text($r('app.string.briefing_title'))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+            .layoutWeight(1)
+
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.slider_horizontal_2'),
+            iconSize: 17,
+            iconColor: ORBIT_COLOR.iconSecondary,
+            accessibilityLabel: $r('app.string.briefing_openSettings'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            useImmersiveMaterial: false,
+            showFallbackBorder: false,
+            onAction: (): void => {
+              this.store.openRouterMeshSheet();
+            }
+          })
+            .flexShrink(0)
+
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.xmark'),
+            iconSize: 16,
+            iconColor: ORBIT_COLOR.iconPrimary,
+            accessibilityLabel: $r('app.string.briefing_hideBriefing'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            useImmersiveMaterial: false,
+            showFallbackBorder: false,
+            onAction: (): void => {
+              this.onClose();
+            }
+          })
+            .flexShrink(0)
+        }
         .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_SM,
+          bottom: OrbitTokens.SPACE_SM
+        })
+        .alignItems(VerticalAlign.Center)
 
-      // Six-section scrollable briefing body: only use pull-to-refresh when embedded so bottom-sheet drag doesn't conflict.
+        Divider()
+          .strokeWidth(OrbitTokens.HAIRLINE)
+          .color(ORBIT_COLOR.hairline)
+          .width('100%')
+      }
+
+      // Six-section virtualized briefing body: only use pull-to-refresh when embedded so bottom-sheet drag doesn't conflict.
       if (this.embedded) {
         Refresh({ refreshing: $$this.isRefreshing }) {
-          this.renderBriefingScrollBody()
+          List({ space: 0 }) {
+            Repeat<BriefingFlatRow>(this.flatBriefingRows)
+              .key((row: BriefingFlatRow): string => row.key)
+              .templateId((row: BriefingFlatRow): string => resolveBriefingTemplateId(row))
+              .template('needs_you_card', (ri: RepeatItem<BriefingFlatRow>) => {
+                ListItem() {
+                  if (ri.item.needsYou !== null) {
+                    BriefingNeedsYouCardView({
+                      item: ri.item.needsYou,
+                      onOpenSession: (): void => {
+                        const ny = ri.item.needsYou;
+                        if (ny !== null) {
+                          this.openWorkerSession(
+                            ny.decision.host_id,
+                            ny.decision.agent_id,
+                            ny.decision.kind === 'permission' ? 'permission_required' : '',
+                            ny.decision.request_id ?? ''
+                          );
+                        }
+                      },
+                      onOpenDiff: (): void => {
+                        const ny = ri.item.needsYou;
+                        if (ny !== null) {
+                          this.openDecisionDiffPreview(ny.decision);
+                        }
+                      },
+                      onResolveDecision: (decision: string): void => {
+                        const ny = ri.item.needsYou;
+                        if (ny !== null) {
+                          this.store.resolveBriefingDecision(ny.decision, decision);
+                        }
+                      },
+                      onOpenAction: (): void => {
+                        const ny = ri.item.needsYou;
+                        if (ny !== null) {
+                          this.store.triggerHapticPreset('selection');
+                          this.openWorkerSession(
+                            ny.decision.host_id,
+                            ny.decision.agent_id,
+                            ny.decision.kind === 'permission' ? 'permission_required' : '',
+                            ny.decision.request_id ?? ''
+                          );
+                        }
+                      }
+                    })
+                  }
+                }
+                .padding({
+                  left: this.bodyHorizontalPad,
+                  right: this.bodyHorizontalPad,
+                  top: ri.item.topGapVp,
+                  bottom: 0
+                })
+              })
+              .template('worker_row', (ri: RepeatItem<BriefingFlatRow>) => {
+                ListItem() {
+                  if (ri.item.worker !== null) {
+                    OrbitAgentListItem({
+                      variant: 'row',
+                      title: ri.item.worker.title,
+                      status: ri.item.worker.status,
+                      characterId: ri.item.worker.characterId,
+                      avatarSeedKey: ri.item.worker.agentId,
+                      provider: ri.item.worker.provider,
+                      modelLabel: ri.item.worker.modelLabel,
+                      effortLabel: ri.item.worker.effortLabel,
+                      agentLabel: ri.item.worker.agentLabel,
+                      secondaryMeta: ri.item.worker.secondaryMeta,
+                      titleTrailingText: ri.item.worker.elapsedText,
+                      indentLevel: ri.item.worker.indentLevel,
+                      depth: ri.item.worker.depth,
+                      triggerHaptic: true,
+                      onItemClick: (): void => {
+                        const w = ri.item.worker;
+                        if (w !== null) {
+                          this.openWorkerSession(w.hostId, w.agentId);
+                        }
+                      }
+                    })
+                  }
+                }
+                .padding({
+                  left: this.bodyHorizontalPad,
+                  right: this.bodyHorizontalPad,
+                  top: ri.item.topGapVp,
+                  bottom: 0
+                })
+              })
+              .template('waiting_row', (ri: RepeatItem<BriefingFlatRow>) => {
+                ListItem() {
+                  if (ri.item.waiting !== null) {
+                    BriefingWaitingRowView({
+                      row: ri.item.waiting,
+                      onSelect: (): void => {
+                        const wt = ri.item.waiting;
+                        if (wt !== null) {
+                          this.openWaitingItem(wt);
+                        }
+                      }
+                    })
+                  }
+                }
+                .padding({
+                  left: this.bodyHorizontalPad,
+                  right: this.bodyHorizontalPad,
+                  top: ri.item.topGapVp,
+                  bottom: 0
+                })
+              })
+              .template('activity_row', (ri: RepeatItem<BriefingFlatRow>) => {
+                ListItem() {
+                  if (ri.item.activity !== null) {
+                    BriefingActivityRowView({
+                      row: ri.item.activity,
+                      isExpanded: this.isActivityExpanded(ri.item.activity.entryKey),
+                      reducedMotion: this.store.shellStore.reducedMotion,
+                      onToggleExpand: (): void => {
+                        const act = ri.item.activity;
+                        if (act !== null) {
+                          this.toggleActivityExpanded(act.entryKey);
+                        }
+                      },
+                      onOpenSession: (): void => {
+                        const act = ri.item.activity;
+                        if (act !== null) {
+                          this.openActivitySession(act.entry);
+                        }
+                      }
+                    })
+                  }
+                }
+                .padding({
+                  left: this.bodyHorizontalPad,
+                  right: this.bodyHorizontalPad,
+                  top: ri.item.topGapVp,
+                  bottom: 0
+                })
+              })
+              .template('show_more', (ri: RepeatItem<BriefingFlatRow>) => {
+                ListItem() {
+                  Row() {
+                    Button({ type: ButtonType.Normal, stateEffect: true }) {
+                      Text(
+                        ri.item.expanded
+                          ? $r('app.string.common_showLess')
+                          : $r('app.string.common_showMore', ri.item.hiddenCount)
+                      )
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                        .fontFeature('"tnum" 1')
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .backgroundColor(Color.Transparent)
+                    .borderRadius(OrbitTokens.RADIUS_SM)
+                    .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+                    .padding({
+                      left: OrbitTokens.SPACE_SM,
+                      right: OrbitTokens.SPACE_SM,
+                      top: OrbitTokens.SPACE_XS,
+                      bottom: OrbitTokens.SPACE_XS
+                    })
+                    .responseRegion(HIT_PILL_36_REGION)
+                    .hoverEffect(HoverEffect.Highlight)
+                    .onClick((): void => {
+                      this.toggleShowAll(ri.item.sectionId);
+                    })
+                  }
+                  .width('100%')
+                  .justifyContent(FlexAlign.Start)
+                }
+                .padding({
+                  left: this.bodyHorizontalPad,
+                  right: this.bodyHorizontalPad,
+                  top: ri.item.topGapVp,
+                  bottom: 0
+                })
+              })
+              .each((ri: RepeatItem<BriefingFlatRow>) => {
+                ListItem() {
+                  if (ri.item.kind === 'away_banner') {
+                    this.renderAwayBanner()
+                  } else if (ri.item.kind === 'hdr_needs_you') {
+                    this.renderNeedsYouHeader()
+                  } else if (ri.item.kind === 'hdr_in_progress') {
+                    this.renderInProgressHeader()
+                  } else if (ri.item.kind === 'other_active_label') {
+                    Text($r('app.string.briefing_otherActiveLabel'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint, FontWeight.Medium))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .padding({ left: OrbitTokens.SPACE_SM, top: 0, bottom: OrbitTokens.SPACE_XS })
+                      .width('100%')
+                  } else if (ri.item.kind === 'hdr_waiting') {
+                    this.renderWaitingHeader()
+                  } else if (ri.item.kind === 'hdr_completed') {
+                    this.renderCompletedHeader()
+                  } else if (ri.item.kind === 'hdr_handled') {
+                    this.renderHandledHeader()
+                  } else if (ri.item.kind === 'all_quiet') {
+                    Text($r('app.string.briefing_allQuiet'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                      .width('100%')
+                      .textAlign(TextAlign.Center)
+                      .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_XL })
+                  } else if (ri.item.kind === 'hdr_hosts') {
+                    this.renderHostsHeader()
+                  } else if (ri.item.kind === 'hosts_wrap') {
+                    this.renderHostsWrap()
+                  }
+                }
+                .padding({
+                  left: this.bodyHorizontalPad,
+                  right: this.bodyHorizontalPad,
+                  top: ri.item.topGapVp,
+                  bottom: 0
+                })
+              })
+              .virtualScroll({ totalCount: this.flatBriefingRows.length })
+          }
+          .width('100%')
+          .height('100%')
+          .cachedCount(8)
+          .contentStartOffset(OrbitTokens.SPACE_MD)
+          .contentEndOffset(OrbitTokens.SPACE_XL)
+          .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         }
         .pullToRefresh(true)
-        .onRefreshing(() => {
+        .onRefreshing((): void => {
           this.handleRefresh();
         })
         .width('100%')
         .layoutWeight(1)
       } else {
-        Column() {
-          this.renderBriefingScrollBody()
+        List({ space: 0 }) {
+          Repeat<BriefingFlatRow>(this.flatBriefingRows)
+            .key((row: BriefingFlatRow): string => row.key)
+            .templateId((row: BriefingFlatRow): string => resolveBriefingTemplateId(row))
+            .template('needs_you_card', (ri: RepeatItem<BriefingFlatRow>) => {
+              ListItem() {
+                if (ri.item.needsYou !== null) {
+                  BriefingNeedsYouCardView({
+                    item: ri.item.needsYou,
+                    onOpenSession: (): void => {
+                      const ny = ri.item.needsYou;
+                      if (ny !== null) {
+                        this.openWorkerSession(
+                          ny.decision.host_id,
+                          ny.decision.agent_id,
+                          ny.decision.kind === 'permission' ? 'permission_required' : '',
+                          ny.decision.request_id ?? ''
+                        );
+                      }
+                    },
+                    onOpenDiff: (): void => {
+                      const ny = ri.item.needsYou;
+                      if (ny !== null) {
+                        this.openDecisionDiffPreview(ny.decision);
+                      }
+                    },
+                    onResolveDecision: (decision: string): void => {
+                      const ny = ri.item.needsYou;
+                      if (ny !== null) {
+                        this.store.resolveBriefingDecision(ny.decision, decision);
+                      }
+                    },
+                    onOpenAction: (): void => {
+                      const ny = ri.item.needsYou;
+                      if (ny !== null) {
+                        this.store.triggerHapticPreset('selection');
+                        this.openWorkerSession(
+                          ny.decision.host_id,
+                          ny.decision.agent_id,
+                          ny.decision.kind === 'permission' ? 'permission_required' : '',
+                          ny.decision.request_id ?? ''
+                        );
+                      }
+                    }
+                  })
+                }
+              }
+              .padding({
+                left: this.bodyHorizontalPad,
+                right: this.bodyHorizontalPad,
+                top: ri.item.topGapVp,
+                bottom: 0
+              })
+            })
+            .template('worker_row', (ri: RepeatItem<BriefingFlatRow>) => {
+              ListItem() {
+                if (ri.item.worker !== null) {
+                  OrbitAgentListItem({
+                    variant: 'row',
+                    title: ri.item.worker.title,
+                    status: ri.item.worker.status,
+                    characterId: ri.item.worker.characterId,
+                    avatarSeedKey: ri.item.worker.agentId,
+                    provider: ri.item.worker.provider,
+                    modelLabel: ri.item.worker.modelLabel,
+                    effortLabel: ri.item.worker.effortLabel,
+                    agentLabel: ri.item.worker.agentLabel,
+                    secondaryMeta: ri.item.worker.secondaryMeta,
+                    titleTrailingText: ri.item.worker.elapsedText,
+                    indentLevel: ri.item.worker.indentLevel,
+                    depth: ri.item.worker.depth,
+                    triggerHaptic: true,
+                    onItemClick: (): void => {
+                      const w = ri.item.worker;
+                      if (w !== null) {
+                        this.openWorkerSession(w.hostId, w.agentId);
+                      }
+                    }
+                  })
+                }
+              }
+              .padding({
+                left: this.bodyHorizontalPad,
+                right: this.bodyHorizontalPad,
+                top: ri.item.topGapVp,
+                bottom: 0
+              })
+            })
+            .template('waiting_row', (ri: RepeatItem<BriefingFlatRow>) => {
+              ListItem() {
+                if (ri.item.waiting !== null) {
+                  BriefingWaitingRowView({
+                    row: ri.item.waiting,
+                    onSelect: (): void => {
+                      const wt = ri.item.waiting;
+                      if (wt !== null) {
+                        this.openWaitingItem(wt);
+                      }
+                    }
+                  })
+                }
+              }
+              .padding({
+                left: this.bodyHorizontalPad,
+                right: this.bodyHorizontalPad,
+                top: ri.item.topGapVp,
+                bottom: 0
+              })
+            })
+            .template('activity_row', (ri: RepeatItem<BriefingFlatRow>) => {
+              ListItem() {
+                if (ri.item.activity !== null) {
+                  BriefingActivityRowView({
+                    row: ri.item.activity,
+                    isExpanded: this.isActivityExpanded(ri.item.activity.entryKey),
+                    reducedMotion: this.store.shellStore.reducedMotion,
+                    onToggleExpand: (): void => {
+                      const act = ri.item.activity;
+                      if (act !== null) {
+                        this.toggleActivityExpanded(act.entryKey);
+                      }
+                    },
+                    onOpenSession: (): void => {
+                      const act = ri.item.activity;
+                      if (act !== null) {
+                        this.openActivitySession(act.entry);
+                      }
+                    }
+                  })
+                }
+              }
+              .padding({
+                left: this.bodyHorizontalPad,
+                right: this.bodyHorizontalPad,
+                top: ri.item.topGapVp,
+                bottom: 0
+              })
+            })
+            .template('show_more', (ri: RepeatItem<BriefingFlatRow>) => {
+              ListItem() {
+                Row() {
+                  Button({ type: ButtonType.Normal, stateEffect: true }) {
+                    Text(
+                      ri.item.expanded
+                        ? $r('app.string.common_showLess')
+                        : $r('app.string.common_showMore', ri.item.hiddenCount)
+                    )
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                      .fontFeature('"tnum" 1')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .backgroundColor(Color.Transparent)
+                  .borderRadius(OrbitTokens.RADIUS_SM)
+                  .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+                  .padding({
+                    left: OrbitTokens.SPACE_SM,
+                    right: OrbitTokens.SPACE_SM,
+                    top: OrbitTokens.SPACE_XS,
+                    bottom: OrbitTokens.SPACE_XS
+                  })
+                  .responseRegion(HIT_PILL_36_REGION)
+                  .hoverEffect(HoverEffect.Highlight)
+                  .onClick((): void => {
+                    this.toggleShowAll(ri.item.sectionId);
+                  })
+                }
+                .width('100%')
+                .justifyContent(FlexAlign.Start)
+              }
+              .padding({
+                left: this.bodyHorizontalPad,
+                right: this.bodyHorizontalPad,
+                top: ri.item.topGapVp,
+                bottom: 0
+              })
+            })
+            .each((ri: RepeatItem<BriefingFlatRow>) => {
+              ListItem() {
+                if (ri.item.kind === 'away_banner') {
+                  this.renderAwayBanner()
+                } else if (ri.item.kind === 'hdr_needs_you') {
+                  this.renderNeedsYouHeader()
+                } else if (ri.item.kind === 'hdr_in_progress') {
+                  this.renderInProgressHeader()
+                } else if (ri.item.kind === 'other_active_label') {
+                  Text($r('app.string.briefing_otherActiveLabel'))
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint, FontWeight.Medium))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .padding({ left: OrbitTokens.SPACE_SM, top: 0, bottom: OrbitTokens.SPACE_XS })
+                    .width('100%')
+                } else if (ri.item.kind === 'hdr_waiting') {
+                  this.renderWaitingHeader()
+                } else if (ri.item.kind === 'hdr_completed') {
+                  this.renderCompletedHeader()
+                } else if (ri.item.kind === 'hdr_handled') {
+                  this.renderHandledHeader()
+                } else if (ri.item.kind === 'all_quiet') {
+                  Text($r('app.string.briefing_allQuiet'))
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                    .width('100%')
+                    .textAlign(TextAlign.Center)
+                    .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_XL })
+                } else if (ri.item.kind === 'hdr_hosts') {
+                  this.renderHostsHeader()
+                } else if (ri.item.kind === 'hosts_wrap') {
+                  this.renderHostsWrap()
+                }
+              }
+              .padding({
+                left: this.bodyHorizontalPad,
+                right: this.bodyHorizontalPad,
+                top: ri.item.topGapVp,
+                bottom: 0
+              })
+            })
+            .virtualScroll({ totalCount: this.flatBriefingRows.length })
         }
         .width('100%')
         .layoutWeight(1)
+        .cachedCount(8)
+        .contentStartOffset(OrbitTokens.SPACE_MD)
+        .contentEndOffset(Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    .backgroundColor(ORBIT_COLOR.canvas)
     .accessibilityText($r('app.string.briefing_ariaLabel'))
   }
 }

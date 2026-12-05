@@ -7,10 +7,12 @@ import {
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
   orbitButtonMeta,
   orbitCompactMenu,
   orbitMenuCustomItem,
+  orbitNativeMenuOptions,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import {
@@ -34,6 +36,21 @@ import {
 } from './StageFoldLogic';
 import { StagePromptBubble } from './StagePromptBubble';
 import { StageStepGroup } from './StageStepGroup';
+
+// Mirror `StageTurnMetaRow`: 36vp (`CONTROL_SM`) Copy/Fork buttons with 4vp (`SPACE_XS`) gap
+// give 40vp center-to-center spacing and zero-overlap 40x40vp hit targets.
+const TURN_FOOTER_ACTION_HIT_REGION: Rectangle = {
+  x: -2,
+  y: -2,
+  width: OrbitTokens.HIT_COMPACT,
+  height: OrbitTokens.HIT_COMPACT
+};
+const TURN_FOOTER_ACTION_OPTICAL_OUTDENT_VP: number = -(OrbitTokens.CONTROL_SM - 14) / 2;
+
+const TURN_STALL_ACTION_HIT_REGIONS: Array<Rectangle> = [
+  { x: 0, y: 0, width: '100%', height: '100%' },
+  { x: 0, y: -2, width: '100%', height: OrbitTokens.HIT_COMPACT }
+];
 
 @ComponentV2
 export struct StageTurnView {
@@ -316,70 +333,75 @@ export struct StageTurnView {
       MenuItem(() => {
         this.renderMenuAction({
           icon: $r('app.media.ic_lucide_git_fork'),
-          iconColor: this.store.palette.iconPrimary,
+          iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.topbar_forkConversation')
         });
       })
         .attributeModifier(orbitMenuCustomItem())
-        .onClick(() => {
+        .onClick((): void => {
+          this.store.triggerHapticPreset('selection');
           void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), false);
         })
 
       MenuItem(() => {
         this.renderMenuAction({
           icon: $r('app.media.ic_lucide_git_branch'),
-          iconColor: this.store.palette.iconPrimary,
+          iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.topbar_forkInWorktree')
         });
       })
         .attributeModifier(orbitMenuCustomItem())
-        .onClick(() => {
+        .onClick((): void => {
+          this.store.triggerHapticPreset('selection');
           void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), true);
         })
     }
-    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_COMPACT))
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_COMPACT))
   }
 
   @Builder
   private renderRelativeTimestamp(parts: RelativeTimestampParts) {
     if (parts.kind === 'just_now') {
       Text($r('app.string.time_justNow'))
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .fontFeature('"tnum" 1')
     } else if (parts.kind === 'mins') {
       Text($r('app.string.stage_time_mins_ago', parts.value))
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .fontFeature('"tnum" 1')
     } else if (parts.kind === 'hours') {
       Text($r('app.string.stage_time_hours_ago', parts.value))
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .fontFeature('"tnum" 1')
     } else if (parts.kind === 'days') {
       Text($r('app.string.stage_time_days_ago', parts.value))
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .fontFeature('"tnum" 1')
     } else if (parts.kind === 'date' && parts.dateText.length > 0) {
       Text(parts.dateText)
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .fontFeature('"tnum" 1')
     }
   }
 
   @Builder
   private renderTurnFooter() {
     if (this.resolvedFooter !== null) {
-      // Optical spacing parity: keep Copy/Fork icon buttons in a compact 24vp visual cluster
-      // (10vp glyph-to-glyph gap, expanded 32x36vp touch target) and separate the relative
-      // timestamp cleanly to the right (13vp glyph-to-text gap) so buttons never look farther
-      // apart from each other than from the timestamp text.
       Row({ space: 0 }) {
         if (this.resolvedFooter.replyText.length > 0 || this.resolvedFooter.showFork) {
-          Row({ space: 0 }) {
+          Row({ space: OrbitTokens.SPACE_XS }) {
             if (this.resolvedFooter.replyText.length > 0) {
               OrbitCopyIconButton({
                 content: this.resolvedFooter.replyText,
                 toastLabel: $r('app.string.stage_copied_reply'),
                 accessibilityLabel: $r('app.string.action_copy'),
-                buttonSize: 24,
+                buttonSize: OrbitTokens.CONTROL_SM,
+                minHitSize: OrbitTokens.HIT_COMPACT,
+                hitRegion: TURN_FOOTER_ACTION_HIT_REGION,
                 iconSize: 14,
-                iconColor: this.store.palette.fgMuted
+                iconColor: ORBIT_COLOR.fgMuted
               })
-                .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                .responseRegion(TURN_FOOTER_ACTION_HIT_REGION)
             }
 
             if (this.resolvedFooter.showFork) {
@@ -388,31 +410,34 @@ export struct StageTurnView {
                   OrbitIcon({
                     icon: $r('app.media.ic_lucide_git_fork'),
                     iconSize: 14,
-                    iconColor: this.store.palette.fgMuted
+                    iconColor: ORBIT_COLOR.fgMuted
                   })
                 }
-                .width(24)
-                .height(24)
-                .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                .width(OrbitTokens.CONTROL_SM)
+                .height(OrbitTokens.CONTROL_SM)
+                .responseRegion(TURN_FOOTER_ACTION_HIT_REGION)
                 .padding(0)
                 .backgroundColor(Color.Transparent)
+                .hoverEffect(HoverEffect.Highlight)
                 .accessibilityText($r('app.string.topbar_forkConversation'))
-                .bindMenu(this.renderForkMenu())
+                .bindMenu(this.renderForkMenu(), orbitNativeMenuOptions(Placement.BottomLeft))
               } else {
                 Button({ type: ButtonType.Circle, stateEffect: true }) {
                   OrbitIcon({
                     icon: $r('app.media.ic_lucide_git_fork'),
                     iconSize: 14,
-                    iconColor: this.store.palette.fgMuted
+                    iconColor: ORBIT_COLOR.fgMuted
                   })
                 }
-                .width(24)
-                .height(24)
-                .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                .width(OrbitTokens.CONTROL_SM)
+                .height(OrbitTokens.CONTROL_SM)
+                .responseRegion(TURN_FOOTER_ACTION_HIT_REGION)
                 .padding(0)
                 .backgroundColor(Color.Transparent)
+                .hoverEffect(HoverEffect.Highlight)
                 .accessibilityText($r('app.string.topbar_forkConversation'))
-                .onClick(() => {
+                .onClick((): void => {
+                  this.store.triggerHapticPreset('selection');
                   void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), false);
                 })
               }
@@ -433,9 +458,11 @@ export struct StageTurnView {
         }
       }
       .margin({
-        left: this.resolvedFooter.replyText.length > 0 || this.resolvedFooter.showFork ? -5 : 0
+        left: this.resolvedFooter.replyText.length > 0 || this.resolvedFooter.showFork
+          ? TURN_FOOTER_ACTION_OPTICAL_OUTDENT_VP
+          : 0
       })
-      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
       .alignItems(VerticalAlign.Center)
     }
   }
@@ -677,25 +704,45 @@ export struct StageTurnView {
       }
 
       if (this.showTurnLevelStallBanner) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_triangle_alert'),
-            iconSize: 13,
-            iconColor: this.store.palette.statusWarning
-          })
-          Text($r('app.string.stage_stalled_hint'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+        Column({ space: OrbitTokens.SPACE_SM }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Stack({ alignContent: Alignment.Center }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_triangle_alert'),
+                iconSize: 13,
+                iconColor: ORBIT_COLOR.statusWarning
+              })
+            }
+            .width(14)
+            .height(OrbitTokens.LINE_HEIGHT_META)
+            .flexShrink(0)
+
+            Text($r('app.string.stage_stalled_hint'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+              .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Top)
+
           Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
-              orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard)
+              orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
             )
-            .height(OrbitTokens.CONTROL_PILL_SM)
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.borderDefault })
-            .onClick(() => {
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .responseRegion(TURN_STALL_ACTION_HIT_REGIONS)
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick((): void => {
+              this.store.triggerHapticPreset('selection');
               this.store.interruptAndContinueCurrentAgent();
             })
         }
@@ -706,10 +753,10 @@ export struct StageTurnView {
           top: OrbitTokens.SPACE_SM,
           bottom: OrbitTokens.SPACE_SM
         })
-        .backgroundColor(this.store.palette.statusWarningSoft)
+        .backgroundColor(ORBIT_COLOR.statusWarningSoft)
         .borderRadius(OrbitTokens.RADIUS_SM)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-        .alignItems(VerticalAlign.Center)
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+        .alignItems(HorizontalAlign.Start)
       }
     }
     .width('100%')

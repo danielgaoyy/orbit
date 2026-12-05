@@ -1,6 +1,6 @@
 package dev.orbit.android.ui.stage
 
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.util.Base64
 import android.util.LruCache
 import androidx.compose.foundation.Image
@@ -9,60 +9,91 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitScopedOutcome
 import dev.orbit.android.store.readWorkspaceFileChunk
+import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitPalette
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -71,7 +102,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import uniffi.orbit_ffi_uniffi.FfiPromptBadge
-import java.util.concurrent.ConcurrentHashMap
 
 enum class PromptImageStatus {
     LOADING,
@@ -102,12 +132,34 @@ data class PromptGalleryRequest(
 )
 
 /**
+ * Semantic dark-lightbox tokens mapped onto [OrbitPalette] (OKLCH 258° cool-slate neutral axis)
+ * so the fullscreen photographic scrim stays high-contrast in both Light and Dark themes without
+ * hardcoded `Color.Black` / `Color.White` literals.
+ */
+private object LightboxChromeTokens {
+    val Scrim: Color = OrbitPalette.DarkScrim.copy(alpha = 0.94f)
+    val OnScrim: Color = OrbitPalette.DarkInkPrimary
+    val OnScrimCaption: Color = OrbitPalette.DarkInkPrimary.copy(alpha = 0.92f)
+    val OnScrimMuted: Color = OrbitPalette.DarkInkSecondary
+    val ControlContainer: Color = OrbitPalette.DarkSurfaceOverlay.copy(alpha = 0.80f)
+    val CounterContainer: Color = OrbitPalette.DarkSurfaceOverlay.copy(alpha = 0.72f)
+    val TopFeatherVeil: Brush = Brush.verticalGradient(
+        0.00f to OrbitPalette.DarkScrim.copy(alpha = 0.82f),
+        0.55f to OrbitPalette.DarkScrim.copy(alpha = 0.50f),
+        0.82f to OrbitPalette.DarkScrim.copy(alpha = 0.18f),
+        1.00f to Color.Transparent,
+    )
+}
+
+/**
  * Bounded LRU decoded bitmap cache for prompt image thumbnails & fullscreen gallery (`H-16`).
- * Downsamples oversized images cleanly on `Dispatchers.IO` and deduplicates concurrent loads
- * so scrolling across image-heavy conversations never flickers or causes OOM.
+ * Uses two decode tiers (`256px` thumbnails vs `2048px` fullscreen gallery), keys relative paths
+ * by normalized `cwd`, decodes on `Dispatchers.IO` via [ImageDecoder] (preserving EXIF rotation),
+ * and deduplicates concurrent loads so scrolling across image-heavy conversations never thrashes.
  */
 object OrbitPromptImageCache {
     private const val MAX_CACHE_KIB = 32 * 1024 // 32 MiB byte-budgeted bitmap cache (`P1-7`)
+    private const val THUMB_DECODE_DIMENSION_PX = 256
     private const val MAX_DECODE_DIMENSION_PX = 2048
 
     private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -124,35 +176,94 @@ object OrbitPromptImageCache {
     }
     private val inFlight = ConcurrentHashMap<String, Deferred<OrbitPromptImageEntry>>()
 
-    private fun buildKey(hostId: String, path: String): String =
-        "${hostId.trim()}::${path.trim()}"
-
-    fun getCached(hostId: String, path: String): OrbitPromptImageEntry? {
-        val key = buildKey(hostId, path)
-        if (hostId.isBlank() || path.isBlank()) return null
-        return synchronized(lock) { cache.get(key) }
+    internal fun isRelativePath(path: String): Boolean {
+        val clean = path.trim()
+        return clean.isNotEmpty() && !clean.startsWith("/") && !clean.startsWith("~")
     }
 
-    fun seedFromBytes(hostId: String, path: String, bytes: ByteArray) {
-        if (hostId.isBlank() || path.isBlank() || bytes.isEmpty()) return
-        val decoded = decodeSampledBitmap(bytes) ?: return
-        val key = buildKey(hostId, path)
-        synchronized(lock) {
-            cache.put(
-                key,
-                OrbitPromptImageEntry(
-                    status = PromptImageStatus.READY,
-                    bitmap = decoded.first,
-                    resolvedPath = path.trim(),
-                    byteCount = decoded.second,
-                ),
-            )
+    internal fun normalizeCwdForKey(path: String, cwd: String): String {
+        if (!isRelativePath(path)) return ""
+        val trimmed = cwd.trim().ifEmpty { "~" }
+        return trimmed.trimEnd('/').ifEmpty { "/" }
+    }
+
+    private fun buildKey(
+        hostId: String,
+        path: String,
+        cwd: String = "",
+        thumbnail: Boolean = false,
+    ): String {
+        val cleanHost = hostId.trim()
+        val cleanPath = path.trim()
+        val tier = if (thumbnail) "thumb" else "full"
+        val normalizedCwd = normalizeCwdForKey(cleanPath, cwd)
+        return if (normalizedCwd.isNotEmpty()) {
+            "$cleanHost::$normalizedCwd::$cleanPath::$tier"
+        } else {
+            "$cleanHost::$cleanPath::$tier"
         }
     }
 
-    fun invalidate(hostId: String, path: String) {
+    fun getCached(
+        hostId: String,
+        path: String,
+        cwd: String = "",
+        thumbnail: Boolean = false,
+    ): OrbitPromptImageEntry? {
+        if (hostId.isBlank() || path.isBlank()) return null
+        val primaryKey = buildKey(hostId, path, cwd, thumbnail = thumbnail)
+        val fallbackFullKey = if (thumbnail) buildKey(hostId, path, cwd, thumbnail = false) else null
+        return synchronized(lock) {
+            cache.get(primaryKey) ?: fallbackFullKey?.let { cache.get(it) }
+        }
+    }
+
+    fun seedFromBytes(
+        hostId: String,
+        path: String,
+        bytes: ByteArray,
+        cwd: String = "",
+    ) {
+        if (hostId.isBlank() || path.isBlank() || bytes.isEmpty()) return
+        val fullDecoded = decodeSampledBitmap(bytes, MAX_DECODE_DIMENSION_PX)
+        val thumbDecoded = decodeSampledBitmap(bytes, THUMB_DECODE_DIMENSION_PX)
+        val resolved = path.trim()
+        synchronized(lock) {
+            if (thumbDecoded != null) {
+                cache.put(
+                    buildKey(hostId, path, cwd, thumbnail = true),
+                    OrbitPromptImageEntry(
+                        status = PromptImageStatus.READY,
+                        bitmap = thumbDecoded.first,
+                        resolvedPath = resolved,
+                        byteCount = thumbDecoded.second,
+                    ),
+                )
+            }
+            if (fullDecoded != null) {
+                cache.put(
+                    buildKey(hostId, path, cwd, thumbnail = false),
+                    OrbitPromptImageEntry(
+                        status = PromptImageStatus.READY,
+                        bitmap = fullDecoded.first,
+                        resolvedPath = resolved,
+                        byteCount = fullDecoded.second,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun invalidate(
+        hostId: String,
+        path: String,
+        cwd: String = "",
+    ) {
         if (hostId.isBlank() || path.isBlank()) return
-        synchronized(lock) { cache.remove(buildKey(hostId, path)) }
+        synchronized(lock) {
+            cache.remove(buildKey(hostId, path, cwd, thumbnail = true))
+            cache.remove(buildKey(hostId, path, cwd, thumbnail = false))
+        }
     }
 
     suspend fun load(
@@ -160,6 +271,8 @@ object OrbitPromptImageCache {
         hostId: String,
         cwd: String,
         path: String,
+        thumbnail: Boolean = false,
+        forceRefresh: Boolean = false,
     ): OrbitPromptImageEntry {
         val cleanHost = hostId.trim()
         val cleanPath = path.trim()
@@ -168,9 +281,14 @@ object OrbitPromptImageCache {
             return OrbitPromptImageEntry(status = PromptImageStatus.ERROR, resolvedPath = cleanPath)
         }
 
-        getCached(cleanHost, cleanPath)?.let { return it }
+        if (forceRefresh) {
+            invalidate(cleanHost, cleanPath, cleanCwd)
+        } else {
+            getCached(cleanHost, cleanPath, cleanCwd, thumbnail = thumbnail)?.let { return it }
+        }
 
-        val key = buildKey(cleanHost, cleanPath)
+        val maxDim = if (thumbnail) THUMB_DECODE_DIMENSION_PX else MAX_DECODE_DIMENSION_PX
+        val key = buildKey(cleanHost, cleanPath, cleanCwd, thumbnail = thumbnail)
         val existing = inFlight[key]
         val deferred = if (existing != null) {
             existing
@@ -194,7 +312,7 @@ object OrbitPromptImageCache {
                             ) {
                                 runCatching {
                                     val bytes = Base64.decode(file.content, Base64.DEFAULT)
-                                    decodeSampledBitmap(bytes)
+                                    decodeSampledBitmap(bytes, maxDim)
                                 }.getOrNull()
                             } else {
                                 null
@@ -245,26 +363,36 @@ object OrbitPromptImageCache {
         return deferred.await()
     }
 
-    private fun decodeSampledBitmap(bytes: ByteArray): Pair<ImageBitmap, Int>? {
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
-        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
-
-        var sampleSize = 1
-        val maxSide = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
-        while (maxSide / sampleSize > MAX_DECODE_DIMENSION_PX) {
-            sampleSize *= 2
+    private fun decodeSampledBitmap(
+        bytes: ByteArray,
+        maxDimensionPx: Int,
+    ): Pair<ImageBitmap, Int>? = runCatching {
+        // ByteBuffer overload is API 28+ (minSdk = 29) and automatically applies EXIF orientation.
+        val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+        val raw = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            val srcW = info.size.width
+            val srcH = info.size.height
+            if (srcW > 0 && srcH > 0) {
+                val maxSide = maxOf(srcW, srcH)
+                if (maxSide > maxDimensionPx) {
+                    val ratio = maxDimensionPx.toFloat() / maxSide.toFloat()
+                    val targetW = (srcW * ratio).toInt().coerceAtLeast(1)
+                    val targetH = (srcH * ratio).toInt().coerceAtLeast(1)
+                    decoder.setTargetSize(targetW, targetH)
+                }
+            }
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = false
         }
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
-        return raw.asImageBitmap() to raw.allocationByteCount
-    }
+        raw.asImageBitmap() to raw.allocationByteCount
+    }.getOrNull()
 }
 
 private val PROMPT_THUMB_SIZE = 56.dp
 
 /**
- * Crisp 56x56dp rounded thumbnail above user prompt bubbles backed by `OrbitPromptImageCache`.
+ * Crisp 56x56dp rounded thumbnail above user prompt bubbles backed by `OrbitPromptImageCache`
+ * using the dedicated `256px` thumbnail decode tier.
  */
 @Composable
 internal fun OrbitPromptImageThumb(
@@ -276,15 +404,18 @@ internal fun OrbitPromptImageThumb(
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
     val effectivePath = badge.path?.trim().orEmpty()
+    val cwdKey = OrbitPromptImageCache.normalizeCwdForKey(effectivePath, cwd)
     val previewA11y = stringResource(R.string.stage_w1_preview_image, badge.label)
+    val loadingA11y = stringResource(R.string.stage_w1_gallery_loading)
+    val canRetry = store != null && hostId.isNotBlank() && effectivePath.isNotBlank()
+    var retryNonce by remember(hostId, cwdKey, effectivePath) { mutableIntStateOf(0) }
 
-    var entry by remember(hostId, effectivePath) {
+    var entry by remember(hostId, cwdKey, effectivePath) {
         mutableStateOf(
             if (hostId.isNotBlank() && effectivePath.isNotBlank()) {
-                OrbitPromptImageCache.getCached(hostId, effectivePath)
+                OrbitPromptImageCache.getCached(hostId, effectivePath, cwd, thumbnail = true)
                     ?: OrbitPromptImageEntry(status = PromptImageStatus.LOADING, resolvedPath = effectivePath)
             } else {
                 OrbitPromptImageEntry(status = PromptImageStatus.ERROR, resolvedPath = effectivePath)
@@ -292,18 +423,28 @@ internal fun OrbitPromptImageThumb(
         )
     }
 
-    LaunchedEffect(hostId, cwd, effectivePath, store) {
+    LaunchedEffect(hostId, cwdKey, effectivePath, store, retryNonce) {
         if (store == null || hostId.isBlank() || effectivePath.isBlank()) {
             entry = OrbitPromptImageEntry(status = PromptImageStatus.ERROR, resolvedPath = effectivePath)
             return@LaunchedEffect
         }
-        val cached = OrbitPromptImageCache.getCached(hostId, effectivePath)
-        if (cached != null) {
-            entry = cached
-            return@LaunchedEffect
+        val force = retryNonce > 0
+        if (!force) {
+            val cached = OrbitPromptImageCache.getCached(hostId, effectivePath, cwd, thumbnail = true)
+            if (cached != null) {
+                entry = cached
+                return@LaunchedEffect
+            }
         }
         entry = OrbitPromptImageEntry(status = PromptImageStatus.LOADING, resolvedPath = effectivePath)
-        entry = OrbitPromptImageCache.load(store, hostId, cwd, effectivePath)
+        entry = OrbitPromptImageCache.load(
+            store = store,
+            hostId = hostId,
+            cwd = cwd,
+            path = effectivePath,
+            thumbnail = true,
+            forceRefresh = force,
+        )
     }
 
     val shape = RoundedCornerShape(12.dp)
@@ -315,7 +456,9 @@ internal fun OrbitPromptImageThumb(
                     .clip(shape)
                     .background(colors.code, shape)
                     .border(OrbitSpacing.hairline, colors.hairline, shape)
-                    .semantics { contentDescription = badge.label },
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "$loadingA11y ${badge.label}"
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 OrbitLucideIcon(
@@ -335,26 +478,50 @@ internal fun OrbitPromptImageThumb(
                         .clip(shape)
                         .background(colors.code, shape)
                         .border(OrbitSpacing.hairline, colors.hairline, shape)
-                        .semantics { contentDescription = previewA11y }
-                        .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = previewA11y
+                        }
+                        .clickable(role = Role.Button) {
+                            haptics.perform(OrbitHapticTier.ACTION)
                             onClick()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
                         bitmap = bmp,
-                        contentDescription = previewA11y,
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
             } else {
-                PromptImageFallbackPill(label = badge.label, modifier = modifier)
+                PromptImageFallbackPill(
+                    label = badge.label,
+                    onRetry = if (canRetry) {
+                        {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            retryNonce += 1
+                        }
+                    } else {
+                        null
+                    },
+                    modifier = modifier,
+                )
             }
         }
         PromptImageStatus.ERROR -> {
-            PromptImageFallbackPill(label = badge.label, modifier = modifier)
+            PromptImageFallbackPill(
+                label = badge.label,
+                onRetry = if (canRetry) {
+                    {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        retryNonce += 1
+                    }
+                } else {
+                    null
+                },
+                modifier = modifier,
+            )
         }
     }
 }
@@ -362,18 +529,38 @@ internal fun OrbitPromptImageThumb(
 @Composable
 private fun PromptImageFallbackPill(
     label: String,
+    onRetry: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val retryLabel = stringResource(R.string.stage_w1_diagram_retry)
+    val failedLabel = stringResource(R.string.stage_w1_gallery_failed)
     val pillShape = RoundedCornerShape(10.dp)
     Row(
         modifier = modifier
+            .then(if (onRetry != null) Modifier.minimumInteractiveComponentSize() else Modifier)
             .clip(pillShape)
             .background(colors.code, pillShape)
             .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-            .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            .semantics(mergeDescendants = true) {
+                contentDescription = "$failedLabel: $label"
+            }
+            .then(
+                if (onRetry != null) {
+                    Modifier
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = retryLabel,
+                            onClick = onRetry,
+                        )
+                        .heightIn(min = 36.dp)
+                        .padding(horizontal = OrbitSpacing.sm, vertical = 6.dp)
+                } else {
+                    Modifier.padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs)
+                }
+            ),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         OrbitLucideIcon(
@@ -387,19 +574,49 @@ private fun PromptImageFallbackPill(
             style = typography.metaMedium,
             color = colors.fgSecondary,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            overflow = TextOverflow.MiddleEllipsis,
             modifier = Modifier.widthIn(max = 160.dp),
         )
+        if (onRetry != null) {
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.RefreshCw,
+                contentDescription = null,
+                tint = colors.fgMuted,
+                size = 11.dp,
+            )
+        }
     }
+}
+
+/**
+ * Computes maximum horizontal & vertical pan offsets from actual [ContentScale.Fit] bitmap bounds
+ * so zoomed panning never drifts into empty letterbox void and edge swipes hand off cleanly.
+ */
+private fun computeFitZoomPanBounds(
+    viewportWidth: Float,
+    viewportHeight: Float,
+    bitmapWidth: Float,
+    bitmapHeight: Float,
+    scale: Float,
+): Offset {
+    if (viewportWidth <= 0f || viewportHeight <= 0f || bitmapWidth <= 0f || bitmapHeight <= 0f || scale <= 1f) {
+        return Offset.Zero
+    }
+    val fitScale = minOf(viewportWidth / bitmapWidth, viewportHeight / bitmapHeight)
+    val displayedW = bitmapWidth * fitScale
+    val displayedH = bitmapHeight * fitScale
+    val maxX = ((displayedW * scale - viewportWidth) * 0.5f).coerceAtLeast(0f)
+    val maxY = ((displayedH * scale - viewportHeight) * 0.5f).coerceAtLeast(0f)
+    return Offset(maxX, maxY)
 }
 
 /**
  * Fullscreen edge-to-edge swipeable image gallery lightbox (`H-16`):
  * - Swipe between multi-image attachments via `HorizontalPager`
- * - `1 / N` tabular counter badge when `items.size > 1`
- * - Pinch-to-zoom (`1x..4x`), pan when zoomed, and double-tap zoom toggle (`1x <-> 2.5x`)
- *   without fighting `HorizontalPager` swiping at `1x` scale
- * - `48.dp` circular close target (`OrbitLucideIcons.X`)
+ * - `1 / N` tabular counter badge with polite TalkBack live-region announcements when `items.size > 1`
+ * - Centroid-anchored pinch-to-zoom (`1x..4x`), `ContentScale.Fit`-bounded pan with edge handoff to
+ *   `HorizontalPager`, and touch-slop-safe double-tap zoom toggle (`1x <-> 2.5x`)
+ * - Native Material 3 `FilledTonalIconButton` (`40.dp` visual circle / `48.dp` hit target)
  */
 @Composable
 fun PromptImageGalleryDialog(
@@ -409,6 +626,7 @@ fun PromptImageGalleryDialog(
 ) {
     if (request.items.isEmpty()) return
     val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
     val safeInitial = request.initialIndex.coerceIn(0, request.items.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeInitial) { request.items.size }
     val activeItem = request.items.getOrNull(pagerState.currentPage) ?: request.items.first()
@@ -420,10 +638,22 @@ fun PromptImageGalleryDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        val view = LocalView.current
+        if (!view.isInEditMode) {
+            SideEffect {
+                val window = (view.parent as? DialogWindowProvider)?.window
+                if (window != null) {
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = false
+                    controller.isAppearanceLightNavigationBars = false
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.94f)),
+                .background(LightboxChromeTokens.Scrim),
         ) {
             HorizontalPager(
                 state = pagerState,
@@ -440,22 +670,28 @@ fun PromptImageGalleryDialog(
                 )
             }
 
-            // Floating frameless top bar: caption + `1 / N` counter + 48dp Close button
+            // Floating frameless top bar with vertical feathered scrim, status + display-cutout
+            // insets, middle-ellipsized filename, polite live-region `1 / N` badge, and M3 close.
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                    .background(LightboxChromeTokens.TopFeatherVeil)
+                    .windowInsetsPadding(
+                        WindowInsets.statusBars
+                            .union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                    )
+                    .padding(start = OrbitSpacing.lg, end = OrbitSpacing.sm, top = OrbitSpacing.sm, bottom = OrbitSpacing.lg),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = activeItem.label,
                     style = typography.subheadMedium,
-                    color = Color.White.copy(alpha = 0.9f),
+                    color = LightboxChromeTokens.OnScrimCaption,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    overflow = TextOverflow.MiddleEllipsis,
                     modifier = Modifier
                         .weight(1f)
                         .padding(end = OrbitSpacing.sm),
@@ -465,7 +701,10 @@ fun PromptImageGalleryDialog(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.14f), CircleShape)
+                            .background(LightboxChromeTokens.CounterContainer, CircleShape)
+                            .semantics(mergeDescendants = true) {
+                                liveRegion = LiveRegionMode.Polite
+                            }
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -476,33 +715,29 @@ fun PromptImageGalleryDialog(
                                 request.items.size,
                             ),
                             style = typography.metaMedium,
-                            color = Color.White,
+                            color = LightboxChromeTokens.OnScrim,
                         )
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .padding(start = OrbitSpacing.xs)
-                        .size(OrbitSpacing.touchTarget)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
+                FilledTonalIconButton(
+                    onClick = {
+                        haptics.perform(OrbitHapticTier.ACTION)
+                        onDismiss()
+                    },
+                    modifier = Modifier.padding(start = OrbitSpacing.xs),
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = LightboxChromeTokens.ControlContainer,
+                        contentColor = LightboxChromeTokens.OnScrim,
+                    ),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.16f), CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.X,
-                            contentDescription = stringResource(R.string.nav_close),
-                            tint = Color.White,
-                            size = 18.dp,
-                        )
-                    }
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.X,
+                        contentDescription = stringResource(R.string.nav_close),
+                        tint = LightboxChromeTokens.OnScrim,
+                        size = 18.dp,
+                    )
                 }
             }
         }
@@ -517,26 +752,44 @@ private fun GalleryZoomableImagePage(
     store: OrbitAndroidStore,
     isCurrentPage: Boolean,
 ) {
-    val typography = OrbitTheme.typography
-    var entry by remember(hostId, item.path) {
+    val haptics = rememberOrbitHaptics()
+    val loadingA11y = stringResource(R.string.stage_w1_gallery_loading)
+    val cwdKey = OrbitPromptImageCache.normalizeCwdForKey(item.path, cwd)
+    var retryNonce by remember(hostId, cwdKey, item.path) { mutableIntStateOf(0) }
+
+    val cachedThumbPreview = remember(hostId, cwdKey, item.path) {
+        OrbitPromptImageCache.getCached(hostId, item.path, cwd, thumbnail = true)?.bitmap
+    }
+    var entry by remember(hostId, cwdKey, item.path) {
         mutableStateOf(
-            OrbitPromptImageCache.getCached(hostId, item.path)
+            OrbitPromptImageCache.getCached(hostId, item.path, cwd, thumbnail = false)
                 ?: OrbitPromptImageEntry(status = PromptImageStatus.LOADING, resolvedPath = item.path)
         )
     }
 
-    LaunchedEffect(hostId, cwd, item.path) {
-        val cached = OrbitPromptImageCache.getCached(hostId, item.path)
-        if (cached != null) {
-            entry = cached
-        } else {
-            entry = OrbitPromptImageEntry(status = PromptImageStatus.LOADING, resolvedPath = item.path)
-            entry = OrbitPromptImageCache.load(store, hostId, cwd, item.path)
+    LaunchedEffect(hostId, cwdKey, item.path, retryNonce) {
+        val force = retryNonce > 0
+        if (!force) {
+            val cached = OrbitPromptImageCache.getCached(hostId, item.path, cwd, thumbnail = false)
+            if (cached != null) {
+                entry = cached
+                return@LaunchedEffect
+            }
         }
+        entry = OrbitPromptImageEntry(status = PromptImageStatus.LOADING, resolvedPath = item.path)
+        entry = OrbitPromptImageCache.load(
+            store = store,
+            hostId = hostId,
+            cwd = cwd,
+            path = item.path,
+            thumbnail = false,
+            forceRefresh = force,
+        )
     }
 
-    var scale by remember(item.path) { mutableFloatStateOf(1f) }
-    var offset by remember(item.path) { mutableStateOf(Offset.Zero) }
+    var scale by remember(item.path, cwdKey) { mutableFloatStateOf(1f) }
+    var offset by remember(item.path, cwdKey) { mutableStateOf(Offset.Zero) }
+    val latestBitmap by rememberUpdatedState(entry.bitmap)
 
     LaunchedEffect(isCurrentPage) {
         if (!isCurrentPage && scale > 1f) {
@@ -548,43 +801,114 @@ private fun GalleryZoomableImagePage(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(item.path) {
+            .pointerInput(item.path, cwdKey) {
                 detectTapGestures(
-                    onDoubleTap = {
+                    onDoubleTap = { tapOffset ->
+                        val bmp = latestBitmap ?: return@detectTapGestures
+                        haptics.perform(OrbitHapticTier.SELECTION)
                         if (scale > 1.05f) {
                             scale = 1f
                             offset = Offset.Zero
                         } else {
-                            scale = 2.5f
-                            offset = Offset.Zero
+                            val targetScale = 2.5f
+                            val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                            val bounds = computeFitZoomPanBounds(
+                                viewportWidth = size.width.toFloat(),
+                                viewportHeight = size.height.toFloat(),
+                                bitmapWidth = bmp.width.toFloat(),
+                                bitmapHeight = bmp.height.toFloat(),
+                                scale = targetScale,
+                            )
+                            val rawOffset = (center - tapOffset) * (targetScale - 1f)
+                            scale = targetScale
+                            offset = Offset(
+                                x = rawOffset.x.coerceIn(-bounds.x, bounds.x),
+                                y = rawOffset.y.coerceIn(-bounds.y, bounds.y),
+                            )
                         }
                     },
                 )
             }
-            .pointerInput(item.path) {
+            .pointerInput(item.path, cwdKey) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
+                    var panPastSlop = false
+                    var cumulativePan = Offset.Zero
+                    val touchSlop = viewConfiguration.touchSlop
                     do {
                         val event = awaitPointerEvent()
-                        val zoomChange = event.calculateZoom()
-                        val panChange = event.calculatePan()
-                        val multiTouch = event.changes.count { it.pressed } > 1
-                        if (multiTouch || scale > 1.01f) {
-                            val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
-                            scale = nextScale
+                        val bmp = latestBitmap
+                        if (bmp == null) continue
+                        val pressedCount = event.changes.count { it.pressed }
+                        val multiTouch = pressedCount > 1
+                        if (multiTouch) {
+                            panPastSlop = true
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = true)
+                            val prevScale = scale
+                            val nextScale = (prevScale * zoomChange).coerceIn(1f, 4f)
                             if (nextScale <= 1.01f) {
                                 scale = 1f
                                 offset = Offset.Zero
                             } else {
-                                val maxX = (size.width * (nextScale - 1f)) / 2f
-                                val maxY = (size.height * (nextScale - 1f)) / 2f
+                                val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                                val zoomRatio = if (prevScale > 0f) nextScale / prevScale else 1f
+                                val anchored = if (centroid != Offset.Unspecified) {
+                                    (centroid - center) * (1f - zoomRatio) + offset * zoomRatio + panChange
+                                } else {
+                                    offset * zoomRatio + panChange
+                                }
+                                val bounds = computeFitZoomPanBounds(
+                                    viewportWidth = size.width.toFloat(),
+                                    viewportHeight = size.height.toFloat(),
+                                    bitmapWidth = bmp.width.toFloat(),
+                                    bitmapHeight = bmp.height.toFloat(),
+                                    scale = nextScale,
+                                )
+                                scale = nextScale
                                 offset = Offset(
-                                    x = (offset.x + panChange.x).coerceIn(-maxX, maxX),
-                                    y = (offset.y + panChange.y).coerceIn(-maxY, maxY),
+                                    x = anchored.x.coerceIn(-bounds.x, bounds.x),
+                                    y = anchored.y.coerceIn(-bounds.y, bounds.y),
                                 )
                             }
                             event.changes.forEach { change ->
                                 if (change.positionChanged()) change.consume()
+                            }
+                        } else if (scale > 1.01f && pressedCount == 1) {
+                            val panChange = event.calculatePan()
+                            val effectivePan = if (!panPastSlop) {
+                                cumulativePan += panChange
+                                if (cumulativePan.getDistance() < touchSlop) {
+                                    // Leave sub-slop movements unconsumed so double-tap zoom-out always registers.
+                                    continue
+                                }
+                                panPastSlop = true
+                                cumulativePan
+                            } else {
+                                panChange
+                            }
+                            val bounds = computeFitZoomPanBounds(
+                                viewportWidth = size.width.toFloat(),
+                                viewportHeight = size.height.toFloat(),
+                                bitmapWidth = bmp.width.toFloat(),
+                                bitmapHeight = bmp.height.toFloat(),
+                                scale = scale,
+                            )
+                            val targetX = (offset.x + effectivePan.x).coerceIn(-bounds.x, bounds.x)
+                            val targetY = (offset.y + effectivePan.y).coerceIn(-bounds.y, bounds.y)
+                            val consumedX = abs(targetX - offset.x) > 0.5f
+                            val consumedY = abs(targetY - offset.y) > 0.5f
+                            val mostlyHorizontal = abs(effectivePan.x) > abs(effectivePan.y) * 1.15f
+                            if (consumedX || consumedY) {
+                                offset = Offset(targetX, targetY)
+                            }
+                            // Only consume horizontal drags that actually pan inside bounds so edge swipes
+                            // pass straight through to HorizontalPager.
+                            if (consumedX || (consumedY && !mostlyHorizontal)) {
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
                             }
                         }
                     } while (event.changes.any { it.pressed })
@@ -594,10 +918,22 @@ private fun GalleryZoomableImagePage(
     ) {
         when (entry.status) {
             PromptImageStatus.LOADING -> {
+                if (cachedThumbPreview != null) {
+                    Image(
+                        bitmap = cachedThumbPreview,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = 0.45f },
+                    )
+                }
                 CircularProgressIndicator(
-                    modifier = Modifier.size(26.dp),
+                    modifier = Modifier
+                        .size(28.dp)
+                        .semantics { contentDescription = loadingA11y },
                     strokeWidth = 2.dp,
-                    color = Color.White,
+                    color = LightboxChromeTokens.OnScrim,
                 )
             }
             PromptImageStatus.READY -> {
@@ -617,20 +953,62 @@ private fun GalleryZoomableImagePage(
                             },
                     )
                 } else {
-                    Text(
-                        text = stringResource(R.string.stage_w1_gallery_failed),
-                        style = typography.subhead,
-                        color = Color.White.copy(alpha = 0.72f),
+                    GalleryImageErrorState(
+                        onRetry = {
+                            haptics.perform(OrbitHapticTier.ACTION)
+                            retryNonce += 1
+                        },
                     )
                 }
             }
             PromptImageStatus.ERROR -> {
-                Text(
-                    text = stringResource(R.string.stage_w1_gallery_failed),
-                    style = typography.subhead,
-                    color = Color.White.copy(alpha = 0.72f),
+                GalleryImageErrorState(
+                    onRetry = {
+                        haptics.perform(OrbitHapticTier.ACTION)
+                        retryNonce += 1
+                    },
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun GalleryImageErrorState(
+    onRetry: () -> Unit,
+) {
+    val typography = OrbitTheme.typography
+    Column(
+        modifier = Modifier
+            .navigationBarsPadding()
+            .padding(horizontal = OrbitSpacing.xl),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+    ) {
+        Text(
+            text = stringResource(R.string.stage_w1_gallery_failed),
+            style = typography.subhead,
+            color = LightboxChromeTokens.OnScrimMuted,
+        )
+        FilledTonalButton(
+            onClick = onRetry,
+            modifier = Modifier.heightIn(min = OrbitSpacing.touchTarget),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = LightboxChromeTokens.ControlContainer,
+                contentColor = LightboxChromeTokens.OnScrim,
+            ),
+        ) {
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.RefreshCw,
+                contentDescription = null,
+                tint = LightboxChromeTokens.OnScrim,
+                size = 15.dp,
+            )
+            Spacer(modifier = Modifier.width(OrbitSpacing.xs))
+            Text(
+                text = stringResource(R.string.stage_w1_diagram_retry),
+                style = typography.subheadMedium,
+            )
         }
     }
 }

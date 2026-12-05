@@ -11,8 +11,11 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,20 +25,28 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -43,6 +54,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,11 +63,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
@@ -78,10 +99,41 @@ import dev.orbit.android.ui.theme.OrbitMenuActionRow
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import uniffi.orbit_ffi_uniffi.FfiGitReview
+import uniffi.orbit_ffi_uniffi.GitConflictFile
 import uniffi.orbit_ffi_uniffi.GitConflictResolution
+import uniffi.orbit_ffi_uniffi.GitPrStatus
 import uniffi.orbit_ffi_uniffi.GitRebaseStatus
+import uniffi.orbit_ffi_uniffi.GitStashEntry
+
+@Immutable
+private data class GitWriteScopedState(
+    val hostId: String?,
+    val activeCwd: String,
+    val gitMutationBusy: Boolean,
+    val gitReview: FfiGitReview?,
+    val gitStagedMode: Boolean,
+    val gitConflicts: List<GitConflictFile>,
+    val gitStashes: List<GitStashEntry>,
+    val gitPrStatus: GitPrStatus?,
+    val generatedCommitMessage: String?,
+)
+
+private fun OrbitUiState.toGitWriteScopedState(): GitWriteScopedState =
+    GitWriteScopedState(
+        hostId = selectedHostId,
+        activeCwd = activeCwd,
+        gitMutationBusy = gitMutationBusy,
+        gitReview = gitReview,
+        gitStagedMode = gitStagedMode,
+        gitConflicts = gitConflicts,
+        gitStashes = gitStashes,
+        gitPrStatus = gitPrStatus,
+        generatedCommitMessage = generatedCommitMessage,
+    )
 
 internal fun buildGitPushTerminalCommand(cwd: String): String? {
     val trimmed = cwd.trim()
@@ -124,6 +176,8 @@ internal fun GitDiscardConfirmDialog(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
+    val keyboardController = LocalSoftwareKeyboardController.current
     var typedInput by remember(targetPath) { mutableStateOf("") }
     var includeUntracked by remember(targetPath, initialIncludeUntracked) {
         mutableStateOf(initialIncludeUntracked)
@@ -164,7 +218,7 @@ internal fun GitDiscardConfirmDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 42.dp)
+                        .heightIn(min = 40.dp)
                         .clip(inputShape)
                         .background(colors.code, inputShape)
                         .border(OrbitSpacing.hairline, colors.borderDefault, inputShape)
@@ -175,7 +229,7 @@ internal fun GitDiscardConfirmDialog(
                         Text(
                             text = stringResource(R.string.w2_tools_git_discard_input_placeholder),
                             style = typography.code,
-                            color = colors.fgMuted,
+                            color = colors.fgTertiary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -185,13 +239,30 @@ internal fun GitDiscardConfirmDialog(
                         onValueChange = { typedInput = it },
                         singleLine = true,
                         enabled = !busy,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { keyboardController?.hide() },
+                        ),
                         textStyle = typography.code.copy(color = colors.fgPrimary),
                         cursorBrush = SolidColor(colors.dangerRemoved),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = OrbitSpacing.touchTarget)
+                        .clip(RoundedCornerShape(8.dp))
+                        .toggleable(
+                            value = includeUntracked,
+                            enabled = !busy,
+                            role = Role.Switch,
+                            onValueChange = { next ->
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                includeUntracked = next
+                            },
+                        )
+                        .padding(vertical = OrbitSpacing.xs),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -203,7 +274,7 @@ internal fun GitDiscardConfirmDialog(
                     )
                     Switch(
                         checked = includeUntracked,
-                        onCheckedChange = { includeUntracked = it },
+                        onCheckedChange = null,
                         enabled = !busy,
                         colors = SwitchDefaults.colors(checkedTrackColor = colors.dangerRemoved),
                     )
@@ -218,7 +289,7 @@ internal fun GitDiscardConfirmDialog(
                 Text(
                     text = stringResource(R.string.w2_tools_git_discard_confirm),
                     style = typography.subheadSemiBold,
-                    color = if (canConfirm) colors.dangerRemoved else colors.fgMuted,
+                    color = if (canConfirm) colors.dangerRemoved else colors.fgTertiary,
                 )
             }
         },
@@ -237,7 +308,6 @@ internal fun GitDiscardConfirmDialog(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun GitWriteSheet(
     ui: OrbitUiState,
@@ -246,14 +316,53 @@ internal fun GitWriteSheet(
     onPush: (String) -> Unit,
     onClose: () -> Unit,
 ) {
-    val hostId = ui.selectedHostId
-    val cwd = ui.activeCwd
+    val initialScoped = remember(store) { ui.toGitWriteScopedState() }
+    val scopedFlow = remember(store) {
+        store.state
+            .map { it.toGitWriteScopedState() }
+            .distinctUntilChanged()
+    }
+    val scoped by scopedFlow.collectAsStateWithLifecycle(initialValue = initialScoped)
+    val latestOnDiff by rememberUpdatedState(onDiff)
+    val latestOnPush by rememberUpdatedState(onPush)
+    val latestOnClose by rememberUpdatedState(onClose)
+    val stableOnDiff = remember { { latestOnDiff() } }
+    val stableOnPush = remember { { cmd: String -> latestOnPush(cmd) } }
+    val stableOnClose = remember { { latestOnClose() } }
+
+    GitWriteSheetBody(
+        scoped = scoped,
+        store = store,
+        onDiff = stableOnDiff,
+        onPush = stableOnPush,
+        onClose = stableOnClose,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun GitWriteSheetBody(
+    scoped: GitWriteScopedState,
+    store: OrbitAndroidStore,
+    onDiff: () -> Unit,
+    onPush: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val hostId = scoped.hostId
+    val cwd = scoped.activeCwd
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    val isHighFontScale = density.fontScale >= 1.35f
+    val isNarrowViewport = configuration.screenWidthDp <= 390
+    val stackCompactControls = isNarrowViewport || isHighFontScale
 
     key(hostId, cwd) {
         var message by rememberSaveable { mutableStateOf("") }
@@ -273,8 +382,8 @@ internal fun GitWriteSheet(
         var showStashSaveConfirm by remember { mutableStateOf(false) }
         var refreshToken by remember { mutableLongStateOf(0L) }
 
-        val ready = !ui.gitMutationBusy && !localBusy && !pushing && hostId != null
-        val storeReview = ui.gitReview?.takeIf { it.hostId == hostId && it.cwd == cwd }
+        val ready = !scoped.gitMutationBusy && !localBusy && !pushing && hostId != null
+        val storeReview = scoped.gitReview?.takeIf { it.hostId == hostId && it.cwd == cwd }
         val review = remember(scopedReview, storeReview) {
             val localScoped = scopedReview
             when {
@@ -291,6 +400,21 @@ internal fun GitWriteSheet(
             }
         }
 
+        val changed = review?.changedFiles.orEmpty()
+        val hasUnstaged = remember(changed) { changed.any { !it.staged } }
+        val hasStaged = remember(changed) { changed.any { it.staged } }
+        val changedKeys = remember(changed) {
+            buildStableUniqueKeys(changed.size) { "cf:${changed[it].staged}:${changed[it].path}" }
+        }
+        val conflicts = scoped.gitConflicts
+        val conflictKeys = remember(conflicts) {
+            buildStableUniqueKeys(conflicts.size) { "conflict:${conflicts[it].path}" }
+        }
+        val stashes = scoped.gitStashes
+        val stashKeys = remember(stashes) {
+            buildStableUniqueKeys(stashes.size) { "stash:${stashes[it].stashRef}:${stashes[it].oid.orEmpty()}" }
+        }
+
         val copiedPrToast = stringResource(R.string.w2_tools_git_pr_copied)
 
         suspend fun refreshScopedReviewAndRebase() {
@@ -299,7 +423,7 @@ internal fun GitWriteSheet(
                 hostId = hid,
                 cwd = cwd,
                 path = null,
-                staged = ui.gitStagedMode,
+                staged = scoped.gitStagedMode,
             )
             if (reviewOutcome is OrbitScopedOutcome.Success) {
                 val fresh = reviewOutcome.value
@@ -309,6 +433,7 @@ internal fun GitWriteSheet(
                     scopedReview = fresh
                 }
             }
+            // Pending centralized i18n key (`A22-12`): w2_tools_git_rebase_status_failed
             val rebaseOutcome = store.runScopedCoreRpc(
                 hostId = hid,
                 fallbackError = "Failed to check rebase status",
@@ -326,8 +451,8 @@ internal fun GitWriteSheet(
             refreshScopedReviewAndRebase()
         }
 
-        LaunchedEffect(ui.generatedCommitMessage) {
-            ui.generatedCommitMessage?.let {
+        LaunchedEffect(scoped.generatedCommitMessage) {
+            scoped.generatedCommitMessage?.let {
                 message = it
                 store.consumeGeneratedCommitMessage()
             }
@@ -451,6 +576,8 @@ internal fun GitWriteSheet(
                             style = typography.title,
                             color = colors.fgPrimary,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() },
                         )
                         val branchSub = buildString {
                             review?.branch?.takeIf { it.isNotBlank() }?.let { append(it) }
@@ -468,86 +595,77 @@ internal fun GitWriteSheet(
                             Text(
                                 text = branchSub,
                                 style = typography.code,
-                                color = colors.fgMuted,
+                                color = colors.fgTertiary,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                overflow = TextOverflow.MiddleEllipsis,
                             )
                         }
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.elevated, CircleShape)
-                            .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                            .clickable {
-                                haptics.perform(OrbitHapticTier.SELECTION)
-                                onDiff()
-                            }
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.FileDiff,
-                            contentDescription = null,
-                            tint = colors.fgPrimary,
-                            size = 14.dp,
-                        )
-                        Text(
-                            text = stringResource(R.string.nav_diff_review),
-                            style = typography.metaSemiBold,
-                            color = colors.fgPrimary,
-                            maxLines = 1,
-                        )
-                    }
+                    GitPillButton(
+                        label = stringResource(R.string.nav_diff_review),
+                        iconRes = OrbitLucideIcons.FileDiff,
+                        onClick = {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            onDiff()
+                        },
+                    )
 
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill, CircleShape)
-                            .clickable {
-                                haptics.perform(OrbitHapticTier.SELECTION)
-                                onClose()
-                            },
-                        contentAlignment = Alignment.Center,
+                    FilledTonalIconButton(
+                        onClick = {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            onClose()
+                        },
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = colors.subtleFill,
+                            contentColor = colors.fgSecondary,
+                        ),
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.X,
                             contentDescription = stringResource(R.string.nav_close),
-                            tint = colors.fgSecondary,
-                            size = 16.dp,
+                            size = OrbitSpacing.iconSm,
                         )
                     }
                 }
 
                 HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
 
+                val discardBg = colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
+                val activeRebase = rebaseStatus?.inProgress == true
+                val hasConflictsSection = conflicts.isNotEmpty() || activeRebase
+                val warnBg = colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.14f else 0.08f)
+                val warnBorder = colors.dangerRemoved.copy(alpha = 0.4f)
+
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                     contentPadding = PaddingValues(OrbitSpacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.lg),
                 ) {
-                    // 1. Conflicts / Active Rebase Banner
-                    val activeRebase = rebaseStatus?.inProgress == true
-                    if (ui.gitConflicts.isNotEmpty() || activeRebase) {
-                        item(key = "conflicts_rebase") {
-                            val warnBg = colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.14f else 0.08f)
-                            val cardShape = RoundedCornerShape(14.dp)
+                    // 1. Virtualized Conflicts / Active Rebase Banner (`A22-03`)
+                    if (hasConflictsSection) {
+                        val showRebaseFooter = activeRebase && hostId != null
+                        item(key = "conflicts_header", contentType = "conflicts_header") {
                             Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(cardShape)
-                                    .background(warnBg, cardShape)
-                                    .border(OrbitSpacing.hairline, colors.dangerRemoved.copy(alpha = 0.4f), cardShape)
-                                    .padding(OrbitSpacing.md),
-                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                modifier = Modifier.orbitGroupedCardRowSurface(
+                                    isFirst = true,
+                                    isLast = conflicts.isEmpty() && !showRebaseFooter,
+                                    cornerRadius = 14.dp,
+                                    backgroundColor = warnBg,
+                                    borderColor = warnBorder,
+                                ),
                             ) {
                                 Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            start = OrbitSpacing.md,
+                                            end = OrbitSpacing.md,
+                                            top = OrbitSpacing.md,
+                                            bottom = if (conflicts.isEmpty() && !showRebaseFooter) OrbitSpacing.md else OrbitSpacing.sm,
+                                        ),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
@@ -558,34 +676,42 @@ internal fun GitWriteSheet(
                                         size = 15.dp,
                                     )
                                     Text(
-                                        text = if (ui.gitConflicts.isNotEmpty()) {
-                                            stringResource(R.string.git_conflicts_banner, ui.gitConflicts.size)
+                                        text = if (conflicts.isNotEmpty()) {
+                                            stringResource(R.string.git_conflicts_banner, conflicts.size)
                                         } else {
                                             stringResource(R.string.w2_tools_git_rebase_in_progress)
                                         },
-                                        style = typography.subheadSemiBold,
+                                        style = typography.subheadSemiBold.copy(fontFeatureSettings = "tnum"),
                                         color = colors.dangerRemoved,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
+                            }
+                        }
 
-                                ui.gitConflicts.forEach { conflict ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                                    ) {
-                                        Text(
-                                            text = conflict.path,
-                                            style = typography.code,
-                                            color = colors.fgPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
+                        if (conflicts.isNotEmpty()) {
+                            val lastConflictIdx = conflicts.lastIndex
+                            itemsIndexed(
+                                items = conflicts,
+                                key = { idx, _ -> conflictKeys[idx] },
+                                contentType = { _, _ -> "conflict_row" },
+                            ) { idx, conflict ->
+                                val isCardLast = !showRebaseFooter && idx == lastConflictIdx
+                                Column(
+                                    modifier = Modifier.orbitGroupedCardRowSurface(
+                                        isFirst = false,
+                                        isLast = isCardLast,
+                                        cornerRadius = 14.dp,
+                                        backgroundColor = warnBg,
+                                        borderColor = warnBorder,
+                                    ),
+                                ) {
+                                    val oursAction: @Composable () -> Unit = {
                                         GitPillButton(
                                             label = stringResource(R.string.git_resolve_ours),
                                             enabled = ready && !conflict.isBinary,
                                             onClick = {
+                                                haptics.perform(OrbitHapticTier.ACTION)
                                                 store.gitResolveConflict(
                                                     conflict.path,
                                                     GitConflictResolution.Ours,
@@ -594,10 +720,13 @@ internal fun GitWriteSheet(
                                                 refreshToken += 1L
                                             },
                                         )
+                                    }
+                                    val theirsAction: @Composable () -> Unit = {
                                         GitPillButton(
                                             label = stringResource(R.string.git_resolve_theirs),
                                             enabled = ready && !conflict.isBinary,
                                             onClick = {
+                                                haptics.perform(OrbitHapticTier.ACTION)
                                                 store.gitResolveConflict(
                                                     conflict.path,
                                                     GitConflictResolution.Theirs,
@@ -607,23 +736,97 @@ internal fun GitWriteSheet(
                                             },
                                         )
                                     }
+                                    if (stackCompactControls) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.xs),
+                                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                        ) {
+                                            Text(
+                                                text = conflict.path,
+                                                style = typography.code,
+                                                color = colors.fgPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.MiddleEllipsis,
+                                            )
+                                            FlowRow(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm, Alignment.End),
+                                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                            ) {
+                                                oursAction()
+                                                theirsAction()
+                                            }
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = OrbitSpacing.touchTarget)
+                                                .padding(horizontal = OrbitSpacing.md, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            Text(
+                                                text = conflict.path,
+                                                style = typography.code,
+                                                color = colors.fgPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.MiddleEllipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            oursAction()
+                                            theirsAction()
+                                        }
+                                    }
+                                    if (!isCardLast) {
+                                        HorizontalDivider(
+                                            thickness = OrbitSpacing.hairline,
+                                            color = warnBorder.copy(alpha = 0.5f),
+                                            modifier = Modifier.padding(horizontal = OrbitSpacing.md),
+                                        )
+                                    } else {
+                                        Spacer(modifier = Modifier.height(OrbitSpacing.xs))
+                                    }
                                 }
+                            }
+                        }
 
-                                if (activeRebase && hostId != null) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+                        if (showRebaseFooter) {
+                            item(key = "rebase_actions", contentType = "rebase_actions") {
+                                Box(
+                                    modifier = Modifier
+                                        .orbitGroupedCardRowSurface(
+                                            isFirst = false,
+                                            isLast = true,
+                                            cornerRadius = 14.dp,
+                                            backgroundColor = warnBg,
+                                            borderColor = warnBorder,
+                                        )
+                                        .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                                ) {
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                    ) {
                                         GitPillButton(
                                             label = stringResource(R.string.w2_tools_git_rebase_continue),
                                             primary = true,
                                             enabled = ready,
                                             onClick = {
+                                                haptics.perform(OrbitHapticTier.ACTION)
                                                 localBusy = true
                                                 scope.launch {
                                                     try {
+                                                        // Pending centralized i18n key (`A22-12`): w2_tools_git_rebase_continue_failed
                                                         val res = store.runScopedCoreRpc(
                                                             hostId = hostId,
                                                             fallbackError = "Failed to continue rebase",
                                                         ) { core, hid -> core.gitRebaseContinue(hid, cwd) }
                                                         if (res is OrbitScopedOutcome.Failure) {
+                                                            haptics.perform(OrbitHapticTier.WARNING)
                                                             store.showToast(res.message)
                                                         } else if (res is OrbitScopedOutcome.Success) {
                                                             haptics.perform(OrbitHapticTier.SUCCESS)
@@ -642,14 +845,17 @@ internal fun GitWriteSheet(
                                             destructive = true,
                                             enabled = ready,
                                             onClick = {
+                                                haptics.perform(OrbitHapticTier.WARNING)
                                                 localBusy = true
                                                 scope.launch {
                                                     try {
+                                                        // Pending centralized i18n key (`A22-12`): w2_tools_git_rebase_abort_failed
                                                         val res = store.runScopedCoreRpc(
                                                             hostId = hostId,
                                                             fallbackError = "Failed to abort rebase",
                                                         ) { core, hid -> core.gitRebaseAbort(hid, cwd) }
                                                         if (res is OrbitScopedOutcome.Failure) {
+                                                            haptics.perform(OrbitHapticTier.WARNING)
                                                             store.showToast(res.message)
                                                         } else if (res is OrbitScopedOutcome.Success) {
                                                             haptics.perform(OrbitHapticTier.WARNING)
@@ -667,167 +873,240 @@ internal fun GitWriteSheet(
                                 }
                             }
                         }
+
+                        item(key = "sp_conflicts", contentType = "section_spacer") {
+                            Spacer(modifier = Modifier.height(OrbitSpacing.lg))
+                        }
                     }
 
-                    // 2. Changed Files (Per-File Stage / Unstage / Typed-Filename Discard + Stage/Unstage All)
-                    item(key = "changed_files") {
-                        val changed = review?.changedFiles.orEmpty()
-                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
+                    // 2. Virtualized Changed Files (`A22-03`: per-file Stage / Unstage / Typed-Filename Discard + Stage/Unstage All)
+                    item(key = "changed_header", contentType = "section_header") {
+                        val bulkActions: @Composable () -> Unit = {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                            ) {
+                                if (hasUnstaged) {
+                                    GitPillButton(
+                                        label = stringResource(R.string.git_stage_all),
+                                        enabled = ready,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.ACTION)
+                                            store.gitStagePaths(emptyList(), true)
+                                            refreshToken += 1L
+                                        },
+                                    )
+                                }
+                                if (hasStaged) {
+                                    GitPillButton(
+                                        label = stringResource(R.string.git_unstage_all),
+                                        enabled = ready,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.ACTION)
+                                            store.gitUnstagePaths(emptyList(), true)
+                                            refreshToken += 1L
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.padding(bottom = OrbitSpacing.xs + 2.dp),
+                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                        ) {
+                            val wrapBulkBelow = stackCompactControls && hasUnstaged && hasStaged
                             OrbitGroupedSectionHeader(
                                 title = stringResource(R.string.w2_tools_git_changed_files_section, changed.size),
-                                trailing = if (changed.isNotEmpty()) {
-                                    {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
-                                            if (changed.any { !it.staged }) {
-                                                GitPillButton(
-                                                    label = stringResource(R.string.git_stage_all),
-                                                    enabled = ready,
-                                                    onClick = {
-                                                        haptics.perform(OrbitHapticTier.ACTION)
-                                                        store.gitStagePaths(emptyList(), true)
-                                                        refreshToken += 1L
-                                                    },
-                                                )
-                                            }
-                                            if (changed.any { it.staged }) {
-                                                GitPillButton(
-                                                    label = stringResource(R.string.git_unstage_all),
-                                                    enabled = ready,
-                                                    onClick = {
-                                                        haptics.perform(OrbitHapticTier.ACTION)
-                                                        store.gitUnstagePaths(emptyList(), true)
-                                                        refreshToken += 1L
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
+                                trailing = if (changed.isNotEmpty() && !wrapBulkBelow) {
+                                    bulkActions
                                 } else {
                                     null
                                 },
                             )
+                            if (wrapBulkBelow) {
+                                bulkActions()
+                            }
+                        }
+                    }
 
+                    if (review != null && (review.statusReverifyPending || review.diffInFlight) && changed.isEmpty()) {
+                        item(key = "changed_loading", contentType = "changed_status") {
                             OrbitGroupedInsetCard {
-                                if (review != null && (review.statusReverifyPending || review.diffInFlight) && changed.isEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(OrbitSpacing.md),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.fgSecondary,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.w2_tools_git_loading_unstaged),
+                                        style = typography.subhead,
+                                        color = colors.fgSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (changed.isEmpty()) {
+                        item(key = "changed_empty", contentType = "changed_status") {
+                            OrbitGroupedInsetCard {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(OrbitSpacing.md),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.CircleCheck,
+                                        contentDescription = null,
+                                        tint = colors.directAdded,
+                                        size = 16.dp,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.w2_tools_git_working_tree_clean),
+                                        style = typography.subhead,
+                                        color = colors.fgSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val lastChangedIdx = changed.lastIndex
+                        itemsIndexed(
+                            items = changed,
+                            key = { idx, _ -> changedKeys[idx] },
+                            contentType = { _, _ -> "changed_file_row" },
+                        ) { idx, entry ->
+                            val isFirst = idx == 0
+                            val isLast = idx == lastChangedIdx
+                            val statusGlyph = entry.status.trim().ifEmpty { if (entry.untracked) "?" else "M" }
+                            val statusColor = when {
+                                entry.staged -> colors.directAdded
+                                entry.untracked -> colors.info
+                                else -> colors.warning
+                            }
+                            Column(
+                                modifier = Modifier.orbitGroupedCardRowSurface(
+                                    isFirst = isFirst,
+                                    isLast = isLast,
+                                    cornerRadius = 14.dp,
+                                    backgroundColor = colors.elevated,
+                                    borderColor = colors.hairline,
+                                ),
+                            ) {
+                                val rowActions: @Composable () -> Unit = {
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(OrbitSpacing.md),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                     ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(15.dp),
-                                            strokeWidth = 2.dp,
-                                            color = colors.fgSecondary,
-                                        )
-                                        Text(
-                                            text = stringResource(R.string.w2_tools_git_loading_unstaged),
-                                            style = typography.subhead,
-                                            color = colors.fgSecondary,
+                                        if (!entry.staged) {
+                                            OrbitCompactIconAction(
+                                                iconRes = OrbitLucideIcons.Trash2,
+                                                contentDescription = stringResource(R.string.w2_tools_git_discard),
+                                                tint = colors.dangerRemoved,
+                                                containerColor = discardBg,
+                                                iconSize = 14.dp,
+                                                enabled = ready,
+                                                onClick = {
+                                                    haptics.perform(OrbitHapticTier.WARNING)
+                                                    discardTarget = entry.path to entry.untracked
+                                                },
+                                            )
+                                        }
+                                        GitPillButton(
+                                            label = stringResource(
+                                                if (entry.staged) R.string.git_unstage_file else R.string.git_stage_file,
+                                            ),
+                                            enabled = ready,
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                if (entry.staged) {
+                                                    store.gitUnstagePaths(listOf(entry.path), false)
+                                                } else {
+                                                    store.gitStagePaths(listOf(entry.path), false)
+                                                }
+                                                refreshToken += 1L
+                                            },
                                         )
                                     }
-                                } else if (changed.isEmpty()) {
-                                    Row(
+                                }
+                                if (isHighFontScale) {
+                                    Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(OrbitSpacing.md),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                            .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                     ) {
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.CircleCheck,
-                                            contentDescription = null,
-                                            tint = colors.directAdded,
-                                            size = 16.dp,
-                                        )
-                                        Text(
-                                            text = stringResource(R.string.w2_tools_git_working_tree_clean),
-                                            style = typography.subhead,
-                                            color = colors.fgSecondary,
-                                        )
-                                    }
-                                } else {
-                                    changed.forEachIndexed { idx, entry ->
                                         Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(min = OrbitSpacing.touchTarget)
-                                                .padding(horizontal = OrbitSpacing.md, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                         ) {
                                             Text(
-                                                text = entry.status.trim().ifEmpty { if (entry.untracked) "?" else "M" },
+                                                text = statusGlyph,
                                                 style = typography.codeMedium,
-                                                color = when {
-                                                    entry.staged -> colors.directAdded
-                                                    entry.untracked -> colors.info
-                                                    else -> colors.warning
-                                                },
+                                                color = statusColor,
                                             )
                                             Text(
                                                 text = entry.path,
                                                 style = typography.code,
                                                 color = colors.fgPrimary,
                                                 maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                overflow = TextOverflow.MiddleEllipsis,
                                                 modifier = Modifier.weight(1f),
                                             )
-                                            if (!entry.staged) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(32.dp)
-                                                        .clip(CircleShape)
-                                                        .background(
-                                                            colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-                                                            CircleShape,
-                                                        )
-                                                        .clickable(enabled = ready) {
-                                                            haptics.perform(OrbitHapticTier.WARNING)
-                                                            discardTarget = entry.path to entry.untracked
-                                                        },
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    OrbitLucideIcon(
-                                                        iconRes = OrbitLucideIcons.Trash2,
-                                                        contentDescription = stringResource(R.string.w2_tools_git_discard),
-                                                        tint = colors.dangerRemoved,
-                                                        size = 14.dp,
-                                                    )
-                                                }
-                                            }
-                                            GitPillButton(
-                                                label = stringResource(
-                                                    if (entry.staged) R.string.git_unstage_file else R.string.git_stage_file,
-                                                ),
-                                                enabled = ready,
-                                                onClick = {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    if (entry.staged) {
-                                                        store.gitUnstagePaths(listOf(entry.path), false)
-                                                    } else {
-                                                        store.gitStagePaths(listOf(entry.path), false)
-                                                    }
-                                                    refreshToken += 1L
-                                                },
-                                            )
                                         }
-                                        if (idx < changed.lastIndex) {
-                                            HorizontalDivider(
-                                                thickness = OrbitSpacing.hairline,
-                                                color = colors.hairline,
-                                                modifier = Modifier.padding(horizontal = OrbitSpacing.md),
-                                            )
+                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                                            rowActions()
                                         }
                                     }
+                                } else {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = OrbitSpacing.touchTarget)
+                                            .padding(horizontal = OrbitSpacing.md, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    ) {
+                                        Text(
+                                            text = statusGlyph,
+                                            style = typography.codeMedium,
+                                            color = statusColor,
+                                        )
+                                        Text(
+                                            text = entry.path,
+                                            style = typography.code,
+                                            color = colors.fgPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.MiddleEllipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        rowActions()
+                                    }
+                                }
+                                if (!isLast) {
+                                    HorizontalDivider(
+                                        thickness = OrbitSpacing.hairline,
+                                        color = colors.hairline,
+                                        modifier = Modifier.padding(horizontal = OrbitSpacing.md),
+                                    )
                                 }
                             }
                         }
                     }
 
+                    item(key = "sp_changed", contentType = "section_spacer") {
+                        Spacer(modifier = Modifier.height(OrbitSpacing.lg))
+                    }
+
                     // 3. Commit Card (Message + Amend + Generate + Commit)
-                    item(key = "commit_card") {
+                    item(key = "commit_card", contentType = "commit_card") {
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
                             OrbitGroupedSectionHeader(
                                 title = stringResource(R.string.w2_tools_git_commit_section),
@@ -842,7 +1121,20 @@ internal fun GitWriteSheet(
                                         minHeight = 76.dp,
                                     )
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = OrbitSpacing.touchTarget)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .toggleable(
+                                                value = amend,
+                                                enabled = ready,
+                                                role = Role.Switch,
+                                                onValueChange = { next ->
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    amend = next
+                                                },
+                                            )
+                                            .padding(vertical = OrbitSpacing.xs),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
@@ -853,32 +1145,31 @@ internal fun GitWriteSheet(
                                         )
                                         Switch(
                                             checked = amend,
-                                            onCheckedChange = { amend = it },
+                                            onCheckedChange = null,
                                             enabled = ready,
                                         )
                                     }
-                                    val canCommit = ready &&
-                                        message.isNotBlank() &&
-                                        (amend || review?.changedFiles.orEmpty().any { it.staged })
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                    ) {
+                                    val canCommit = ready && message.isNotBlank() && (amend || hasStaged)
+                                    val generateBtn: @Composable (Modifier) -> Unit = { btnMod ->
                                         GitPillButton(
                                             label = stringResource(R.string.git_generate_commit),
                                             iconRes = OrbitLucideIcons.Sparkles,
                                             enabled = ready,
                                             onClick = {
+                                                keyboardController?.hide()
                                                 haptics.perform(OrbitHapticTier.ACTION)
                                                 store.gitGenerateCommitMessage()
                                             },
-                                            modifier = Modifier.weight(1f),
+                                            modifier = btnMod,
                                         )
+                                    }
+                                    val commitBtn: @Composable (Modifier) -> Unit = { btnMod ->
                                         GitPillButton(
                                             label = stringResource(R.string.git_commit),
                                             primary = true,
                                             enabled = canCommit,
                                             onClick = {
+                                                keyboardController?.hide()
                                                 haptics.perform(OrbitHapticTier.ACTION)
                                                 store.gitCommit(message, amend) {
                                                     message = ""
@@ -886,16 +1177,37 @@ internal fun GitWriteSheet(
                                                     refreshToken += 1L
                                                 }
                                             },
-                                            modifier = Modifier.weight(1f),
+                                            modifier = btnMod,
                                         )
+                                    }
+                                    if (isHighFontScale) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                        ) {
+                                            generateBtn(Modifier.fillMaxWidth())
+                                            commitBtn(Modifier.fillMaxWidth())
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            generateBtn(Modifier.weight(1f))
+                                            commitBtn(Modifier.weight(1f))
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
+                    item(key = "sp_commit", contentType = "section_spacer") {
+                        Spacer(modifier = Modifier.height(OrbitSpacing.lg))
+                    }
+
                     // 4. Native Direct Push Card (`store.gitPush` RPC — no forced terminal fallback!)
-                    item(key = "push_card") {
+                    item(key = "push_card", contentType = "push_card") {
                         val pushFailedFallback = stringResource(R.string.w2_tools_git_push_failed)
                         val pushCommand = remember(cwd) { buildGitPushTerminalCommand(cwd) }
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
@@ -904,18 +1216,18 @@ internal fun GitWriteSheet(
                             )
                             OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                                 Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                    ) {
+                                    val remoteField: @Composable (Modifier) -> Unit = { fieldMod ->
                                         GitTextInputBox(
                                             value = pushRemote,
                                             onValueChange = { pushRemote = it },
                                             placeholder = stringResource(R.string.w2_tools_git_push_remote_placeholder),
                                             singleLine = true,
                                             monospace = true,
-                                            modifier = Modifier.weight(1f),
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                            modifier = fieldMod,
                                         )
+                                    }
+                                    val branchField: @Composable (Modifier) -> Unit = { fieldMod ->
                                         GitTextInputBox(
                                             value = pushBranch,
                                             onValueChange = { pushBranch = it },
@@ -923,11 +1235,45 @@ internal fun GitWriteSheet(
                                                 ?: stringResource(R.string.w2_tools_git_push_branch_placeholder),
                                             singleLine = true,
                                             monospace = true,
-                                            modifier = Modifier.weight(1f),
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                            keyboardActions = KeyboardActions(
+                                                onDone = { keyboardController?.hide() },
+                                            ),
+                                            modifier = fieldMod,
                                         )
                                     }
+                                    if (stackCompactControls) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            remoteField(Modifier.fillMaxWidth())
+                                            branchField(Modifier.fillMaxWidth())
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            remoteField(Modifier.weight(1f))
+                                            branchField(Modifier.weight(1f))
+                                        }
+                                    }
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = OrbitSpacing.touchTarget)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .toggleable(
+                                                value = pushSetUpstream,
+                                                enabled = ready,
+                                                role = Role.Switch,
+                                                onValueChange = { next ->
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    pushSetUpstream = next
+                                                },
+                                            )
+                                            .padding(vertical = OrbitSpacing.xs),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
@@ -938,15 +1284,11 @@ internal fun GitWriteSheet(
                                         )
                                         Switch(
                                             checked = pushSetUpstream,
-                                            onCheckedChange = { pushSetUpstream = it },
+                                            onCheckedChange = null,
                                             enabled = ready,
                                         )
                                     }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                    ) {
+                                    val pushPrimaryBtn: @Composable (Modifier) -> Unit = { btnMod ->
                                         GitPillButton(
                                             label = stringResource(
                                                 if (pushing) R.string.w2_tools_git_push_pushing
@@ -956,7 +1298,9 @@ internal fun GitWriteSheet(
                                             primary = true,
                                             enabled = ready && review?.isGitRepo != false,
                                             onClick = {
+                                                keyboardController?.hide()
                                                 if (hostId == null || pushing) return@GitPillButton
+                                                haptics.perform(OrbitHapticTier.ACTION)
                                                 pushing = true
                                                 val targetRemote = pushRemote.trim().ifEmpty { null }
                                                 val targetBranch = pushBranch.trim().ifEmpty { null }
@@ -996,9 +1340,15 @@ internal fun GitWriteSheet(
                                                     }
                                                 }
                                             },
-                                            modifier = Modifier.weight(1f),
+                                            modifier = btnMod,
                                         )
-                                        if (pushCommand != null) {
+                                    }
+                                    if (isHighFontScale && pushCommand != null) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                        ) {
+                                            pushPrimaryBtn(Modifier.fillMaxWidth())
                                             GitPillButton(
                                                 label = stringResource(R.string.nav_terminal),
                                                 iconRes = OrbitLucideIcons.Terminal,
@@ -1007,149 +1357,251 @@ internal fun GitWriteSheet(
                                                     haptics.perform(OrbitHapticTier.SELECTION)
                                                     onPush(pushCommand)
                                                 },
+                                                modifier = Modifier.fillMaxWidth(),
                                             )
                                         }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 5. Stashes Card (Save + List with per-entry Apply & Pop)
-                    item(key = "stashes_card") {
-                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
-                            OrbitGroupedSectionHeader(
-                                title = stringResource(R.string.git_stashes_section),
-                                trailing = {
-                                    GitPillButton(
-                                        label = stringResource(R.string.git_stash_save),
-                                        enabled = ready && review?.changedFiles.orEmpty().isNotEmpty(),
-                                        onClick = { showStashSaveConfirm = true },
-                                    )
-                                },
-                            )
-                            OrbitGroupedInsetCard {
-                                if (ui.gitStashes.isEmpty()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(OrbitSpacing.md),
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.w2_tools_git_stash_empty),
-                                            style = typography.subhead,
-                                            color = colors.fgMuted,
-                                        )
-                                    }
-                                } else {
-                                    ui.gitStashes.forEachIndexed { idx, stash ->
-                                        val appliedMsg = stringResource(R.string.w2_tools_git_stash_applied, stash.stashRef)
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.weight(1f),
-                                                verticalArrangement = Arrangement.spacedBy(1.dp),
-                                            ) {
-                                                Text(
-                                                    text = stash.stashRef,
-                                                    style = typography.codeMedium,
-                                                    color = colors.fgPrimary,
-                                                    maxLines = 1,
-                                                )
-                                                Text(
-                                                    text = stash.message.ifBlank { stash.branch.orEmpty() },
-                                                    style = typography.meta,
-                                                    color = colors.fgMuted,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                            GitPillButton(
-                                                label = stringResource(R.string.w2_tools_git_stash_apply),
-                                                enabled = ready,
-                                                onClick = {
-                                                    if (localBusy) return@GitPillButton
-                                                    localBusy = true
-                                                    scope.launch {
-                                                        try {
-                                                            val res = store.runScopedCoreRpc(
-                                                                hostId = hostId,
-                                                                fallbackError = "Failed to apply stash",
-                                                            ) { core, hid ->
-                                                                core.gitStashApply(hid, cwd, stash.stashRef, stash.oid)
-                                                            }
-                                                            when (res) {
-                                                                is OrbitScopedOutcome.Success -> {
-                                                                    haptics.perform(OrbitHapticTier.SUCCESS)
-                                                                    store.showToast(appliedMsg)
-                                                                    store.loadGitReview(cwd = cwd)
-                                                                    store.refreshGitExtras()
-                                                                    refreshScopedReviewAndRebase()
-                                                                }
-                                                                is OrbitScopedOutcome.Failure -> {
-                                                                    haptics.perform(OrbitHapticTier.WARNING)
-                                                                    store.showToast(res.message)
-                                                                }
-                                                                OrbitScopedOutcome.Stale -> Unit
-                                                            }
-                                                        } finally {
-                                                            localBusy = false
-                                                        }
-                                                    }
-                                                },
-                                            )
-                                            GitPillButton(
-                                                label = stringResource(R.string.git_stash_pop),
-                                                enabled = ready,
-                                                onClick = {
-                                                    haptics.perform(OrbitHapticTier.ACTION)
-                                                    store.gitStashPop(stash.stashRef, stash.oid)
-                                                    refreshToken += 1L
-                                                },
-                                            )
-                                        }
-                                        if (idx < ui.gitStashes.lastIndex) {
-                                            HorizontalDivider(
-                                                thickness = OrbitSpacing.hairline,
-                                                color = colors.hairline,
-                                                modifier = Modifier.padding(horizontal = OrbitSpacing.md),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 6. Pull Request Card
-                    item(key = "pr_card") {
-                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
-                            OrbitGroupedSectionHeader(
-                                title = stringResource(R.string.git_pr_section),
-                            )
-                            OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
-                                val pr = ui.gitPrStatus
-                                if (pr != null && pr.number != null) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+                                    } else {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                         ) {
-                                            OrbitLucideIcon(
-                                                iconRes = OrbitLucideIcons.GitPullRequest,
-                                                contentDescription = null,
-                                                tint = colors.directAdded,
-                                                size = 16.dp,
+                                            pushPrimaryBtn(Modifier.weight(1f))
+                                            if (pushCommand != null) {
+                                                GitPillButton(
+                                                    label = stringResource(R.string.nav_terminal),
+                                                    iconRes = OrbitLucideIcons.Terminal,
+                                                    enabled = ready && review?.isGitRepo != false,
+                                                    onClick = {
+                                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                                        onPush(pushCommand)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "sp_push", contentType = "section_spacer") {
+                        Spacer(modifier = Modifier.height(OrbitSpacing.lg))
+                    }
+
+                    // 5. Virtualized Stashes Section (`A22-03`: Save + List with per-entry Apply & Pop)
+                    item(key = "stashes_header", contentType = "section_header") {
+                        OrbitGroupedSectionHeader(
+                            title = stringResource(R.string.git_stashes_section),
+                            modifier = Modifier.padding(bottom = OrbitSpacing.xs + 2.dp),
+                            trailing = {
+                                GitPillButton(
+                                    label = stringResource(R.string.git_stash_save),
+                                    enabled = ready && changed.isNotEmpty(),
+                                    onClick = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        showStashSaveConfirm = true
+                                    },
+                                )
+                            },
+                        )
+                    }
+
+                    if (stashes.isEmpty()) {
+                        item(key = "stashes_empty", contentType = "stash_empty") {
+                            OrbitGroupedInsetCard {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(OrbitSpacing.md),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.w2_tools_git_stash_empty),
+                                        style = typography.subhead,
+                                        color = colors.fgSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val lastStashIdx = stashes.lastIndex
+                        itemsIndexed(
+                            items = stashes,
+                            key = { idx, _ -> stashKeys[idx] },
+                            contentType = { _, _ -> "stash_row" },
+                        ) { idx, stash ->
+                            val isFirst = idx == 0
+                            val isLast = idx == lastStashIdx
+                            val appliedMsg = stringResource(R.string.w2_tools_git_stash_applied, stash.stashRef)
+                            Column(
+                                modifier = Modifier.orbitGroupedCardRowSurface(
+                                    isFirst = isFirst,
+                                    isLast = isLast,
+                                    cornerRadius = 14.dp,
+                                    backgroundColor = colors.elevated,
+                                    borderColor = colors.hairline,
+                                ),
+                            ) {
+                                val stashActions: @Composable () -> Unit = {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm, Alignment.End),
+                                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                    ) {
+                                        GitPillButton(
+                                            label = stringResource(R.string.w2_tools_git_stash_apply),
+                                            enabled = ready,
+                                            onClick = {
+                                                if (localBusy) return@GitPillButton
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                localBusy = true
+                                                scope.launch {
+                                                    try {
+                                                        // Pending centralized i18n key (`A22-12`): w2_tools_git_stash_apply_failed
+                                                        val res = store.runScopedCoreRpc(
+                                                            hostId = hostId,
+                                                            fallbackError = "Failed to apply stash",
+                                                        ) { core, hid ->
+                                                            core.gitStashApply(hid, cwd, stash.stashRef, stash.oid)
+                                                        }
+                                                        when (res) {
+                                                            is OrbitScopedOutcome.Success -> {
+                                                                haptics.perform(OrbitHapticTier.SUCCESS)
+                                                                store.showToast(appliedMsg)
+                                                                store.loadGitReview(cwd = cwd)
+                                                                store.refreshGitExtras()
+                                                                refreshScopedReviewAndRebase()
+                                                            }
+                                                            is OrbitScopedOutcome.Failure -> {
+                                                                haptics.perform(OrbitHapticTier.WARNING)
+                                                                store.showToast(res.message)
+                                                            }
+                                                            OrbitScopedOutcome.Stale -> Unit
+                                                        }
+                                                    } finally {
+                                                        localBusy = false
+                                                    }
+                                                }
+                                            },
+                                        )
+                                        GitPillButton(
+                                            label = stringResource(R.string.git_stash_pop),
+                                            enabled = ready,
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                store.gitStashPop(stash.stashRef, stash.oid)
+                                                refreshToken += 1L
+                                            },
+                                        )
+                                    }
+                                }
+                                if (stackCompactControls) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                    ) {
+                                        Text(
+                                            text = stash.stashRef,
+                                            style = typography.codeMedium,
+                                            color = colors.fgPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = stash.message.ifBlank { stash.branch.orEmpty() },
+                                            style = typography.meta,
+                                            color = colors.fgTertiary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                                            stashActions()
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = OrbitSpacing.touchTarget)
+                                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                                        ) {
+                                            Text(
+                                                text = stash.stashRef,
+                                                style = typography.codeMedium,
+                                                color = colors.fgPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                             Text(
+                                                text = stash.message.ifBlank { stash.branch.orEmpty() },
+                                                style = typography.meta,
+                                                color = colors.fgTertiary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        stashActions()
+                                    }
+                                }
+                                if (!isLast) {
+                                    HorizontalDivider(
+                                        thickness = OrbitSpacing.hairline,
+                                        color = colors.hairline,
+                                        modifier = Modifier.padding(horizontal = OrbitSpacing.md),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "sp_stashes", contentType = "section_spacer") {
+                        Spacer(modifier = Modifier.height(OrbitSpacing.lg))
+                    }
+
+                    // 6. Pull Request Card
+                    item(key = "pr_card", contentType = "pr_card") {
+                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
+                            OrbitGroupedSectionHeader(
+                                title = stringResource(R.string.git_pr_section),
+                            )
+                            OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
+                                val pr = scoped.gitPrStatus
+                                if (pr != null && pr.number != null) {
+                                    val normalizedState = pr.state?.trim()?.uppercase().orEmpty()
+                                    val (prAccent, prBadgeBg) = when {
+                                        normalizedState == "MERGED" -> colors.info to colors.infoBg
+                                        normalizedState == "CLOSED" -> colors.dangerRemoved to colors.dangerBg
+                                        pr.isDraft || normalizedState == "DRAFT" -> colors.fgSecondary to colors.subtleFill
+                                        else -> colors.directAdded to colors.successBg
+                                    }
+                                    val titleLineHeightDp = with(density) { typography.subheadSemiBold.lineHeight.toDp() }
+                                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.height(titleLineHeightDp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                OrbitLucideIcon(
+                                                    iconRes = OrbitLucideIcons.GitPullRequest,
+                                                    contentDescription = null,
+                                                    tint = prAccent,
+                                                    size = 16.dp,
+                                                )
+                                            }
+                                            Text(
                                                 text = "#${pr.number} ${pr.title.orEmpty()}",
-                                                style = typography.subheadSemiBold,
+                                                style = typography.subheadSemiBold.copy(fontFeatureSettings = "tnum"),
                                                 color = colors.fgPrimary,
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
@@ -1159,32 +1611,29 @@ internal fun GitWriteSheet(
                                                 Box(
                                                     modifier = Modifier
                                                         .clip(CircleShape)
-                                                        .background(colors.directAdded.copy(alpha = 0.14f), CircleShape)
+                                                        .background(prBadgeBg, CircleShape)
                                                         .padding(horizontal = 8.dp, vertical = 2.dp),
                                                 ) {
                                                     Text(
                                                         text = state.uppercase(),
                                                         style = typography.metaSemiBold,
-                                                        color = colors.directAdded,
+                                                        color = prAccent,
+                                                        maxLines = 1,
+                                                        softWrap = false,
                                                     )
                                                 }
                                             }
                                         }
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Text(
-                                                text = stringResource(
-                                                    R.string.w2_tools_git_pr_checks_summary,
-                                                    pr.passingChecks.toInt(),
-                                                    pr.failingChecks.toInt(),
-                                                ),
-                                                style = typography.meta,
-                                                color = colors.fgMuted,
-                                            )
-                                            pr.url?.takeIf { it.isNotBlank() }?.let { url ->
+
+                                        val checksLabel = stringResource(
+                                            R.string.w2_tools_git_pr_checks_summary,
+                                            pr.passingChecks.toInt(),
+                                            pr.failingChecks.toInt(),
+                                        )
+                                        val checksColor = if (pr.failingChecks > 0u) colors.dangerRemoved else colors.fgTertiary
+                                        val prUrl = pr.url?.takeIf { it.isNotBlank() }
+                                        val prLinkActions: (@Composable () -> Unit)? = prUrl?.let { url ->
+                                            {
                                                 val externalOpener = LocalExternalLinkOpener.current
                                                 val composeHaptics = LocalHapticFeedback.current
                                                 val toolbarArgb = colors.canvas.toArgb()
@@ -1210,9 +1659,9 @@ internal fun GitWriteSheet(
                                                     if (!opened) copyPrUrl()
                                                 }
 
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm, Alignment.End),
+                                                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                                 ) {
                                                     Box {
                                                         GitPillButton(
@@ -1255,6 +1704,40 @@ internal fun GitWriteSheet(
                                                 }
                                             }
                                         }
+
+                                        if (stackCompactControls && prLinkActions != null) {
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                            ) {
+                                                Text(
+                                                    text = checksLabel,
+                                                    style = typography.meta,
+                                                    color = checksColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                                                    prLinkActions()
+                                                }
+                                            }
+                                        } else {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                            ) {
+                                                Text(
+                                                    text = checksLabel,
+                                                    style = typography.meta,
+                                                    color = checksColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                prLinkActions?.invoke()
+                                            }
+                                        }
                                     }
                                 } else {
                                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
@@ -1263,6 +1746,7 @@ internal fun GitWriteSheet(
                                             onValueChange = { prTitle = it },
                                             placeholder = stringResource(R.string.git_pr_title_placeholder),
                                             singleLine = true,
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                         )
                                         GitTextInputBox(
                                             value = prBody,
@@ -1272,7 +1756,20 @@ internal fun GitWriteSheet(
                                             minHeight = 64.dp,
                                         )
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = OrbitSpacing.touchTarget)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .toggleable(
+                                                    value = prDraft,
+                                                    enabled = ready,
+                                                    role = Role.Switch,
+                                                    onValueChange = { next ->
+                                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                                        prDraft = next
+                                                    },
+                                                )
+                                                .padding(vertical = OrbitSpacing.xs),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
@@ -1283,7 +1780,7 @@ internal fun GitWriteSheet(
                                             )
                                             Switch(
                                                 checked = prDraft,
-                                                onCheckedChange = { prDraft = it },
+                                                onCheckedChange = null,
                                                 enabled = ready,
                                             )
                                         }
@@ -1293,6 +1790,7 @@ internal fun GitWriteSheet(
                                             primary = true,
                                             enabled = ready && prTitle.isNotBlank(),
                                             onClick = {
+                                                keyboardController?.hide()
                                                 haptics.perform(OrbitHapticTier.ACTION)
                                                 store.gitCreatePr(prTitle, prBody, null, prDraft) {
                                                     prTitle = ""
@@ -1319,7 +1817,9 @@ private fun GitTextInputBox(
     placeholder: String,
     singleLine: Boolean,
     monospace: Boolean = false,
-    minHeight: androidx.compose.ui.unit.Dp = 40.dp,
+    minHeight: Dp = 40.dp,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
@@ -1340,7 +1840,7 @@ private fun GitTextInputBox(
             Text(
                 text = placeholder,
                 style = textStyle,
-                color = colors.fgMuted,
+                color = colors.fgTertiary,
                 maxLines = if (singleLine) 1 else 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1349,6 +1849,8 @@ private fun GitTextInputBox(
             value = value,
             onValueChange = onValueChange,
             singleLine = singleLine,
+            keyboardOptions = keyboardOptions,
+            keyboardActions = keyboardActions,
             textStyle = textStyle.copy(color = colors.fgPrimary),
             cursorBrush = SolidColor(colors.primary),
             modifier = Modifier.fillMaxWidth(),
@@ -1377,29 +1879,36 @@ internal fun GitPillButton(
         else -> colors.subtleFill
     }
     val fg = when {
-        !enabled -> colors.fgMuted
+        !enabled -> colors.fgTertiary
         primary -> colors.onPrimary
         destructive -> colors.dangerRemoved
         else -> colors.fgPrimary
     }
     Row(
         modifier = modifier
-            .heightIn(min = 34.dp)
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 36.dp)
             .clip(CircleShape)
             .background(bg, CircleShape)
             .then(
                 if (!primary && !destructive) Modifier.border(OrbitSpacing.hairline, colors.hairline, CircleShape)
                 else Modifier,
             )
+            .semantics(mergeDescendants = true) {}
             .then(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(
                         enabled = enabled,
+                        role = Role.Button,
                         onClick = onClick,
                         onLongClick = onLongClick,
                     )
                 } else {
-                    Modifier.clickable(enabled = enabled, onClick = onClick)
+                    Modifier.clickable(
+                        enabled = enabled,
+                        role = Role.Button,
+                        onClick = onClick,
+                    )
                 },
             )
             .padding(horizontal = 12.dp, vertical = 6.dp),

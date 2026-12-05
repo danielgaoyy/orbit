@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
@@ -16,22 +15,26 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -41,11 +44,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -56,16 +60,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
@@ -74,6 +87,7 @@ import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.runScopedCoreRpc
 import dev.orbit.android.store.scheduleRunsCacheKey
 import dev.orbit.android.store.updateSchedule
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitGroupedSectionHeader
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -113,6 +127,83 @@ import uniffi.orbit_ffi_uniffi.TimerCondition
 // ---------------------------------------------------------------------------
 // Automations Navigation & Filter Model (H-48, H-49, H-50)
 // ---------------------------------------------------------------------------
+
+private val WHITESPACE_SPLIT_REGEX = Regex("\\s+")
+private val AutomationPillRipple = ripple(bounded = true)
+
+private fun AutomationListEntry.entityId(): String = when (this) {
+    is AutomationListEntry.ScheduleEntry -> spec.scheduleId
+    is AutomationListEntry.GoalEntry -> goal.goalId
+    is AutomationListEntry.TimerEntry -> timer.timerId
+    is AutomationListEntry.MonitorEntry -> monitor.monitorId
+    is AutomationListEntry.WorkflowEntry -> workflow.runId
+}
+
+/**
+ * Restrained capsule pill centered inside a full `48.dp` Material 3 interactive touch target
+ * with bounded native circular ripple and semantic role/selection state.
+ */
+@Composable
+private fun AutomationPillHitBox(
+    onClick: () -> Unit,
+    backgroundColor: Color,
+    modifier: Modifier = Modifier,
+    borderColor: Color? = null,
+    enabled: Boolean = true,
+    selected: Boolean? = null,
+    visualMinHeight: Dp = 34.dp,
+    horizontalPadding: Dp = 12.dp,
+    verticalPadding: Dp = 6.dp,
+    contentSpacing: Dp = 5.dp,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val interactiveModifier = if (selected != null) {
+        Modifier.selectable(
+            selected = selected,
+            enabled = enabled,
+            interactionSource = interactionSource,
+            indication = null,
+            role = Role.Tab,
+            onClick = onClick,
+        )
+    } else {
+        Modifier.clickable(
+            enabled = enabled,
+            interactionSource = interactionSource,
+            indication = null,
+            role = Role.Button,
+            onClick = onClick,
+        )
+    }
+    Box(
+        modifier = modifier
+            .heightIn(min = OrbitSpacing.touchTarget)
+            .widthIn(min = OrbitSpacing.touchTarget)
+            .semantics(mergeDescendants = true) {}
+            .then(interactiveModifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = visualMinHeight)
+                .clip(CircleShape)
+                .background(backgroundColor, CircleShape)
+                .then(
+                    if (borderColor != null && borderColor != Color.Transparent) {
+                        Modifier.border(OrbitSpacing.hairline, borderColor, CircleShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .indication(interactionSource, AutomationPillRipple)
+                .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(contentSpacing),
+            content = content,
+        )
+    }
+}
 
 private enum class AutomationFilter(@StringRes val labelRes: Int) {
     ALL(R.string.w2_auto_filter_all),
@@ -769,13 +860,35 @@ private fun AutomationsListPage(
             }
         }
 
-        val sortedActive = active.sortedWith(
-            compareBy<AutomationListEntry> { it.sortActiveRank }
-                .thenByDescending { it.sortTimestampMs },
-        )
-        val sortedHistory = history.sortedByDescending { it.sortTimestampMs }
+        val sortedActive = active
+            .distinctBy { it.key }
+            .sortedWith(
+                compareBy<AutomationListEntry> { it.sortActiveRank }
+                    .thenByDescending { it.sortTimestampMs },
+            )
+        val sortedHistory = history
+            .distinctBy { it.key }
+            .sortedByDescending { it.sortTimestampMs }
         sortedActive to sortedHistory
     }
+
+    val compactHostLabels = remember(ui.hosts) {
+        ui.hosts.associate { host -> host.hostId to formatCompactHostCardLabel(host, ui.hosts) }
+    }
+    val visibleHistory = remember(historyItems, historyLimit) {
+        historyItems.take(historyLimit)
+    }
+    val maxArmedFireAtMs = remember(activeItems) {
+        activeItems.mapNotNull { entry ->
+            (entry as? AutomationListEntry.TimerEntry)
+                ?.timer
+                ?.takeIf { it.state == FfiConditionalTimerState.ARMED }
+                ?.fireAtMs
+                ?.coerceAtMost(Long.MAX_VALUE.toULong())
+                ?.toLong()
+        }.maxOrNull()
+    }
+    val sharedTimerNowMs = rememberLifecycleAwareCountdownNowMs(maxArmedFireAtMs)
 
     val totalCountAll = schedules.size + goalRuns.size + conditionalTimers.size + monitorWatches.size + workflowRuns.size
 
@@ -791,18 +904,11 @@ private fun AutomationsListPage(
             backContentDescription = stringResource(R.string.w2_settings_close),
             trailing = {
                 val canCreate = targetHostId.isNotBlank()
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = 34.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (canCreate) colors.primary else colors.subtleFill,
-                            CircleShape,
-                        )
-                        .clickable(enabled = canCreate, onClick = onOpenNew)
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                AutomationPillHitBox(
+                    onClick = onOpenNew,
+                    enabled = canCreate,
+                    backgroundColor = if (canCreate) colors.primary else colors.subtleFill,
+                    horizontalPadding = 14.dp,
                 ) {
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.Plus,
@@ -814,6 +920,7 @@ private fun AutomationsListPage(
                         text = stringResource(R.string.w2_auto_new),
                         style = typography.metaSemiBold,
                         color = if (canCreate) colors.onPrimary else colors.fgMuted,
+                        maxLines = 1,
                     )
                 }
             },
@@ -836,11 +943,11 @@ private fun AutomationsListPage(
                     top = OrbitSpacing.xs,
                     bottom = OrbitSpacing.xxl,
                 ),
-                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+                verticalArrangement = Arrangement.Top,
             ) {
                 // Multi-host selector strip when multiple hosts are paired
                 if (ui.hosts.size > 1) {
-                    item(key = "auto_host_switcher") {
+                    item(key = "auto_host_switcher", contentType = "host_switcher") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -849,20 +956,15 @@ private fun AutomationsListPage(
                         ) {
                             ui.hosts.forEach { host ->
                                 val selected = host.hostId == targetHostId
-                                Row(
-                                    modifier = Modifier
-                                        .heightIn(min = 32.dp)
-                                        .clip(CircleShape)
-                                        .background(if (selected) colors.primary else colors.elevated, CircleShape)
-                                        .border(
-                                            OrbitSpacing.hairline,
-                                            if (selected) Color.Transparent else colors.hairline,
-                                            CircleShape,
-                                        )
-                                        .clickable { onSelectHost(host.hostId) }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                val hostLabel = compactHostLabels[host.hostId]
+                                    ?: formatCompactHostCardLabel(host, ui.hosts)
+                                AutomationPillHitBox(
+                                    onClick = { onSelectHost(host.hostId) },
+                                    selected = selected,
+                                    backgroundColor = if (selected) colors.primary else colors.elevated,
+                                    borderColor = if (selected) null else colors.hairline,
+                                    visualMinHeight = 32.dp,
+                                    contentSpacing = 6.dp,
                                 ) {
                                     Box(
                                         modifier = Modifier
@@ -871,10 +973,12 @@ private fun AutomationsListPage(
                                             .background(hostConnectionDotColor(host.connectionState, colors)),
                                     )
                                     Text(
-                                        text = host.displayName,
+                                        text = hostLabel,
                                         style = typography.metaMedium,
                                         color = if (selected) colors.onPrimary else colors.fgSecondary,
                                         maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp),
                                     )
                                 }
                             }
@@ -883,7 +987,7 @@ private fun AutomationsListPage(
                 }
 
                 // 6 Filter Pills (H-49) — single horizontal row, NO Hooks/Guardian tab!
-                item(key = "auto_filter_pills") {
+                item(key = "auto_filter_pills", contentType = "filter_pills") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -900,20 +1004,12 @@ private fun AutomationsListPage(
                                 AutomationFilter.MONITORS -> monitorWatches.size
                                 AutomationFilter.WORKFLOWS -> workflowRuns.size
                             }
-                            Row(
-                                modifier = Modifier
-                                    .heightIn(min = 34.dp)
-                                    .clip(CircleShape)
-                                    .background(if (selected) colors.primary else colors.elevated, CircleShape)
-                                    .border(
-                                        OrbitSpacing.hairline,
-                                        if (selected) Color.Transparent else colors.hairline,
-                                        CircleShape,
-                                    )
-                                    .clickable { onSelectFilter(filter) }
-                                    .padding(horizontal = 13.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            AutomationPillHitBox(
+                                onClick = { onSelectFilter(filter) },
+                                selected = selected,
+                                backgroundColor = if (selected) colors.primary else colors.elevated,
+                                borderColor = if (selected) null else colors.hairline,
+                                horizontalPadding = 13.dp,
                             ) {
                                 Text(
                                     text = stringResource(filter.labelRes),
@@ -934,11 +1030,12 @@ private fun AutomationsListPage(
                 }
 
                 // Calm status summary line
-                item(key = "auto_calm_summary") {
+                item(key = "auto_calm_summary", contentType = "calm_summary") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = OrbitSpacing.xs),
+                            .semantics(mergeDescendants = true) {}
+                            .padding(horizontal = OrbitSpacing.xs, vertical = OrbitSpacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -963,111 +1060,132 @@ private fun AutomationsListPage(
                 }
 
                 if (targetHostId.isBlank()) {
-                    item(key = "auto_no_host") {
-                        OrbitSettingsMessageCard(text = stringResource(R.string.w2_settings_no_host_selected))
+                    item(key = "auto_no_host", contentType = "message_card") {
+                        Box(modifier = Modifier.padding(top = OrbitSpacing.sm)) {
+                            OrbitSettingsMessageCard(text = stringResource(R.string.w2_settings_no_host_selected))
+                        }
                     }
                     return@LazyColumn
                 }
 
-                // Section 1: Active Grouped Inset Card
+                // Section 1: Active Virtualized Grouped Inset Card
                 if (activeItems.isNotEmpty()) {
-                    item(key = "auto_section_active") {
-                        Column {
-                            OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_section_active))
-                            OrbitGroupedInsetCard {
-                                activeItems.forEachIndexed { idx, entry ->
-                                    if (idx > 0) OrbitSettingsCardDivider()
-                                    AutomationEntryRow(
-                                        entry = entry,
-                                        onToggleSchedule = onToggleSchedule,
-                                        onClick = {
-                                            val id = when (entry) {
-                                                is AutomationListEntry.ScheduleEntry -> entry.spec.scheduleId
-                                                is AutomationListEntry.GoalEntry -> entry.goal.goalId
-                                                is AutomationListEntry.TimerEntry -> entry.timer.timerId
-                                                is AutomationListEntry.MonitorEntry -> entry.monitor.monitorId
-                                                is AutomationListEntry.WorkflowEntry -> entry.workflow.runId
-                                            }
-                                            onOpenDetail(entry.kind, id)
-                                        },
-                                    )
-                                }
-                            }
+                    item(key = "auto_active_header", contentType = "section_header") {
+                        OrbitGroupedSectionHeader(
+                            title = stringResource(R.string.w2_auto_section_active),
+                            modifier = Modifier.padding(top = OrbitSpacing.sm),
+                        )
+                    }
+                    itemsIndexed(
+                        items = activeItems,
+                        key = { _, entry -> "active:${entry.key}" },
+                        contentType = { _, entry -> "entry_${entry.kind.name}" },
+                    ) { idx, entry ->
+                        OrbitSegmentedCardSlot(
+                            isFirst = idx == 0,
+                            isLast = idx == activeItems.lastIndex,
+                            dividerStartPadding = OrbitSpacing.lg,
+                            dividerEndPadding = OrbitSpacing.lg,
+                        ) {
+                            AutomationEntryRow(
+                                entry = entry,
+                                sharedTimerNowMs = sharedTimerNowMs,
+                                onToggleSchedule = onToggleSchedule,
+                                onClick = { onOpenDetail(entry.kind, entry.entityId()) },
+                            )
                         }
                     }
                 }
 
-                // Section 2: Collapsible History Grouped Inset Card
+                // Section 2: Collapsible History Virtualized Grouped Inset Card
                 if (historyItems.isNotEmpty()) {
-                    item(key = "auto_section_history") {
-                        Column {
-                            OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_section_history))
-                            OrbitGroupedInsetCard {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = OrbitSpacing.touchTarget)
-                                        .clickable(onClick = onToggleHistoryExpanded)
-                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    val remaining = (historyItems.size - visibleHistory.size).coerceAtLeast(0)
+                    item(key = "auto_history_header", contentType = "section_header") {
+                        OrbitGroupedSectionHeader(
+                            title = stringResource(R.string.w2_auto_section_history),
+                            modifier = Modifier.padding(top = OrbitSpacing.md),
+                        )
+                    }
+                    item(key = "auto_history_toggle", contentType = "history_toggle") {
+                        val showsChildren = historyExpanded && visibleHistory.isNotEmpty()
+                        OrbitSegmentedCardSlot(
+                            isFirst = true,
+                            isLast = !showsChildren,
+                            showBottomDivider = showsChildren,
+                            dividerStartPadding = OrbitSpacing.lg,
+                            dividerEndPadding = OrbitSpacing.lg,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .semantics(mergeDescendants = true) {}
+                                    .clickable(role = Role.Button, onClick = onToggleHistoryExpanded)
+                                    .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.w2_auto_history_count, historyItems.size),
+                                    style = typography.subheadTabular,
+                                    color = colors.fgPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OrbitLucideIcon(
+                                    iconRes = if (historyExpanded) {
+                                        OrbitLucideIcons.ChevronUp
+                                    } else {
+                                        OrbitLucideIcons.ChevronDown
+                                    },
+                                    contentDescription = null,
+                                    tint = colors.fgMuted,
+                                    size = 16.dp,
+                                )
+                            }
+                        }
+                    }
+                    if (historyExpanded) {
+                        itemsIndexed(
+                            items = visibleHistory,
+                            key = { _, entry -> "history:${entry.key}" },
+                            contentType = { _, entry -> "entry_${entry.kind.name}" },
+                        ) { idx, entry ->
+                            val isLastSlot = remaining == 0 && idx == visibleHistory.lastIndex
+                            OrbitSegmentedCardSlot(
+                                isFirst = false,
+                                isLast = isLastSlot,
+                                showBottomDivider = !isLastSlot,
+                                dividerStartPadding = OrbitSpacing.lg,
+                                dividerEndPadding = OrbitSpacing.lg,
+                            ) {
+                                AutomationEntryRow(
+                                    entry = entry,
+                                    sharedTimerNowMs = sharedTimerNowMs,
+                                    onToggleSchedule = onToggleSchedule,
+                                    onClick = { onOpenDetail(entry.kind, entry.entityId()) },
+                                )
+                            }
+                        }
+                        if (remaining > 0) {
+                            item(key = "auto_history_more", contentType = "history_more") {
+                                OrbitSegmentedCardSlot(
+                                    isFirst = false,
+                                    isLast = true,
+                                    showBottomDivider = false,
                                 ) {
-                                    Text(
-                                        text = stringResource(R.string.w2_auto_history_count, historyItems.size),
-                                        style = typography.subheadMedium,
-                                        color = colors.fgPrimary,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    OrbitLucideIcon(
-                                        iconRes = if (historyExpanded) {
-                                            OrbitLucideIcons.ChevronUp
-                                        } else {
-                                            OrbitLucideIcons.ChevronDown
-                                        },
-                                        contentDescription = null,
-                                        tint = colors.fgMuted,
-                                        size = 16.dp,
-                                    )
-                                }
-
-                                AnimatedVisibility(visible = historyExpanded) {
-                                    Column {
-                                        val visibleHistory = historyItems.take(historyLimit)
-                                        visibleHistory.forEach { entry ->
-                                            OrbitSettingsCardDivider()
-                                            AutomationEntryRow(
-                                                entry = entry,
-                                                onToggleSchedule = onToggleSchedule,
-                                                onClick = {
-                                                    val id = when (entry) {
-                                                        is AutomationListEntry.ScheduleEntry -> entry.spec.scheduleId
-                                                        is AutomationListEntry.GoalEntry -> entry.goal.goalId
-                                                        is AutomationListEntry.TimerEntry -> entry.timer.timerId
-                                                        is AutomationListEntry.MonitorEntry -> entry.monitor.monitorId
-                                                        is AutomationListEntry.WorkflowEntry -> entry.workflow.runId
-                                                    }
-                                                    onOpenDetail(entry.kind, id)
-                                                },
-                                            )
-                                        }
-                                        val remaining = historyItems.size - visibleHistory.size
-                                        if (remaining > 0) {
-                                            OrbitSettingsCardDivider()
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .heightIn(min = 44.dp)
-                                                    .clickable(onClick = onShowMoreHistory)
-                                                    .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.w2_auto_show_more_history, remaining),
-                                                    style = typography.metaSemiBold,
-                                                    color = colors.info,
-                                                )
-                                            }
-                                        }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = OrbitSpacing.touchTarget)
+                                            .clickable(role = Role.Button, onClick = onShowMoreHistory)
+                                            .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.w2_auto_show_more_history, remaining),
+                                            style = typography.metaSemiBold,
+                                            color = colors.info,
+                                        )
                                     }
                                 }
                             }
@@ -1077,42 +1195,44 @@ private fun AutomationsListPage(
 
                 // Empty State when current filter has zero active & history items
                 if (activeItems.isEmpty() && historyItems.isEmpty()) {
-                    item(key = "auto_empty") {
-                        OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.xl)) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                            ) {
-                                OrbitLucideIcon(
-                                    iconRes = OrbitLucideIcons.Sparkles,
-                                    contentDescription = null,
-                                    tint = colors.fgMuted,
-                                    size = 24.dp,
-                                )
-                                Text(
-                                    text = stringResource(
-                                        if (totalCountAll == 0) {
-                                            R.string.w2_auto_empty_title
-                                        } else {
-                                            R.string.w2_auto_empty_filter_title
-                                        },
-                                    ),
-                                    style = typography.bodySemiBold,
-                                    color = colors.fgPrimary,
-                                )
-                                Text(
-                                    text = stringResource(
-                                        if (totalCountAll == 0) {
-                                            R.string.w2_auto_empty_subtitle
-                                        } else {
-                                            R.string.w2_auto_empty_filter_subtitle
-                                        },
-                                    ),
-                                    style = typography.meta,
-                                    color = colors.fgSecondary,
-                                    textAlign = TextAlign.Center,
-                                )
+                    item(key = "auto_empty", contentType = "empty_card") {
+                        Box(modifier = Modifier.padding(top = OrbitSpacing.sm)) {
+                            OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.xl)) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.Sparkles,
+                                        contentDescription = null,
+                                        tint = colors.fgMuted,
+                                        size = 24.dp,
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            if (totalCountAll == 0) {
+                                                R.string.w2_auto_empty_title
+                                            } else {
+                                                R.string.w2_auto_empty_filter_title
+                                            },
+                                        ),
+                                        style = typography.bodySemiBold,
+                                        color = colors.fgPrimary,
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            if (totalCountAll == 0) {
+                                                R.string.w2_auto_empty_subtitle
+                                            } else {
+                                                R.string.w2_auto_empty_filter_subtitle
+                                            },
+                                        ),
+                                        style = typography.meta,
+                                        color = colors.fgSecondary,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1122,8 +1242,8 @@ private fun AutomationsListPage(
                 if ((selectedFilter == AutomationFilter.ALL || selectedFilter == AutomationFilter.SCHEDULES) &&
                     schedules.isEmpty()
                 ) {
-                    item(key = "auto_templates") {
-                        Column {
+                    item(key = "auto_templates", contentType = "templates") {
+                        Column(modifier = Modifier.padding(top = OrbitSpacing.md)) {
                             OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_section_templates))
                             OrbitGroupedInsetCard {
                                 AUTOMATION_TEMPLATES.forEachIndexed { idx, tpl ->
@@ -1131,10 +1251,15 @@ private fun AutomationsListPage(
                                     val title = stringResource(tpl.titleRes)
                                     val desc = stringResource(tpl.descRes)
                                     val prompt = context.getString(tpl.promptRes)
+                                    val subtitle = remember(tpl.cronExpr, desc, context) {
+                                        listOf(formatCronHuman(tpl.cronExpr, context), desc)
+                                            .filter { it.isNotBlank() }
+                                            .joinToString(" · ")
+                                    }
                                     OrbitSettingsNavRow(
                                         iconRes = tpl.iconRes,
                                         title = title,
-                                        subtitle = "${formatCronHuman(tpl.cronExpr, context)} · $desc",
+                                        subtitle = subtitle,
                                         onClick = { onOpenTemplate(title, tpl.cronExpr, prompt) },
                                     )
                                 }
@@ -1154,6 +1279,7 @@ private fun AutomationsListPage(
 @Composable
 private fun AutomationEntryRow(
     entry: AutomationListEntry,
+    sharedTimerNowMs: State<Long>?,
     onToggleSchedule: (FfiScheduleSpec, Boolean) -> Unit,
     onClick: () -> Unit,
 ) {
@@ -1168,28 +1294,33 @@ private fun AutomationEntryRow(
             val isCompleted = spec.status == FfiScheduleStatus.COMPLETED
             val cadence = remember(spec.cronExpr, context) { formatCronHuman(spec.cronExpr, context) }
             val runMeta = stringResource(R.string.w2_auto_run_count_meta, spec.runCount.toInt())
+            val subtitle = remember(cadence, runMeta) {
+                listOf(cadence, runMeta).filter { it.isNotBlank() }.joinToString(" · ")
+            }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 58.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                // Row body tap opens detail — strictly separated from trailing Switch!
+            if (isCompleted) {
+                // Unified single full-width clickable row for completed schedules (no split ripple).
                 Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .clickable(onClick = onClick)
-                        .padding(start = OrbitSpacing.lg, top = 12.dp, bottom = 12.dp, end = OrbitSpacing.sm),
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .semantics(mergeDescendants = true) {}
+                        .clickable(role = Role.Button, onClick = onClick)
+                        .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
                 ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.Clock,
-                        contentDescription = null,
-                        tint = if (isActive) colors.fgPrimary else colors.fgMuted,
-                        size = 17.dp,
-                    )
+                    Box(
+                        modifier = Modifier.size(22.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Clock,
+                            contentDescription = null,
+                            tint = colors.fgMuted,
+                            size = 17.dp,
+                        )
+                    }
                     Column(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1197,50 +1328,86 @@ private fun AutomationEntryRow(
                         Text(
                             text = spec.name,
                             style = typography.subheadMedium,
-                            color = if (isCompleted) colors.fgMuted else colors.fgPrimary,
+                            color = colors.fgMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "$cadence · $runMeta",
+                            text = subtitle,
                             style = typography.meta,
                             color = colors.fgMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    OrbitSettingsBadgePill(
+                        label = stringResource(R.string.w2_auto_status_completed),
+                        color = colors.fgMuted,
+                        backgroundColor = colors.subtleFill,
+                    )
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.ChevronRight,
+                        contentDescription = null,
+                        tint = colors.fgMuted,
+                        size = 14.dp,
+                    )
                 }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // Row body tap opens detail — strictly separated from trailing Switch!
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics(mergeDescendants = true) {}
+                            .clickable(role = Role.Button, onClick = onClick)
+                            .padding(start = OrbitSpacing.lg, top = 12.dp, bottom = 12.dp, end = OrbitSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+                    ) {
+                        Box(
+                            modifier = Modifier.size(22.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.Clock,
+                                contentDescription = null,
+                                tint = if (isActive) colors.fgPrimary else colors.fgMuted,
+                                size = 17.dp,
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = spec.name,
+                                style = typography.subheadMedium,
+                                color = colors.fgPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = subtitle,
+                                style = typography.meta,
+                                color = colors.fgMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
 
-                // Trailing Switch strictly isolated outside clickable body
-                if (!isCompleted) {
+                    // Trailing Switch strictly isolated outside clickable body
                     Box(modifier = Modifier.padding(end = OrbitSpacing.lg)) {
                         Switch(
                             checked = isActive,
                             onCheckedChange = { next -> onToggleSchedule(spec, next) },
-                            colors = SwitchDefaults.colors(
-                                checkedTrackColor = colors.primary,
-                                checkedThumbColor = colors.onPrimary,
-                            ),
-                        )
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .clickable(onClick = onClick)
-                            .padding(end = OrbitSpacing.lg),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        OrbitSettingsBadgePill(
-                            label = stringResource(R.string.w2_auto_status_completed),
-                            color = colors.fgMuted,
-                            backgroundColor = colors.subtleFill,
-                        )
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.ChevronRight,
-                            contentDescription = null,
-                            tint = colors.fgMuted,
-                            size = 14.dp,
+                            colors = orbitSwitchColors(),
+                            modifier = Modifier.semantics { contentDescription = spec.name },
                         )
                     }
                 }
@@ -1250,7 +1417,7 @@ private fun AutomationEntryRow(
         is AutomationListEntry.GoalEntry -> {
             val goal = entry.goal
             val (statusLabel, statusColor) = goalStatusBadge(goal.status)
-            val passedCount = goal.criteria.count { it.passed }
+            val passedCount = remember(goal.criteria) { goal.criteria.count { it.passed } }
             val subText = if (goal.criteria.isNotEmpty()) {
                 "${goal.currentIteration.toInt()}/${goal.maxIterations.toInt()} · " +
                     stringResource(R.string.w2_auto_criteria_progress, passedCount, goal.criteria.size)
@@ -1276,7 +1443,10 @@ private fun AutomationEntryRow(
                 onClick = onClick,
                 trailing = {
                     if (timer.state == FfiConditionalTimerState.ARMED) {
-                        TimerCountdownBadge(fireAtMs = timer.fireAtMs)
+                        TimerCountdownBadge(
+                            fireAtMs = timer.fireAtMs,
+                            sharedNowMsState = sharedTimerNowMs,
+                        )
                     } else {
                         OrbitSettingsBadgePill(label = statusLabel, color = statusColor)
                     }
@@ -1288,10 +1458,15 @@ private fun AutomationEntryRow(
             val monitor = entry.monitor
             val (statusLabel, statusColor) = monitorStatusBadge(monitor.status)
             val matches = stringResource(R.string.w2_auto_matches_count, monitor.matchCount.toLong())
+            val summary = remember(monitor.kind, matches) {
+                listOf(monitorKindSummary(monitor.kind), matches)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
+            }
             OrbitSettingsNavRow(
                 iconRes = monitorKindIcon(monitor.kind),
                 title = monitor.name,
-                subtitle = "${monitorKindSummary(monitor.kind)} · $matches",
+                subtitle = summary,
                 onClick = onClick,
                 trailing = { OrbitSettingsBadgePill(label = statusLabel, color = statusColor) },
             )
@@ -1300,7 +1475,9 @@ private fun AutomationEntryRow(
         is AutomationListEntry.WorkflowEntry -> {
             val wf = entry.workflow
             val (statusLabel, statusColor) = workflowStatusBadge(wf.status)
-            val doneSteps = wf.steps.count { it.status == FfiWorkflowStepStatus.SUCCEEDED }
+            val doneSteps = remember(wf.steps) {
+                wf.steps.count { it.status == FfiWorkflowStepStatus.SUCCEEDED }
+            }
             val progress = stringResource(R.string.w2_auto_steps_progress, doneSteps, wf.steps.size)
             OrbitSettingsNavRow(
                 iconRes = OrbitLucideIcons.Workflow,
@@ -1314,19 +1491,46 @@ private fun AutomationEntryRow(
 }
 
 /**
- * Isolated 1Hz leaf countdown composable so parent LazyColumn does not recompose every second.
+ * Shared lifecycle-aware 1Hz epoch ticker aligned to the target second boundary.
+ * Pauses automatically below `Lifecycle.State.STARTED` and terminates once `now >= maxFireAtMs`.
+ * Returns `State<Long>` by reference so only leaf `TimerCountdownBadge` composables recompose.
  */
 @Composable
-private fun TimerCountdownBadge(fireAtMs: ULong) {
-    val colors = OrbitTheme.colors
-    var nowMs by remember(fireAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(fireAtMs) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            delay(1_000L)
+private fun rememberLifecycleAwareCountdownNowMs(maxFireAtMs: Long?): State<Long> {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val nowMs = remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lifecycleOwner, maxFireAtMs) {
+        val target = maxFireAtMs ?: return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val current = System.currentTimeMillis()
+                nowMs.longValue = current
+                if (current >= target) break
+                val rem = (target - current) % 1_000L
+                delay(if (rem == 0L) 1_000L else rem)
+            }
         }
     }
-    val remainingSecs = ((fireAtMs.toLong() - nowMs).coerceAtLeast(0L)) / 1_000L
+    return nowMs
+}
+
+/**
+ * Isolated 1Hz leaf countdown composable (reads `State<Long>` lazily with ceiling seconds and
+ * tabular numerals) so parent `LazyColumn` does not recompose every second.
+ */
+@Composable
+private fun TimerCountdownBadge(
+    fireAtMs: ULong,
+    sharedNowMsState: State<Long>? = null,
+) {
+    val colors = OrbitTheme.colors
+    val targetMs = fireAtMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong()
+    val ownedNowMsState = rememberLifecycleAwareCountdownNowMs(
+        maxFireAtMs = if (sharedNowMsState == null) targetMs else null,
+    )
+    val nowMs = (sharedNowMsState ?: ownedNowMsState).value
+    val remainingMs = (targetMs - nowMs).coerceAtLeast(0L)
+    val remainingSecs = (remainingMs / 1_000L) + if (remainingMs % 1_000L > 0L) 1L else 0L
     OrbitSettingsBadgePill(
         label = formatCountdownSeconds(remainingSecs),
         color = colors.info,
@@ -1377,7 +1581,7 @@ private fun AutomationDetailPage(
     confirmDeleteSchedule?.let { sched ->
         AlertDialog(
             onDismissRequest = { confirmDeleteSchedule = null },
-            containerColor = colors.elevated,
+            containerColor = colors.surfaceOverlay,
             title = {
                 Text(
                     text = stringResource(R.string.w2_auto_delete_schedule_title),
@@ -1452,16 +1656,10 @@ private fun AutomationDetailPage(
             onBack = onBack,
             trailing = if (schedule != null) {
                 {
-                    Row(
-                        modifier = Modifier
-                            .heightIn(min = 34.dp)
-                            .clip(CircleShape)
-                            .background(colors.elevated, CircleShape)
-                            .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                            .clickable { onEditSchedule(schedule.scheduleId) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    AutomationPillHitBox(
+                        onClick = { onEditSchedule(schedule.scheduleId) },
+                        backgroundColor = colors.elevated,
+                        borderColor = colors.hairline,
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.Pencil,
@@ -1473,6 +1671,7 @@ private fun AutomationDetailPage(
                             text = stringResource(R.string.w2_auto_edit),
                             style = typography.metaSemiBold,
                             color = colors.fgPrimary,
+                            maxLines = 1,
                         )
                     }
                 }
@@ -1498,7 +1697,7 @@ private fun AutomationDetailPage(
                     top = OrbitSpacing.sm,
                     bottom = OrbitSpacing.xxl,
                 ),
-                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+                verticalArrangement = Arrangement.Top,
             ) {
                 when (targetKind) {
                     AutomationKind.SCHEDULE -> {
@@ -1553,9 +1752,9 @@ private fun AutomationDetailPage(
                             }
                         }
 
-                        item(key = "sched_details") {
+                        item(key = "sched_details", contentType = "detail_card") {
                             val (sLabel, sColor) = scheduleStatusBadge(schedule.status)
-                            Column {
+                            Column(modifier = Modifier.padding(top = OrbitSpacing.sm)) {
                                 OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_details_section))
                                 OrbitGroupedInsetCard {
                                     OrbitSettingsKeyValueRow(
@@ -1598,8 +1797,8 @@ private fun AutomationDetailPage(
                             }
                         }
 
-                        item(key = "sched_prompt") {
-                            Column {
+                        item(key = "sched_prompt", contentType = "prompt_card") {
+                            Column(modifier = Modifier.padding(top = OrbitSpacing.md)) {
                                 OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_prompt_section))
                                 OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
                                     Text(
@@ -1611,18 +1810,29 @@ private fun AutomationDetailPage(
                             }
                         }
 
-                        item(key = "sched_runs") {
-                            Column {
-                                OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_run_history_section))
-                                if (runs.isEmpty()) {
-                                    OrbitSettingsMessageCard(text = stringResource(R.string.w2_auto_run_history_empty))
-                                } else {
-                                    OrbitGroupedInsetCard {
-                                        runs.forEachIndexed { idx, run ->
-                                            if (idx > 0) OrbitSettingsCardDivider()
-                                            ScheduleRunRow(run = run)
-                                        }
-                                    }
+                        item(key = "sched_runs_header", contentType = "section_header") {
+                            OrbitGroupedSectionHeader(
+                                title = stringResource(R.string.w2_auto_run_history_section),
+                                modifier = Modifier.padding(top = OrbitSpacing.md),
+                            )
+                        }
+                        if (runs.isEmpty()) {
+                            item(key = "sched_runs_empty", contentType = "message_card") {
+                                OrbitSettingsMessageCard(text = stringResource(R.string.w2_auto_run_history_empty))
+                            }
+                        } else {
+                            itemsIndexed(
+                                items = runs,
+                                key = { idx, run -> "run:${run.startedAtRfc3339}::$idx" },
+                                contentType = { _, _ -> "schedule_run" },
+                            ) { idx, run ->
+                                OrbitSegmentedCardSlot(
+                                    isFirst = idx == 0,
+                                    isLast = idx == runs.lastIndex,
+                                    dividerStartPadding = OrbitSpacing.lg,
+                                    dividerEndPadding = OrbitSpacing.lg,
+                                ) {
+                                    ScheduleRunRow(run = run)
                                 }
                             }
                         }
@@ -1686,75 +1896,89 @@ private fun AutomationDetailPage(
                             }
                         }
 
-                        item(key = "goal_objective") {
+                        item(key = "goal_objective", contentType = "objective_card") {
                             val (gLabel, gColor) = goalStatusBadge(goal.status)
-                            OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
-                                Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
-                                    OrbitSettingsBadgePill(label = gLabel, color = gColor)
-                                    Text(
-                                        text = goal.objective,
-                                        style = typography.bodySemiBold,
-                                        color = colors.fgPrimary,
-                                    )
-                                    goal.pauseReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                            Box(modifier = Modifier.padding(top = if (isGoalActive(goal.status)) OrbitSpacing.sm else 0.dp)) {
+                                OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+                                        OrbitSettingsBadgePill(label = gLabel, color = gColor)
                                         Text(
-                                            text = reason,
-                                            style = typography.meta,
-                                            color = colors.warning,
+                                            text = goal.objective,
+                                            style = typography.bodySemiBold,
+                                            color = colors.fgPrimary,
+                                        )
+                                        goal.pauseReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                                            Text(
+                                                text = reason,
+                                                style = typography.meta,
+                                                color = colors.warning,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "goal_meta", contentType = "detail_card") {
+                            Box(modifier = Modifier.padding(top = OrbitSpacing.md)) {
+                                OrbitGroupedInsetCard {
+                                    OrbitSettingsKeyValueRow(
+                                        label = stringResource(R.string.w2_auto_field_max_iter),
+                                        value = "${goal.currentIteration.toInt()} / ${goal.maxIterations.toInt()}",
+                                    )
+                                    goal.verifyCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
+                                        OrbitSettingsCardDivider()
+                                        OrbitSettingsKeyValueRow(
+                                            label = stringResource(R.string.w2_auto_field_verify_cmd),
+                                            value = cmd,
                                         )
                                     }
                                 }
                             }
                         }
 
-                        item(key = "goal_meta") {
-                            OrbitGroupedInsetCard {
-                                OrbitSettingsKeyValueRow(
-                                    label = stringResource(R.string.w2_auto_field_max_iter),
-                                    value = "${goal.currentIteration.toInt()} / ${goal.maxIterations.toInt()}",
-                                )
-                                goal.verifyCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
-                                    OrbitSettingsCardDivider()
-                                    OrbitSettingsKeyValueRow(
-                                        label = stringResource(R.string.w2_auto_field_verify_cmd),
-                                        value = cmd,
-                                    )
-                                }
-                            }
-                        }
-
                         if (goal.criteria.isNotEmpty()) {
-                            item(key = "goal_criteria") {
-                                Column {
-                                    OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_criteria_section))
-                                    OrbitGroupedInsetCard {
-                                        goal.criteria.forEachIndexed { idx, criterion ->
-                                            if (idx > 0) OrbitSettingsCardDivider()
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                            ) {
-                                                OrbitLucideIcon(
-                                                    iconRes = if (criterion.passed) {
-                                                        OrbitLucideIcons.CircleCheck
-                                                    } else {
-                                                        OrbitLucideIcons.Circle
-                                                    },
-                                                    contentDescription = null,
-                                                    tint = if (criterion.passed) colors.directAdded else colors.fgMuted,
-                                                    size = 16.dp,
-                                                )
-                                                Text(
-                                                    text = criterion.label,
-                                                    style = typography.subhead,
-                                                    color = colors.fgPrimary,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                            }
-                                        }
+                            item(key = "goal_criteria_header", contentType = "section_header") {
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_auto_criteria_section),
+                                    modifier = Modifier.padding(top = OrbitSpacing.md),
+                                )
+                            }
+                            itemsIndexed(
+                                items = goal.criteria,
+                                key = { idx, criterion -> "crit:$idx:${criterion.label}" },
+                                contentType = { _, _ -> "goal_criterion" },
+                            ) { idx, criterion ->
+                                OrbitSegmentedCardSlot(
+                                    isFirst = idx == 0,
+                                    isLast = idx == goal.criteria.lastIndex,
+                                    dividerStartPadding = OrbitSpacing.lg,
+                                    dividerEndPadding = OrbitSpacing.lg,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .semantics(mergeDescendants = true) {}
+                                            .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    ) {
+                                        OrbitLucideIcon(
+                                            iconRes = if (criterion.passed) {
+                                                OrbitLucideIcons.CircleCheck
+                                            } else {
+                                                OrbitLucideIcons.Circle
+                                            },
+                                            contentDescription = null,
+                                            tint = if (criterion.passed) colors.directAdded else colors.fgMuted,
+                                            size = 16.dp,
+                                        )
+                                        Text(
+                                            text = criterion.label,
+                                            style = typography.subhead,
+                                            color = colors.fgPrimary,
+                                            modifier = Modifier.weight(1f),
+                                        )
                                     }
                                 }
                             }
@@ -1769,9 +1993,11 @@ private fun AutomationDetailPage(
                             return@LazyColumn
                         }
                         if (timer.state == FfiConditionalTimerState.ARMED) {
-                            item(key = "timer_actions") {
+                            item(key = "timer_actions", contentType = "action_strip") {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
                                     DetailActionPill(
@@ -1796,43 +2022,49 @@ private fun AutomationDetailPage(
                             }
                         }
 
-                        item(key = "timer_details") {
+                        item(key = "timer_details", contentType = "detail_card") {
                             val (tLabel, tColor) = timerStateBadge(timer.state)
-                            OrbitGroupedInsetCard {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = OrbitSpacing.lg, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    OrbitSettingsBadgePill(label = tLabel, color = tColor)
-                                    if (timer.state == FfiConditionalTimerState.ARMED) {
-                                        TimerCountdownBadge(fireAtMs = timer.fireAtMs)
+                            Box(
+                                modifier = Modifier.padding(
+                                    top = if (timer.state == FfiConditionalTimerState.ARMED) OrbitSpacing.sm else 0.dp,
+                                ),
+                            ) {
+                                OrbitGroupedInsetCard {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = OrbitSpacing.lg, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        OrbitSettingsBadgePill(label = tLabel, color = tColor)
+                                        if (timer.state == FfiConditionalTimerState.ARMED) {
+                                            TimerCountdownBadge(fireAtMs = timer.fireAtMs)
+                                        }
                                     }
-                                }
-                                OrbitSettingsCardDivider()
-                                OrbitSettingsKeyValueRow(
-                                    label = stringResource(R.string.w2_auto_field_condition),
-                                    value = timer.conditionLabel.ifBlank { stringResource(R.string.w2_auto_timer_cond_never) },
-                                )
-                                OrbitSettingsCardDivider()
-                                OrbitSettingsKeyValueRow(
-                                    label = stringResource(R.string.w2_auto_field_duration),
-                                    value = formatCountdownSeconds(timer.durationSeconds.toLong()),
-                                )
-                                timer.resolvedReason?.takeIf { it.isNotBlank() }?.let { reason ->
                                     OrbitSettingsCardDivider()
                                     OrbitSettingsKeyValueRow(
-                                        label = automationDetailLabel(AutomationDetailField.RESULT),
-                                        value = reason,
+                                        label = stringResource(R.string.w2_auto_field_condition),
+                                        value = timer.conditionLabel.ifBlank { stringResource(R.string.w2_auto_timer_cond_never) },
                                     )
+                                    OrbitSettingsCardDivider()
+                                    OrbitSettingsKeyValueRow(
+                                        label = stringResource(R.string.w2_auto_field_duration),
+                                        value = formatCountdownSeconds(timer.durationSeconds.toLong()),
+                                    )
+                                    timer.resolvedReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                                        OrbitSettingsCardDivider()
+                                        OrbitSettingsKeyValueRow(
+                                            label = automationDetailLabel(AutomationDetailField.RESULT),
+                                            value = reason,
+                                        )
+                                    }
                                 }
                             }
                         }
 
-                        item(key = "timer_prompt") {
-                            Column {
+                        item(key = "timer_prompt", contentType = "prompt_card") {
+                            Column(modifier = Modifier.padding(top = OrbitSpacing.md)) {
                                 OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_prompt_section))
                                 OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
                                     Text(
@@ -1853,48 +2085,62 @@ private fun AutomationDetailPage(
                             return@LazyColumn
                         }
                         if (isMonitorActive(monitor.status)) {
-                            item(key = "monitor_actions") {
-                                DetailActionPill(
-                                    iconRes = OrbitLucideIcons.Square,
-                                    label = stringResource(R.string.w2_auto_action_stop),
-                                    tint = colors.dangerRemoved,
-                                    onClick = {
-                                        haptics.perform(OrbitHapticTier.WARNING)
-                                        onStopMonitor(monitor.monitorId)
-                                    },
-                                )
+                            item(key = "monitor_actions", contentType = "action_strip") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                ) {
+                                    DetailActionPill(
+                                        iconRes = OrbitLucideIcons.Square,
+                                        label = stringResource(R.string.w2_auto_action_stop),
+                                        tint = colors.dangerRemoved,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.WARNING)
+                                            onStopMonitor(monitor.monitorId)
+                                        },
+                                    )
+                                }
                             }
                         }
 
-                        item(key = "monitor_details") {
+                        item(key = "monitor_details", contentType = "detail_card") {
                             val (mLabel, mColor) = monitorStatusBadge(monitor.status)
-                            OrbitGroupedInsetCard {
-                                OrbitSettingsKeyValueRow(
-                                    label = stringResource(R.string.w2_auto_detail_monitor),
-                                    value = mLabel,
-                                    valueColor = mColor,
-                                )
-                                OrbitSettingsCardDivider()
-                                OrbitSettingsKeyValueRow(
-                                    label = stringResource(R.string.w2_auto_field_monitor_kind),
-                                    value = monitorKindSummary(monitor.kind),
-                                )
-                                OrbitSettingsCardDivider()
-                                OrbitSettingsKeyValueRow(
-                                    label = automationDetailLabel(AutomationDetailField.MATCHES),
-                                    value = monitor.matchCount.toString(),
-                                )
+                            Box(
+                                modifier = Modifier.padding(
+                                    top = if (isMonitorActive(monitor.status)) OrbitSpacing.sm else 0.dp,
+                                ),
+                            ) {
+                                OrbitGroupedInsetCard {
+                                    OrbitSettingsKeyValueRow(
+                                        label = stringResource(R.string.w2_auto_detail_monitor),
+                                        value = mLabel,
+                                        valueColor = mColor,
+                                    )
+                                    OrbitSettingsCardDivider()
+                                    OrbitSettingsKeyValueRow(
+                                        label = stringResource(R.string.w2_auto_field_monitor_kind),
+                                        value = monitorKindSummary(monitor.kind),
+                                    )
+                                    OrbitSettingsCardDivider()
+                                    OrbitSettingsKeyValueRow(
+                                        label = automationDetailLabel(AutomationDetailField.MATCHES),
+                                        value = monitor.matchCount.toString(),
+                                    )
+                                }
                             }
                         }
 
                         monitor.lastEventPreview?.takeIf { it.isNotBlank() }?.let { preview ->
-                            item(key = "monitor_preview") {
-                                OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
-                                    Text(
-                                        text = preview,
-                                        style = typography.code,
-                                        color = colors.fgSecondary,
-                                    )
+                            item(key = "monitor_preview", contentType = "preview_card") {
+                                Box(modifier = Modifier.padding(top = OrbitSpacing.md)) {
+                                    OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
+                                        Text(
+                                            text = preview,
+                                            style = typography.code,
+                                            color = colors.fgSecondary,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1908,100 +2154,122 @@ private fun AutomationDetailPage(
                             return@LazyColumn
                         }
                         if (isWorkflowActive(workflow.status)) {
-                            item(key = "wf_actions") {
-                                DetailActionPill(
-                                    iconRes = OrbitLucideIcons.Square,
-                                    label = stringResource(R.string.w2_auto_action_cancel_run),
-                                    tint = colors.dangerRemoved,
-                                    onClick = {
-                                        haptics.perform(OrbitHapticTier.WARNING)
-                                        onCancelWorkflow(workflow.runId)
-                                    },
-                                )
+                            item(key = "wf_actions", contentType = "action_strip") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                ) {
+                                    DetailActionPill(
+                                        iconRes = OrbitLucideIcons.Square,
+                                        label = stringResource(R.string.w2_auto_action_cancel_run),
+                                        tint = colors.dangerRemoved,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.WARNING)
+                                            onCancelWorkflow(workflow.runId)
+                                        },
+                                    )
+                                }
                             }
                         }
 
-                        item(key = "wf_details") {
+                        item(key = "wf_details", contentType = "detail_card") {
                             val (wLabel, wColor) = workflowStatusBadge(workflow.status)
-                            OrbitGroupedInsetCard {
-                                OrbitSettingsKeyValueRow(
-                                    label = stringResource(R.string.w2_auto_detail_workflow),
-                                    value = wLabel,
-                                    valueColor = wColor,
-                                )
-                                OrbitSettingsCardDivider()
-                                OrbitSettingsKeyValueRow(
-                                    label = automationDetailLabel(AutomationDetailField.KIND),
-                                    value = workflowKindLabel(workflow.kind),
-                                )
-                                OrbitSettingsCardDivider()
-                                OrbitSettingsKeyValueRow(
-                                    label = automationDetailLabel(AutomationDetailField.WORKSPACE),
-                                    value = OrbitFormatters.shortPath(workflow.workspaceCwd),
-                                )
+                            Box(
+                                modifier = Modifier.padding(
+                                    top = if (isWorkflowActive(workflow.status)) OrbitSpacing.sm else 0.dp,
+                                ),
+                            ) {
+                                OrbitGroupedInsetCard {
+                                    OrbitSettingsKeyValueRow(
+                                        label = stringResource(R.string.w2_auto_detail_workflow),
+                                        value = wLabel,
+                                        valueColor = wColor,
+                                    )
+                                    OrbitSettingsCardDivider()
+                                    OrbitSettingsKeyValueRow(
+                                        label = automationDetailLabel(AutomationDetailField.KIND),
+                                        value = workflowKindLabel(workflow.kind),
+                                    )
+                                    OrbitSettingsCardDivider()
+                                    OrbitSettingsKeyValueRow(
+                                        label = automationDetailLabel(AutomationDetailField.WORKSPACE),
+                                        value = OrbitFormatters.shortPath(workflow.workspaceCwd),
+                                    )
+                                }
                             }
                         }
 
                         if (workflow.steps.isNotEmpty()) {
-                            item(key = "wf_steps") {
-                                Column {
-                                    OrbitGroupedSectionHeader(title = stringResource(R.string.w2_auto_steps_section))
-                                    OrbitGroupedInsetCard {
-                                        workflow.steps.forEachIndexed { idx, step ->
-                                            if (idx > 0) OrbitSettingsCardDivider()
-                                            val (stLabel, stColor) = workflowStepStatusBadge(step.status)
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
-                                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                ) {
-                                                    Text(
-                                                        text = step.name,
-                                                        style = typography.subheadMedium,
-                                                        color = colors.fgPrimary,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f),
-                                                    )
-                                                    if (step.isWinner) {
-                                                        OrbitSettingsBadgePill(
-                                                            label = automationDetailLabel(AutomationDetailField.WINNER),
-                                                            color = colors.directAdded,
-                                                        )
-                                                    }
-                                                    OrbitSettingsBadgePill(label = stLabel, color = stColor)
-                                                }
-                                                if (step.diffFiles > 0u) {
-                                                    val filesLabel = if (step.diffFiles == 1u) {
-                                                        stringResource(R.string.wave1_shell_files_count_one)
-                                                    } else {
-                                                        stringResource(
-                                                            R.string.wave1_shell_files_count_many,
-                                                            step.diffFiles.toInt(),
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = "+${step.diffAdditions} -${step.diffDeletions} · $filesLabel",
-                                                        style = typography.code,
-                                                        color = colors.fgMuted,
-                                                    )
-                                                }
-                                                step.error?.takeIf { it.isNotBlank() }?.let { err ->
-                                                    Text(
-                                                        text = err,
-                                                        style = typography.meta,
-                                                        color = colors.dangerRemoved,
-                                                        maxLines = 3,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                }
+                            item(key = "wf_steps_header", contentType = "section_header") {
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_auto_steps_section),
+                                    modifier = Modifier.padding(top = OrbitSpacing.md),
+                                )
+                            }
+                            itemsIndexed(
+                                items = workflow.steps,
+                                key = { idx, step -> "step:$idx:${step.name}" },
+                                contentType = { _, _ -> "workflow_step" },
+                            ) { idx, step ->
+                                val (stLabel, stColor) = workflowStepStatusBadge(step.status)
+                                OrbitSegmentedCardSlot(
+                                    isFirst = idx == 0,
+                                    isLast = idx == workflow.steps.lastIndex,
+                                    dividerStartPadding = OrbitSpacing.lg,
+                                    dividerEndPadding = OrbitSpacing.lg,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .semantics(mergeDescendants = true) {}
+                                            .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = step.name,
+                                                style = typography.subheadMedium,
+                                                color = colors.fgPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (step.isWinner) {
+                                                OrbitSettingsBadgePill(
+                                                    label = automationDetailLabel(AutomationDetailField.WINNER),
+                                                    color = colors.directAdded,
+                                                )
                                             }
+                                            OrbitSettingsBadgePill(label = stLabel, color = stColor)
+                                        }
+                                        if (step.diffFiles > 0u) {
+                                            val filesLabel = if (step.diffFiles == 1u) {
+                                                stringResource(R.string.wave1_shell_files_count_one)
+                                            } else {
+                                                stringResource(
+                                                    R.string.wave1_shell_files_count_many,
+                                                    step.diffFiles.toInt(),
+                                                )
+                                            }
+                                            Text(
+                                                text = "+${step.diffAdditions} -${step.diffDeletions} · $filesLabel",
+                                                style = typography.code,
+                                                color = colors.fgMuted,
+                                            )
+                                        }
+                                        step.error?.takeIf { it.isNotBlank() }?.let { err ->
+                                            Text(
+                                                text = err,
+                                                style = typography.meta,
+                                                color = colors.dangerRemoved,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                         }
                                     }
                                 }
@@ -2024,9 +2292,16 @@ private fun ScheduleRunRow(run: FfiScheduleRunRecord) {
         FfiScheduleRunStatus.RUNNING -> OrbitLucideIcons.Clock to colors.info
         FfiScheduleRunStatus.SKIPPED -> OrbitLucideIcons.Circle to colors.fgMuted
     }
+    val fallbackStatusLabel = when (run.status) {
+        FfiScheduleRunStatus.SUCCEEDED -> stringResource(R.string.w2_auto_status_succeeded)
+        FfiScheduleRunStatus.FAILED -> stringResource(R.string.w2_auto_status_failed)
+        FfiScheduleRunStatus.RUNNING -> stringResource(R.string.w2_auto_status_running)
+        FfiScheduleRunStatus.SKIPPED -> "Skipped"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .semantics(mergeDescendants = true) {}
             .padding(horizontal = OrbitSpacing.lg, vertical = 11.dp),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
@@ -2049,7 +2324,7 @@ private fun ScheduleRunRow(run: FfiScheduleRunRecord) {
             )
             val detailText = run.error?.takeIf { it.isNotBlank() }
                 ?: run.summary?.takeIf { it.isNotBlank() }
-                ?: run.status.name.lowercase(Locale.ROOT).replaceFirstChar { it.uppercase() }
+                ?: fallbackStatusLabel
             Text(
                 text = detailText,
                 style = typography.meta,
@@ -2068,15 +2343,13 @@ private fun DetailActionPill(
     tint: Color,
     onClick: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .heightIn(min = 36.dp)
-            .clip(CircleShape)
-            .background(tint.copy(alpha = 0.13f), CircleShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    AutomationPillHitBox(
+        onClick = onClick,
+        backgroundColor = tint.copy(alpha = 0.13f),
+        visualMinHeight = 36.dp,
+        horizontalPadding = 14.dp,
+        verticalPadding = 7.dp,
+        contentSpacing = 6.dp,
     ) {
         OrbitLucideIcon(
             iconRes = iconRes,
@@ -2190,7 +2463,7 @@ private fun AutomationEditSchedulePage(
                         .heightIn(min = OrbitSpacing.touchTarget)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (canSave) colors.primary else colors.subtleFill)
-                        .clickable(enabled = canSave) {
+                        .clickable(enabled = canSave, role = Role.Button) {
                             haptics.perform(OrbitHapticTier.ACTION)
                             saving = true
                             coroutineScope.launch {
@@ -2224,14 +2497,15 @@ private fun AutomationEditSchedulePage(
                                     onSaved()
                                 }
                             }
-                        },
+                        }
+                        .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (saving) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
                             strokeWidth = 2.dp,
-                            color = colors.onPrimary,
+                            color = if (canSave) colors.onPrimary else colors.fgMuted,
                         )
                     } else {
                         Text(
@@ -2361,25 +2635,16 @@ private fun AutomationCreatePage(
                 ) {
                     AutomationKind.entries.forEach { entry ->
                         val selected = entry == kind
-                        Row(
-                            modifier = Modifier
-                                .heightIn(min = 34.dp)
-                                .clip(CircleShape)
-                                .background(if (selected) colors.primary else colors.elevated, CircleShape)
-                                .border(
-                                    OrbitSpacing.hairline,
-                                    if (selected) Color.Transparent else colors.hairline,
-                                    CircleShape,
-                                )
-                                .clickable {
-                                    if (kind != entry) {
-                                        haptics.perform(OrbitHapticTier.SELECTION)
-                                        kind = entry
-                                    }
+                        AutomationPillHitBox(
+                            onClick = {
+                                if (kind != entry) {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    kind = entry
                                 }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            },
+                            selected = selected,
+                            backgroundColor = if (selected) colors.primary else colors.elevated,
+                            borderColor = if (selected) null else colors.hairline,
                         ) {
                             OrbitLucideIcon(
                                 iconRes = entry.iconRes,
@@ -2391,6 +2656,7 @@ private fun AutomationCreatePage(
                                 text = stringResource(entry.labelRes),
                                 style = typography.metaSemiBold,
                                 color = if (selected) colors.onPrimary else colors.fgSecondary,
+                                maxLines = 1,
                             )
                         }
                     }
@@ -2409,25 +2675,23 @@ private fun AutomationCreatePage(
                             AUTOMATION_TEMPLATES.forEach { tpl ->
                                 val tTitle = stringResource(tpl.titleRes)
                                 val tPrompt = context.getString(tpl.promptRes)
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 30.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.elevated, CircleShape)
-                                        .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                                        .clickable {
-                                            haptics.perform(OrbitHapticTier.SELECTION)
-                                            schedName = tTitle
-                                            schedCron = tpl.cronExpr
-                                            schedPrompt = tPrompt
-                                        }
-                                        .padding(horizontal = 11.dp, vertical = 5.dp),
-                                    contentAlignment = Alignment.Center,
+                                AutomationPillHitBox(
+                                    onClick = {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        schedName = tTitle
+                                        schedCron = tpl.cronExpr
+                                        schedPrompt = tPrompt
+                                    },
+                                    backgroundColor = colors.elevated,
+                                    borderColor = colors.hairline,
+                                    visualMinHeight = 32.dp,
+                                    horizontalPadding = 11.dp,
                                 ) {
                                     Text(
                                         text = tTitle,
                                         style = typography.metaMedium,
                                         color = colors.fgSecondary,
+                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -2460,8 +2724,16 @@ private fun AutomationCreatePage(
                                 onCheckedChange = { schedArchive = it },
                             )
                             OrbitSettingsCardDivider()
+                            val promptFieldTitle = stringResource(R.string.w2_auto_field_prompt)
+                            val promptLabel = remember(promptFieldTitle, defaultProvider, activeCwd) {
+                                listOf(
+                                    promptFieldTitle,
+                                    OrbitFormatters.providerShortLabel(defaultProvider),
+                                    OrbitFormatters.shortPath(activeCwd),
+                                ).filter { it.isNotBlank() }.joinToString(" · ")
+                            }
                             AutomationMultilineFieldRow(
-                                label = "${stringResource(R.string.w2_auto_field_prompt)} · ${OrbitFormatters.providerShortLabel(defaultProvider)} · ${OrbitFormatters.shortPath(activeCwd)}",
+                                label = promptLabel,
                                 placeholder = stringResource(R.string.w2_auto_field_prompt_ph),
                                 value = schedPrompt,
                                 onValueChange = { schedPrompt = it },
@@ -2532,20 +2804,20 @@ private fun AutomationCreatePage(
                                         1800 to R.string.w2_auto_timer_30m,
                                     ).forEach { (secs, resId) ->
                                         val active = timerSeconds.trim() == secs.toString()
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(if (active) colors.primary else colors.subtleFill, CircleShape)
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    timerSeconds = secs.toString()
-                                                }
-                                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                                        AutomationPillHitBox(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                timerSeconds = secs.toString()
+                                            },
+                                            selected = active,
+                                            backgroundColor = if (active) colors.primary else colors.subtleFill,
+                                            visualMinHeight = 32.dp,
                                         ) {
                                             Text(
                                                 text = stringResource(resId),
                                                 style = typography.metaSemiBold,
                                                 color = if (active) colors.onPrimary else colors.fgSecondary,
+                                                maxLines = 1,
                                             )
                                         }
                                     }
@@ -2577,20 +2849,21 @@ private fun AutomationCreatePage(
                                 ) {
                                     TimerFormCondition.entries.forEach { cond ->
                                         val active = cond == timerCondition
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(if (active) colors.primary else colors.subtleFill, CircleShape)
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    timerCondition = cond
-                                                }
-                                                .padding(horizontal = 11.dp, vertical = 5.dp),
+                                        AutomationPillHitBox(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                timerCondition = cond
+                                            },
+                                            selected = active,
+                                            backgroundColor = if (active) colors.primary else colors.subtleFill,
+                                            visualMinHeight = 32.dp,
+                                            horizontalPadding = 11.dp,
                                         ) {
                                             Text(
                                                 text = stringResource(cond.labelRes),
                                                 style = typography.metaSemiBold,
                                                 color = if (active) colors.onPrimary else colors.fgSecondary,
+                                                maxLines = 1,
                                             )
                                         }
                                     }
@@ -2636,20 +2909,21 @@ private fun AutomationCreatePage(
                                 ) {
                                     MonitorFormKind.entries.forEach { mk ->
                                         val active = mk == monKind
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(if (active) colors.primary else colors.subtleFill, CircleShape)
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    monKind = mk
-                                                }
-                                                .padding(horizontal = 11.dp, vertical = 5.dp),
+                                        AutomationPillHitBox(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                monKind = mk
+                                            },
+                                            selected = active,
+                                            backgroundColor = if (active) colors.primary else colors.subtleFill,
+                                            visualMinHeight = 32.dp,
+                                            horizontalPadding = 11.dp,
                                         ) {
                                             Text(
                                                 text = stringResource(mk.labelRes),
                                                 style = typography.metaSemiBold,
                                                 color = if (active) colors.onPrimary else colors.fgSecondary,
+                                                maxLines = 1,
                                             )
                                         }
                                     }
@@ -2715,7 +2989,7 @@ private fun AutomationCreatePage(
                         .heightIn(min = OrbitSpacing.touchTarget)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (canSubmit) colors.primary else colors.subtleFill)
-                        .clickable(enabled = canSubmit) {
+                        .clickable(enabled = canSubmit, role = Role.Button) {
                             haptics.perform(OrbitHapticTier.ACTION)
                             when (kind) {
                                 AutomationKind.SCHEDULE -> {
@@ -2767,7 +3041,7 @@ private fun AutomationCreatePage(
                                     val trimmedPattern = monPattern.trim()
                                     val ffiKind = when (monKind) {
                                         MonitorFormKind.COMMAND -> {
-                                            val parts = trimmedTarget.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                                            val parts = trimmedTarget.split(WHITESPACE_SPLIT_REGEX).filter { it.isNotEmpty() }
                                             MonitorKind.CommandStream(
                                                 command = parts.firstOrNull().orEmpty(),
                                                 args = parts.drop(1),
@@ -2808,7 +3082,8 @@ private fun AutomationCreatePage(
                                     onCreatedOther()
                                 }
                             }
-                        },
+                        }
+                        .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -2860,28 +3135,38 @@ private fun CronPresetEditorRow(
         ) {
             presets.forEach { (expr, label) ->
                 val active = cronExpr.trim() == expr
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(if (active) colors.primary else colors.subtleFill, CircleShape)
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onCronChange(expr)
-                        }
-                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                AutomationPillHitBox(
+                    onClick = {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        onCronChange(expr)
+                    },
+                    selected = active,
+                    backgroundColor = if (active) colors.primary else colors.subtleFill,
+                    visualMinHeight = 32.dp,
+                    horizontalPadding = 11.dp,
                 ) {
                     Text(
                         text = label,
                         style = typography.metaSemiBold,
                         color = if (active) colors.onPrimary else colors.fgSecondary,
+                        maxLines = 1,
                     )
                 }
             }
         }
+        val cronFocusRequester = remember { FocusRequester() }
+        val cronInteraction = remember { MutableInteractionSource() }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 32.dp),
+                .heightIn(min = OrbitSpacing.touchTarget)
+                .clickable(
+                    interactionSource = cronInteraction,
+                    indication = null,
+                ) {
+                    cronFocusRequester.requestFocus()
+                }
+                .padding(vertical = 8.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (cronExpr.isEmpty()) {
@@ -2897,7 +3182,9 @@ private fun CronPresetEditorRow(
                 singleLine = true,
                 textStyle = typography.code.copy(color = colors.fgPrimary),
                 cursorBrush = SolidColor(colors.primary),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(cronFocusRequester),
             )
         }
     }
@@ -2911,9 +3198,17 @@ private fun NumericFieldRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val focusRequester = remember { FocusRequester() }
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+            ) {
+                focusRequester.requestFocus()
+            }
             .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -2925,7 +3220,7 @@ private fun NumericFieldRow(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 32.dp),
+                .heightIn(min = OrbitSpacing.touchTarget),
             contentAlignment = Alignment.CenterStart,
         ) {
             BasicTextField(
@@ -2935,7 +3230,9 @@ private fun NumericFieldRow(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 textStyle = typography.code.copy(color = colors.fgPrimary),
                 cursorBrush = SolidColor(colors.primary),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
             )
         }
     }
@@ -2951,6 +3248,9 @@ private fun AutomationMultilineFieldRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    val focusRequester = remember { FocusRequester() }
+    val interactionSource = remember { MutableInteractionSource() }
+    val innerMinHeight = (minHeightDp - 16).coerceAtLeast(48).dp
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2962,7 +3262,7 @@ private fun AutomationMultilineFieldRow(
             style = typography.metaMedium,
             color = colors.fgSecondary,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            overflow = TextOverflow.MiddleEllipsis,
         )
         Box(
             modifier = Modifier
@@ -2970,6 +3270,12 @@ private fun AutomationMultilineFieldRow(
                 .heightIn(min = minHeightDp.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(colors.subtleFill, RoundedCornerShape(10.dp))
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                ) {
+                    focusRequester.requestFocus()
+                }
                 .padding(horizontal = 10.dp, vertical = 8.dp),
         ) {
             if (value.isEmpty()) {
@@ -2984,7 +3290,10 @@ private fun AutomationMultilineFieldRow(
                 onValueChange = onValueChange,
                 textStyle = typography.subhead.copy(color = colors.fgPrimary),
                 cursorBrush = SolidColor(colors.primary),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = innerMinHeight)
+                    .focusRequester(focusRequester),
             )
         }
     }
@@ -3149,7 +3458,7 @@ private fun workflowKindLabel(kind: FfiWorkflowKind): String = when (kind) {
 
 private fun formatCronHuman(cronExpr: String, context: android.content.Context): String {
     val clean = cronExpr.trim()
-    val parts = clean.split(Regex("\\s+"))
+    val parts = clean.split(WHITESPACE_SPLIT_REGEX)
     if (parts.size != 5) return clean
     val (min, hour, dom, mon, dow) = parts
     if (clean == "*/15 * * * *") return context.getString(R.string.w2_auto_cron_every_15m)

@@ -45,6 +45,26 @@
       "value": "#F0F2F6"
     },
     {
+      "name": "orbit_header_btn_pressed",
+      "value": "#1214161D"
+    },
+    {
+      "name": "orbit_header_veil_96",
+      "value": "#F7FCFCFE"
+    },
+    {
+      "name": "orbit_header_veil_84",
+      "value": "#E3FCFCFE"
+    },
+    {
+      "name": "orbit_header_veil_56",
+      "value": "#99FCFCFE"
+    },
+    {
+      "name": "orbit_header_veil_22",
+      "value": "#3DFCFCFE"
+    },
+    {
       "name": "orbit_ink_primary",
       "value": "#14161D"
     },

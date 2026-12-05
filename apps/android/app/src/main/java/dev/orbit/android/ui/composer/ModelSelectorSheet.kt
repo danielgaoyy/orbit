@@ -3,6 +3,8 @@ package dev.orbit.android.ui.composer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,13 +12,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,6 +35,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,28 +46,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.orbit.android.R
+import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
+import dev.orbit.android.ui.theme.OrbitChromeTokens
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
+import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitMenuOptionRow
 import dev.orbit.android.ui.theme.OrbitMenuSectionHeader
+import dev.orbit.android.ui.theme.OrbitPalette
 import dev.orbit.android.ui.theme.OrbitProviderIcon
+import dev.orbit.android.ui.theme.OrbitRadius
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import uniffi.orbit_ffi_uniffi.FfiHostDetail
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
 import uniffi.orbit_ffi_uniffi.FfiProviderModelSpec
@@ -82,7 +97,7 @@ internal fun modelSupportsFastMode(
 }
 
 @Composable
-private fun localizedEffortLabel(effort: FfiReasoningEffort, compact: Boolean): String =
+internal fun localizedEffortLabel(effort: FfiReasoningEffort, compact: Boolean): String =
     when (effort) {
         FfiReasoningEffort.OFF -> stringResource(R.string.model_picker_effort_off)
         FfiReasoningEffort.LOW -> stringResource(R.string.model_picker_effort_low)
@@ -112,6 +127,14 @@ private fun localizedEffortDescription(
         FfiReasoningEffort.ULTRA -> stringResource(R.string.model_picker_effort_desc_ultra)
     }.ifBlank { fallback ?: OrbitFormatters.effortDescription(effort) }
 
+private fun snapshotComposerFastMode(store: OrbitAndroidStore): Boolean =
+    store.state.value.composer.fastMode
+
+private fun composerFastModeFlow(store: OrbitAndroidStore): Flow<Boolean> =
+    store.state
+        .map { it.composer.fastMode }
+        .distinctUntilChanged()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelSelectorSheet(
@@ -121,7 +144,7 @@ fun ModelSelectorSheet(
     hostDetail: FfiHostDetail?,
     isNewSession: Boolean = true,
     onSwitchProvider: (FfiProviderKind) -> Unit = {},
-    onSelectEffort: (FfiReasoningEffort) -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onSelectEffort: (FfiReasoningEffort) -> Unit = {},
     onSelect: (provider: FfiProviderKind, model: String?, effort: FfiReasoningEffort?) -> Unit,
     onRefreshCatalogs: () -> Unit,
     onDismiss: () -> Unit,
@@ -130,11 +153,18 @@ fun ModelSelectorSheet(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
+    val density = LocalDensity.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val resolvedStore = rememberOrbitStore()
-    val storeUi = if (resolvedStore != null) {
-        resolvedStore.state.collectAsStateWithLifecycle().value
+    // Collect ONLY `composer.fastMode` when caller omits `fastMode`, avoiding streaming delta recompositions.
+    val storeFastMode = if (fastMode == null && resolvedStore != null) {
+        val initialFastMode = remember(resolvedStore) {
+            snapshotComposerFastMode(resolvedStore)
+        }
+        remember(resolvedStore) {
+            composerFastModeFlow(resolvedStore)
+        }.collectAsStateWithLifecycle(initialValue = initialFastMode).value
     } else {
         null
     }
@@ -179,9 +209,11 @@ fun ModelSelectorSheet(
             ?: listOf(currentProvider)
     }
     val showProviderTabs = isNewSession && detectedProviders.size > 1
-    val thinkingOptions = activeModelSpec?.thinkingOptions.orEmpty()
+    val thinkingOptions = remember(activeModelSpec) {
+        activeModelSpec?.thinkingOptions.orEmpty().distinctBy { it.effort }
+    }
     val supportsFast = modelSupportsFastMode(selectedProvider, activeModelSpec)
-    val effectiveFastMode = fastMode ?: storeUi?.composer?.fastMode ?: false
+    val effectiveFastMode = fastMode ?: storeFastMode ?: false
     val handleFastToggle: ((Boolean) -> Unit)? = onToggleFastMode
         ?: resolvedStore?.let { s -> { enabled -> s.setFastMode(enabled) } }
 
@@ -201,43 +233,101 @@ fun ModelSelectorSheet(
                 .padding(bottom = OrbitSpacing.lg),
             verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
         ) {
-            // Top Icon-Only Provider Tabs (H-25: zero text labels inside segments so 3–5 providers never crowd)
+            // Top Icon-Only Provider Tabs (quiet tonal active surface preserves full-color brand mark contrast)
             if (showProviderTabs) {
-                SingleChoiceSegmentedButtonRow(
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    detectedProviders.forEachIndexed { index, provider ->
-                        val active = provider == selectedProvider
-                        val providerLabel = OrbitFormatters.providerLabel(provider)
-                        SegmentedButton(
-                            selected = active,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                selectedProvider = provider
-                                onSwitchProvider(provider)
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(
-                                index = index,
-                                count = detectedProviders.size,
-                            ),
-                            colors = SegmentedButtonDefaults.colors(
-                                activeContainerColor = colors.primary,
-                                activeContentColor = colors.onPrimary,
-                                inactiveContainerColor = colors.surfaceRecessed,
-                                inactiveContentColor = colors.fgSecondary,
-                                activeBorderColor = colors.primary,
-                                inactiveBorderColor = colors.hairline,
-                            ),
-                            icon = {},
-                            modifier = Modifier.semantics {
-                                contentDescription = providerLabel
-                            },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
+                val activeTabContainer = if (colors.isDark) colors.tonalContainerHigh else colors.elevated
+                if (detectedProviders.size <= 6) {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        detectedProviders.forEachIndexed { index, provider ->
+                            val active = provider == selectedProvider
+                            val providerLabel = OrbitFormatters.providerLabel(provider)
+                            SegmentedButton(
+                                selected = active,
+                                onClick = {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    selectedProvider = provider
+                                    onSwitchProvider(provider)
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = detectedProviders.size,
+                                ),
+                                colors = SegmentedButtonDefaults.colors(
+                                    activeContainerColor = activeTabContainer,
+                                    activeContentColor = colors.fgPrimary,
+                                    inactiveContainerColor = colors.surfaceRecessed,
+                                    inactiveContentColor = colors.fgSecondary,
+                                    activeBorderColor = colors.borderStrong,
+                                    inactiveBorderColor = colors.hairline,
+                                ),
+                                icon = {},
+                                modifier = Modifier
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .semantics {
+                                        contentDescription = providerLabel
+                                    },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    OrbitProviderIcon(
+                                        provider = provider,
+                                        size = 18.dp,
+                                        modifier = Modifier.alpha(if (active) 1f else 0.68f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val providerListState = rememberLazyListState()
+                    val tabShape = RoundedCornerShape(OrbitRadius.lg)
+                    LazyRow(
+                        state = providerListState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .orbitHorizontalScrollDrawerArbitration(providerListState),
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        items(
+                            items = detectedProviders,
+                            key = { it.name },
+                            contentType = { "provider_tab" },
+                        ) { provider ->
+                            val active = provider == selectedProvider
+                            val providerLabel = OrbitFormatters.providerLabel(provider)
+                            Box(
+                                modifier = Modifier
+                                    .size(OrbitSpacing.touchTarget)
+                                    .clip(tabShape)
+                                    .background(
+                                        if (active) activeTabContainer else colors.surfaceRecessed,
+                                        tabShape,
+                                    )
+                                    .border(
+                                        width = if (active) 1.dp else OrbitSpacing.hairline,
+                                        color = if (active) colors.borderStrong else colors.hairline,
+                                        shape = tabShape,
+                                    )
+                                    .selectable(
+                                        selected = active,
+                                        role = Role.Tab,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            selectedProvider = provider
+                                            onSwitchProvider(provider)
+                                        },
+                                    )
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = providerLabel
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 OrbitProviderIcon(
                                     provider = provider,
                                     size = 18.dp,
-                                    modifier = Modifier.alpha(if (active) 1f else 0.72f),
+                                    modifier = Modifier.alpha(if (active) 1f else 0.68f),
                                 )
                             }
                         }
@@ -245,19 +335,21 @@ fun ModelSelectorSheet(
                 }
             }
 
-            // Selected Provider Full-Name Header Row + Refresh Button
+            // Selected Provider Full-Name Header Row + 48dp Refresh Button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 32.dp)
-                    .padding(horizontal = OrbitSpacing.xs),
+                    .heightIn(min = OrbitSpacing.touchTarget)
+                    .padding(start = OrbitSpacing.xs),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics(mergeDescendants = true) { heading() },
                 ) {
                     OrbitProviderIcon(
                         provider = selectedProvider,
@@ -273,10 +365,9 @@ fun ModelSelectorSheet(
                 }
                 IconButton(
                     onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        haptics.perform(OrbitHapticTier.SELECTION)
                         onRefreshCatalogs()
                     },
-                    modifier = Modifier.size(36.dp),
                 ) {
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.RefreshCw,
@@ -295,16 +386,18 @@ fun ModelSelectorSheet(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 300.dp)
+                    .weight(1f, fill = false)
+                    .heightIn(max = 320.dp)
                     .clip(listShape)
                     .background(colors.canvas, listShape)
                     .border(OrbitSpacing.hairline, colors.hairline, listShape),
                 contentPadding = PaddingValues(vertical = OrbitSpacing.xs),
             ) {
-                itemsIndexed(
+                items(
                     items = uniqueModels,
-                    key = { idx, spec -> "${selectedProvider.name}:${spec.id}:$idx" },
-                ) { _, spec ->
+                    key = { spec -> "${selectedProvider.name}:${spec.id}" },
+                    contentType = { "model_row" },
+                ) { spec ->
                     val isSelected = spec.id == (activeModelSpec?.id ?: selectedModelId)
                     val displayLabel = remember(selectedProvider, spec.label) {
                         if (selectedProvider == FfiProviderKind.CLAUDE_CODE) {
@@ -329,26 +422,35 @@ fun ModelSelectorSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = OrbitChromeTokens.MenuMinRowHeight)
                             .background(if (isSelected) colors.subtleFill else Color.Transparent)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (isSelected) {
-                                    onDismiss()
-                                    return@clickable
-                                }
-                                selectedModelId = spec.id
-                                val nextEffort = OrbitFormatters.resolveEffort(
-                                    spec = spec,
-                                    desired = selectedEffort,
-                                    catalogDefault = catalog.configuredDefaultEffort,
-                                )
-                                selectedEffort = nextEffort
-                                onSelect(selectedProvider, spec.id, nextEffort)
-                                if (spec.thinkingOptions.isEmpty()) {
-                                    onDismiss()
-                                }
-                            }
-                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    if (isSelected) {
+                                        onDismiss()
+                                        return@selectable
+                                    }
+                                    selectedModelId = spec.id
+                                    val nextEffort = OrbitFormatters.resolveEffort(
+                                        spec = spec,
+                                        desired = selectedEffort,
+                                        catalogDefault = catalog.configuredDefaultEffort,
+                                    )
+                                    selectedEffort = nextEffort
+                                    onSelect(selectedProvider, spec.id, nextEffort)
+                                    if (spec.thinkingOptions.isEmpty()) {
+                                        onDismiss()
+                                    }
+                                },
+                            )
+                            .semantics(mergeDescendants = true) {}
+                            .padding(
+                                horizontal = OrbitSpacing.md,
+                                vertical = OrbitChromeTokens.MenuRowVerticalPadding,
+                            ),
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -370,10 +472,11 @@ fun ModelSelectorSheet(
                                 )
                                 if (rowResolvedEffort != null) {
                                     Text(
-                                        text = localizedEffortLabel(rowResolvedEffort, compact = false),
+                                        text = localizedEffortLabel(rowResolvedEffort, compact = true),
                                         style = typography.meta,
                                         color = colors.fgMuted,
                                         maxLines = 1,
+                                        softWrap = false,
                                     )
                                 }
                                 if (isDefaultRow) {
@@ -381,6 +484,8 @@ fun ModelSelectorSheet(
                                         text = stringResource(R.string.model_picker_default_badge),
                                         style = typography.meta,
                                         color = colors.fgMuted,
+                                        maxLines = 1,
+                                        softWrap = false,
                                         modifier = Modifier
                                             .background(colors.subtleFill, RoundedCornerShape(6.dp))
                                             .padding(horizontal = 6.dp, vertical = 1.dp),
@@ -400,7 +505,7 @@ fun ModelSelectorSheet(
                         if (isSelected) {
                             OrbitLucideIcon(
                                 iconRes = OrbitLucideIcons.Check,
-                                contentDescription = stringResource(R.string.model_picker_selected_a11y),
+                                contentDescription = null,
                                 tint = colors.primary,
                                 size = 16.dp,
                             )
@@ -411,18 +516,29 @@ fun ModelSelectorSheet(
 
             // Fast Mode Toggle Row — strictly gated on supportsFastMode (hidden for Gemini/Antigravity, H-27)
             if (supportsFast && handleFastToggle != null) {
-                val fastRowShape = RoundedCornerShape(12.dp)
+                val fastRowShape = RoundedCornerShape(OrbitRadius.lg)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = OrbitSpacing.touchTarget)
                         .clip(fastRowShape)
                         .background(colors.canvas, fastRowShape)
                         .border(OrbitSpacing.hairline, colors.hairline, fastRowShape)
-                        .padding(horizontal = OrbitSpacing.md, vertical = 4.dp),
+                        .toggleable(
+                            value = effectiveFastMode,
+                            role = Role.Switch,
+                            onValueChange = { next ->
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                handleFastToggle(next)
+                            },
+                        )
+                        .semantics(mergeDescendants = true) {}
+                        .padding(horizontal = OrbitSpacing.md, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f),
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -437,23 +553,25 @@ fun ModelSelectorSheet(
                             style = typography.subheadMedium,
                             color = colors.fgPrimary,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Switch(
                         checked = effectiveFastMode,
-                        onCheckedChange = { next ->
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            handleFastToggle(next)
-                        },
+                        onCheckedChange = null,
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
+                            checkedThumbColor = if (colors.isDark) {
+                                OrbitPalette.DarkActionPrimaryFg
+                            } else {
+                                Color.White
+                            },
                             checkedTrackColor = colors.warning,
                         ),
                     )
                 }
             }
 
-            // Pinned Bottom Thinking/Effort Segmented Control (H-26: symmetric 3.dp track padding & crisp centering)
+            // Pinned Bottom Thinking/Effort Segmented Control (auto-falls back to dropdown at large fontScale)
             if (thinkingOptions.isNotEmpty()) {
                 HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
                 Column(
@@ -471,6 +589,9 @@ fun ModelSelectorSheet(
                             text = stringResource(R.string.model_picker_thinking),
                             style = typography.subheadMedium,
                             color = colors.fgSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() },
                         )
                         selectedEffort?.let { eff ->
                             val optDesc = thinkingOptions.firstOrNull { it.effort == eff }?.description
@@ -480,12 +601,18 @@ fun ModelSelectorSheet(
                                 color = colors.fgMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(start = OrbitSpacing.sm),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .padding(start = OrbitSpacing.sm),
                             )
                         }
                     }
 
-                    if (thinkingOptions.size <= 5) {
+                    val useEffortDropdown = thinkingOptions.size > 5 ||
+                        (thinkingOptions.size >= 4 && density.fontScale >= 1.35f) ||
+                        (thinkingOptions.size == 5 && density.fontScale >= 1.25f)
+
+                    if (!useEffortDropdown) {
                         val trackShape = CircleShape
                         val compactLabels = thinkingOptions.size >= 4
                         Row(
@@ -494,7 +621,7 @@ fun ModelSelectorSheet(
                                 .clip(trackShape)
                                 .background(colors.surfaceRecessed, trackShape)
                                 .border(OrbitSpacing.hairline, colors.hairline, trackShape)
-                                .padding(3.dp),
+                                .padding(horizontal = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -502,60 +629,93 @@ fun ModelSelectorSheet(
                                 val active = opt.effort == selectedEffort
                                 val fullLabel = localizedEffortLabel(opt.effort, compact = false)
                                 val segmentLabel = localizedEffortLabel(opt.effort, compact = compactLabels)
+                                val segInteraction = remember(opt.effort) { MutableInteractionSource() }
+                                val segRipple = remember(active, colors.onPrimary) {
+                                    if (active) {
+                                        ripple(bounded = true, color = colors.onPrimary)
+                                    } else {
+                                        ripple(bounded = true)
+                                    }
+                                }
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(34.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (active) colors.primary else Color.Transparent,
-                                            CircleShape,
+                                        .heightIn(min = OrbitSpacing.touchTarget)
+                                        .selectable(
+                                            selected = active,
+                                            interactionSource = segInteraction,
+                                            indication = null,
+                                            role = Role.RadioButton,
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                selectedEffort = opt.effort
+                                                onSelect(selectedProvider, activeModelSpec?.id, opt.effort)
+                                            },
                                         )
-                                        .semantics {
+                                        .semantics(mergeDescendants = true) {
                                             contentDescription = fullLabel
-                                            selected = active
-                                            role = Role.RadioButton
                                         }
-                                        .clickable {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            selectedEffort = opt.effort
-                                            onSelectEffort(opt.effort)
-                                            onSelect(selectedProvider, activeModelSpec?.id, opt.effort)
-                                        }
-                                        .padding(horizontal = 4.dp),
+                                        .padding(vertical = 4.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        text = segmentLabel,
-                                        style = if (active) typography.metaSemiBold else typography.metaMedium,
-                                        color = if (active) colors.onPrimary else colors.fgSecondary,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center,
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 40.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (active) colors.primary else Color.Transparent,
+                                                CircleShape,
+                                            )
+                                            .indication(segInteraction, segRipple)
+                                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = segmentLabel,
+                                            style = if (active) typography.metaSemiBold else typography.metaMedium,
+                                            color = if (active) colors.onPrimary else colors.fgSecondary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.clearAndSetSemantics {},
+                                        )
+                                    }
                                 }
                             }
                         }
                     } else {
                         val triggerShape = RoundedCornerShape(10.dp)
+                        val triggerLabel = selectedEffort?.let { localizedEffortLabel(it, compact = false) }
+                            ?: stringResource(R.string.model_picker_auto)
                         Box(modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = OrbitChromeTokens.MenuMinRowHeight)
                                     .clip(triggerShape)
                                     .background(colors.subtleFill, triggerShape)
                                     .border(OrbitSpacing.hairline, colors.hairline, triggerShape)
-                                    .clickable { thinkingMenuExpanded = true }
-                                    .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                    .clickable(role = Role.Button) {
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        thinkingMenuExpanded = true
+                                    }
+                                    .semantics(mergeDescendants = true) {}
+                                    .padding(
+                                        horizontal = OrbitSpacing.md,
+                                        vertical = OrbitChromeTokens.MenuRowVerticalPadding,
+                                    ),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = selectedEffort?.let { localizedEffortLabel(it, compact = false) }
-                                        ?: stringResource(R.string.model_picker_auto),
+                                    text = triggerLabel,
                                     style = typography.subheadMedium,
                                     color = colors.fgPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                                 OrbitLucideIcon(
                                     iconRes = OrbitLucideIcons.ChevronDown,
@@ -582,7 +742,6 @@ fun ModelSelectorSheet(
                                         onClick = {
                                             thinkingMenuExpanded = false
                                             selectedEffort = opt.effort
-                                            onSelectEffort(opt.effort)
                                             onSelect(selectedProvider, activeModelSpec?.id, opt.effort)
                                         },
                                     )

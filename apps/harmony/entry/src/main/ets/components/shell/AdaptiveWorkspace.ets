@@ -1,5 +1,10 @@
+import { common } from '@kit.AbilityKit';
 import { UIUtils, curves } from '@kit.ArkUI';
-import { HostCardDto, isSubagentActiveStatus } from '../../model/OrbitTypes';
+import {
+  ContextOccupancyBreakdownDto,
+  HostCardDto,
+  isSubagentActiveStatus
+} from '../../model/OrbitTypes';
 import {
   OrbitHarmonyStore,
   OrbitWorktreeHandoffContext
@@ -28,15 +33,23 @@ import {
 } from '../../model/stores/OrbitShellStore';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitSidePanelStore } from '../../model/stores/OrbitSidePanelStore';
+import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
+  ORBIT_COLOR,
+  OrbitTextModifier,
   OrbitTokens,
-  orbitCompactMenu,
-  orbitMenuCustomItem,
+  orbitNativeHeaderMenu,
+  orbitNativeHeaderMenuItem,
+  orbitNativeMenuOptions,
+  orbitTextHeaderSubtitle,
+  orbitTextHeaderTitle,
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
+  OrbitHeaderIconButton,
+  OrbitHostStatusDot,
   OrbitIcon,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
@@ -46,9 +59,20 @@ import {
 } from '../common/OrbitCommonControls';
 import {
   TopBarDisplayModel,
+  TopBarSubtitleParts,
   isWorkspaceCwdUnset,
-  resolveTopBarDisplayModel
+  resolveConnectionStateResource,
+  resolveTopBarDisplayModel,
+  resolveTopBarSubtitleParts
 } from './TopBarDisplayModel';
+import {
+  ORBIT_COMPACT_DRAWER_CLOSE_PAN_TAG,
+  ORBIT_COMPACT_DRAWER_OPEN_PAN_TAG,
+  handleOrbitCompactDrawerHostTouch,
+  hasCompetingHorizontalRecognizer,
+  isTaggedCustomPanRecognizer,
+  orbitDrawerHorizontalScrollArbiter
+} from './DrawerGestureLogic';
 import { FleetSidebar } from './FleetSidebar';
 import { OrbitExternalBrowserOverlay } from './OrbitExternalBrowserOverlay';
 import { OrbitModalContentRouter } from './OrbitModalContentRouter';
@@ -58,10 +82,45 @@ import { PersonalAgentSetupCard } from '../personal-agent/PersonalAgentSetupCard
 import { StreamStage } from '../stage/StreamStage';
 import { PlanReviewCard } from '../stage/PlanReviewCard';
 import { StickyDecisionDock } from '../stage/StickyDecisionDock';
+import {
+  ContextOccupancyMenuSection,
+  resolveActiveContextOccupancy,
+  resolveCompactActionIconColor,
+  resolveCompactActionLabel,
+  resolveCompactActionLabelColor
+} from '../composer/ContextOccupancyPill';
 import { OmniComposer } from '../composer/OmniComposer';
 
 const BRIEFING_RAIL_WIDTH_VP: number = 304;
 const DRAWER_OFFSCREEN_SHADOW_MARGIN_VP: number = 24;
+
+type WorkspaceSubagentTone = 'none' | 'active' | 'awaiting_permission';
+
+interface WorkspaceSubagentSummary {
+  readonly hasAny: boolean;
+  readonly tone: WorkspaceSubagentTone;
+}
+
+const EMPTY_WORKSPACE_SUBAGENT_SUMMARY: WorkspaceSubagentSummary = {
+  hasAny: false,
+  tone: 'none'
+};
+
+const TELEMETRY_MONO_MUTED_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgMuted,
+  FontWeight.Normal,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+
+const TELEMETRY_MONO_FAINT_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgFaint,
+  FontWeight.Normal,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
 
 /**
  * Three-form-factor responsive workspace shell + single-modal router:
@@ -78,17 +137,26 @@ export struct AdaptiveWorkspace {
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private shellStore: OrbitShellStore = orbitRuntime().shellStore;
   @Local private sidePanelStore: OrbitSidePanelStore = orbitRuntime().sidePanelStore;
+  @Local private stageStore: OrbitStageStore = orbitRuntime().stageStore;
   @Local private isDraggingSidebarWidth: boolean = false;
+  @Local private isInNativeHoverMode: boolean = false;
   @Local private bottomDockHeightVp: number = 112;
+  @Local private topBarRowHeightVp: number = OrbitTokens.TOP_BAR_HEIGHT;
   @Local private isStageScrolledFromTop: boolean = false;
+  @Local private isTitleMenuOpen: boolean = false;
+  @Local private isMoreMenuOpen: boolean = false;
+  @Local private isTitlePressed: boolean = false;
+  @Local private leadingSymbolTrigger: number = 0;
   @Local private renderedSidebarVisible: boolean = false;
   @Local private compactDrawerScrimBlocking: boolean = false;
   @Local private compactDrawerTranslateX: number = -324;
   @Local private drawerScrimOpacity: number = 0;
   @Local private compactDrawerAnimParam: AnimateParam = { duration: 0, curve: Curve.Linear };
   private lastSidebarBreakpoint: string = '';
+  private lastLeadingSymbolKey: string = '';
   private isSwipingCompactDrawer: boolean = false;
   private isEdgePullingOpenDrawer: boolean = false;
+  private isCompactDrawerOpenBlocked: boolean = false;
   private compactDrawerPanAxisDecided: boolean = false;
   private compactDrawerDragStartX: number = 0;
   private compactDrawerDragOffsetVp: number = 0;
@@ -108,18 +176,36 @@ export struct AdaptiveWorkspace {
   aboutToAppear(): void {
     const open = this.shellLayout.sidebarVisible;
     this.lastSidebarBreakpoint = this.shellStore.breakpoint;
+    this.lastLeadingSymbolKey = this.resolveLeadingSymbolKey();
     this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
     this.renderedSidebarVisible = open;
-    this.compactDrawerScrimBlocking = open;
+    this.compactDrawerScrimBlocking = this.isCompactLayout() && open;
     this.compactDrawerTranslateX = open ? 0 : this.compactDrawerClosedX();
     this.drawerScrimOpacity = open ? 1 : 0;
   }
 
   aboutToDisappear(): void {
-    if (this.compactDrawerScrimTimerId !== -1) {
-      clearTimeout(this.compactDrawerScrimTimerId);
-      this.compactDrawerScrimTimerId = -1;
+    this.clearCompactDrawerScrimTimer();
+    this.resetCompactDrawerSwipeState();
+    this.resetPressedModifiers();
+  }
+
+  private resetCompactDrawerSwipeState(): void {
+    const hadActiveSwipe = this.isSwipingCompactDrawer || this.isEdgePullingOpenDrawer;
+    this.isSwipingCompactDrawer = false;
+    this.isEdgePullingOpenDrawer = false;
+    this.isCompactDrawerOpenBlocked = false;
+    this.compactDrawerPanAxisDecided = false;
+    if (hadActiveSwipe) {
+      this.store.shellStore.setCompactDrawerSwipeActive(false);
     }
+  }
+
+  private resetPressedModifiers(): void {
+    this.pressedCtrl = false;
+    this.pressedMeta = false;
+    this.pressedShift = false;
+    this.pressedAlt = false;
   }
 
   private clearCompactDrawerScrimTimer(): void {
@@ -180,8 +266,11 @@ export struct AdaptiveWorkspace {
     this.lastSidebarBreakpoint = this.shellStore.breakpoint;
 
     if (bpChanged) {
+      this.clearCompactDrawerScrimTimer();
+      this.resetCompactDrawerSwipeState();
       this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
       this.renderedSidebarVisible = target;
+      this.compactDrawerScrimBlocking = this.isCompactLayout() && target;
       this.compactDrawerTranslateX = target ? 0 : this.compactDrawerClosedX();
       this.drawerScrimOpacity = target ? 1 : 0;
       return;
@@ -226,6 +315,111 @@ export struct AdaptiveWorkspace {
   )
   onHeaderSessionScopeChanged(_mon: IMonitor): void {
     this.isStageScrolledFromTop = false;
+    this.isTitleMenuOpen = false;
+    this.isMoreMenuOpen = false;
+    this.isTitlePressed = false;
+    this.syncLeadingSymbolTrigger();
+  }
+
+  @Monitor('shellStore.isSidebarCollapsed', 'shellStore.breakpoint')
+  onLeadingSidebarSymbolChanged(_mon: IMonitor): void {
+    this.syncLeadingSymbolTrigger();
+  }
+
+  private resolveLeadingSymbolKey(): string {
+    if (this.headerModel.showsLeadingBack) {
+      return 'back';
+    }
+    if (!this.isCompactLayout() && !this.store.shellStore.isSidebarCollapsed) {
+      return 'close_sidebar';
+    }
+    return 'open_sidebar';
+  }
+
+  private syncLeadingSymbolTrigger(): void {
+    const nextKey = this.resolveLeadingSymbolKey();
+    if (this.lastLeadingSymbolKey.length > 0 && this.lastLeadingSymbolKey !== nextKey) {
+      this.leadingSymbolTrigger += 1;
+    }
+    this.lastLeadingSymbolKey = nextKey;
+  }
+
+  private effectiveTopHeaderHeightVp(): number {
+    return this.store.safeTopVp + Math.max(OrbitTokens.TOP_BAR_HEIGHT, this.topBarRowHeightVp);
+  }
+
+  private topHeaderVeilTotalHeightVp(): number {
+    return this.effectiveTopHeaderHeightVp() + OrbitTokens.HEADER_FEATHER_TAIL_VP;
+  }
+
+  private mainPaneSafeLeftVp(): number {
+    return !this.isCompactLayout() && this.renderedSidebarVisible ? 0 : this.store.safeLeftVp;
+  }
+
+  private isHeaderScrollEffectActive(): boolean {
+    return this.headerModel.allowsScrollDivider && this.isStageScrolledFromTop;
+  }
+
+  @Computed
+  get topHeaderVeilColors(): Array<[ResourceColor, number]> {
+    const headerH = this.effectiveTopHeaderHeightVp();
+    const totalH = Math.max(headerH + 1, this.topHeaderVeilTotalHeightVp());
+    const safeRatio = Math.max(0.15, Math.min(0.55, this.store.safeTopVp / totalH));
+    const titleMidStop = Math.max(safeRatio + 0.08, Math.min(0.72, (headerH - 18) / totalH));
+    const headerEdgeStop = Math.max(titleMidStop + 0.06, Math.min(0.84, (headerH + 2) / totalH));
+    const fadeMidStop = Math.max(headerEdgeStop + 0.04, Math.min(0.91, (headerH + 14) / totalH));
+    const fadeTailStop = Math.max(fadeMidStop + 0.04, Math.min(0.97, (headerH + 23) / totalH));
+    return [
+      [ORBIT_COLOR.canvas, 0.0],
+      [ORBIT_COLOR.headerVeil96, titleMidStop],
+      [ORBIT_COLOR.headerVeil84, headerEdgeStop],
+      [ORBIT_COLOR.headerVeil56, fadeMidStop],
+      [ORBIT_COLOR.headerVeil22, fadeTailStop],
+      [ORBIT_COLOR.canvasTransparent, 1.0]
+    ];
+  }
+
+  private closeHeaderMenus(): void {
+    this.isTitleMenuOpen = false;
+    this.isMoreMenuOpen = false;
+  }
+
+  @Computed
+  get headerBranchLabel(): string {
+    const _rev = this.fleetStore.hostDetailRevision + this.store.gitPanelRevision;
+    if (_rev < 0) {
+      return '';
+    }
+    return this.store.resolveWorkspaceBranch(this.store.activeCwd).trim();
+  }
+
+  @Computed
+  get activeSelectedHostPingSuffix(): string {
+    const host = this.activeSelectedHost;
+    if (host === null) {
+      return '';
+    }
+    if (this.isConnectionHealthy() && host.last_ping_ms !== null && host.last_ping_ms >= 0) {
+      return ` · ${host.last_ping_ms}ms`;
+    }
+    return '';
+  }
+
+  private telemetryHostFirstLineHeightVp(): number {
+    try {
+      const rawCtx = this.getUIContext().getHostContext();
+      if (rawCtx !== undefined) {
+        const uiAbilityCtx = rawCtx as common.UIAbilityContext;
+        const rawScale = uiAbilityCtx.config?.fontSizeScale;
+        if (rawScale !== undefined && Number.isFinite(rawScale) && rawScale > 0) {
+          const clamped = Math.max(0.85, Math.min(OrbitTokens.MAX_FONT_SCALE_CHROME, rawScale));
+          return Math.round(20 * clamped);
+        }
+      }
+    } catch (_err) {
+      // Fall back to default unscaled line height when host context is unavailable.
+    }
+    return 20;
   }
 
   @Monitor('store.toastRevision')
@@ -261,21 +455,30 @@ export struct AdaptiveWorkspace {
     return this.store.windowWidthVp >= OrbitTokens.BP_EXPANDED_MIN;
   }
 
-  private isHalfFoldedHover(): boolean {
-    return this.store.shellStore.isHalfFoldedHover;
-  }
-
   private isShowingPaSetup(): boolean {
     return this.hasPairedHosts() && this.store.showPersonalAgentSetup;
   }
 
-  private isInPersonalAgentSession(): boolean {
-    return this.hasPairedHosts() && !this.store.showPersonalAgentSetup && this.store.isCurrentSessionPersonalAgent();
+  @Computed
+  get isInPaSession(): boolean {
+    return this.hasPairedHosts() &&
+      !this.store.showPersonalAgentSetup &&
+      this.store.isCurrentSessionPersonalAgent();
+  }
+
+  private canFitDockedBriefingRail(): boolean {
+    const remainingVp = this.shellLayout.effectiveContentWidthVp -
+      (this.renderedSidebarVisible ? this.shellLayout.sidebarWidthVp : 0);
+    return remainingVp >= 360 + BRIEFING_RAIL_WIDTH_VP;
+  }
+
+  private usesDockedBriefingRail(): boolean {
+    return this.isExpandedDesktopLayout() && this.canFitDockedBriefingRail();
   }
 
   private shouldDockBriefingRail(): boolean {
-    return this.isExpandedDesktopLayout() &&
-      this.isInPersonalAgentSession() &&
+    return this.usesDockedBriefingRail() &&
+      this.isInPaSession &&
       this.store.showBriefingPanel;
   }
 
@@ -283,7 +486,8 @@ export struct AdaptiveWorkspace {
     return this.store.hosts.length > 0;
   }
 
-  private selectedHost(): HostCardDto | null {
+  @Computed
+  get activeSelectedHost(): HostCardDto | null {
     const resolved = resolveSelectedHost(this.store);
     if (resolved !== null) {
       return resolved;
@@ -291,13 +495,17 @@ export struct AdaptiveWorkspace {
     return this.store.hosts.length > 0 ? this.store.hosts[0] : null;
   }
 
+  private hostDisplayName(host: HostCardDto): string {
+    const rawHost = host.display_name.trim();
+    return rawHost.length > 0 ? rawHost : host.host_id;
+  }
+
   private selectedHostDisplayName(): string {
-    const host = this.selectedHost();
+    const host = this.activeSelectedHost;
     if (host === null) {
       return '';
     }
-    const rawHost = host.display_name.trim();
-    return rawHost.length > 0 ? rawHost : host.host_id;
+    return this.hostDisplayName(host);
   }
 
   private hasActiveConversation(): boolean {
@@ -319,7 +527,7 @@ export struct AdaptiveWorkspace {
   }
 
   private isConnectionHealthy(): boolean {
-    const host = this.selectedHost();
+    const host = this.activeSelectedHost;
     if (host === null) {
       return false;
     }
@@ -382,12 +590,12 @@ export struct AdaptiveWorkspace {
   }
 
   private currentTopBarModel(): TopBarDisplayModel {
-    const host = this.selectedHost();
-    const wt = this.activeWorktreeContext();
+    const host = this.activeSelectedHost;
+    const wt = this.activeWorktreeCtx;
     return resolveTopBarDisplayModel({
       hasPairedHosts: this.hasPairedHosts(),
       isShowingPaSetup: this.isShowingPaSetup(),
-      isPersonalAgentSession: this.isInPersonalAgentSession(),
+      isPersonalAgentSession: this.isInPaSession,
       isDraft: this.isDraftTitle(),
       currentAgentTitle: this.store.currentAgent?.title ?? '',
       activeCwd: this.store.activeCwd,
@@ -397,7 +605,7 @@ export struct AdaptiveWorkspace {
       isNetworkOffline: this.store.isNetworkOffline,
       connectionState: host?.connection_state ?? '',
       viaSshTunnel: host?.via_ssh_tunnel === true,
-      gitBranch: this.store.resolveWorkspaceBranch(this.store.activeCwd),
+      gitBranch: this.headerBranchLabel,
       isWorktree: wt !== null && wt.isWorktree,
       parentAgentTitle: this.isDraftTitle() ? null : this.focusedSubagentParentTitle()
     });
@@ -455,58 +663,82 @@ export struct AdaptiveWorkspace {
     return this.store.palette.fgMuted;
   }
 
-  private overviewDotColor(model: TopBarDisplayModel): ResourceColor | null {
-    if (model.mode === 'personal_agent') {
-      return this.paNeedsYouCount() > 0 ? this.store.palette.statusWarning : null;
-    }
-    if (model.mode !== 'active_session') {
-      return null;
+  @Computed
+  get scopedSubagentSummary(): WorkspaceSubagentSummary {
+    if (!this.hasActiveConversation()) {
+      return EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
     }
     const _rev =
-      this.store.stageRevision +
+      this.stageStore.activeAuxRevision +
       this.store.panelDataRevision +
-      this.store.fleetStore.hostDetailRevision +
+      this.fleetStore.hostDetailRevision +
       this.store.archivedSubagentKeys.length;
-    if (_rev < 0) {
-      return null;
+    const _turnKey = this.stageStore.activeTurnKey;
+    const _insights = this.stageStore.activeSession?.insights ?? null;
+    if (_rev < 0 && _turnKey.length < 0 && _insights === null) {
+      return EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
     }
     const subs = this.store.getScopedSubagentsForSession(
       this.store.selectedHostId,
       this.store.selectedAgentId
     );
+    if (subs.length === 0) {
+      return EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
+    }
     let hasActiveSub = false;
     for (let i = 0; i < subs.length; i++) {
       if (subs[i].status.toLowerCase() === 'awaiting_permission') {
-        return this.store.palette.statusWarning;
+        return { hasAny: true, tone: 'awaiting_permission' };
       }
       if (isSubagentActiveStatus(subs[i].status)) {
         hasActiveSub = true;
       }
     }
-    if (hasActiveSub) {
-      return this.store.palette.statusDirect;
+    return { hasAny: true, tone: hasActiveSub ? 'active' : 'none' };
+  }
+
+  @Computed
+  get headerOverviewDotColor(): ResourceColor | null {
+    if (this.headerModel.mode === 'personal_agent') {
+      return this.paNeedsYouCount() > 0 ? ORBIT_COLOR.statusWarning : null;
+    }
+    if (this.headerModel.mode !== 'active_session') {
+      return null;
+    }
+    const tone = this.scopedSubagentSummary.tone;
+    if (tone === 'awaiting_permission') {
+      return ORBIT_COLOR.statusWarning;
+    }
+    if (tone === 'active') {
+      return ORBIT_COLOR.statusDirect;
     }
     return null;
+  }
+
+  @Computed
+  get activeContextOccupancy(): ContextOccupancyBreakdownDto | null {
+    return resolveActiveContextOccupancy(this.store);
   }
 
   private triggerHeaderOverviewOrBriefing(model: TopBarDisplayModel): void {
     dismissHarmonyKeyboard(this.getUIContext());
     if (model.mode === 'personal_agent') {
-      if (this.isExpandedDesktopLayout()) {
+      if (this.usesDockedBriefingRail()) {
         this.store.toggleBriefingPanel();
       } else {
         this.store.openBriefingSheet();
       }
       return;
     }
-    if (this.hasSessionSubagents()) {
+    if (this.scopedSubagentSummary.hasAny) {
       this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
     } else {
       this.store.toggleTopBarGitDiff();
     }
   }
 
-  private isCurrentConversationPinned(): boolean {
+  @Computed
+  get isConversationPinned(): boolean {
     if (!this.hasActiveConversation()) {
       return false;
     }
@@ -518,7 +750,7 @@ export struct AdaptiveWorkspace {
     if (wsId.length === 0 || this.store.selectedHostId.length === 0) {
       return;
     }
-    const wt = this.activeWorktreeContext();
+    const wt = this.activeWorktreeCtx;
     this.store.openWorkspaceScriptsSheet(
       this.store.selectedHostId,
       wsId,
@@ -526,7 +758,12 @@ export struct AdaptiveWorkspace {
     );
   }
 
-  private diffFileSubtitle(): ResourceStr | undefined {
+  @Computed
+  get activeDiffFileSubtitle(): ResourceStr | undefined {
+    const _rev = this.store.gitPanelRevision;
+    if (_rev < 0) {
+      return undefined;
+    }
     const count = this.store.totalDiffFileCount();
     if (count <= 0) {
       return undefined;
@@ -536,7 +773,12 @@ export struct AdaptiveWorkspace {
       : $r('app.string.sidebar_filesCountMany', count);
   }
 
-  private terminalSubtitle(): ResourceStr | undefined {
+  @Computed
+  get activeTerminalSubtitle(): ResourceStr | undefined {
+    const _rev = this.fleetStore.hostDetailRevision + this.store.panelDataRevision;
+    if (_rev < 0) {
+      return undefined;
+    }
     const count = this.store.activeTerminalCount();
     return count > 0 ? $r('app.string.sidebar_activeCount', count) : undefined;
   }
@@ -545,12 +787,17 @@ export struct AdaptiveWorkspace {
     return this.store.briefing !== null ? this.store.briefing.counts.needs_you : 0;
   }
 
-  private activeWorktreeContext(): OrbitWorktreeHandoffContext | null {
+  @Computed
+  get activeWorktreeCtx(): OrbitWorktreeHandoffContext | null {
+    const _rev = this.fleetStore.hostDetailRevision + this.store.panelDataRevision;
+    if (_rev < 0) {
+      return null;
+    }
     return this.store.resolveActiveWorktreeWorkspace();
   }
 
   private openActiveWorktreeHandoff(): void {
-    const ctx = this.activeWorktreeContext();
+    const ctx = this.activeWorktreeCtx;
     if (ctx === null) {
       return;
     }
@@ -562,24 +809,6 @@ export struct AdaptiveWorkspace {
       ctx.cwd,
       ctx.title
     );
-  }
-
-  private hasSessionSubagents(): boolean {
-    if (!this.hasActiveConversation()) {
-      return false;
-    }
-    const _rev =
-      this.store.stageRevision +
-      this.store.panelDataRevision +
-      this.store.fleetStore.hostDetailRevision +
-      this.store.archivedSubagentKeys.length;
-    if (_rev < 0) {
-      return false;
-    }
-    return this.store.getScopedSubagentsForSession(
-      this.store.selectedHostId,
-      this.store.selectedAgentId
-    ).length > 0;
   }
 
   private openFolderFromHeader(): void {
@@ -615,7 +844,8 @@ export struct AdaptiveWorkspace {
       kind === 'create_workspace_v2' ||
       kind === 'workspace_scripts' ||
       kind === 'worktree_handoff' ||
-      kind === 'export_transcript'
+      kind === 'export_transcript' ||
+      kind === 'context_occupancy'
     ) {
       return [SheetSize.MEDIUM, SheetSize.LARGE];
     }
@@ -626,7 +856,9 @@ export struct AdaptiveWorkspace {
     if (
       this.store.shellStore.isStandardSheetPresented ||
       this.store.shellStore.isFullScreenPagePresented ||
+      this.store.shellStore.isExternalBrowserPresented ||
       this.store.shellStore.isLightboxPresented ||
+      (this.isCompactLayout() && this.renderedSidebarVisible) ||
       (this.store.sidePanelStore.isOpen && !this.shellLayout.sidePanelInline)
     ) {
       return 0;
@@ -645,7 +877,12 @@ export struct AdaptiveWorkspace {
       return '100%';
     }
     const kind = this.store.shellStore.modalRoute?.kind;
-    if (kind === 'rename_workspace' || kind === 'rename_project' || kind === 'rename_session') {
+    if (
+      kind === 'rename_workspace' ||
+      kind === 'rename_project' ||
+      kind === 'rename_session' ||
+      kind === 'context_occupancy'
+    ) {
       return Math.min(400, this.store.windowWidthVp - 48);
     }
     if (
@@ -681,7 +918,8 @@ export struct AdaptiveWorkspace {
       kind === 'global_search' ||
       kind === 'directory_browser' ||
       kind === 'work_picker' ||
-      kind === 'export_transcript'
+      kind === 'export_transcript' ||
+      kind === 'context_occupancy'
     ) {
       return this.store.palette.groupedCanvas;
     }
@@ -717,7 +955,8 @@ export struct AdaptiveWorkspace {
   private buildShortcutContext(): OrbitShortcutContext {
     return {
       breakpoint: this.store.shellStore.breakpoint,
-      isModalOpen: this.store.shellStore.isModalSheetPresented,
+      isModalOpen: this.store.shellStore.isModalSheetPresented ||
+        this.store.shellStore.isExternalBrowserPresented,
       isTextInputFocused: this.store.shellStore.isTextInputFocused,
       isTerminalFocused: this.store.shellStore.isTerminalFocused,
       isSidePanelVisible: this.store.isSidePanelActuallyVisible()
@@ -810,7 +1049,19 @@ export struct AdaptiveWorkspace {
     const hasCtrl = this.queryModifierState(event, 'Ctrl', this.pressedCtrl);
     const hasShift = this.queryModifierState(event, 'Shift', this.pressedShift);
     const hasAlt = this.queryModifierState(event, 'Alt', this.pressedAlt);
-    const hasMeta = event.metaKey === 1 || this.pressedMeta;
+    if (!hasCtrl) {
+      this.pressedCtrl = false;
+    }
+    if (!hasShift) {
+      this.pressedShift = false;
+    }
+    if (!hasAlt) {
+      this.pressedAlt = false;
+    }
+    if (event.metaKey === 0) {
+      this.pressedMeta = false;
+    }
+    const hasMeta = event.metaKey === 1 || (event.metaKey !== 0 && this.pressedMeta);
 
     const action = resolveOrbitKeyboardShortcut(
       kc,
@@ -920,7 +1171,12 @@ export struct AdaptiveWorkspace {
   private renderKeyboardShortcutAnchors() {
     // Dedicated one-shortcut-per-node host active on md/lg external keyboards for Ctrl combos
     // (paired with root `onKeyEvent` handling both Meta and Ctrl with full focus/modal/panel guards).
-    if (!this.isCompactLayout()) {
+    if (
+      !this.isCompactLayout() &&
+      !this.store.shellStore.isModalSheetPresented &&
+      !this.store.shellStore.isExternalBrowserPresented &&
+      !this.store.shellStore.isTerminalFocused
+    ) {
       Row() {
         Blank()
           .width(0)
@@ -943,19 +1199,23 @@ export struct AdaptiveWorkspace {
             this.dispatchAnchoredCtrlShortcut(ORBIT_KEYCODE_T, true);
           })
 
-        Blank()
-          .width(0)
-          .height(0)
-          .keyboardShortcut('w', [ModifierKey.CTRL], () => {
-            this.dispatchAnchoredCtrlShortcut(ORBIT_KEYCODE_W, false);
-          })
+        if (!this.store.shellStore.isTextInputFocused && this.store.isSidePanelActuallyVisible()) {
+          Blank()
+            .width(0)
+            .height(0)
+            .keyboardShortcut('w', [ModifierKey.CTRL], () => {
+              this.dispatchAnchoredCtrlShortcut(ORBIT_KEYCODE_W, false);
+            })
+        }
 
-        Blank()
-          .width(0)
-          .height(0)
-          .keyboardShortcut('k', [ModifierKey.CTRL], () => {
-            this.dispatchAnchoredCtrlShortcut(ORBIT_KEYCODE_K, false);
-          })
+        if (!this.store.shellStore.isTextInputFocused) {
+          Blank()
+            .width(0)
+            .height(0)
+            .keyboardShortcut('k', [ModifierKey.CTRL], () => {
+              this.dispatchAnchoredCtrlShortcut(ORBIT_KEYCODE_K, false);
+            })
+        }
 
         Blank()
           .width(0)
@@ -974,120 +1234,260 @@ export struct AdaptiveWorkspace {
   private renderMenuAction(params: OrbitMenuActionParams): void {
     OrbitMenuActionRow({
       icon: params.icon,
+      symbol: params.symbol,
+      symbolWeight: params.symbolWeight ?? FontWeight.Normal,
       iconColor: params.iconColor,
       label: params.label,
       labelColor: params.labelColor,
       labelInfo: params.labelInfo,
       selected: params.selected ?? false,
-      iconSize: params.iconSize ?? OrbitTokens.MENU_ICON_SIZE
+      iconSize: params.iconSize ??
+        (params.symbol !== undefined ? OrbitTokens.MENU_SYMBOL_SIZE : OrbitTokens.MENU_ICON_SIZE),
+      minRowHeight: params.minRowHeight ?? OrbitTokens.HEADER_MENU_ITEM_HEIGHT
     })
   }
 
   @Builder
-  private renderWorkspaceEnvironmentMenuGroups() {
-    MenuItemGroup() {
-      MenuItem(() => {
-        this.renderMenuAction({
-          icon: $r('app.media.ic_lucide_folder_open'),
-          iconColor: this.store.palette.iconPrimary,
-          label: $r('app.string.sidebar_openFolder')
-        });
-      })
-        .attributeModifier(orbitMenuCustomItem())
-        .onClick(() => {
-          this.openFolderFromHeader();
-        })
+  private renderWorkspaceTelemetryBody(host: HostCardDto) {
+    Column({ space: 4 }) {
+      Row({ space: 6 }) {
+        Row() {
+          OrbitHostStatusDot({
+            host: host,
+            dotSize: OrbitTokens.DOT_SIZE
+          })
+        }
+        .height(this.telemetryHostFirstLineHeightVp())
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+        .accessibilityLevel('no')
+
+        Text(this.hostDisplayName(host))
+          .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+          .lineHeight(20)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .wordBreak(WordBreak.BREAK_ALL)
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      Row({ space: 0 }) {
+        Text(
+          resolveConnectionStateResource(
+            host.connection_state,
+            host.via_ssh_tunnel === true
+          )
+        )
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+
+        if (this.activeSelectedHostPingSuffix.length > 0) {
+          Text(this.activeSelectedHostPingSuffix)
+            .attributeModifier(TELEMETRY_MONO_MUTED_MOD)
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(0)
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.headerBranchLabel.length > 0) {
+        Row({ space: 4 }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_git_branch'),
+            iconSize: 11,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
+            .accessibilityLevel('no')
+          Text(this.headerBranchLabel)
+            .attributeModifier(TELEMETRY_MONO_MUTED_MOD)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .ellipsisMode(EllipsisMode.CENTER)
+            .wordBreak(WordBreak.BREAK_ALL)
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
 
       if (!this.isWorkspaceCwdUnset()) {
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_copy'),
-            iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.sidebar_copyPath')
-          });
+        Text(this.store.activeCwd)
+          .attributeModifier(TELEMETRY_MONO_FAINT_MOD)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .ellipsisMode(EllipsisMode.CENTER)
+          .wordBreak(WordBreak.BREAK_ALL)
+          .width('100%')
+      }
+    }
+    .width('100%')
+    .padding({
+      left: 0,
+      right: 0,
+      top: OrbitTokens.MENU_TELEMETRY_PAD_Y,
+      bottom: OrbitTokens.MENU_TELEMETRY_PAD_Y
+    })
+    .alignItems(HorizontalAlign.Start)
+    .focusable(false)
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
+  private renderWorkspaceTelemetryGroupHeader(host: HostCardDto | null) {
+    // Rendered inside `MenuItemGroup({ header })`, which natively supplies `12vp` horizontal inset
+    // matching `menuItemGroupDivider` start/end margins and `OrbitMenuActionRow` leading icons.
+    if (host !== null) {
+      Column({ space: 0 }) {
+        this.renderWorkspaceTelemetryBody(host)
+        Divider()
+          .strokeWidth(OrbitTokens.HAIRLINE)
+          .color(ORBIT_COLOR.hairline)
+          .width('100%')
+      }
+      .width('100%')
+      .focusable(false)
+      .hitTestBehavior(HitTestMode.None)
+    }
+  }
+
+  @Builder
+  private renderWorkspacePrimaryFolderItems() {
+    MenuItem(() => {
+      this.renderMenuAction({
+        symbol: $r('sys.symbol.folder'),
+        iconColor: ORBIT_COLOR.iconPrimary,
+        label: $r('app.string.sidebar_openFolder')
+      });
+    })
+      .attributeModifier(orbitNativeHeaderMenuItem(false))
+      .onClick(() => {
+        this.closeHeaderMenus();
+        this.store.triggerHapticPreset('selection');
+        this.openFolderFromHeader();
+      })
+
+    if (!this.isWorkspaceCwdUnset()) {
+      MenuItem(() => {
+        this.renderMenuAction({
+          symbol: $r('sys.symbol.plus_square_on_square'),
+          iconColor: ORBIT_COLOR.iconPrimary,
+          label: $r('app.string.sidebar_copyPath')
+        });
+      })
+        .attributeModifier(orbitNativeHeaderMenuItem(false))
+        .onClick(() => {
+          this.closeHeaderMenus();
+          this.store.copyToClipboard(this.store.activeCwd, $r('app.string.sidebar_copiedPath'));
         })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.store.copyToClipboard(this.store.activeCwd, '');
-          })
+    }
+  }
+
+  @Builder
+  private renderWorkspaceEnvironmentMenuGroups() {
+    if (this.activeSelectedHost !== null) {
+      MenuItemGroup({
+        header: () => {
+          this.renderWorkspaceTelemetryGroupHeader(this.activeSelectedHost);
+        }
+      }) {
+        this.renderWorkspacePrimaryFolderItems()
+      }
+    } else {
+      MenuItemGroup() {
+        this.renderWorkspacePrimaryFolderItems()
       }
     }
 
     MenuItemGroup() {
       MenuItem(() => {
         this.renderMenuAction({
-          icon: $r('app.media.ic_lucide_file'),
-          iconColor: this.store.palette.iconPrimary,
+          symbol: $r('sys.symbol.doc_text'),
+          iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.nav_file_explorer')
         });
       })
-        .attributeModifier(orbitMenuCustomItem())
+        .attributeModifier(orbitNativeHeaderMenuItem(false))
         .onClick(() => {
+          this.closeHeaderMenus();
           this.store.openFileExplorer();
         })
 
       MenuItem(() => {
         this.renderMenuAction({
           icon: $r('app.media.ic_lucide_file_diff'),
-          iconColor: this.store.palette.iconPrimary,
+          iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.nav_git_review'),
-          labelInfo: this.diffFileSubtitle()
+          labelInfo: this.activeDiffFileSubtitle
         });
       })
-        .attributeModifier(orbitMenuCustomItem(this.diffFileSubtitle() === undefined))
+        .attributeModifier(orbitNativeHeaderMenuItem(false))
         .onClick(() => {
+          this.closeHeaderMenus();
           this.store.toggleTopBarGitDiff();
         })
 
       MenuItem(() => {
         this.renderMenuAction({
           icon: $r('app.media.ic_lucide_square_terminal'),
-          iconColor: this.store.palette.iconPrimary,
+          iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.nav_terminal'),
-          labelInfo: this.terminalSubtitle()
+          labelInfo: this.activeTerminalSubtitle
         });
       })
-        .attributeModifier(orbitMenuCustomItem(this.terminalSubtitle() === undefined))
+        .attributeModifier(orbitNativeHeaderMenuItem(false))
         .onClick(() => {
+          this.closeHeaderMenus();
           this.store.openPtyTerminal();
         })
 
       if (this.store.activeWorkspaceId().length > 0) {
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_layers'),
-            iconColor: this.store.palette.iconPrimary,
+            symbol: $r('sys.symbol.square_stack_3d'),
+            iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.nav_workspace_board')
           });
         })
-          .attributeModifier(orbitMenuCustomItem())
+          .attributeModifier(orbitNativeHeaderMenuItem(false))
           .onClick(() => {
+            this.closeHeaderMenus();
             this.store.openWorkspaceBoard();
           })
 
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_play'),
-            iconColor: this.store.palette.iconPrimary,
+            symbol: $r('sys.symbol.play'),
+            iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.board_dev_scripts')
           });
         })
-          .attributeModifier(orbitMenuCustomItem())
+          .attributeModifier(orbitNativeHeaderMenuItem(false))
           .onClick(() => {
+            this.closeHeaderMenus();
+            this.store.triggerHapticPreset('selection');
             this.openActiveWorkspaceScripts();
           })
       }
 
-      if (this.activeWorktreeContext() !== null) {
+      if (this.activeWorktreeCtx !== null) {
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_arrow_left_right'),
-            iconColor: this.store.palette.iconPrimary,
+            symbol: $r('sys.symbol.arrow_left_arrow_right'),
+            iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.handoff_title')
           });
         })
-          .attributeModifier(orbitMenuCustomItem())
+          .attributeModifier(orbitNativeHeaderMenuItem(false))
           .onClick(() => {
+            this.closeHeaderMenus();
+            this.store.triggerHapticPreset('selection');
             this.openActiveWorktreeHandoff();
           })
       }
@@ -1099,124 +1499,174 @@ export struct AdaptiveWorkspace {
     Menu() {
       this.renderWorkspaceEnvironmentMenuGroups()
     }
-    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
+    .attributeModifier(orbitNativeHeaderMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
+  }
+
+  @Builder
+  private renderContextOccupancyMenuItem(): void {
+    ContextOccupancyMenuSection({ showChevron: true })
   }
 
   @Builder
   private renderMoreMenu() {
     Menu() {
       if (this.hasActiveConversation()) {
+        if (
+          !this.isInPaSession &&
+          this.activeContextOccupancy !== null
+        ) {
+          MenuItemGroup() {
+            MenuItem(() => {
+              this.renderContextOccupancyMenuItem();
+            })
+              .attributeModifier(orbitNativeHeaderMenuItem(false))
+              .onClick(() => {
+                this.closeHeaderMenus();
+                this.store.openContextOccupancySheet();
+              })
+          }
+        }
+
         // Pure Conversation Actions (1:1 aligned with Desktop TopBar `•••` menu)
         MenuItemGroup() {
           MenuItem(() => {
             this.renderMenuAction({
-              icon: $r('app.media.ic_lucide_search'),
-              iconColor: this.store.palette.iconPrimary,
+              symbol: $r('sys.symbol.magnifyingglass'),
+              iconColor: ORBIT_COLOR.iconPrimary,
               label: $r('app.string.header_find_in_chat')
             });
           })
-            .attributeModifier(orbitMenuCustomItem())
+            .attributeModifier(orbitNativeHeaderMenuItem(false))
             .onClick(() => {
+              this.closeHeaderMenus();
               this.store.openGlobalSearch();
             })
 
-          if (!this.isInPersonalAgentSession()) {
-            if (this.hasSessionSubagents()) {
+          if (!this.isInPaSession) {
+            if (this.scopedSubagentSummary.hasAny) {
               MenuItem(() => {
                 this.renderMenuAction({
-                  icon: $r('app.media.ic_lucide_users'),
-                  iconColor: this.store.palette.iconPrimary,
+                  symbol: $r('sys.symbol.person_2'),
+                  iconColor: ORBIT_COLOR.iconPrimary,
                   label: $r('app.string.nav_subagent_crew')
                 });
               })
-                .attributeModifier(orbitMenuCustomItem())
+                .attributeModifier(orbitNativeHeaderMenuItem(false))
                 .onClick(() => {
+                  this.closeHeaderMenus();
                   this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
                 })
             }
 
             MenuItem(() => {
               this.renderMenuAction({
-                icon: $r('app.media.ic_lucide_message_circle_question'),
-                iconColor: this.store.palette.iconPrimary,
+                symbol: $r('sys.symbol.questionmark_circle'),
+                iconColor: ORBIT_COLOR.iconPrimary,
                 label: $r('app.string.nav_side_question')
               });
             })
-              .attributeModifier(orbitMenuCustomItem())
+              .attributeModifier(orbitNativeHeaderMenuItem(false))
               .onClick(() => {
+                this.closeHeaderMenus();
                 this.store.openSideQuestionSheet();
               })
 
             MenuItem(() => {
               this.renderMenuAction({
-                icon: $r('app.media.ic_lucide_fold_vertical'),
-                iconColor: this.store.palette.iconPrimary,
-                label: $r('app.string.context_occupancy_compact')
+                symbol: $r('sys.symbol.arrow_down_and_line_horizontal_and_arrow_up'),
+                iconColor: resolveCompactActionIconColor(
+                  this.activeContextOccupancy,
+                  ORBIT_COLOR
+                ),
+                label: resolveCompactActionLabel(
+                  this.activeContextOccupancy,
+                  this.store.compactContextBusy
+                ),
+                labelColor: resolveCompactActionLabelColor(
+                  this.activeContextOccupancy,
+                  ORBIT_COLOR
+                )
               });
             })
-              .attributeModifier(orbitMenuCustomItem())
+              .attributeModifier(orbitNativeHeaderMenuItem(false))
+              .enabled(!this.store.compactContextBusy)
+              .opacity(this.store.compactContextBusy ? 0.5 : 1)
               .onClick(() => {
-                void this.store.compactActiveAgentContext();
+                if (!this.store.compactContextBusy) {
+                  this.closeHeaderMenus();
+                  this.store.triggerHapticPreset('selection');
+                  void this.store.compactActiveAgentContext(
+                    this.store.selectedHostId,
+                    this.store.selectedAgentId
+                  );
+                }
               })
           }
         }
 
         MenuItemGroup() {
-          if (!this.isInPersonalAgentSession()) {
+          if (!this.isInPaSession) {
             MenuItem(() => {
               this.renderMenuAction({
                 icon: $r('app.media.ic_lucide_git_fork'),
-                iconColor: this.store.palette.iconPrimary,
+                iconColor: ORBIT_COLOR.iconPrimary,
                 label: $r('app.string.topbar_forkConversation')
               });
             })
-              .attributeModifier(orbitMenuCustomItem())
+              .attributeModifier(orbitNativeHeaderMenuItem(false))
               .onClick(() => {
-                this.store.forkCurrentSession(false);
+                this.closeHeaderMenus();
+                this.store.triggerHapticPreset('selection');
+                void this.store.forkCurrentSession(false);
               })
 
             if (this.store.canForkCurrentSessionInWorktree()) {
               MenuItem(() => {
                 this.renderMenuAction({
                   icon: $r('app.media.ic_lucide_git_branch'),
-                  iconColor: this.store.palette.iconPrimary,
+                  iconColor: ORBIT_COLOR.iconPrimary,
                   label: $r('app.string.topbar_forkInWorktree')
                 });
               })
-                .attributeModifier(orbitMenuCustomItem())
+                .attributeModifier(orbitNativeHeaderMenuItem(false))
                 .onClick(() => {
-                  this.store.forkCurrentSession(true);
+                  this.closeHeaderMenus();
+                  this.store.triggerHapticPreset('selection');
+                  void this.store.forkCurrentSession(true);
                 })
             }
           }
 
           MenuItem(() => {
             this.renderMenuAction({
-              icon: this.isCurrentConversationPinned()
-                ? $r('app.media.ic_lucide_pin_off')
-                : $r('app.media.ic_lucide_pin'),
-              iconColor: this.store.palette.iconPrimary,
-              label: this.isCurrentConversationPinned()
+              symbol: this.isConversationPinned
+                ? $r('sys.symbol.pin_slash')
+                : $r('sys.symbol.pin'),
+              iconColor: ORBIT_COLOR.iconPrimary,
+              label: this.isConversationPinned
                 ? $r('app.string.sidebar_unpin')
                 : $r('app.string.sidebar_pin')
             });
           })
-            .attributeModifier(orbitMenuCustomItem())
+            .attributeModifier(orbitNativeHeaderMenuItem(false))
             .onClick(() => {
+              this.closeHeaderMenus();
               this.store.togglePinThread(this.store.selectedHostId, this.store.selectedAgentId);
             })
 
-          if (!this.isInPersonalAgentSession()) {
+          if (!this.isInPaSession) {
             MenuItem(() => {
               this.renderMenuAction({
-                icon: $r('app.media.ic_lucide_pencil'),
-                iconColor: this.store.palette.iconPrimary,
+                symbol: $r('sys.symbol.pencil_line'),
+                iconColor: ORBIT_COLOR.iconPrimary,
                 label: $r('app.string.header_rename_session')
               });
             })
-              .attributeModifier(orbitMenuCustomItem())
+              .attributeModifier(orbitNativeHeaderMenuItem(false))
               .onClick(() => {
+                this.closeHeaderMenus();
                 if (this.store.currentAgent !== null) {
+                  this.store.triggerHapticPreset('selection');
                   this.store.openRenameSessionSheet(
                     this.store.selectedHostId,
                     this.store.currentAgent.agent_id,
@@ -1230,25 +1680,27 @@ export struct AdaptiveWorkspace {
         MenuItemGroup() {
           MenuItem(() => {
             this.renderMenuAction({
-              icon: $r('app.media.ic_lucide_copy'),
-              iconColor: this.store.palette.iconPrimary,
+              symbol: $r('sys.symbol.plus_square_on_square'),
+              iconColor: ORBIT_COLOR.iconPrimary,
               label: $r('app.string.header_copy_transcript')
             });
           })
-            .attributeModifier(orbitMenuCustomItem())
+            .attributeModifier(orbitNativeHeaderMenuItem(false))
             .onClick(() => {
+              this.closeHeaderMenus();
               this.store.exportCurrentSessionMarkdown();
             })
 
           MenuItem(() => {
             this.renderMenuAction({
-              icon: $r('app.media.ic_lucide_download'),
-              iconColor: this.store.palette.iconPrimary,
+              symbol: $r('sys.symbol.arrow_down_to_line'),
+              iconColor: ORBIT_COLOR.iconPrimary,
               label: $r('app.string.nav_export_transcript')
             });
           })
-            .attributeModifier(orbitMenuCustomItem())
+            .attributeModifier(orbitNativeHeaderMenuItem(false))
             .onClick(() => {
+              this.closeHeaderMenus();
               this.store.openExportTranscriptSheet();
             })
         }
@@ -1257,13 +1709,14 @@ export struct AdaptiveWorkspace {
           if (this.focusedSubagentParentAgentId().length > 0) {
             MenuItem(() => {
               this.renderMenuAction({
-                icon: $r('app.media.ic_lucide_arrow_up_right'),
-                iconColor: this.store.palette.iconPrimary,
+                symbol: $r('sys.symbol.arrow_up_right'),
+                iconColor: ORBIT_COLOR.iconPrimary,
                 label: $r('app.string.header_detach_subagent')
               });
             })
-              .attributeModifier(orbitMenuCustomItem())
+              .attributeModifier(orbitNativeHeaderMenuItem(false))
               .onClick(() => {
+                this.closeHeaderMenus();
                 if (this.store.currentAgent !== null) {
                   this.store.detachSession(this.store.currentAgent.agent_id, this.store.selectedHostId);
                 }
@@ -1272,14 +1725,15 @@ export struct AdaptiveWorkspace {
 
           MenuItem(() => {
             this.renderMenuAction({
-              icon: $r('app.media.ic_lucide_archive'),
-              iconColor: this.store.palette.statusDanger,
+              symbol: $r('sys.symbol.archivebox'),
+              iconColor: ORBIT_COLOR.statusDanger,
               label: $r('app.string.common_archive'),
-              labelColor: this.store.palette.statusDanger
+              labelColor: ORBIT_COLOR.statusDanger
             });
           })
-            .attributeModifier(orbitMenuCustomItem())
+            .attributeModifier(orbitNativeHeaderMenuItem(false))
             .onClick(() => {
+              this.closeHeaderMenus();
               if (this.store.currentAgent !== null) {
                 const parentHost = this.focusedSubagentParentHostId();
                 const parentAgent = this.focusedSubagentParentAgentId();
@@ -1295,259 +1749,425 @@ export struct AdaptiveWorkspace {
         this.renderWorkspaceEnvironmentMenuGroups()
       }
     }
-    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
+    .attributeModifier(orbitNativeHeaderMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
+  }
+
+  @Computed
+  get headerSubtitleParts(): TopBarSubtitleParts {
+    return resolveTopBarSubtitleParts(this.headerModel);
+  }
+
+  @Builder
+  private renderTopBarSubtitleRow() {
+    Row({ space: 3 }) {
+      if (this.headerModel.degradedTone === 'connecting') {
+        OrbitSpinner({
+          spinnerSize: 10,
+          tone: 'muted'
+        })
+      } else if (this.headerModel.degradedTone === 'danger') {
+        Row()
+          .width(OrbitTokens.DOT_SIZE)
+          .height(OrbitTokens.DOT_SIZE)
+          .borderRadius(3)
+          .backgroundColor(this.store.palette.statusDanger)
+          .flexShrink(0)
+          .accessibilityLevel('no')
+      } else if (this.headerModel.degradedTone === 'warning') {
+        Row()
+          .width(OrbitTokens.DOT_SIZE)
+          .height(OrbitTokens.DOT_SIZE)
+          .borderRadius(3)
+          .backgroundColor(this.store.palette.statusWarning)
+          .flexShrink(0)
+          .accessibilityLevel('no')
+      } else if (
+        this.headerModel.subtitleKind === 'worktree_branch' ||
+        this.headerModel.subtitleKind === 'host_worktree'
+      ) {
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_git_branch'),
+          iconSize: 11,
+          iconColor: this.store.palette.fgMuted
+        })
+          .accessibilityLevel('no')
+      }
+
+      if (this.headerSubtitleParts.isSplit) {
+        Text(this.headerSubtitleParts.leadingText)
+          .attributeModifier(
+            orbitTextHeaderSubtitle(this.topBarSubtitleColor(this.headerModel), FontWeight.Normal)
+          )
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .wordBreak(WordBreak.BREAK_ALL)
+          .flexShrink(2)
+
+        Text(this.headerSubtitleParts.separator)
+          .attributeModifier(orbitTextHeaderSubtitle(this.store.palette.fgFaint, FontWeight.Normal))
+          .maxLines(1)
+          .flexShrink(0)
+          .accessibilityLevel('no')
+
+        Text(
+          this.headerSubtitleParts.trailingIsSelectProject
+            ? $r('app.string.sidebar_selectProject')
+            : this.headerSubtitleParts.trailingText
+        )
+          .attributeModifier(
+            orbitTextHeaderSubtitle(this.topBarSubtitleColor(this.headerModel), FontWeight.Normal)
+          )
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .wordBreak(WordBreak.BREAK_ALL)
+          .constraintSize({ minWidth: 28 })
+          .flexShrink(1)
+      } else {
+        Text(this.topBarSubtitleResource(this.headerModel))
+          .attributeModifier(
+            orbitTextHeaderSubtitle(this.topBarSubtitleColor(this.headerModel), FontWeight.Normal)
+          )
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .wordBreak(WordBreak.BREAK_ALL)
+          .flexShrink(1)
+      }
+
+      if (this.headerModel.showsTitleChevron) {
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize(11)
+          .minFontScale(1)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .fontWeight(FontWeight.Medium)
+          .fontColor([this.store.palette.fgMuted])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .margin({ left: 1 })
+          .rotate({ angle: this.isTitleMenuOpen ? 180 : 0 })
+          .animation(
+            OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
+          )
+          .flexShrink(0)
+          .accessibilityLevel('no')
+      }
+    }
+    .constraintSize({ maxWidth: '100%' })
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
   private renderTopBarTitleContent() {
-    Column({ space: 1 }) {
+    Column({ space: OrbitTokens.SPACE_MICRO }) {
       Text(this.topBarTitleResource())
-        .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .attributeModifier(
+          orbitTextHeaderTitle(
+            this.store.palette.fgPrimary,
+            this.headerModel.subtitleKind === 'none'
+          )
+        )
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .constraintSize({ maxWidth: '100%' })
 
       if (this.headerModel.subtitleKind !== 'none') {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          if (this.headerModel.degradedTone === 'connecting') {
-            OrbitSpinner({
-              spinnerSize: 10,
-              tone: 'muted'
-            })
-          } else if (this.headerModel.degradedTone === 'danger') {
-            Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
-              .backgroundColor(this.store.palette.statusDanger)
-          } else if (this.headerModel.degradedTone === 'warning') {
-            Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
-              .backgroundColor(this.store.palette.statusWarning)
-          } else if (
-            this.headerModel.subtitleKind === 'worktree_branch' ||
-            this.headerModel.subtitleKind === 'host_worktree'
-          ) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_git_branch'),
-              iconSize: 10,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-
-          Text(this.topBarSubtitleResource(this.headerModel))
-            .attributeModifier(orbitTextMeta(this.topBarSubtitleColor(this.headerModel), FontWeight.Normal))
-            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .flexShrink(1)
-
-          if (this.headerModel.showsTitleChevron) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_chevron_down'),
-              iconSize: 11,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+        this.renderTopBarSubtitleRow()
       }
     }
-    .width('100%')
+    .constraintSize({ maxWidth: '100%' })
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Start)
   }
 
+  private handleTitleTouch(ev: TouchEvent): void {
+    if (ev.type === TouchType.Down) {
+      this.isTitlePressed = true;
+    } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+      this.isTitlePressed = false;
+    }
+  }
+
   @Builder
   private renderTopBarContent() {
-    Row({ space: OrbitTokens.SPACE_XS }) {
-      // 1. Leading Slot: `<` Back to Parent (focused subagent) OR borderless Sidebar toggle + 6vp amber dot
+    Row({ space: 6 }) {
+      // 1. Leading Slot: `<` Back to Parent (focused subagent) OR Sidebar toggle circle + ringed amber dot
       if (this.headerModel.showsLeadingBack) {
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_chevron_left'),
-            iconSize: 19,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText($r('app.string.header_back_to_parent'))
-        .onClick(() => {
-          this.navigateBackToParentSubagent();
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.chevron_backward'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: this.store.palette.iconPrimary,
+          accessibilityLabel: $r('app.string.header_back_to_parent'),
+          symbolTrigger: this.leadingSymbolTrigger,
+          triggerHaptic: false,
+          onAction: () => {
+            this.navigateBackToParentSubagent();
+          }
         })
       } else {
-        Stack({ alignContent: Alignment.TopEnd }) {
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_panel_left'),
-              iconSize: 18,
-              iconColor: !this.isCompactLayout() && this.store.shellStore.isSidebarCollapsed
-                ? this.store.palette.iconSecondary
-                : this.store.palette.iconPrimary
-            })
-          }
-          .width(OrbitTokens.HIT_COMPACT)
-          .height(OrbitTokens.HIT_COMPACT)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText(
-            this.isCompactLayout()
-              ? (this.store.shellStore.sidebarOpen
-                ? $r('app.string.sidebar_closeDrawerAria')
-                : $r('app.string.sidebar_openDrawerAria'))
-              : (this.store.shellStore.isSidebarCollapsed
-                ? $r('app.string.sidebar_expandSidebarAria')
-                : $r('app.string.sidebar_collapseSidebarAria'))
-          )
-          .onClick(() => {
+        OrbitHeaderIconButton({
+          symbol: !this.isCompactLayout() && !this.store.shellStore.isSidebarCollapsed
+            ? $r('sys.symbol.close_sidebar')
+            : $r('sys.symbol.open_sidebar'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: !this.isCompactLayout() && this.store.shellStore.isSidebarCollapsed
+            ? this.store.palette.iconSecondary
+            : this.store.palette.iconPrimary,
+          accessibilityLabel: this.isCompactLayout()
+            ? (this.store.shellStore.sidebarOpen
+              ? $r('app.string.sidebar_closeDrawerAria')
+              : $r('app.string.sidebar_openDrawerAria'))
+            : (this.store.shellStore.isSidebarCollapsed
+              ? $r('app.string.sidebar_expandSidebarAria')
+              : $r('app.string.sidebar_collapseSidebarAria')),
+          badgeColor:
+            (this.isCompactLayout() || this.store.shellStore.isSidebarCollapsed) &&
+              this.store.totalPendingApprovals > 0
+              ? this.store.palette.statusWarning
+              : null,
+          symbolTrigger: this.leadingSymbolTrigger,
+          triggerHaptic: false,
+          onAction: () => {
             dismissHarmonyKeyboard(this.getUIContext());
             this.store.toggleSidebar();
-          })
-
-          if (
-            (this.isCompactLayout() || this.store.shellStore.isSidebarCollapsed) &&
-            this.store.totalPendingApprovals > 0
-          ) {
-            Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
-              .backgroundColor(this.store.palette.statusWarning)
-              .margin({ top: 9, right: 9 })
-              .hitTestBehavior(HitTestMode.None)
           }
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
+        })
       }
 
-      // 2. Center Title Block (blank on Draft; silent-when-healthy 2-line identity otherwise)
+      // 2. Center Title Block (blank on Draft; native 16/20fp Bold + tight segmented subtitle otherwise)
       if (this.headerModel.mode === 'draft') {
         Blank()
           .layoutWeight(1)
+          .hitTestBehavior(HitTestMode.Transparent)
       } else if (this.headerModel.titleAction === 'pair_host') {
-        Column() {
-          this.renderTopBarTitleContent()
-        }
-        .layoutWeight(1)
-        .accessibilityText($r('app.string.sidebar_pairHostAria'))
-        .onClick(() => {
-          this.store.scanQrAndPair(this.getUIContext().getHostContext());
-        })
-      } else if (this.headerModel.titleAction === 'reconnect') {
-        Column() {
-          this.renderTopBarTitleContent()
-        }
-        .layoutWeight(1)
-        .onClick(() => {
-          const h = this.selectedHost();
-          if (h !== null) {
-            this.store.reconnectHost(h.host_id);
+        Row() {
+          Column() {
+            this.renderTopBarTitleContent()
           }
-        })
-      } else if (this.headerModel.titleAction === 'workspace_menu') {
-        Column() {
-          this.renderTopBarTitleContent()
-        }
-        .layoutWeight(1)
-        .bindMenu(this.renderTitleMenu())
-      } else {
-        Column() {
-          this.renderTopBarTitleContent()
-        }
-        .layoutWeight(1)
-      }
-
-      // 3. Trailing Controls: strictly <= 2 monochrome borderless glyphs ([Overview/Briefing] + [•••])
-      if (this.hasPairedHosts()) {
-        Row({ space: 2 }) {
-          if (this.headerModel.showsOverviewButton) {
-            Stack({ alignContent: Alignment.TopEnd }) {
-              Button({ type: ButtonType.Circle, stateEffect: true }) {
-                OrbitIcon({
-                  icon: $r('app.media.ic_lucide_layout_list'),
-                  iconSize: 18,
-                  iconColor: (this.headerModel.mode === 'personal_agent' &&
-                    (this.isExpandedDesktopLayout() ? this.store.showBriefingPanel : this.store.showBriefingSheet))
-                    ? this.store.palette.accentPrimary
-                    : this.store.palette.iconPrimary
-                })
-              }
-              .width(OrbitTokens.HIT_COMPACT)
-              .height(OrbitTokens.HIT_COMPACT)
-              .padding(0)
-              .backgroundColor(Color.Transparent)
-              .accessibilityText(
-                this.headerModel.mode === 'personal_agent'
-                  ? ((this.isExpandedDesktopLayout() ? this.store.showBriefingPanel : this.store.showBriefingSheet)
-                    ? $r('app.string.briefing_hideBriefing')
-                    : $r('app.string.briefing_showBriefing'))
-                  : $r('app.string.topbar_showOverview')
-              )
-              .onClick(() => {
-                this.triggerHeaderOverviewOrBriefing(this.headerModel);
-              })
-
-              if (this.overviewDotColor(this.headerModel) !== null) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(this.overviewDotColor(this.headerModel)!)
-                  .margin({ top: 9, right: 9 })
-                  .hitTestBehavior(HitTestMode.None)
-              }
-            }
-            .width(OrbitTokens.HIT_COMPACT)
-            .height(OrbitTokens.HIT_COMPACT)
-          }
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_ellipsis'),
-              iconSize: 18,
-              iconColor: this.store.palette.iconPrimary
-            })
-          }
-          .width(OrbitTokens.HIT_COMPACT)
-          .height(OrbitTokens.HIT_COMPACT)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText($r('app.string.sidebar_moreActionsAria'))
-          .bindMenu(this.renderMoreMenu())
-        }
-        .alignItems(VerticalAlign.Center)
-      } else {
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_settings'),
-            iconSize: 18,
-            iconColor: this.store.palette.iconPrimary
+          .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(OrbitTokens.RADIUS_MD)
+          .backgroundColor(this.isTitlePressed ? this.store.palette.headerBtnPressed : Color.Transparent)
+          .scale(
+            !this.shellStore.reducedMotion && this.isTitlePressed
+              ? { x: 0.98, y: 0.98 }
+              : { x: 1, y: 1 }
+          )
+          .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion))
+          .constraintSize({
+            maxWidth: '100%',
+            minWidth: OrbitTokens.HIT_COMPACT,
+            minHeight: OrbitTokens.HIT_COMPACT
+          })
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityText($r('app.string.sidebar_pairHostAria'))
+          .accessibilityDescription($r('app.string.sidebar_tapToPairHost'))
+          .onTouch((ev: TouchEvent): void => {
+            this.handleTitleTouch(ev);
+          })
+          .onClick(() => {
+            this.store.triggerHapticPreset('selection');
+            this.store.scanQrAndPair(this.getUIContext().getHostContext());
           })
         }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText($r('app.string.sidebar_settings'))
-        .onClick(() => {
-          this.store.openHostSettings();
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        .justifyContent(FlexAlign.Start)
+        .hitTestBehavior(HitTestMode.Transparent)
+      } else if (this.headerModel.titleAction === 'reconnect') {
+        Row() {
+          Column() {
+            this.renderTopBarTitleContent()
+          }
+          .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(OrbitTokens.RADIUS_MD)
+          .backgroundColor(this.isTitlePressed ? this.store.palette.headerBtnPressed : Color.Transparent)
+          .scale(
+            !this.shellStore.reducedMotion && this.isTitlePressed
+              ? { x: 0.98, y: 0.98 }
+              : { x: 1, y: 1 }
+          )
+          .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion))
+          .constraintSize({
+            maxWidth: '100%',
+            minWidth: OrbitTokens.HIT_COMPACT,
+            minHeight: OrbitTokens.HIT_COMPACT
+          })
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityDescription($r('app.string.action_reconnect'))
+          .onTouch((ev: TouchEvent): void => {
+            this.handleTitleTouch(ev);
+          })
+          .onClick(() => {
+            this.store.triggerHapticPreset('selection');
+            const h = this.activeSelectedHost;
+            if (h !== null) {
+              this.store.reconnectHost(h.host_id);
+            }
+          })
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        .justifyContent(FlexAlign.Start)
+        .hitTestBehavior(HitTestMode.Transparent)
+      } else if (this.headerModel.titleAction === 'workspace_menu') {
+        Row() {
+          Column() {
+            this.renderTopBarTitleContent()
+          }
+          .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(OrbitTokens.RADIUS_MD)
+          .backgroundColor(
+            this.isTitlePressed || this.isTitleMenuOpen
+              ? this.store.palette.headerBtnPressed
+              : Color.Transparent
+          )
+          .scale(
+            !this.shellStore.reducedMotion && this.isTitlePressed
+              ? { x: 0.98, y: 0.98 }
+              : { x: 1, y: 1 }
+          )
+          .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion))
+          .constraintSize({
+            maxWidth: '100%',
+            minWidth: OrbitTokens.HIT_COMPACT,
+            minHeight: OrbitTokens.HIT_COMPACT
+          })
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilitySelected(this.isTitleMenuOpen)
+          .onTouch((ev: TouchEvent): void => {
+            this.handleTitleTouch(ev);
+          })
+          .onClick(() => {
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.triggerHapticPreset('selection');
+            this.isTitleMenuOpen = !this.isTitleMenuOpen;
+          })
+          .bindMenu(
+            this.isTitleMenuOpen,
+            this.renderTitleMenu(),
+            orbitNativeMenuOptions(Placement.BottomLeft, HapticFeedbackMode.DISABLED, () => {
+              this.isTitleMenuOpen = false;
+            })
+          )
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        .justifyContent(FlexAlign.Start)
+        .hitTestBehavior(HitTestMode.Transparent)
+      } else {
+        Row() {
+          Column() {
+            this.renderTopBarTitleContent()
+          }
+          .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+          .constraintSize({ maxWidth: '100%' })
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.TITLE_BAR)
+          .hitTestBehavior(HitTestMode.None)
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        .justifyContent(FlexAlign.Start)
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
+
+      // 3. Trailing Controls: strictly <= 2 independent 40×40vp HarmonyOS circular controls (8vp gap)
+      if (this.hasPairedHosts()) {
+        Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
+          if (this.headerModel.showsOverviewButton) {
+            OrbitHeaderIconButton({
+              symbol: $r('sys.symbol.list_bullet_square'),
+              iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+              iconWeight: FontWeight.Normal,
+              iconColor: this.store.palette.iconPrimary,
+              isActive: this.headerModel.mode === 'personal_agent' &&
+                (this.usesDockedBriefingRail()
+                  ? this.store.showBriefingPanel
+                  : this.store.showBriefingSheet),
+              accessibilityLabel: this.headerModel.mode === 'personal_agent'
+                ? ((this.usesDockedBriefingRail()
+                  ? this.store.showBriefingPanel
+                  : this.store.showBriefingSheet)
+                  ? $r('app.string.briefing_hideBriefing')
+                  : $r('app.string.briefing_showBriefing'))
+                : $r('app.string.topbar_showOverview'),
+              badgeColor: this.headerOverviewDotColor,
+              triggerHaptic: false,
+              onAction: () => {
+                this.triggerHeaderOverviewOrBriefing(this.headerModel);
+              }
+            })
+          }
+
+          Column() {
+            OrbitHeaderIconButton({
+              symbol: $r('sys.symbol.dot_grid_2x2'),
+              iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+              iconWeight: FontWeight.Normal,
+              iconColor: this.store.palette.iconPrimary,
+              isActive: this.isMoreMenuOpen,
+              accessibilityLabel: $r('app.string.sidebar_moreActionsAria'),
+              onAction: () => {
+                dismissHarmonyKeyboard(this.getUIContext());
+                this.isMoreMenuOpen = !this.isMoreMenuOpen;
+                if (
+                  this.isMoreMenuOpen &&
+                  this.hasActiveConversation() &&
+                  !this.isInPaSession
+                ) {
+                  void this.store.refreshContextOccupancy();
+                }
+              }
+            })
+          }
+          .bindMenu(
+            this.isMoreMenuOpen,
+            this.renderMoreMenu(),
+            orbitNativeMenuOptions(Placement.BottomRight, HapticFeedbackMode.DISABLED, () => {
+              this.isMoreMenuOpen = false;
+            })
+          )
+        }
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+        .hitTestBehavior(HitTestMode.Transparent)
+      } else {
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.gearshape'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: this.store.palette.iconPrimary,
+          accessibilityLabel: $r('app.string.sidebar_settings'),
+          triggerHaptic: false,
+          onAction: () => {
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.openHostSettings();
+          }
         })
       }
     }
     .width('100%')
     .constraintSize({ minHeight: OrbitTokens.TOP_BAR_HEIGHT })
     .padding({
-      left: Math.max(OrbitTokens.SPACE_SM, this.store.safeLeftVp),
-      right: Math.max(this.store.shellStore.resolvedTopBarRightPaddingVp(), this.store.safeRightVp)
+      left: this.mainPaneSafeLeftVp() + OrbitTokens.SPACE_LG,
+      right: Math.max(
+        this.store.shellStore.resolvedTopBarRightPaddingVp(),
+        this.store.safeRightVp + OrbitTokens.SPACE_LG
+      )
     })
     .alignItems(VerticalAlign.Center)
+    .hitTestBehavior(HitTestMode.Transparent)
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const h = Math.round(Number(newArea.height));
+      if (h >= OrbitTokens.TOP_BAR_HEIGHT && Math.abs(h - this.topBarRowHeightVp) >= 1) {
+        this.topBarRowHeightVp = h;
+      }
+    })
     .parallelGesture(
       TapGesture({ count: 1 }).onAction(() => {
         if (this.store.canDismissKeyboardOnTap()) {
@@ -1558,164 +2178,180 @@ export struct AdaptiveWorkspace {
   }
 
   @Builder
+  private renderFloatingHeaderBackdrop() {
+    // Single lightweight blur (mounted strictly when scrolled) + cached 6-stop exact-canvas feather veil
+    // scoped to the scrolling StreamStage column (zero bleed over docked right panes, zero idle blur cost).
+    Stack({ alignContent: Alignment.Top }) {
+      if (this.isHeaderScrollEffectActive()) {
+        Column()
+          .width('100%')
+          .height(this.effectiveTopHeaderHeightVp())
+          .backdropBlur(8)
+          .hitTestBehavior(HitTestMode.None)
+      }
+
+      Column()
+        .width('100%')
+        .height(this.topHeaderVeilTotalHeightVp())
+        .linearGradient({
+          direction: GradientDirection.Bottom,
+          colors: this.topHeaderVeilColors
+        })
+        .hitTestBehavior(HitTestMode.None)
+    }
+    .width('100%')
+    .height(this.topHeaderVeilTotalHeightVp())
+    .opacity(this.isHeaderScrollEffectActive() ? 1 : 0)
+    .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion))
+    .hitTestBehavior(HitTestMode.None)
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP])
+  }
+
+  @Builder
   private renderMainContentHost() {
     Column({ space: 0 }) {
-      // Solid top header (zero HdsNavigation blur/ghost-crossfade flicker across session switches)
-      // with scroll-reactive bottom hairline (0 opacity at y == 0 and on Draft/Unpaired).
-      Column({ space: 0 }) {
-        this.renderTopBarContent()
-        Divider()
-          .strokeWidth(OrbitTokens.HAIRLINE)
-          .color(this.store.palette.hairline)
-          .opacity(this.headerModel.allowsScrollDivider && this.isStageScrolledFromTop ? 1 : 0)
-          .animation({
-            duration: OrbitTheme.resolveDuration(150, this.store.shellStore.reducedMotion),
-            curve: Curve.EaseOut
-          })
-      }
-      .width('100%')
-      .padding({ top: this.store.safeTopVp })
-      .backgroundColor(this.store.palette.canvas)
-      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP])
-      .zIndex(3)
-
-      Row({ space: 0 }) {
-        if (this.isShowingPaSetup()) {
-          Column() {
-            PersonalAgentSetupCard()
-          }
-          .layoutWeight(1)
-          .constraintSize({ minWidth: this.isCompactLayout() ? 0 : 360 })
-          .height('100%')
-          .backgroundColor(this.store.palette.canvas)
-        } else if (this.isHalfFoldedHover()) {
-          FolderStack({ upperItems: ['orbit_stage_upper'] }) {
+      Stack({ alignContent: Alignment.Top }) {
+        Row({ space: 0 }) {
+          if (this.isShowingPaSetup()) {
             Column() {
-              StreamStage({
-                onScrolledFromTopChange: (scrolled: boolean): void => {
-                  if (this.isStageScrolledFromTop !== scrolled) {
-                    this.isStageScrolledFromTop = scrolled;
-                  }
-                }
-              })
+              PersonalAgentSetupCard()
             }
-            .id('orbit_stage_upper')
-            .width('100%')
+            .layoutWeight(1)
+            .constraintSize({ minWidth: this.isCompactLayout() ? 0 : 360 })
             .height('100%')
-            .zIndex(2)
-            .parallelGesture(
-              TapGesture({ count: 1 }).onAction(() => {
-                if (this.store.canDismissKeyboardOnTap()) {
-                  dismissHarmonyKeyboard(this.getUIContext());
-                }
-              })
-            )
-
+            .padding({ top: this.effectiveTopHeaderHeightVp() })
+            .backgroundColor(this.store.palette.canvas)
+          } else {
+            // Persistent concrete Column wrapping FolderStack so FolderStack's immediate parent is
+            // never an if/else node (preserving foldable hover mode without remounting StreamStage).
+            // Seamless unified canvas: full-height StreamStage scrolling behind both the column-scoped
+            // top Header veil and the floating bottom Composer dock.
             Column() {
-              if (this.hasPairedHosts()) {
-                PlanReviewCard()
-                StickyDecisionDock()
-                OmniComposer()
-              }
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Center)
-            .backgroundColor(Color.Transparent)
-            .zIndex(1)
-          }
-          .enableAnimation(!this.store.shellStore.reducedMotion)
-          .autoHalfFold(true)
-          .alignContent(Alignment.Bottom)
-          .layoutWeight(1)
-          .constraintSize({ minWidth: this.isCompactLayout() ? 0 : 360 })
-          .height('100%')
-          .backgroundColor(this.store.palette.canvas)
-        } else {
-          // Seamless unified canvas: full-height StreamStage with canvas-colored feather veil
-          // beneath a completely transparent floating Composer dock (Desktop seamless canvas +
-          // iOS scroll-under ergonomics, zero opaque dock background or dark seam).
-          Stack({ alignContent: Alignment.Bottom }) {
-            Column() {
-              StreamStage({
-                bottomDockInsetVp: this.hasPairedHosts() ? this.bottomDockHeightVp : 0,
-                onScrolledFromTopChange: (scrolled: boolean): void => {
-                  if (this.isStageScrolledFromTop !== scrolled) {
-                    this.isStageScrolledFromTop = scrolled;
+              FolderStack({ upperItems: ['orbit_stage_upper'] }) {
+                Stack({ alignContent: Alignment.Top }) {
+                  Column() {
+                    StreamStage({
+                      topHeaderInsetVp: this.effectiveTopHeaderHeightVp(),
+                      bottomDockInsetVp: this.isInNativeHoverMode
+                        ? 0
+                        : (this.hasPairedHosts() ? this.bottomDockHeightVp : 0),
+                      onScrolledFromTopChange: (scrolled: boolean): void => {
+                        if (this.isStageScrolledFromTop !== scrolled) {
+                          this.isStageScrolledFromTop = scrolled;
+                        }
+                      }
+                    })
                   }
-                }
-              })
-            }
-            .width('100%')
-            .height('100%')
-            .parallelGesture(
-              TapGesture({ count: 1 }).onAction(() => {
-                if (this.store.canDismissKeyboardOnTap()) {
-                  dismissHarmonyKeyboard(this.getUIContext());
-                }
-              })
-            )
+                  .width('100%')
+                  .height('100%')
+                  .parallelGesture(
+                    TapGesture({ count: 1 }).onAction(() => {
+                      if (this.store.canDismissKeyboardOnTap()) {
+                        dismissHarmonyKeyboard(this.getUIContext());
+                      }
+                    })
+                  )
 
-            if (this.hasPairedHosts()) {
-              Column() {
-                PlanReviewCard()
-                StickyDecisionDock()
-                OmniComposer()
+                  this.renderFloatingHeaderBackdrop()
+                }
+                .id('orbit_stage_upper')
+                .width('100%')
+                .height('100%')
+                .zIndex(1)
+
+                if (this.hasPairedHosts()) {
+                  Column() {
+                    PlanReviewCard()
+                    StickyDecisionDock()
+                    OmniComposer()
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Center)
+                  .backgroundColor(Color.Transparent)
+                  .zIndex(2)
+                  .onTouch((_ev: TouchEvent): void => {})
+                  .onAreaChange((_oldArea: Area, newArea: Area) => {
+                    const h = Math.round(Number(newArea.height));
+                    if (h > 0 && Math.abs(h - this.bottomDockHeightVp) >= 2) {
+                      this.bottomDockHeightVp = h;
+                    }
+                  })
+                }
               }
+              .enableAnimation(!this.store.shellStore.reducedMotion)
+              .autoHalfFold(true)
+              .alignContent(Alignment.Bottom)
+              .onHoverStatusChange((param: HoverEventParam): void => {
+                if (this.isInNativeHoverMode !== param.isHoverMode) {
+                  this.isInNativeHoverMode = param.isHoverMode;
+                }
+              })
               .width('100%')
-              .alignItems(HorizontalAlign.Center)
-              .backgroundColor(Color.Transparent)
-              .onTouch((_ev: TouchEvent): void => {})
-              .onAreaChange((_oldArea: Area, newArea: Area) => {
-                const h = Math.round(Number(newArea.height));
-                if (h > 0 && Math.abs(h - this.bottomDockHeightVp) >= 2) {
-                  this.bottomDockHeightVp = h;
+              .height('100%')
+            }
+            .layoutWeight(1)
+            .constraintSize({ minWidth: this.isCompactLayout() ? 0 : 360 })
+            .height('100%')
+            .backgroundColor(this.store.palette.canvas)
+          }
+
+          // Wide (>= 1024vp) persistent 304vp Personal Agent Briefing rail (yields when side panel opens)
+          if (this.shouldDockBriefingRail() && !this.store.sidePanelStore.isOpen) {
+            Column() {
+              PersonalAgentBriefingPanel({
+                embedded: true,
+                onClose: () => {
+                  this.store.closeBriefingPanel();
                 }
               })
             }
-          }
-          .layoutWeight(1)
-          .constraintSize({ minWidth: this.isCompactLayout() ? 0 : 360 })
-          .height('100%')
-          .backgroundColor(this.store.palette.canvas)
-        }
-
-        // Wide (>= 1024vp) persistent 304vp Personal Agent Briefing rail (yields when side panel opens)
-        if (this.shouldDockBriefingRail() && !this.store.sidePanelStore.isOpen) {
-          Column() {
-            PersonalAgentBriefingPanel({
-              embedded: true,
-              onClose: () => {
-                this.store.closeBriefingPanel();
-              }
+            .width(BRIEFING_RAIL_WIDTH_VP)
+            .height('100%')
+            .padding({ top: this.effectiveTopHeaderHeightVp() })
+            .backgroundColor(this.store.palette.canvas)
+            .border({
+              width: { left: OrbitTokens.HAIRLINE },
+              color: this.store.palette.hairline
             })
           }
-          .width(BRIEFING_RAIL_WIDTH_VP)
-          .height('100%')
-          .border({
-            width: { left: OrbitTokens.HAIRLINE },
-            color: this.store.palette.hairline
-          })
-        }
 
-        // Single unified Side Panel Container (sm or tight insets: bottom Sheet; md/lg: inline right pane)
-        if (this.hasPairedHosts()) {
-          OrbitSidePanelContainer({
-            inlineWidthVp: this.shellLayout.sidePanelWidthVp,
-            sidePanelInline: this.shellLayout.sidePanelInline,
-            launchpadHostId: this.store.selectedHostId,
-            launchpadAgentId: this.store.isNewSessionDraft
-              ? null
-              : (this.store.selectedAgentId.length > 0 ? this.store.selectedAgentId : null),
-            launchpadCwd: this.store.activeCwd
-          })
+          // Single unified Side Panel Container (sm or tight insets: bottom Sheet; md/lg: inline right pane)
+          if (this.hasPairedHosts()) {
+            Column() {
+              OrbitSidePanelContainer({
+                inlineWidthVp: this.shellLayout.sidePanelWidthVp,
+                sidePanelInline: this.shellLayout.sidePanelInline,
+                launchpadHostId: this.store.selectedHostId,
+                launchpadAgentId: this.store.isNewSessionDraft
+                  ? null
+                  : (this.store.selectedAgentId.length > 0 ? this.store.selectedAgentId : null),
+                launchpadCwd: this.store.activeCwd
+              })
+            }
+            .height(this.shellLayout.sidePanelInline ? '100%' : 0)
+            .padding(this.shellLayout.sidePanelInline ? { top: this.effectiveTopHeaderHeightVp() } : 0)
+            .backgroundColor(this.shellLayout.sidePanelInline ? this.store.palette.canvas : Color.Transparent)
+          }
         }
+        .width('100%')
+        .height('100%')
+        .padding({
+          left: this.mainPaneSafeLeftVp(),
+          right: this.store.safeRightVp
+        })
+        .zIndex(1)
+
+        // Floating native HarmonyOS 7 Header foreground controls (feather backdrop scoped to Stage column above)
+        Column({ space: 0 }) {
+          this.renderTopBarContent()
+        }
+        .width('100%')
+        .padding({ top: this.store.safeTopVp })
+        .hitTestBehavior(HitTestMode.Transparent)
+        .zIndex(3)
       }
       .width('100%')
       .layoutWeight(1)
-      .padding({
-        left: this.store.safeLeftVp,
-        right: this.store.safeRightVp
-      })
 
       // Dedicated keyboard avoidance spacer animated inside UIContext.animateTo + UIUtils.applySync.
       // Disabled when a foreground modal sheet / cover / compact side-panel sheet owns the IME so
@@ -1735,21 +2371,76 @@ export struct AdaptiveWorkspace {
       this.isCompactLayout() &&
       !this.renderedSidebarVisible &&
       !this.store.shellStore.isModalSheetPresented &&
+      !this.store.shellStore.isExternalBrowserPresented &&
       !this.store.sidePanelStore.isOpen &&
       !this.store.showModelPickerSheet &&
       !this.store.composerOverlayVisible
     );
   }
 
+  private judgeCompactDrawerOpenGesture(
+    current: GestureRecognizer,
+    recognizers: Array<GestureRecognizer>
+  ): GestureJudgeResult {
+    if (!isTaggedCustomPanRecognizer(current, ORBIT_COMPACT_DRAWER_OPEN_PAN_TAG)) {
+      return GestureJudgeResult.CONTINUE;
+    }
+    if (
+      !this.canSwipeOpenCompactDrawer() ||
+      orbitDrawerHorizontalScrollArbiter.shouldBlockDrawerOpen() ||
+      hasCompetingHorizontalRecognizer(
+        current,
+        recognizers,
+        'open_right',
+        ORBIT_COMPACT_DRAWER_OPEN_PAN_TAG
+      )
+    ) {
+      this.isCompactDrawerOpenBlocked = true;
+      return GestureJudgeResult.REJECT;
+    }
+    this.isCompactDrawerOpenBlocked = false;
+    return GestureJudgeResult.CONTINUE;
+  }
+
+  private judgeCompactDrawerCloseGesture(
+    current: GestureRecognizer,
+    recognizers: Array<GestureRecognizer>
+  ): GestureJudgeResult {
+    if (!isTaggedCustomPanRecognizer(current, ORBIT_COMPACT_DRAWER_CLOSE_PAN_TAG)) {
+      return GestureJudgeResult.CONTINUE;
+    }
+    if (
+      !this.renderedSidebarVisible ||
+      hasCompetingHorizontalRecognizer(
+        current,
+        recognizers,
+        'close_left',
+        ORBIT_COMPACT_DRAWER_CLOSE_PAN_TAG
+      )
+    ) {
+      return GestureJudgeResult.REJECT;
+    }
+    return GestureJudgeResult.CONTINUE;
+  }
+
   private handleStageSwipeOpenStart(): void {
     this.isEdgePullingOpenDrawer = false;
-    this.compactDrawerPanAxisDecided = false;
+    this.isCompactDrawerOpenBlocked = orbitDrawerHorizontalScrollArbiter.shouldBlockDrawerOpen();
+    this.compactDrawerPanAxisDecided = this.isCompactDrawerOpenBlocked;
     this.compactDrawerDragStartX = this.compactDrawerClosedX();
     this.compactDrawerDragOffsetVp = this.compactDrawerClosedX();
   }
 
   private handleStageSwipeOpenUpdate(offsetX: number, offsetY: number): void {
     if (!this.canSwipeOpenCompactDrawer()) {
+      return;
+    }
+    if (this.isCompactDrawerOpenBlocked || orbitDrawerHorizontalScrollArbiter.shouldBlockDrawerOpen()) {
+      if (this.isEdgePullingOpenDrawer) {
+        this.handleStageSwipeOpenCancel();
+      }
+      this.isCompactDrawerOpenBlocked = true;
+      this.compactDrawerPanAxisDecided = true;
       return;
     }
     if (!this.compactDrawerPanAxisDecided) {
@@ -1785,6 +2476,7 @@ export struct AdaptiveWorkspace {
   private handleStageSwipeOpenEnd(velocityX: number): void {
     const wasPulling = this.isEdgePullingOpenDrawer;
     this.isEdgePullingOpenDrawer = false;
+    this.isCompactDrawerOpenBlocked = false;
     this.isSwipingCompactDrawer = false;
     this.compactDrawerPanAxisDecided = false;
     if (!wasPulling) {
@@ -1811,6 +2503,7 @@ export struct AdaptiveWorkspace {
   private handleStageSwipeOpenCancel(): void {
     const wasPulling = this.isEdgePullingOpenDrawer;
     this.isEdgePullingOpenDrawer = false;
+    this.isCompactDrawerOpenBlocked = false;
     this.isSwipingCompactDrawer = false;
     this.compactDrawerPanAxisDecided = false;
     if (wasPulling) {
@@ -1820,6 +2513,11 @@ export struct AdaptiveWorkspace {
   }
 
   private handleCompactDrawerPanStart(requireHorizontalDominance: boolean): void {
+    if (!this.renderedSidebarVisible) {
+      this.compactDrawerPanAxisDecided = true;
+      this.isSwipingCompactDrawer = false;
+      return;
+    }
     this.compactDrawerPanAxisDecided = !requireHorizontalDominance;
     this.isSwipingCompactDrawer = !requireHorizontalDominance;
     this.compactDrawerDragStartX = this.compactDrawerTranslateX;
@@ -1877,6 +2575,7 @@ export struct AdaptiveWorkspace {
       this.store.shellStore.sidebarOpen = false;
       this.animateCompactDrawerTo(false, normVel);
     } else {
+      this.store.shellStore.sidebarOpen = true;
       this.animateCompactDrawerTo(true, normVel);
     }
   }
@@ -1902,8 +2601,22 @@ export struct AdaptiveWorkspace {
           }
           .width('100%')
           .height('100%')
+          .accessibilityLevel(this.renderedSidebarVisible ? 'no-hide-descendants' : 'auto')
+          .onTouch((event: TouchEvent): void => {
+            handleOrbitCompactDrawerHostTouch(event);
+          })
+          .onGestureRecognizerJudgeBegin(
+            (
+              _event: BaseGestureEvent,
+              current: GestureRecognizer,
+              recognizers: Array<GestureRecognizer>
+            ): GestureJudgeResult => {
+              return this.judgeCompactDrawerOpenGesture(current, recognizers);
+            }
+          )
           .parallelGesture(
             PanGesture({ direction: PanDirection.Right, distance: 16 })
+              .tag(ORBIT_COMPACT_DRAWER_OPEN_PAN_TAG)
               .onActionStart(() => {
                 this.handleStageSwipeOpenStart();
               })
@@ -1931,16 +2644,30 @@ export struct AdaptiveWorkspace {
                 : HitTestMode.None
             )
             .accessibilityLevel(this.renderedSidebarVisible ? 'auto' : 'no')
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .accessibilityText($r('app.string.sidebar_closeDrawerAria'))
             .expandSafeArea(
               [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
               [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
             )
             .onClick(() => {
               dismissHarmonyKeyboard(this.getUIContext());
+              if (this.renderedSidebarVisible && !this.store.shellStore.sidebarOpen) {
+                this.animateCompactDrawerTo(false, 0);
+                return;
+              }
+              if (
+                !this.renderedSidebarVisible &&
+                !this.store.shellStore.sidebarOpen &&
+                this.compactDrawerScrimTimerId === -1
+              ) {
+                this.compactDrawerScrimBlocking = false;
+                return;
+              }
               this.store.shellStore.sidebarOpen = false;
             })
             .gesture(
-              PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
+              PanGesture({ direction: PanDirection.Left, distance: 8 })
                 .onActionStart(() => {
                   this.handleCompactDrawerPanStart(false);
                 })
@@ -1962,6 +2689,7 @@ export struct AdaptiveWorkspace {
           .width(this.shellLayout.sidebarWidthVp)
           .height('100%')
           .backgroundColor(this.store.palette.drawer)
+          .border({ width: { right: OrbitTokens.HAIRLINE }, color: this.store.palette.hairline })
           .shadow(ShadowStyle.OUTER_DEFAULT_MD)
           .expandSafeArea(
             [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
@@ -1971,8 +2699,18 @@ export struct AdaptiveWorkspace {
           .animation(this.compactDrawerAnimParam)
           .hitTestBehavior(this.renderedSidebarVisible ? HitTestMode.Default : HitTestMode.None)
           .accessibilityLevel(this.renderedSidebarVisible ? 'auto' : 'no-hide-descendants')
+          .onGestureRecognizerJudgeBegin(
+            (
+              _event: BaseGestureEvent,
+              current: GestureRecognizer,
+              recognizers: Array<GestureRecognizer>
+            ): GestureJudgeResult => {
+              return this.judgeCompactDrawerCloseGesture(current, recognizers);
+            }
+          )
           .parallelGesture(
             PanGesture({ direction: PanDirection.Left, distance: 12 })
+              .tag(ORBIT_COMPACT_DRAWER_CLOSE_PAN_TAG)
               .onActionStart(() => {
                 this.handleCompactDrawerPanStart(true);
               })
@@ -1989,6 +2727,7 @@ export struct AdaptiveWorkspace {
         }
         .width('100%')
         .height('100%')
+        .accessibilityLevel(this.store.shellStore.isLightboxPresented ? 'no-hide-descendants' : 'auto')
       } else {
         SideBarContainer(SideBarContainerType.Embed) {
           // Left Pane: FleetSidebar + lg draggable right-edge resize sash (240–360 vp persisted)
@@ -2046,20 +2785,23 @@ export struct AdaptiveWorkspace {
         }
         .showControlButton(false)
         .showSideBar(this.renderedSidebarVisible)
-        .sideBarWidth(this.shellLayout.sidebarWidthVp)
-        .minSideBarWidth(this.store.shellStore.resolvedMinSideBarWidth())
-        .maxSideBarWidth(this.store.shellStore.resolvedMaxSideBarWidth())
+        .sideBarWidth(this.shellLayout.sidebarWidthVp + this.store.safeLeftVp)
+        .minSideBarWidth(this.store.shellStore.resolvedMinSideBarWidth() + this.store.safeLeftVp)
+        .maxSideBarWidth(this.store.shellStore.resolvedMaxSideBarWidth() + this.store.safeLeftVp)
         .divider({
           strokeWidth: this.store.shellStore.breakpoint === 'lg' ? 0 : OrbitTokens.HAIRLINE,
           color: this.store.palette.hairline
         })
         .onChange((isOpen: boolean) => {
           this.renderedSidebarVisible = isOpen;
-          this.store.shellStore.isSidebarCollapsed = !isOpen;
-          this.store.shellStore.sidebarOpen = isOpen;
+          if (isOpen !== this.shellLayout.sidebarVisible) {
+            this.store.shellStore.isSidebarCollapsed = !isOpen;
+            this.store.shellStore.sidebarOpen = isOpen;
+          }
         })
         .width('100%')
         .height('100%')
+        .accessibilityLevel(this.store.shellStore.isLightboxPresented ? 'no-hide-descendants' : 'auto')
       }
 
       // External keyboard shortcut host (md / lg)
@@ -2185,6 +2927,9 @@ export struct AdaptiveWorkspace {
     .width('100%')
     .height('100%')
     .backgroundColor(this.store.palette.canvas)
+    .onBlur(() => {
+      this.resetPressedModifiers();
+    })
     .onKeyEvent((event: KeyEvent) => {
       this.handleWorkspaceKeyEvent(event);
     })
@@ -2192,7 +2937,12 @@ export struct AdaptiveWorkspace {
       const w = Number(newArea.width);
       const h = Number(newArea.height);
       if (w > 0 || h > 0) {
-        this.store.updateWindowSize(w, h);
+        if (
+          Math.abs(Math.round(w) - Math.round(this.store.windowWidthVp)) >= 1 ||
+          Math.abs(Math.round(h) - Math.round(this.store.windowHeightVp)) >= 1
+        ) {
+          this.store.updateWindowSize(w, h);
+        }
         if (this.isCompactLayout() && !this.renderedSidebarVisible && !this.isSwipingCompactDrawer) {
           const closedX = this.compactDrawerClosedX();
           if (this.compactDrawerTranslateX !== closedX) {

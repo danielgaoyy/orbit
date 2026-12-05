@@ -8,10 +8,17 @@ import SwiftUI
 /// 4. Docked Personal Agent prompt bar with Codex-style single right circle (Voice <-> Send)
 struct GlobalOverviewView: View {
     @ObservedObject var store: OrbitIosStore
+    var topHeaderInset: CGFloat = 0
 
     @Environment(\.orbitPalette) private var palette
+    private struct FleetSessionEntry {
+        let host: FfiHostCard
+        let agent: FfiAgentCard
+        var agentKey: String { "\(host.hostId)::\(agent.agentId)" }
+    }
+
     private struct FleetSnapshot {
-        var visibleSessions: [(host: FfiHostCard, agent: FfiAgentCard)] = []
+        var visibleSessions: [FleetSessionEntry] = []
         var runningCount = 0
     }
 
@@ -20,7 +27,7 @@ struct GlobalOverviewView: View {
     private func updateFleet() {
         let sessions = store.liveFleetSessions
         fleet = FleetSnapshot(
-            visibleSessions: Array(sessions.prefix(12)),
+            visibleSessions: sessions.prefix(12).map { FleetSessionEntry(host: $0.host, agent: $0.agent) },
             runningCount: sessions.lazy.filter { $0.agent.isForegroundRunning }.count
         )
     }
@@ -98,9 +105,10 @@ struct GlobalOverviewView: View {
                     liveFleetSection
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.top, OrbitSpacing.lg)
+                .padding(.top, topHeaderPadding)
                 .padding(.bottom, OrbitSpacing.xl)
             }
+            .modifier(OverviewTopContentMarginsModifier(topInset: topHeaderInset))
             .orbitSoftScrollEdgeEffect()
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
@@ -132,23 +140,36 @@ struct GlobalOverviewView: View {
         }
     }
 
+    private var topHeaderPadding: CGFloat {
+        if #available(iOS 17.0, *) {
+            return OrbitSpacing.lg
+        }
+        return topHeaderInset + OrbitSpacing.lg
+    }
+
     // MARK: - 1. One-Line Calm Status Header
 
     private var calmHeaderSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            HStack(alignment: .center, spacing: OrbitSpacing.sm) {
-                if runningCount > 0 || !pendingDecisions.isEmpty {
-                    PulsingDotView(color: statusAccentColor, size: 7)
-                } else {
-                    Circle()
-                        .fill(statusAccentColor)
-                        .frame(width: 7, height: 7)
-                }
+            HStack(alignment: .center, spacing: OrbitSpacing.xs) {
+                HStack(spacing: OrbitSpacing.sm) {
+                    if runningCount > 0 || !pendingDecisions.isEmpty {
+                        PulsingDotView(color: statusAccentColor, size: 7)
+                            .accessibilityHidden(true)
+                    } else {
+                        Circle()
+                            .fill(statusAccentColor)
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                    }
 
-                Text(calmStatusLine)
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(palette.fgSecondary)
-                    .lineLimit(1)
+                    Text(calmStatusLine)
+                        .font(OrbitTypography.meta(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fgSecondary)
+                        .lineLimit(1)
+                }
+                .accessibilityElement(children: .combine)
 
                 Spacer(minLength: OrbitSpacing.xs)
 
@@ -161,8 +182,9 @@ struct GlobalOverviewView: View {
                         .foregroundStyle(palette.fgSecondary)
                         .frame(width: 34, height: 34)
                         .background(palette.subtleFill, in: Circle())
+                        .orbitHitTarget()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OverviewTactileButtonStyle())
                 .accessibilityLabel(OrbitL10n.tr("Global Search"))
 
                 Button {
@@ -174,8 +196,9 @@ struct GlobalOverviewView: View {
                         .foregroundStyle(palette.fgSecondary)
                         .frame(width: 34, height: 34)
                         .background(palette.subtleFill, in: Circle())
+                        .orbitHitTarget()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OverviewTactileButtonStyle())
                 .accessibilityLabel(OrbitL10n.tr("Fleet Mesh & Personal Agent"))
             }
 
@@ -183,6 +206,7 @@ struct GlobalOverviewView: View {
                 .font(.system(size: 24, weight: .semibold, design: .default))
                 .tracking(-0.3)
                 .foregroundStyle(palette.fgPrimary)
+                .accessibilityAddTraits(.isHeader)
         }
     }
 
@@ -191,16 +215,21 @@ struct GlobalOverviewView: View {
     private var needsDecisionSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
-                Text(OrbitL10n.tr("Needs Your Decision"))
-                    .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.fgMuted)
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Needs Your Decision"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgMuted)
 
-                Text("\(pendingDecisions.count)")
-                    .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.warning)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 1.5)
-                    .background(palette.warning.opacity(0.14), in: Capsule())
+                    Text("\(pendingDecisions.count)")
+                        .font(OrbitTypography.meta(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.warning)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(palette.warning.opacity(0.14), in: Capsule())
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
 
                 Spacer(minLength: 4)
 
@@ -211,12 +240,15 @@ struct GlobalOverviewView: View {
                     } label: {
                         Text(OrbitL10n.fmt("Approve %d Low-Risk", safeBatchDecisions.count))
                             .font(OrbitTypography.meta(.semibold))
+                            .monospacedDigit()
                             .foregroundStyle(palette.onPrimary)
                             .padding(.horizontal, 11)
-                            .frame(height: 28)
+                            .padding(.vertical, 6)
                             .background(palette.primary, in: Capsule())
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OverviewTactileButtonStyle())
                 }
             }
             .padding(.horizontal, 2)
@@ -281,10 +313,23 @@ struct GlobalOverviewView: View {
                             .truncationMode(.middle)
                     }
 
-                    Text("\(item.hostName) · \(item.agentTitle)")
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted)
-                        .lineLimit(1)
+                    let compactHost = OrbitFormatters.compactHostLabel(
+                        hostId: item.hostId,
+                        displayName: item.hostName,
+                        in: store.hosts
+                    )
+                    HStack(spacing: 4) {
+                        Text(compactHost)
+                            .truncationMode(.middle)
+                        Text("·")
+                            .foregroundStyle(palette.fgFaint)
+                            .accessibilityHidden(true)
+                        Text(item.agentTitle)
+                            .truncationMode(.tail)
+                    }
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
@@ -293,14 +338,16 @@ struct GlobalOverviewView: View {
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .padding(.horizontal, 10)
-                    .frame(height: 28)
+                    .padding(.vertical, 6)
                     .background(palette.subtleFill, in: Capsule())
             }
             .padding(.horizontal, OrbitSpacing.md)
             .padding(.vertical, OrbitSpacing.md)
+            .frame(minHeight: 52)
             .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OverviewRowButtonStyle())
     }
 
     private func riskBadge(_ item: OrbitGlobalPendingDecision) -> some View {
@@ -335,6 +382,7 @@ struct GlobalOverviewView: View {
                 Text(OrbitL10n.tr("Live Fleet Sessions"))
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.fgMuted)
+                    .accessibilityAddTraits(.isHeader)
 
                 Spacer()
 
@@ -345,12 +393,16 @@ struct GlobalOverviewView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .semibold))
+                            .accessibilityHidden(true)
                         Text(OrbitL10n.tr("Start New Session"))
                             .font(OrbitTypography.meta(.semibold))
                     }
                     .foregroundStyle(palette.fgPrimary)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OverviewTactileButtonStyle())
             }
             .padding(.horizontal, 2)
 
@@ -366,11 +418,12 @@ struct GlobalOverviewView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, OrbitSpacing.xl)
                 .orbitGroupedInsetCard()
+                .accessibilityElement(children: .combine)
             } else {
                 let avatars = avatarAssignments
                 let visibleSessions = Array(fleet.visibleSessions.enumerated())
                 VStack(spacing: 0) {
-                    ForEach(visibleSessions, id: \.offset) { idx, pair in
+                    ForEach(visibleSessions, id: \.element.agentKey) { idx, pair in
                         if idx > 0 {
                             OrbitHairline().padding(.leading, 50)
                         }
@@ -396,9 +449,10 @@ struct GlobalOverviewView: View {
         let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
         let statusBadge = OrbitFormatters.compactAgentStatusSummary(for: agent)
         let cleanCwd = agent.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compactHost = OrbitFormatters.compactHostLabel(for: host, in: store.hosts)
         let locationMeta = (!cleanCwd.isEmpty && cleanCwd != "~")
-            ? "\(host.displayName) · \(OrbitFormatters.shortPath(cleanCwd))"
-            : host.displayName
+            ? "\(compactHost) · \(OrbitFormatters.shortPath(cleanCwd))"
+            : compactHost
         let crewChildren = childCrewAgents(hostId: host.hostId, parentAgentId: agent.agentId)
         let dotColor: Color? = {
             if agent.isAwaitingPermission { return palette.warning }
@@ -455,17 +509,26 @@ struct GlobalOverviewView: View {
                         }
                     }
                     .padding(.trailing, 2)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(
+                        crewChildren.count == 1
+                            ? OrbitL10n.fmt("%d subagent", crewChildren.count)
+                            : OrbitL10n.fmt("%d subagents", crewChildren.count)
+                    )
                 }
 
                 if agent.isAwaitingPermission {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(palette.warning)
+                        .accessibilityLabel(OrbitL10n.tr("Awaiting approval"))
                 } else if agent.isForegroundRunning {
                     OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
+                        .accessibilityLabel(OrbitL10n.tr("Running"))
                 } else {
                     Text(OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339))
                         .font(OrbitTypography.meta(.regular))
+                        .monospacedDigit()
                         .foregroundStyle(palette.fgMuted)
                         .fixedSize()
                 }
@@ -474,8 +537,9 @@ struct GlobalOverviewView: View {
             .padding(.vertical, 10)
             .frame(minHeight: 52)
             .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OverviewRowButtonStyle())
     }
 }
 
@@ -532,9 +596,10 @@ private struct PersonalAgentOverviewPromptDock: View {
                                 .fill(Color.white)
                                 .frame(width: 10, height: 10)
                         }
-                        .frame(width: 38, height: 38)
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OverviewTactileButtonStyle())
                     .accessibilityLabel(OrbitL10n.tr("Stop Recording"))
                 } else if canSubmitOverviewPrompt {
                     Button {
@@ -552,9 +617,10 @@ private struct PersonalAgentOverviewPromptDock: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(palette.onPrimary)
                         }
-                        .frame(width: 38, height: 38)
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OverviewTactileButtonStyle())
                     .accessibilityLabel(OrbitL10n.tr("Send Prompt"))
                 } else {
                     Button {
@@ -579,13 +645,14 @@ private struct PersonalAgentOverviewPromptDock: View {
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                         }
-                        .frame(width: 38, height: 38)
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OverviewTactileButtonStyle())
                     .accessibilityLabel(OrbitL10n.tr("Voice Input"))
                 }
             }
-            .padding(.trailing, 6)
+            .padding(.trailing, 4)
             .background(palette.elevated)
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
@@ -610,5 +677,48 @@ private struct PersonalAgentOverviewPromptDock: View {
             if prompt != store.personalAgentDraftPrompt { store.personalAgentDraftPrompt = prompt }
             if voiceController.isRecording { voiceController.stopRecording(discard: false) }
         }
+    }
+}
+
+private struct OverviewTopContentMarginsModifier: ViewModifier {
+    let topInset: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content
+                .contentMargins(.top, topInset, for: .scrollContent)
+                .contentMargins(.top, topInset, for: .scrollIndicators)
+        } else {
+            content
+        }
+    }
+}
+
+private struct OverviewTactileButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1.0)
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
+    }
+}
+
+private struct OverviewRowButtonStyle: ButtonStyle {
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? palette.activeRowFill.opacity(0.75) : Color.clear)
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
     }
 }

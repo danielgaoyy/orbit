@@ -1,10 +1,42 @@
+import { UIContext, UIUtils } from '@kit.ArkUI';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { ORBIT_COLOR, OrbitTokens, orbitSpanMetaFont, orbitTextMeta } from '../../theme/OrbitTokens';
+import {
+  ORBIT_COLOR,
+  OrbitInteractiveRowModifier,
+  OrbitTokens,
+  orbitInteractiveRowBg,
+  orbitTextMeta
+} from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import { formatElapsedDurationSec } from './StageFoldLogic';
+import { TRACE_ICON_SLOT_VP } from './StageToolRow';
+
+const THINKING_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
+  Color.Transparent,
+  ORBIT_COLOR.headerBtnPressed,
+  true
+);
+
+const THINKING_PULSE_DURATION_MS: number = 1200;
+
+function flushThinkingUiUpdatesSafely(): void {
+  try {
+    UIUtils.flushUIUpdates();
+  } catch (_err) {
+    // Ignore outside normal flush context (e.g., mid-layout recycle).
+  }
+}
+
+function applyThinkingSyncSafely(mutate: () => void): void {
+  try {
+    UIUtils.applySync(mutate);
+  } catch (_err) {
+    mutate();
+  }
+}
 
 @ComponentV2
 export struct StageThinkingRow {
@@ -16,17 +48,36 @@ export struct StageThinkingRow {
   @Local private pulseOpacity: number = 1.0;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
+  private isRowAttached: boolean = false;
+  private pulseRunning: boolean = false;
 
   @Computed
   get effectiveActiveThinking(): boolean {
     return this.item.isActiveThinking && this.isGroupActive;
   }
 
-  aboutToAppear(): void {
+  @Computed
+  get trimmedThoughtText(): string {
+    return this.item.rawText.trim();
+  }
+
+  @Computed
+  get hasThoughtText(): boolean {
+    return this.trimmedThoughtText.length > 0;
+  }
+
+  aboutToReuse(): void {
+    this.isRowAttached = this.hasThoughtText || this.effectiveActiveThinking;
     this.syncPulseAnimation();
   }
 
+  aboutToRecycle(): void {
+    this.isRowAttached = false;
+    this.stopPulseAnimation();
+  }
+
   aboutToDisappear(): void {
+    this.isRowAttached = false;
     this.stopPulseAnimation();
   }
 
@@ -36,9 +87,14 @@ export struct StageThinkingRow {
   }
 
   private stopPulseAnimation(): void {
+    this.pulseRunning = false;
     try {
-      this.getUIContext().animateTo({ duration: 0, curve: Curve.Linear }, () => {
-        this.pulseOpacity = 1.0;
+      const uiCtx: UIContext = this.getUIContext();
+      flushThinkingUiUpdatesSafely();
+      uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
+        applyThinkingSyncSafely((): void => {
+          this.pulseOpacity = 1.0;
+        });
       });
     } catch (_err) {
       this.pulseOpacity = 1.0;
@@ -46,28 +102,59 @@ export struct StageThinkingRow {
   }
 
   private syncPulseAnimation(): void {
-    if (this.effectiveActiveThinking && !this.shellStore.reducedMotion) {
-      this.pulseOpacity = 1.0;
-      this.getUIContext().animateTo(
+    const shouldPulse: boolean =
+      this.isRowAttached && this.effectiveActiveThinking && !this.shellStore.reducedMotion;
+    if (!shouldPulse) {
+      if (this.pulseRunning || this.pulseOpacity !== 1.0) {
+        this.stopPulseAnimation();
+      }
+      return;
+    }
+    if (this.pulseRunning) {
+      return;
+    }
+    const durationMs: number = OrbitTheme.resolveDuration(
+      THINKING_PULSE_DURATION_MS,
+      this.shellStore.reducedMotion
+    );
+    if (durationMs <= 0) {
+      this.stopPulseAnimation();
+      return;
+    }
+    this.pulseRunning = true;
+    try {
+      const uiCtx: UIContext = this.getUIContext();
+      flushThinkingUiUpdatesSafely();
+      uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
+        applyThinkingSyncSafely((): void => {
+          this.pulseOpacity = 1.0;
+        });
+      });
+      flushThinkingUiUpdatesSafely();
+      uiCtx.animateTo(
         {
-          duration: 1200,
+          duration: durationMs,
           curve: Curve.EaseInOut,
           iterations: -1,
           playMode: PlayMode.Alternate
         },
-        () => {
-          this.pulseOpacity = 0.42;
+        (): void => {
+          applyThinkingSyncSafely((): void => {
+            this.pulseOpacity = 0.42;
+          });
         }
       );
-    } else {
-      this.stopPulseAnimation();
+    } catch (_err) {
+      this.pulseRunning = false;
+      this.pulseOpacity = 1.0;
     }
   }
 
   private toggleExpanded(): void {
-    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
-      this.item.detailExpanded = !this.item.detailExpanded;
-    });
+    // Apply disclosure state directly without UIContext.animateTo:
+    // animated ListItem height changes inside List.maintainVisibleContentPosition(true)
+    // can cause ArkUI List to jump the scroll viewport backward by multiple screens.
+    this.item.detailExpanded = !this.item.detailExpanded;
     this.store.triggerHapticPreset('selection');
   }
 
@@ -80,7 +167,7 @@ export struct StageThinkingRow {
     if (startMs <= 0) {
       return '';
     }
-    const elapsedSec = Math.max(0, this.store.liveClockSec - Math.floor(startMs / 1000));
+    const elapsedSec: number = Math.max(0, this.store.liveClockSec - Math.floor(startMs / 1000));
     return elapsedSec > 0 ? formatElapsedDurationSec(elapsedSec) : '';
   }
 
@@ -92,65 +179,107 @@ export struct StageThinkingRow {
     return formatElapsedDurationSec(Math.round(this.thoughtDurationMs / 1000));
   }
 
-  build() {
-    if (this.item.rawText.trim().length > 0 || this.effectiveActiveThinking) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_brain'),
-            iconSize: 14,
-            iconColor: ORBIT_COLOR.fgMuted
-          })
-            .opacity(this.effectiveActiveThinking && !this.store.reducedMotion ? this.pulseOpacity : 1.0)
+  @Builder
+  private renderHeaderContent() {
+    Stack({ alignContent: Alignment.Center }) {
+      OrbitIcon({
+        icon: $r('app.media.ic_lucide_brain'),
+        iconSize: 13,
+        iconColor: ORBIT_COLOR.fgMuted
+      })
+    }
+    .width(TRACE_ICON_SLOT_VP)
+    .height(TRACE_ICON_SLOT_VP)
+    .flexShrink(0)
+    .opacity(this.effectiveActiveThinking && !this.shellStore.reducedMotion ? this.pulseOpacity : 1.0)
 
-          if (this.effectiveActiveThinking) {
-            if (this.activeElapsedLabel.length > 0) {
-              Text() {
-                Span($r('app.string.stage_thinking_prefix'))
-                  .font(orbitSpanMetaFont(FontWeight.Medium))
-                  .fontColor(ORBIT_COLOR.fgSecondary)
-                Span(` ${this.activeElapsedLabel}`)
-                  .font(orbitSpanMetaFont(FontWeight.Medium))
-                  .fontColor(ORBIT_COLOR.fgSecondary)
-              }
-              .opacity(!this.store.reducedMotion ? this.pulseOpacity : 1.0)
-            } else {
-              Text($r('app.string.stage_thinking_active'))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-                .opacity(!this.store.reducedMotion ? this.pulseOpacity : 1.0)
-            }
-          } else {
-            if (this.settledDurationLabel.length > 0) {
-              Text($r('app.string.stage_thought_for', this.settledDurationLabel))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-            } else {
-              Text($r('app.string.stage_thought_about_it'))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-            }
-          }
-
-          if (this.item.rawText.trim().length > 0) {
-            OrbitDisclosureChevron({
-              expanded: this.item.detailExpanded,
-              iconSize: 12,
-              slotSize: 16,
-              iconColor: ORBIT_COLOR.fgMuted
-            })
-          }
+    if (this.effectiveActiveThinking) {
+      if (this.activeElapsedLabel.length > 0) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Text($r('app.string.stage_thinking_prefix'))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          Text(this.activeElapsedLabel)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .flexShrink(0)
         }
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
-        .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
         .alignItems(VerticalAlign.Center)
-        .onClick(() => {
-          if (this.item.rawText.trim().length > 0) {
-            this.toggleExpanded();
-          }
-        })
+        .flexShrink(1)
+        .opacity(!this.shellStore.reducedMotion ? this.pulseOpacity : 1.0)
+      } else {
+        Text($r('app.string.stage_thinking_active'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+          .opacity(!this.shellStore.reducedMotion ? this.pulseOpacity : 1.0)
+      }
+    } else {
+      if (this.settledDurationLabel.length > 0) {
+        Text($r('app.string.stage_thought_for', this.settledDurationLabel))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+      } else {
+        Text($r('app.string.stage_thought_about_it'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+      }
+    }
 
-        if (this.item.detailExpanded && this.item.rawText.trim().length > 0) {
+    if (this.hasThoughtText) {
+      OrbitDisclosureChevron({
+        expanded: this.item.detailExpanded,
+        iconSize: 12,
+        slotSize: TRACE_ICON_SLOT_VP,
+        iconColor: ORBIT_COLOR.fgMuted
+      })
+    }
+  }
+
+  build() {
+    if (this.hasThoughtText || this.effectiveActiveThinking) {
+      Column({ space: OrbitTokens.SPACE_XS }) {
+        if (this.hasThoughtText) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            this.renderHeaderContent()
+          }
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .attributeModifier(THINKING_ROW_PRESS_BG_MOD)
+          .hoverEffect(HoverEffect.Highlight)
+          .alignItems(VerticalAlign.Center)
+          .onClick((): void => {
+            this.toggleExpanded();
+          })
+        } else {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            this.renderHeaderContent()
+          }
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .backgroundColor(Color.Transparent)
+          .hoverEffect(HoverEffect.None)
+          .hitTestBehavior(HitTestMode.None)
+          .alignItems(VerticalAlign.Center)
+        }
+
+        if (this.item.detailExpanded && this.hasThoughtText) {
           Column() {
             Column() {
-              Text(this.item.rawText.trim())
+              Text(this.trimmedThoughtText)
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                 .lineHeight(OrbitTokens.LINE_HEIGHT_META)
                 .wordBreak(WordBreak.BREAK_WORD)
@@ -167,7 +296,7 @@ export struct StageThinkingRow {
             .clip(true)
           }
           .width('100%')
-          .padding({ left: 6 })
+          .padding({ left: 7 })
           .alignItems(HorizontalAlign.Start)
           .transition(OrbitTheme.disclosureTransition(this.shellStore.reducedMotion))
         }
@@ -175,6 +304,14 @@ export struct StageThinkingRow {
       .alignItems(HorizontalAlign.Start)
       .width('100%')
       .clip(true)
+      .onAppear((): void => {
+        this.isRowAttached = true;
+        this.syncPulseAnimation();
+      })
+      .onDisAppear((): void => {
+        this.isRowAttached = false;
+        this.stopPulseAnimation();
+      })
     }
   }
 }

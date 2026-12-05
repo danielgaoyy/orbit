@@ -3,12 +3,61 @@ import { HighlightedLineDto, HighlightedTokenDto } from '../../model/OrbitTypes'
 export const ORBIT_CODE_HIGHLIGHT_PAGE_LINES: number = 160;
 const MAX_DISPLAY_LINE_CHARS: number = 2048;
 const MAX_HIGHLIGHT_LINE_CHARS: number = 4096;
-const MAX_MEASURED_LINE_CHARS: number = 240;
+const MAX_MEASURED_LINE_CHARS: number = 480;
+const MAX_HIGHLIGHTED_PAGES_LRU: number = 20;
 
 export interface SplitCodeMetrics {
   lines: string[];
   maxLineChars: number;
   lastLineStartOffset: number;
+}
+
+function charDisplayColumnWidth(code: number): number {
+  if (code < 0x1100) {
+    if (code === 13) {
+      return 0;
+    }
+    return code === 9 ? 4 : 1;
+  }
+  if (code >= 0xD800 && code <= 0xDBFF) {
+    return 2;
+  }
+  if (code >= 0xDC00 && code <= 0xDFFF) {
+    return 0;
+  }
+  if (
+    (code >= 0x1100 && code <= 0x115F) ||
+    (code >= 0x2E80 && code <= 0xA4CF) ||
+    (code >= 0xAC00 && code <= 0xD7A3) ||
+    (code >= 0xF900 && code <= 0xFAFF) ||
+    (code >= 0xFE10 && code <= 0xFE6F) ||
+    (code >= 0xFF00 && code <= 0xFF60) ||
+    (code >= 0xFFE0 && code <= 0xFFE6)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Estimates monospace display column count for a code/diff line segment, weighting wide CJK,
+ * fullwidth, emoji surrogate pairs (2 cols), and tabs (4 cols), clamped to `maxCols`.
+ */
+export function measureCodeLineDisplayColumns(
+  raw: string,
+  start: number = 0,
+  end: number = raw.length,
+  maxCols: number = MAX_MEASURED_LINE_CHARS
+): number {
+  let cols = 0;
+  const safeEnd = Math.min(raw.length, end);
+  for (let i = Math.max(0, start); i < safeEnd; i++) {
+    cols += charDisplayColumnWidth(raw.charCodeAt(i));
+    if (cols >= maxCols) {
+      return maxCols;
+    }
+  }
+  return cols;
 }
 
 /**
@@ -40,24 +89,27 @@ export function splitCodeContentToLines(content: string): SplitCodeMetrics {
   const lines: string[] = [];
   let maxChars = 40;
   let lineStart = 0;
+  let lineCols = 0;
   let lastLineStartOffset = 0;
   const len = content.length;
   for (let i = 0; i < len; i++) {
-    if (content.charCodeAt(i) === 10) {
+    const code = content.charCodeAt(i);
+    if (code === 10) {
       const lineEnd = (i > lineStart && content.charCodeAt(i - 1) === 13) ? i - 1 : i;
-      const lineLen = lineEnd - lineStart;
-      if (lineLen > maxChars) {
-        maxChars = Math.min(MAX_MEASURED_LINE_CHARS, lineLen);
+      if (lineCols > maxChars) {
+        maxChars = Math.min(MAX_MEASURED_LINE_CHARS, lineCols);
       }
       lines.push(content.substring(lineStart, lineEnd));
       lastLineStartOffset = lineStart;
       lineStart = i + 1;
+      lineCols = 0;
+    } else if (lineCols < MAX_MEASURED_LINE_CHARS) {
+      lineCols += charDisplayColumnWidth(code);
     }
   }
   if (lineStart < len) {
-    const tailLen = len - lineStart;
-    if (tailLen > maxChars) {
-      maxChars = Math.min(MAX_MEASURED_LINE_CHARS, tailLen);
+    if (lineCols > maxChars) {
+      maxChars = Math.min(MAX_MEASURED_LINE_CHARS, lineCols);
     }
     lines.push(content.substring(lineStart, len));
     lastLineStartOffset = lineStart;
@@ -116,6 +168,7 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
   private rawLines: string[] = [];
   private maxLineCharsValue: number = 40;
   private lastLineStartOffsetValue: number = 0;
+  private highlightPageSize: number = ORBIT_CODE_HIGHLIGHT_PAGE_LINES;
   private highlightedByIndex: Map<number, HighlightedTokenDto[]> = new Map<number, HighlightedTokenDto[]>();
   private highlightedPages: Set<number> = new Set<number>();
   private itemCache: Map<number, OrbitCodeLineItem> = new Map<number, OrbitCodeLineItem>();
@@ -166,6 +219,7 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
     this.rawLines = [];
     this.maxLineCharsValue = 40;
     this.lastLineStartOffsetValue = 0;
+    this.highlightPageSize = ORBIT_CODE_HIGHLIGHT_PAGE_LINES;
     this.highlightedByIndex.clear();
     this.highlightedPages.clear();
     this.itemCache.clear();
@@ -187,6 +241,7 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
     this.rawLines = split.lines;
     this.maxLineCharsValue = split.maxLineChars;
     this.lastLineStartOffsetValue = split.lastLineStartOffset;
+    this.highlightPageSize = pageSize > 0 ? pageSize : ORBIT_CODE_HIGHLIGHT_PAGE_LINES;
     this.highlightedByIndex.clear();
     this.highlightedPages.clear();
     this.itemCache.clear();
@@ -243,9 +298,10 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
     }
 
     const firstNewLine = tailSplit.lines[0];
+    const pageSize = this.highlightPageSize > 0 ? this.highlightPageSize : ORBIT_CODE_HIGHLIGHT_PAGE_LINES;
+    const lastPage = Math.floor((prevCount - 1) / pageSize);
     if (!prevEndedWithNewline && firstNewLine !== this.rawLines[prevCount - 1]) {
       this.rawLines[prevCount - 1] = firstNewLine;
-      const lastPage = Math.floor((prevCount - 1) / ORBIT_CODE_HIGHLIGHT_PAGE_LINES);
       this.highlightedPages.delete(lastPage);
       this.highlightedByIndex.delete(prevCount - 1);
       const cachedLast = this.itemCache.get(prevCount - 1);
@@ -257,6 +313,11 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
 
     const addedCount = tailSplit.lines.length - 1;
     if (addedCount > 0) {
+      // If the previous tail ended inside a partial highlight page (even cleanly on `\n`),
+      // invalidate that page's completion marker so newly appended lines on it get highlighted.
+      if (prevCount % pageSize !== 0) {
+        this.highlightedPages.delete(lastPage);
+      }
       for (let i = 1; i < tailSplit.lines.length; i++) {
         this.rawLines.push(tailSplit.lines[i]);
       }
@@ -295,7 +356,10 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
   }
 
   public markPageHighlighted(pageIdx: number): void {
+    this.highlightedPages.delete(pageIdx);
     this.highlightedPages.add(pageIdx);
+    const pageSize = this.highlightPageSize > 0 ? this.highlightPageSize : ORBIT_CODE_HIGHLIGHT_PAGE_LINES;
+    this.enforceHighlightedPagesLruCap(pageIdx, pageIdx, pageSize);
   }
 
   /**
@@ -332,7 +396,11 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
     lines: HighlightedLineDto[],
     pageSize: number = ORBIT_CODE_HIGHLIGHT_PAGE_LINES
   ): void {
-    const start = pageIdx * pageSize;
+    const effectivePageSize = pageSize > 0 ? pageSize : ORBIT_CODE_HIGHLIGHT_PAGE_LINES;
+    this.highlightPageSize = effectivePageSize;
+    const start = pageIdx * effectivePageSize;
+    // Refresh insertion order so `highlightedPages` maintains LRU recency.
+    this.highlightedPages.delete(pageIdx);
     this.highlightedPages.add(pageIdx);
     for (let i = 0; i < lines.length; i++) {
       const idx0 = start + (lines[i].line_number - 1);
@@ -347,25 +415,91 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
         cached.highlighted = true;
       }
     }
+    this.enforceHighlightedPagesLruCap(pageIdx, pageIdx, effectivePageSize);
+  }
+
+  private evictHighlightedPage(pageIdx: number, pageSize: number): void {
+    this.highlightedPages.delete(pageIdx);
+    const start = pageIdx * pageSize;
+    const end = Math.min(this.rawLines.length, start + pageSize);
+    for (let idx = start; idx < end; idx++) {
+      this.highlightedByIndex.delete(idx);
+    }
+  }
+
+  private enforceHighlightedPagesLruCap(
+    protectFirstPage: number,
+    protectLastPage: number,
+    pageSize: number
+  ): void {
+    if (this.highlightedPages.size <= MAX_HIGHLIGHTED_PAGES_LRU) {
+      return;
+    }
+    const overflowCount = this.highlightedPages.size - MAX_HIGHLIGHTED_PAGES_LRU;
+    const toEvict: number[] = [];
+    this.highlightedPages.forEach((p: number): void => {
+      if (toEvict.length < overflowCount && (p < protectFirstPage || p > protectLastPage)) {
+        toEvict.push(p);
+      }
+    });
+    for (let i = 0; i < toEvict.length; i++) {
+      this.evictHighlightedPage(toEvict[i], pageSize);
+    }
   }
 
   /**
-   * Keeps the live `@ObservedV2` item cache strictly O(viewport) even on 100k-line files.
+   * Keeps both the live `@ObservedV2` item cache and syntax highlight token cache strictly
+   * O(viewport) even when scrolling through 100k-line / 16 MiB files.
    */
   public pruneDistantItemCache(firstIdx: number, lastIdx: number, keepRadius: number = 320): void {
-    if (this.itemCache.size <= keepRadius * 3) {
-      return;
-    }
-    const minKeep = Math.max(0, firstIdx - keepRadius);
-    const maxKeep = lastIdx + keepRadius;
-    const staleKeys: number[] = [];
-    this.itemCache.forEach((_val: OrbitCodeLineItem, idx: number) => {
-      if (idx < minKeep || idx > maxKeep) {
-        staleKeys.push(idx);
+    if (this.itemCache.size > keepRadius * 3) {
+      const minKeep = Math.max(0, firstIdx - keepRadius);
+      const maxKeep = lastIdx + keepRadius;
+      const staleKeys: number[] = [];
+      this.itemCache.forEach((_val: OrbitCodeLineItem, idx: number): void => {
+        if (idx < minKeep || idx > maxKeep) {
+          staleKeys.push(idx);
+        }
+      });
+      for (let i = 0; i < staleKeys.length; i++) {
+        this.itemCache.delete(staleKeys[i]);
       }
-    });
-    for (let i = 0; i < staleKeys.length; i++) {
-      this.itemCache.delete(staleKeys[i]);
+    }
+
+    const pageSize = this.highlightPageSize > 0 ? this.highlightPageSize : ORBIT_CODE_HIGHLIGHT_PAGE_LINES;
+    const hlKeepRadius = Math.max(keepRadius * 4, pageSize * 2);
+    const maxHlEntries = Math.min(hlKeepRadius * 3, MAX_HIGHLIGHTED_PAGES_LRU * pageSize);
+    if (this.highlightedByIndex.size > maxHlEntries || this.highlightedPages.size > MAX_HIGHLIGHTED_PAGES_LRU) {
+      const minHlKeep = Math.max(0, firstIdx - hlKeepRadius);
+      const maxHlKeep = lastIdx + hlKeepRadius;
+      const minKeepPage = Math.floor(minHlKeep / pageSize);
+      const maxKeepPage = Math.floor(maxHlKeep / pageSize);
+
+      const stalePages: number[] = [];
+      this.highlightedPages.forEach((p: number): void => {
+        if (p < minKeepPage || p > maxKeepPage) {
+          stalePages.push(p);
+        }
+      });
+      for (let i = 0; i < stalePages.length; i++) {
+        this.evictHighlightedPage(stalePages[i], pageSize);
+      }
+
+      if (this.highlightedByIndex.size > maxHlEntries) {
+        const staleTokenKeys: number[] = [];
+        this.highlightedByIndex.forEach((_val: HighlightedTokenDto[], idx: number): void => {
+          if (idx < minHlKeep || idx > maxHlKeep) {
+            staleTokenKeys.push(idx);
+          }
+        });
+        for (let i = 0; i < staleTokenKeys.length; i++) {
+          this.highlightedByIndex.delete(staleTokenKeys[i]);
+        }
+      }
+
+      const visibleFirstPage = Math.floor(Math.max(0, firstIdx) / pageSize);
+      const visibleLastPage = Math.floor(Math.max(0, lastIdx) / pageSize);
+      this.enforceHighlightedPagesLruCap(visibleFirstPage, visibleLastPage, pageSize);
     }
   }
 

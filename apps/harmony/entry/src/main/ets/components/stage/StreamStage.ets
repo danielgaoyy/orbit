@@ -1,10 +1,9 @@
-import { FrameCallback, curves } from '@kit.ArkUI';
+import { FrameCallback, UIUtils, curves } from '@kit.ArkUI';
 import {
   HostCardDto,
   LaunchpadProjectDto,
   basenameOfPath,
   cwdPathsEquivalent,
-  formatCompactTopBarConnectionLabel,
   isHostConnectionOnline,
   isSubagentActiveStatus
 } from '../../model/OrbitTypes';
@@ -16,14 +15,16 @@ import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   OrbitTokens,
   orbitButtonSubhead,
   orbitCompactMenu,
   orbitInputMono,
+  orbitInteractiveRowBg,
   orbitMenuCustomItem,
-  orbitMenuHeaderItem,
+  orbitNativeMenuOptions,
   orbitSurface,
   orbitTextBody,
   orbitTextMeta,
@@ -31,6 +32,12 @@ import {
   orbitTextTitle
 } from '../../theme/OrbitTokens';
 import {
+  formatCompactSidebarHostLabel,
+  resolveConnectionStateResource
+} from '../shell/TopBarDisplayModel';
+import {
+  OrbitHeaderIconButton,
+  OrbitHostStatusDot,
   OrbitIcon,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
@@ -67,25 +74,32 @@ interface StageActivityWaveSummary {
   hasContent: boolean;
   isWarning: boolean;
   openSubagents: boolean;
-  label: ResourceStr;
+  label: Resource | null;
 }
 
 @ComponentV2
 export struct StreamStage {
+  @Param topHeaderInsetVp: number = 0;
   @Param bottomDockInsetVp: number = 0;
   @Event onScrolledFromTopChange: (scrolled: boolean) => void = (_scrolled: boolean): void => {};
 
   @Local private showJumpToLatestBtn: boolean = false;
   @Local private showLoadOlderBar: boolean = false;
+  @Local private loadOlderBarAtTopBand: boolean = false;
+  @Local private projectMenuOpen: boolean = false;
+  @Local private hostMenuOpen: boolean = false;
+  @Local private execMenuOpen: boolean = false;
   @Local manualPairUri: string = '';
   @Local private waveShimmerOpacity: number = 0.95;
-  @Local private waveShimmerRunning: boolean = false;
 
-  // Non-reactive scroll tracking fields — updated in scroll callbacks without triggering `build()`!
+  // Non-reactive scroll & motion tracking fields — updated in callbacks without triggering `build()`!
   private firstVisibleIndex: number = 0;
   private lastVisibleIndex: number = 0;
   private atBottomEdge: boolean = true;
   private lastReportedScrolledFromTop: boolean = false;
+  private waveShimmerRunning: boolean = false;
+  private isWaveRowAttached: boolean = false;
+  private isUserDraggingUpward: boolean = false;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
@@ -117,7 +131,13 @@ export struct StreamStage {
   }
 
   aboutToDisappear(): void {
-    this.waveShimmerRunning = false;
+    this.isWaveRowAttached = false;
+    this.stopWaveShimmer();
+    this.projectMenuOpen = false;
+    this.hostMenuOpen = false;
+    this.execMenuOpen = false;
+    this.isUserDraggingUpward = false;
+    this.isAutoAnchoringResize = false;
     this.clearPendingOlderAnchor();
     if (this.lastReportedScrolledFromTop) {
       this.lastReportedScrolledFromTop = false;
@@ -131,6 +151,16 @@ export struct StreamStage {
       clearTimeout(this.resizeTimerId);
       this.resizeTimerId = -1;
     }
+  }
+
+  @Computed
+  get hasHosts(): boolean {
+    return this.store.hosts.length > 0;
+  }
+
+  @Computed
+  get hasStageRows(): boolean {
+    return this.store.stageRows.length > 0;
   }
 
   @Computed
@@ -161,6 +191,10 @@ export struct StreamStage {
     return this.store.canForkCurrentSessionInWorktree();
   }
 
+  private effectiveTopStartOffsetVp(): number {
+    return Math.max(0, this.topHeaderInsetVp) + (this.store.stageHasOlderHistory ? OrbitTokens.HIT_MIN : 0);
+  }
+
   private syncScrolledFromTopState(): void {
     const rowCount = this.store.stageRows.length;
     let scrolled = false;
@@ -169,9 +203,15 @@ export struct StreamStage {
         scrolled = true;
       } else {
         try {
-          const offset = this.listScroller.currentOffset();
-          if (offset !== undefined && Number.isFinite(offset.yOffset) && offset.yOffset > 4) {
-            scrolled = true;
+          const expectedTopY = this.effectiveTopStartOffsetVp();
+          const rect0 = this.listScroller.getItemRect(0);
+          if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
+            scrolled = rect0.y < expectedTopY - 4;
+          } else {
+            const offset = this.listScroller.currentOffset();
+            if (offset !== undefined && Number.isFinite(offset.yOffset) && offset.yOffset > 4) {
+              scrolled = true;
+            }
           }
         } catch (_err) {
           scrolled = false;
@@ -194,37 +234,50 @@ export struct StreamStage {
     }
   }
 
+  private isListAtBottomSafely(): boolean {
+    try {
+      return this.listScroller.isAtEnd();
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  private isAtReservedLoadOlderBand(): boolean {
+    if (this.firstVisibleIndex > 0) {
+      return false;
+    }
+    try {
+      const rect0 = this.listScroller.getItemRect(0);
+      if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
+        return rect0.y >= Math.max(0, this.topHeaderInsetVp) + OrbitTokens.HIT_MIN - OrbitTokens.SPACE_SM;
+      }
+      const off = this.listScroller.currentOffset();
+      return off !== undefined && Number.isFinite(off.yOffset) && off.yOffset <= OrbitTokens.SPACE_SM;
+    } catch (_err) {
+      return true;
+    }
+  }
+
   private syncLoadOlderBarVisibility(): void {
     const hasOlder = this.store.stageHasOlderHistory && this.store.stageRows.length > 0;
     if (!hasOlder) {
       if (this.showLoadOlderBar) {
         this.showLoadOlderBar = false;
       }
+      if (this.loadOlderBarAtTopBand) {
+        this.loadOlderBarAtTopBand = false;
+      }
       return;
+    }
+    const atTop = !this.pendingOlderRestoreActive && this.isAtReservedLoadOlderBand();
+    if (this.loadOlderBarAtTopBand !== atTop) {
+      this.loadOlderBarAtTopBand = atTop;
     }
     if (this.store.stageLoadingOlder) {
       if (!this.showLoadOlderBar) {
         this.showLoadOlderBar = true;
       }
       return;
-    }
-    if (this.pendingOlderRestoreActive || this.firstVisibleIndex > 0) {
-      if (this.showLoadOlderBar) {
-        this.showLoadOlderBar = false;
-      }
-      return;
-    }
-    let atTop = false;
-    try {
-      const rect0 = this.listScroller.getItemRect(0);
-      if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
-        atTop = rect0.y >= 12;
-      } else {
-        const off = this.listScroller.currentOffset();
-        atTop = off !== undefined && Number.isFinite(off.yOffset) && off.yOffset <= 12;
-      }
-    } catch (_err) {
-      atTop = true;
     }
     if (this.showLoadOlderBar !== atTop) {
       this.showLoadOlderBar = atTop;
@@ -242,7 +295,7 @@ export struct StreamStage {
       this.store.conditionalTimers.length +
       this.store.goalRuns.length;
     if (_rev < 0 || this.store.isNewSessionDraft || this.store.selectedAgentId.length === 0) {
-      return { hasContent: false, isWarning: false, openSubagents: false, label: '' };
+      return { hasContent: false, isWarning: false, openSubagents: false, label: null };
     }
     let awaitingSubagents = 0;
     let runningSubagents = 0;
@@ -269,7 +322,7 @@ export struct StreamStage {
       };
     }
     if (this.isGeneratingActive) {
-      return { hasContent: false, isWarning: false, openSubagents: false, label: '' };
+      return { hasContent: false, isWarning: false, openSubagents: false, label: null };
     }
     if (runningSubagents > 0) {
       return {
@@ -312,7 +365,7 @@ export struct StreamStage {
         };
       }
     }
-    return { hasContent: false, isWarning: false, openSubagents: false, label: '' };
+    return { hasContent: false, isWarning: false, openSubagents: false, label: null };
   }
 
   @Monitor('activityWaveSummary', 'shellStore.reducedMotion')
@@ -320,14 +373,79 @@ export struct StreamStage {
     this.syncWaveShimmer();
   }
 
+  private stopWaveShimmer(): void {
+    this.waveShimmerRunning = false;
+    try {
+      const uiCtx: UIContext = this.getUIContext();
+      try {
+        UIUtils.flushUIUpdates();
+      } catch (_flushErr) {
+        // Ignore outside normal flush context.
+      }
+      uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
+        try {
+          UIUtils.applySync((): void => {
+            this.waveShimmerOpacity = 0.95;
+          });
+        } catch (_syncErr) {
+          this.waveShimmerOpacity = 0.95;
+        }
+      });
+    } catch (_err) {
+      this.waveShimmerOpacity = 0.95;
+    }
+  }
+
+  private startWaveShimmer(): void {
+    if (!this.isWaveRowAttached) {
+      return;
+    }
+    this.stopWaveShimmer();
+    this.waveShimmerRunning = true;
+    try {
+      const uiCtx: UIContext = this.getUIContext();
+      try {
+        UIUtils.flushUIUpdates();
+      } catch (_flushErr) {
+        // Ignore outside normal flush context.
+      }
+      uiCtx.animateTo(
+        {
+          duration: 1800,
+          curve: Curve.EaseInOut,
+          iterations: -1,
+          playMode: PlayMode.Alternate
+        },
+        (): void => {
+          try {
+            UIUtils.applySync((): void => {
+              this.waveShimmerOpacity = 0.5;
+            });
+          } catch (_syncErr) {
+            this.waveShimmerOpacity = 0.5;
+          }
+        }
+      );
+    } catch (_err) {
+      this.waveShimmerRunning = false;
+      this.waveShimmerOpacity = 0.95;
+    }
+  }
+
   private syncWaveShimmer(): void {
     const shouldShimmer =
+      this.isWaveRowAttached &&
       this.activityWaveSummary.hasContent &&
       !this.activityWaveSummary.isWarning &&
       !this.shellStore.reducedMotion;
     if (!shouldShimmer) {
-      this.waveShimmerRunning = false;
-      this.waveShimmerOpacity = 0.95;
+      if (this.waveShimmerRunning || this.waveShimmerOpacity !== 0.95) {
+        this.stopWaveShimmer();
+      }
+      return;
+    }
+    if (!this.waveShimmerRunning) {
+      this.startWaveShimmer();
     }
   }
 
@@ -377,6 +495,11 @@ export struct StreamStage {
   private lastListItemIndex(): number {
     // Trailing ActivityWave + resting bottom cushion ListItem sits directly after all stage rows.
     return this.store.stageRows.length;
+  }
+
+  private initialListBottomIndex(): number {
+    // Untracked read for one-shot `List({ initialIndex })` so splicing `stageRows` never re-runs creation updaters.
+    return UIUtils.getTarget<OrbitStageRow[]>(this.store.stageRows).length;
   }
 
   private effectiveFooterSpacerHeightVp(): number {
@@ -462,31 +585,28 @@ export struct StreamStage {
     return this.bottomDockInsetVp > 0 ? this.bottomDockInsetVp + OrbitTokens.SPACE_XL : 0;
   }
 
-  private bottomFeatherColors(): Array<[ResourceColor, number]> {
-    const totalH = this.bottomFeatherHeightVp();
+  @Computed
+  get bottomFeatherColorStops(): Array<[ResourceColor, number]> {
+    const totalH = this.bottomDockInsetVp > 0 ? this.bottomDockInsetVp + OrbitTokens.SPACE_XL : 0;
     const dockTopStop = totalH > 0 ? Math.min(0.45, OrbitTokens.SPACE_XL / totalH) : 0.2;
     const midCardStop = totalH > 0 ? Math.min(0.82, (OrbitTokens.SPACE_XL + 36) / totalH) : 0.65;
-    if (this.store.palette.isDark) {
-      // Exact `--surface-base` dark RGB (#17181E) across all alpha stops (zero muddy grey banding)
-      return [
-        ['#0017181E', 0.0],
-        ['#8C17181E', dockTopStop],
-        ['#EB17181E', midCardStop],
-        ['#FF17181E', 1.0]
-      ];
-    }
-    // Exact `--surface-base` light RGB (#FCFCFE) across all alpha stops (seamless with canvas)
     return [
-      ['#00FCFCFE', 0.0],
-      ['#8CFCFCFE', dockTopStop],
-      ['#EBFCFCFE', midCardStop],
-      ['#FFFCFCFE', 1.0]
+      [ORBIT_COLOR.canvasTransparent, 0.0],
+      [ORBIT_COLOR.headerVeil56, dockTopStop],
+      [ORBIT_COLOR.headerVeil84, midCardStop],
+      [ORBIT_COLOR.canvas, 1.0]
     ];
   }
 
   @Monitor('bottomDockInsetVp')
   onBottomDockInsetChanged(_mon: IMonitor): void {
-    if (this.atBottomEdge && this.store.stageRows.length > 0 && !this.isApplyingOlderAnchor) {
+    if (
+      this.atBottomEdge &&
+      !this.hasUserScrolledUp &&
+      this.store.stageRows.length > 0 &&
+      !this.isApplyingOlderAnchor &&
+      !this.pendingOlderRestoreActive
+    ) {
       if (this.isAutoAnchoringResize) {
         return;
       }
@@ -495,12 +615,20 @@ export struct StreamStage {
       if (this.resizeTimerId !== -1) {
         clearTimeout(this.resizeTimerId);
       }
-      this.resizeTimerId = setTimeout(() => {
-        if (this.atBottomEdge && !this.hasUserScrolledUp && this.store.stageRows.length > 0) {
+      const expectedKey = this.activeSessionListKey;
+      this.resizeTimerId = setTimeout((): void => {
+        this.resizeTimerId = -1;
+        this.isAutoAnchoringResize = false;
+        if (
+          this.activeSessionListKey === expectedKey &&
+          this.atBottomEdge &&
+          !this.hasUserScrolledUp &&
+          !this.isApplyingOlderAnchor &&
+          !this.pendingOlderRestoreActive &&
+          this.store.stageRows.length > 0
+        ) {
           this.scrollToBottomSafely(false);
         }
-        this.isAutoAnchoringResize = false;
-        this.resizeTimerId = -1;
       }, 60);
     }
   }
@@ -584,7 +712,7 @@ export struct StreamStage {
       }
       try {
         const r = this.listScroller.getItemRect(i);
-        if (r !== undefined && Number.isFinite(r.y) && r.height > 0 && r.y >= 0) {
+        if (r !== undefined && Number.isFinite(r.y) && r.height > 0 && r.y >= Math.max(0, this.topHeaderInsetVp)) {
           return i;
         }
       } catch (_err) {
@@ -611,7 +739,9 @@ export struct StreamStage {
     this.pendingOlderPrevOldestSeq = this.store.stageOldestLoadedSeq;
     this.pendingOlderDriftY = 0;
     this.pendingOlderRestoreActive = false;
-    let offsetY = this.store.stageHasOlderHistory && safeRowIdx === 0 ? OrbitTokens.HIT_MIN : 0;
+    let offsetY = safeRowIdx === 0
+      ? this.effectiveTopStartOffsetVp()
+      : Math.max(0, this.topHeaderInsetVp);
     try {
       const rect = this.listScroller.getItemRect(safeRowIdx);
       if (rect !== undefined && Number.isFinite(rect.y) && rect.height > 0) {
@@ -987,7 +1117,7 @@ export struct StreamStage {
         this.initialBottomScrollPending ||
         this.resolvedActiveTurnKey.length > 0 ||
         rowsAppended ||
-        this.listScroller.isAtEnd()
+        this.isListAtBottomSafely()
       ) {
         this.initialBottomScrollPending = false;
         this.scrollToBottomSafely(false);
@@ -1001,11 +1131,25 @@ export struct StreamStage {
 
   @Monitor('store.selectedAgentId', 'fleetStore.selectedHostId')
   onSelectedAgentChanged(_mon: IMonitor): void {
+    if (this.initialBottomTimerId !== -1) {
+      clearTimeout(this.initialBottomTimerId);
+      this.initialBottomTimerId = -1;
+    }
+    if (this.resizeTimerId !== -1) {
+      clearTimeout(this.resizeTimerId);
+      this.resizeTimerId = -1;
+    }
+    this.isAutoAnchoringResize = false;
+    this.projectMenuOpen = false;
+    this.hostMenuOpen = false;
+    this.execMenuOpen = false;
     this.clearPendingOlderAnchor();
     this.hasUserScrolledUp = false;
+    this.isUserDraggingUpward = false;
     this.olderLoadArmedByUserDrag = false;
     this.isUserDraggingList = false;
     this.showLoadOlderBar = false;
+    this.loadOlderBarAtTopBand = false;
     this.initialBottomScrollPending = true;
     this.lastOlderTriggerAtMs = 0;
     this.consecutiveNoProgressOlderLoads = 0;
@@ -1035,6 +1179,7 @@ export struct StreamStage {
   onDecisionFocusRequested(_mon: IMonitor): void {
     this.clearPendingOlderAnchor();
     this.hasUserScrolledUp = false;
+    this.isUserDraggingUpward = false;
     this.olderLoadArmedByUserDrag = false;
     this.atBottomEdge = true;
     this.scrollToBottomSafely(false);
@@ -1044,12 +1189,14 @@ export struct StreamStage {
     return isHostConnectionOnline(host.connection_state);
   }
 
-  private hostSubtitle(host: HostCardDto): string {
-    const route = formatCompactTopBarConnectionLabel(host.connection_state, host.via_ssh_tunnel);
-    if (host.last_ping_ms !== null && host.last_ping_ms !== undefined) {
-      return `${route} · ${host.last_ping_ms}ms`;
-    }
-    return route;
+  private launchpadMenuOptions(onOpen: () => void, onClose: () => void): MenuOptions {
+    const opts: MenuOptions = orbitNativeMenuOptions(
+      Placement.Bottom,
+      HapticFeedbackMode.AUTO,
+      onClose
+    );
+    opts.aboutToAppear = onOpen;
+    return opts;
   }
 
   private isDraftSession(): boolean {
@@ -1058,113 +1205,206 @@ export struct StreamStage {
 
   @Builder
   private renderPairHostWelcome() {
-    Column({ space: OrbitTokens.SPACE_LG }) {
-      Blank()
-
-      Column({ space: OrbitTokens.SPACE_SM }) {
-        Text($r('app.string.stage_pair_first_host_title'))
-          .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
-        Text($r('app.string.stage_pair_first_host_body'))
-          .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
-          .textAlign(TextAlign.Center)
-      }
-      .alignItems(HorizontalAlign.Center)
-      .width('100%')
-
-      Column({ space: OrbitTokens.SPACE_MD }) {
-        Button($r('app.string.settings_scan_qr_code'))
-          .attributeModifier(
-            orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-          )
-          .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-          .borderRadius(OrbitTokens.RADIUS_MD)
-          .accessibilityText($r('app.string.settings_scan_qr_code'))
-          .onClick(() => {
-            this.store.scanQrAndPair(this.getUIContext().getHostContext());
-          })
-
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          TextInput({ placeholder: $r('app.string.stage_pair_uri_placeholder'), text: this.manualPairUri })
-            .attributeModifier(
-              orbitInputMono(
-                this.store.palette.fgPrimary,
-                this.store.palette.fgMuted,
-                this.store.palette.code
-              )
-            )
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .border({
-              width: OrbitTokens.HAIRLINE,
-              color: this.store.palette.hairline
-            })
-            .layoutWeight(1)
-            .accessibilityText($r('app.string.settings_pairing_uri_input_a11y'))
-            .onChange((val: string) => {
-              this.manualPairUri = val;
-            })
-
-          Button($r('app.string.settings_pair_host_submit'))
-            .attributeModifier(
-              orbitButtonSubhead(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
-            )
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .accessibilityText($r('app.string.settings_pair_host_submit'))
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .onClick(() => {
-              dismissHarmonyKeyboard(this.getUIContext());
-              if (this.manualPairUri.trim().length > 0) {
-                this.store.pairHost(this.manualPairUri.trim());
-                this.manualPairUri = '';
-              }
-            })
+    Scroll() {
+      Column({ space: OrbitTokens.SPACE_LG }) {
+        Column({ space: OrbitTokens.SPACE_SM }) {
+          Text($r('app.string.stage_pair_first_host_title'))
+            .attributeModifier(orbitTextTitle(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+          Text($r('app.string.stage_pair_first_host_body'))
+            .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
+            .textAlign(TextAlign.Center)
         }
+        .alignItems(HorizontalAlign.Center)
         .width('100%')
 
-        Button($r('app.string.stage_discover_local_daemon'))
-          .attributeModifier(orbitButtonSubhead(this.store.palette.fgSecondary, Color.Transparent))
-          .height(OrbitTokens.HIT_MIN)
-          .onClick(() => {
-            this.store.discoverAndPairLocalDaemon();
-          })
+        Column({ space: OrbitTokens.SPACE_MD }) {
+          Button($r('app.string.settings_scan_qr_code'))
+            .attributeModifier(
+              orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
+            )
+            .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .accessibilityText($r('app.string.settings_scan_qr_code'))
+            .onClick((): void => {
+              this.store.scanQrAndPair(this.getUIContext().getHostContext());
+            })
+
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            TextInput({ placeholder: $r('app.string.stage_pair_uri_placeholder'), text: this.manualPairUri })
+              .attributeModifier(
+                orbitInputMono(
+                  ORBIT_COLOR.fgPrimary,
+                  ORBIT_COLOR.fgMuted,
+                  ORBIT_COLOR.code
+                )
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+              .borderRadius(OrbitTokens.RADIUS_MD)
+              .border({
+                width: OrbitTokens.HAIRLINE,
+                color: ORBIT_COLOR.hairline
+              })
+              .layoutWeight(1)
+              .accessibilityText($r('app.string.settings_pairing_uri_input_a11y'))
+              .onChange((val: string): void => {
+                this.manualPairUri = val;
+              })
+
+            Button($r('app.string.settings_pair_host_submit'))
+              .attributeModifier(
+                orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+              .accessibilityText($r('app.string.settings_pair_host_submit'))
+              .borderRadius(OrbitTokens.RADIUS_MD)
+              .onClick((): void => {
+                dismissHarmonyKeyboard(this.getUIContext());
+                if (this.manualPairUri.trim().length > 0) {
+                  this.store.pairHost(this.manualPairUri.trim());
+                  this.manualPairUri = '';
+                }
+              })
+          }
+          .width('100%')
+
+          Button($r('app.string.stage_discover_local_daemon'))
+            .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.fgSecondary, Color.Transparent))
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .onClick((): void => {
+              this.store.discoverAndPairLocalDaemon();
+            })
+        }
+        .constraintSize({ maxWidth: 460 })
+        .width('100%')
+
+        if (this.store.lastError.length > 0) {
+          Text(this.store.lastError)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+            .textAlign(TextAlign.Center)
+        } else if (this.store.statusNote.length > 0) {
+          Text(this.store.statusNote)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .textAlign(TextAlign.Center)
+        }
       }
-      .constraintSize({ maxWidth: 460 })
       .width('100%')
-
-      if (this.store.lastError.length > 0) {
-        Text(this.store.lastError)
-          .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-          .textAlign(TextAlign.Center)
-      } else if (this.store.statusNote.length > 0) {
-        Text(this.store.statusNote)
-          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-          .textAlign(TextAlign.Center)
-      }
-
-      Blank()
+      .constraintSize({ minHeight: '100%' })
+      .justifyContent(FlexAlign.Center)
+      .padding({
+        top: Math.max(0, this.topHeaderInsetVp) + OrbitTokens.SPACE_MD,
+        left: OrbitTokens.SPACE_XL,
+        right: OrbitTokens.SPACE_XL,
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_MD
+          : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+      })
+      .alignItems(HorizontalAlign.Center)
     }
     .width('100%')
     .height('100%')
-    .padding({
-      left: OrbitTokens.SPACE_XL,
-      right: OrbitTokens.SPACE_XL,
-      bottom: OrbitTokens.SPACE_XL
-    })
-    .alignItems(HorizontalAlign.Center)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+    .onWillScroll(
+      (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+        if (
+          isUserInitiatedScrollSource(scrollSource) &&
+          Math.abs(yOffset) > 1 &&
+          this.store.keyboardHeightVp > 0
+        ) {
+          dismissHarmonyKeyboard(this.getUIContext());
+        }
+      }
+    )
   }
 
   @Builder
   private renderMenuAction(params: OrbitMenuActionParams): void {
     OrbitMenuActionRow({
       icon: params.icon,
+      symbol: params.symbol,
+      symbolWeight: params.symbolWeight ?? FontWeight.Normal,
       iconColor: params.iconColor,
       label: params.label,
       labelColor: params.labelColor,
       labelInfo: params.labelInfo,
       selected: params.selected ?? false,
-      iconSize: params.iconSize ?? OrbitTokens.MENU_ICON_SIZE
+      iconSize: params.iconSize ??
+        (params.symbol !== undefined ? OrbitTokens.MENU_SYMBOL_SIZE : OrbitTokens.MENU_ICON_SIZE),
+      minRowHeight: params.minRowHeight ?? OrbitTokens.HEADER_MENU_ITEM_HEIGHT
     })
+  }
+
+  @Builder
+  private renderHostMenuAction(host: HostCardDto): void {
+    Row({ space: OrbitTokens.SPACE_MD }) {
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph($r('sys.symbol.smallcircle_filled_circle'))
+          .fontSize(OrbitTokens.MENU_END_ICON_SIZE)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([resolveHostStatusColor(host)])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width(OrbitTokens.MENU_ICON_SLOT_SIZE)
+      .height(OrbitTokens.MENU_ICON_SLOT_SIZE)
+      .flexShrink(0)
+
+      Column({ space: OrbitTokens.SPACE_MICRO }) {
+        Text(this.compactHostDisplayLabel(host.display_name))
+          .attributeModifier(
+            orbitTextSubhead(
+              ORBIT_COLOR.fgPrimary,
+              host.host_id === this.store.selectedHostId ? FontWeight.Medium : FontWeight.Normal
+            )
+          )
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .ellipsisMode(EllipsisMode.CENTER)
+          .width('100%')
+
+        Row({ space: 0 }) {
+          Text(resolveConnectionStateResource(host.connection_state, host.via_ssh_tunnel))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+
+          if (host.last_ping_ms !== null && host.last_ping_ms !== undefined) {
+            Text(` · ${host.last_ping_ms}ms`)
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
+              .flexShrink(0)
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      if (host.host_id === this.store.selectedHostId) {
+        SymbolGlyph($r('sys.symbol.checkmark'))
+          .fontSize(OrbitTokens.MENU_END_ICON_SIZE + 2)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontWeight(FontWeight.Medium)
+          .fontColor([ORBIT_COLOR.accentPrimary])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .flexShrink(0)
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: OrbitTokens.HEADER_MENU_ITEM_HEIGHT })
+    .padding({
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_MD,
+      top: OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y,
+      bottom: OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y
+    })
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -1175,77 +1415,83 @@ export struct StreamStage {
   @Builder
   private renderProjectPickerMenu() {
     Menu() {
-      MenuItemGroup() {
-        MenuItem(() => {
-          this.renderMenuHeader($r('app.string.sidebar_projects'), true);
-        })
-          .attributeModifier(orbitMenuHeaderItem(true))
-
-        ForEach(
-          this.launchpadProjects,
-          (proj: LaunchpadProjectDto) => {
-            MenuItem(() => {
-              this.renderMenuAction({
-                icon: $r('app.media.ic_lucide_folder'),
-                iconColor: this.store.palette.iconPrimary,
-                label: proj.name,
-                labelInfo: (proj.branch ?? '').length > 0 ? (proj.branch ?? undefined) : undefined,
-                selected: cwdPathsEquivalent(proj.path, this.store.activeCwd)
-              });
-            })
-              .attributeModifier(orbitMenuCustomItem(false))
-              .onClick(() => {
-                this.store.setActiveCwd(proj.path);
+      if (this.launchpadProjects.length > 0) {
+        MenuItemGroup({
+          header: (): void => {
+            this.renderMenuHeader($r('app.string.sidebar_projects'), true);
+          }
+        }) {
+          ForEach(
+            this.launchpadProjects,
+            (proj: LaunchpadProjectDto): void => {
+              MenuItem((): void => {
+                this.renderMenuAction({
+                  symbol: $r('sys.symbol.folder'),
+                  iconColor: ORBIT_COLOR.iconPrimary,
+                  label: proj.name,
+                  labelInfo: (proj.branch ?? '').length > 0 ? (proj.branch ?? undefined) : undefined,
+                  selected: cwdPathsEquivalent(proj.path, this.store.activeCwd)
+                });
               })
-          },
-          (proj: LaunchpadProjectDto) => proj.id
-        )
+                .attributeModifier(orbitMenuCustomItem(false))
+                .accessibilitySelected(cwdPathsEquivalent(proj.path, this.store.activeCwd))
+                .onClick((): void => {
+                  this.store.setActiveCwd(proj.path);
+                  this.store.triggerHapticPreset('selection');
+                })
+            },
+            (proj: LaunchpadProjectDto): string => proj.id
+          )
+        }
       }
 
       MenuItemGroup() {
-        MenuItem(() => {
+        MenuItem((): void => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_folder_plus'),
-            iconColor: this.store.palette.accentPrimary,
+            symbol: $r('sys.symbol.folder_badge_plus'),
+            iconColor: ORBIT_COLOR.accentPrimary,
             label: $r('app.string.stage_browse_directories'),
-            labelColor: this.store.palette.accentPrimary
+            labelColor: ORBIT_COLOR.accentPrimary
           });
         })
           .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
+          .onClick((): void => {
             this.store.browseDirectory(
               this.store.activeCwd === '~' ? null : this.store.activeCwd
             );
+            this.store.triggerHapticPreset('selection');
           })
       }
     }
-    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
+  }
+
+  private compactHostDisplayLabel(rawHostName: string): string {
+    const peers: string[] = [];
+    for (let i = 0; i < this.store.hosts.length; i += 1) {
+      peers.push(this.store.hosts[i].display_name);
+    }
+    const compact = formatCompactSidebarHostLabel(rawHostName, peers);
+    return compact.length > 0 ? compact : rawHostName;
   }
 
   @Builder
   private renderHostPickerMenu() {
     Menu() {
-      MenuItemGroup() {
-        MenuItem(() => {
+      MenuItemGroup({
+        header: (): void => {
           this.renderMenuHeader($r('app.string.briefing_hostsTitle'), true);
-        })
-          .attributeModifier(orbitMenuHeaderItem(true))
-
+        }
+      }) {
         ForEach(
           this.store.hosts,
-          (host: HostCardDto) => {
-            MenuItem(() => {
-              this.renderMenuAction({
-                icon: $r('app.media.ic_lucide_circle_dot'),
-                iconColor: resolveHostStatusColor(host, this.store),
-                iconSize: OrbitTokens.MENU_END_ICON_SIZE,
-                label: host.display_name,
-                labelInfo: this.hostSubtitle(host),
-                selected: host.host_id === this.store.selectedHostId
-              });
+          (host: HostCardDto): void => {
+            MenuItem((): void => {
+              this.renderHostMenuAction(host);
             })
               .attributeModifier(orbitMenuCustomItem(false))
-              .onClick(() => {
+              .accessibilitySelected(host.host_id === this.store.selectedHostId)
+              .onClick((): void => {
                 if (this.isDraftSession()) {
                   this.store.startNewSessionDraft(undefined, host.host_id);
                 } else {
@@ -1254,289 +1500,382 @@ export struct StreamStage {
                 }
               })
           },
-          (host: HostCardDto) => `stage_host_${host.host_id}`
+          (host: HostCardDto): string => `stage_host_${host.host_id}`
         )
       }
     }
-    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
   }
 
   @Builder
   private renderExecutionModeMenu() {
     Menu() {
-      MenuItemGroup() {
-        MenuItem(() => {
+      MenuItemGroup({
+        header: (): void => {
           this.renderMenuHeader($r('app.string.stage_exec_env_header'), true);
-        })
-          .attributeModifier(orbitMenuHeaderItem(true))
-
-        MenuItem(() => {
+        }
+      }) {
+        MenuItem((): void => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_laptop'),
-            iconColor: this.store.palette.iconPrimary,
+            symbol: $r('sys.symbol.matebook'),
+            iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.common_local'),
             labelInfo: $r('app.string.stage_exec_env_local_hint'),
             selected: !this.store.draftUseWorktree
           });
         })
           .attributeModifier(orbitMenuCustomItem(false))
-          .onClick(() => {
+          .accessibilitySelected(!this.store.draftUseWorktree)
+          .onClick((): void => {
             this.store.setDraftUseWorktree(false);
           })
 
-        MenuItem(() => {
+        MenuItem((): void => {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_git_branch'),
-            iconColor: this.store.palette.iconPrimary,
+            iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.handoff_capsule'),
             labelInfo: $r('app.string.stage_exec_env_worktree_hint'),
             selected: this.store.draftUseWorktree
           });
         })
           .attributeModifier(orbitMenuCustomItem(false))
-          .onClick(() => {
+          .accessibilitySelected(this.store.draftUseWorktree)
+          .onClick((): void => {
             this.store.setDraftUseWorktree(true);
           })
       }
     }
-    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
   }
 
   @Builder
   private renderNewSessionWelcome() {
-    Column({ space: 0 }) {
-      Blank()
+    Scroll() {
+      Column({ space: 0 }) {
+        Text($r('app.string.stage_welcome_prompt'))
+          .attributeModifier(orbitTextTitle(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+          .textAlign(TextAlign.Center)
+          .maxLines(2)
+          .width('100%')
 
-      Text($r('app.string.stage_welcome_prompt'))
-        .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
-        .textAlign(TextAlign.Center)
-        .maxLines(2)
-        .width('100%')
-
-      Flex({
-        wrap: FlexWrap.Wrap,
-        justifyContent: FlexAlign.Center,
-        alignItems: ItemAlign.Center
-      }) {
-        Button({ type: ButtonType.Capsule, stateEffect: true }) {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_folder'),
-              iconSize: 14,
-              iconColor: this.store.palette.iconSecondary
-            })
-            Text(this.activeProjectLabel)
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .constraintSize({ maxWidth: 160 })
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_chevron_down'),
-              iconSize: 12,
-              iconColor: this.store.palette.fgMuted
-            })
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .margin(OrbitTokens.SPACE_XS)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.a11y_stage_project', this.activeProjectLabel))
-        .bindMenu(this.renderProjectPickerMenu())
-
-        if (this.store.hosts.length > 1 && this.activeHostCard !== null) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          justifyContent: FlexAlign.Center,
+          alignItems: ItemAlign.Center
+        }) {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              Row()
-                .width(OrbitTokens.DOT_SIZE_LG)
-                .height(OrbitTokens.DOT_SIZE_LG)
-                .borderRadius(4)
-                .backgroundColor(resolveHostStatusColor(this.activeHostCard, this.store))
-              Text(this.activeHostCard.display_name)
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+              SymbolGlyph($r('sys.symbol.folder'))
+                .fontSize(15)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.iconSecondary])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              Text(this.activeProjectLabel)
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .constraintSize({ maxWidth: 140 })
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_chevron_down'),
-                iconSize: 12,
-                iconColor: this.store.palette.fgMuted
-              })
+                .constraintSize({ maxWidth: 160 })
+              SymbolGlyph($r('sys.symbol.chevron_down'))
+                .fontSize(12)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.fgMuted])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .rotate({ angle: this.projectMenuOpen ? 180 : 0 })
+                .animation(
+                  OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
+                )
             }
             .alignItems(VerticalAlign.Center)
           }
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
           .margin(OrbitTokens.SPACE_XS)
-          .backgroundColor(this.store.palette.subtleSurface)
-          .accessibilityText($r('app.string.a11y_stage_host', this.activeHostCard.display_name))
-          .bindMenu(this.renderHostPickerMenu())
+          .backgroundColor(ORBIT_COLOR.subtleSurface)
+          .accessibilityText($r('app.string.a11y_stage_project', this.activeProjectLabel))
+          .bindMenu(
+            this.renderProjectPickerMenu(),
+            this.launchpadMenuOptions(
+              (): void => {
+                this.projectMenuOpen = true;
+              },
+              (): void => {
+                this.projectMenuOpen = false;
+              }
+            )
+          )
+
+          if (this.store.hosts.length > 1 && this.activeHostCard !== null) {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                OrbitHostStatusDot({
+                  host: this.activeHostCard,
+                  dotSize: OrbitTokens.DOT_SIZE_LG
+                })
+                Text(this.compactHostDisplayLabel(this.activeHostCard.display_name))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .ellipsisMode(EllipsisMode.CENTER)
+                  .constraintSize({ maxWidth: 160 })
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(12)
+                  .minFontScale(1)
+                  .maxFontScale(1)
+                  .fontColor([ORBIT_COLOR.fgMuted])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  .rotate({ angle: this.hostMenuOpen ? 180 : 0 })
+                  .animation(
+                    OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
+                  )
+              }
+              .alignItems(VerticalAlign.Center)
+            }
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .margin(OrbitTokens.SPACE_XS)
+            .backgroundColor(ORBIT_COLOR.subtleSurface)
+            .accessibilityText($r('app.string.a11y_stage_host', this.activeHostCard.display_name))
+            .bindMenu(
+              this.renderHostPickerMenu(),
+              this.launchpadMenuOptions(
+                (): void => {
+                  this.hostMenuOpen = true;
+                },
+                (): void => {
+                  this.hostMenuOpen = false;
+                }
+              )
+            )
+          }
+
+          if (this.isDraftSession()) {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                if (this.store.draftUseWorktree) {
+                  OrbitIcon({
+                    icon: $r('app.media.ic_lucide_git_branch'),
+                    iconSize: 14,
+                    iconColor: ORBIT_COLOR.iconSecondary
+                  })
+                } else {
+                  SymbolGlyph($r('sys.symbol.matebook'))
+                    .fontSize(15)
+                    .minFontScale(1)
+                    .maxFontScale(1)
+                    .fontColor([ORBIT_COLOR.iconSecondary])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                }
+                Text(
+                  this.store.draftUseWorktree
+                    ? $r('app.string.handoff_capsule')
+                    : $r('app.string.common_local')
+                )
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                  .maxLines(1)
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(12)
+                  .minFontScale(1)
+                  .maxFontScale(1)
+                  .fontColor([ORBIT_COLOR.fgMuted])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  .rotate({ angle: this.execMenuOpen ? 180 : 0 })
+                  .animation(
+                    OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
+                  )
+              }
+              .alignItems(VerticalAlign.Center)
+            }
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .margin(OrbitTokens.SPACE_XS)
+            .backgroundColor(ORBIT_COLOR.subtleSurface)
+            .accessibilityText(
+              this.store.draftUseWorktree
+                ? $r('app.string.a11y_exec_env_worktree')
+                : $r('app.string.a11y_exec_env_local')
+            )
+            .bindMenu(
+              this.renderExecutionModeMenu(),
+              this.launchpadMenuOptions(
+                (): void => {
+                  this.execMenuOpen = true;
+                },
+                (): void => {
+                  this.execMenuOpen = false;
+                }
+              )
+            )
+          }
+        }
+        .width('100%')
+        .margin({ top: OrbitTokens.SPACE_MD })
+
+        if (this.activeHostCard !== null && !this.isHostOnline(this.activeHostCard)) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            OrbitHostStatusDot({
+              host: this.activeHostCard,
+              dotSize: OrbitTokens.DOT_SIZE
+            })
+            Row({ space: 0 }) {
+              Text(
+                resolveConnectionStateResource(
+                  this.activeHostCard.connection_state,
+                  this.activeHostCard.via_ssh_tunnel
+                )
+              )
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxLines(1)
+                .flexShrink(0)
+              Text(' · ')
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxLines(1)
+                .flexShrink(0)
+              Text(this.activeHostCard.display_name)
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .ellipsisMode(EllipsisMode.CENTER)
+                .flexShrink(1)
+            }
+            .alignItems(VerticalAlign.Center)
+            .flexShrink(1)
+          }
+          .constraintSize({ maxWidth: '100%' })
+          .accessibilityGroup(true)
+          .margin({ top: OrbitTokens.SPACE_SM })
+          .alignItems(VerticalAlign.Center)
+        } else if (this.store.activeGitBranch().length > 0) {
+          Row({ space: 4 }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_git_branch'),
+              iconSize: 12,
+              iconColor: ORBIT_COLOR.fgMuted
+            })
+            Text(
+              this.store.draftUseWorktree
+                ? $r('app.string.stage_worktree_from_branch', this.store.activeGitBranch())
+                : this.store.activeGitBranch()
+            )
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .accessibilityGroup(true)
+          .margin({ top: OrbitTokens.SPACE_SM })
+          .alignItems(VerticalAlign.Center)
         }
 
-        if (this.isDraftSession()) {
-          Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitIcon({
-                icon: this.store.draftUseWorktree
-                  ? $r('app.media.ic_lucide_git_branch')
-                  : $r('app.media.ic_lucide_laptop'),
-                iconSize: 14,
-                iconColor: this.store.palette.iconSecondary
-              })
-              Text(
-                this.store.draftUseWorktree
-                  ? $r('app.string.handoff_capsule')
-                  : $r('app.string.common_local')
-              )
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                .maxLines(1)
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_chevron_down'),
-                iconSize: 12,
-                iconColor: this.store.palette.fgMuted
-              })
-            }
-            .alignItems(VerticalAlign.Center)
-          }
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-          .margin(OrbitTokens.SPACE_XS)
-          .backgroundColor(this.store.palette.subtleSurface)
-          .accessibilityText(
-            this.store.draftUseWorktree
-              ? $r('app.string.a11y_exec_env_worktree')
-              : $r('app.string.a11y_exec_env_local')
-          )
-          .bindMenu(this.renderExecutionModeMenu())
+        if (this.store.lastError.length > 0) {
+          Text(this.store.lastError)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+            .textAlign(TextAlign.Center)
+            .margin({ top: OrbitTokens.SPACE_MD })
         }
       }
       .width('100%')
-      .margin({ top: OrbitTokens.SPACE_MD })
-
-      if (this.activeHostCard !== null && !this.isHostOnline(this.activeHostCard)) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          Row()
-            .width(OrbitTokens.DOT_SIZE)
-            .height(OrbitTokens.DOT_SIZE)
-            .borderRadius(3)
-            .backgroundColor(resolveHostStatusColor(this.activeHostCard, this.store))
-          Text(
-            `${formatCompactTopBarConnectionLabel(
-              this.activeHostCard.connection_state,
-              this.activeHostCard.via_ssh_tunnel
-            )} · ${this.activeHostCard.display_name}`
-          )
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .margin({ top: OrbitTokens.SPACE_SM })
-        .alignItems(VerticalAlign.Center)
-      } else if (this.store.activeGitBranch().length > 0) {
-        Row({ space: 4 }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_git_branch'),
-            iconSize: 12,
-            iconColor: this.store.palette.fgMuted
-          })
-          Text(
-            this.store.draftUseWorktree
-              ? $r('app.string.stage_worktree_from_branch', this.store.activeGitBranch())
-              : this.store.activeGitBranch()
-          )
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .margin({ top: OrbitTokens.SPACE_SM })
-        .alignItems(VerticalAlign.Center)
-      }
-
-      if (this.store.lastError.length > 0) {
-        Text(this.store.lastError)
-          .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-          .textAlign(TextAlign.Center)
-          .margin({ top: OrbitTokens.SPACE_MD })
-      }
-
-      Blank()
+      .constraintSize({ minHeight: '100%' })
+      .justifyContent(FlexAlign.Center)
+      .padding({
+        top: Math.max(0, this.topHeaderInsetVp) + OrbitTokens.SPACE_MD,
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_LG,
+        bottom: this.bottomDockInsetVp > 0
+          ? this.bottomDockInsetVp + OrbitTokens.SPACE_XL
+          : (this.store.keyboardHeightVp > 0
+            ? OrbitTokens.SPACE_MD
+            : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
+      })
+      .alignItems(HorizontalAlign.Center)
     }
     .width('100%')
     .height('100%')
-    .padding({
-      left: OrbitTokens.SPACE_LG,
-      right: OrbitTokens.SPACE_LG,
-      bottom: this.bottomDockInsetVp + OrbitTokens.SPACE_XL
-    })
-    .alignItems(HorizontalAlign.Center)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+    .onWillScroll(
+      (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+        if (
+          isUserInitiatedScrollSource(scrollSource) &&
+          Math.abs(yOffset) > 1 &&
+          this.store.keyboardHeightVp > 0
+        ) {
+          dismissHarmonyKeyboard(this.getUIContext());
+        }
+      }
+    )
   }
 
   /**
-   * Desktop-parity scroll-to-latest floating button (`stage-viewport-chrome.tsx:168-187`):
-   * - Crisp 32vp circular surface (`--surface-raised` + hairline `--border-default` + subtle lift).
-   * - Zero badge dot; during active streaming, a hairline orbital ring hugs the inside edge
-   *   (`28vp` inside `32vp` = ~1.5vp concentric inset, matching Desktop `30px` SVG in `32px`).
-   * - Full 48×48vp invisible touch response region for effortless mobile tapping without visual bloat.
+   * Native HarmonyOS 7 floating scroll-to-latest button (`OrbitHeaderIconButton` + `ImmersiveMaterial`):
+   * - `40×40vp` (`OrbitTokens.HIT_COMPACT`) circular glass surface backed by `ImmersiveMaterial`
+   *   (with automatic graceful fallback to `ORBIT_COLOR.subtleSurface` + hairline border).
+   * - Renders `SymbolGlyph($r('sys.symbol.arrow_down'))`; zero badge dot. During active streaming,
+   *   a concentric `36vp` orbital ring overlays the inside edge with `HitTestMode.None`.
+   * - Full `48×48vp` invisible touch response region for effortless mobile tapping.
    */
   @Builder
   private renderJumpToLatestButton(): void {
-    Button({ type: ButtonType.Circle, stateEffect: true }) {
-      Stack({ alignContent: Alignment.Center }) {
-        if (this.isGeneratingActive) {
-          OrbitSpinner({
-            spinnerSize: 28,
-            strokeWidth: 1.8,
-            tone: 'muted',
-            ringOpacity: 0.75
-          })
-            .transition(
-              this.shellStore.reducedMotion
-                ? TransitionEffect.IDENTITY
-                : TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut })
-            )
+    Stack({ alignContent: Alignment.Center }) {
+      OrbitHeaderIconButton({
+        symbol: $r('sys.symbol.arrow_down'),
+        iconSize: 18,
+        iconWeight: FontWeight.Normal,
+        iconColor: ORBIT_COLOR.fgMuted,
+        buttonSize: OrbitTokens.HIT_COMPACT,
+        accessibilityLabel: this.isGeneratingActive
+          ? $r('app.string.a11y_scroll_latest_streaming')
+          : $r('app.string.a11y_scroll_latest_message'),
+        triggerHaptic: true,
+        onAction: (): void => {
+          this.clearPendingOlderAnchor();
+          this.hasUserScrolledUp = false;
+          this.isUserDraggingUpward = false;
+          this.olderLoadArmedByUserDrag = false;
+          this.scrollToBottomSafely(false);
         }
-
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_arrow_down'),
-          iconSize: 16,
-          iconColor: this.store.palette.fgMuted
+      })
+        .responseRegion({
+          x: -OrbitTokens.SPACE_XS,
+          y: -OrbitTokens.SPACE_XS,
+          width: OrbitTokens.HIT_MIN,
+          height: OrbitTokens.HIT_MIN
         })
+
+      if (this.isGeneratingActive) {
+        OrbitSpinner({
+          spinnerSize: 36,
+          strokeWidth: 1.8,
+          tone: 'muted',
+          ringOpacity: 0.75
+        })
+          .hitTestBehavior(HitTestMode.None)
+          .transition(
+            this.shellStore.reducedMotion
+              ? TransitionEffect.IDENTITY
+              : TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut })
+          )
       }
-      .width('100%')
-      .height('100%')
     }
-    .width(OrbitTokens.CONTROL_PILL_MD)
-    .height(OrbitTokens.CONTROL_PILL_MD)
-    .padding(0)
-    .responseRegion({
-      x: -OrbitTokens.SPACE_SM,
-      y: -OrbitTokens.SPACE_SM,
-      width: OrbitTokens.HIT_MIN,
-      height: OrbitTokens.HIT_MIN
-    })
-    .attributeModifier(
-      orbitSurface(
-        this.store.palette.listCard,
-        this.store.palette.borderDefault,
-        OrbitTokens.HAIRLINE,
-        this.store.palette.isDark
-          ? { radius: 10, color: '#38000000', offsetX: 0, offsetY: 2 }
-          : { radius: 8, color: '#1214161D', offsetX: 0, offsetY: 2 }
-      )
-    )
-    .accessibilityText(
-      this.isGeneratingActive
-        ? $r('app.string.a11y_scroll_latest_streaming')
-        : $r('app.string.a11y_scroll_latest_message')
-    )
-    .onClick(() => {
-      this.clearPendingOlderAnchor();
-      this.hasUserScrolledUp = false;
-      this.olderLoadArmedByUserDrag = false;
-      this.scrollToBottomSafely(false);
-      this.store.triggerHaptic('selection');
-    })
+    .width(OrbitTokens.HIT_COMPACT)
+    .height(OrbitTokens.HIT_COMPACT)
   }
 
   private jumpToLatestTransition(): TransitionEffect {
@@ -1557,17 +1896,18 @@ export struct StreamStage {
 
   @Builder
   private renderActivityWaveRow() {
-    if (this.activityWaveSummary.hasContent) {
+    if (this.activityWaveSummary.hasContent && this.activityWaveSummary.label !== null) {
       Row({ space: OrbitTokens.SPACE_SM }) {
-        Text(this.activityWaveSummary.label)
+        Text(this.activityWaveSummary.label as Resource)
           .attributeModifier(
             orbitTextMeta(
               this.activityWaveSummary.isWarning
-                ? this.store.palette.statusWarning
-                : this.store.palette.fgMuted,
+                ? ORBIT_COLOR.statusWarning
+                : ORBIT_COLOR.fgMuted,
               FontWeight.Medium
             )
           )
+          .fontFeature('"tnum" 1')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .opacity(
@@ -1575,35 +1915,33 @@ export struct StreamStage {
               ? this.waveShimmerOpacity
               : 1.0
           )
-          .animation(
-            this.waveShimmerRunning && !this.shellStore.reducedMotion
-              ? {
-                  duration: 1800,
-                  curve: Curve.EaseInOut,
-                  iterations: -1,
-                  playMode: PlayMode.Alternate
-                }
-              : { duration: 0, curve: Curve.Linear }
-          )
-          .onAppear(() => {
-            if (!this.activityWaveSummary.isWarning && !this.shellStore.reducedMotion) {
-              this.waveShimmerRunning = true;
-              this.waveShimmerOpacity = 0.5;
-            }
+          .onAppear((): void => {
+            this.isWaveRowAttached = true;
+            this.syncWaveShimmer();
           })
-          .onDisAppear(() => {
-            this.waveShimmerRunning = false;
-            this.waveShimmerOpacity = 0.95;
+          .onDisAppear((): void => {
+            this.isWaveRowAttached = false;
+            this.stopWaveShimmer();
           })
       }
       .width('100%')
       .constraintSize({
         maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH,
-        minHeight: OrbitTokens.CONTROL_PILL_SM
+        minHeight: OrbitTokens.HIT_COMPACT
       })
-      .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+      .padding({
+        left: OrbitTokens.SPACE_XS,
+        right: OrbitTokens.SPACE_XS,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .borderRadius(OrbitTokens.RADIUS_SM)
+      .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
       .alignItems(VerticalAlign.Center)
-      .onClick(() => {
+      .accessibilityGroup(true)
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilityText(this.activityWaveSummary.label as Resource)
+      .onClick((): void => {
         if (this.activityWaveSummary.openSubagents) {
           this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
         } else {
@@ -1615,9 +1953,9 @@ export struct StreamStage {
   }
 
   build() {
-    if (this.store.hosts.length === 0) {
+    if (!this.hasHosts) {
       this.renderPairHostWelcome()
-    } else if (this.store.stageRows.length === 0) {
+    } else if (!this.hasStageRows) {
       this.renderNewSessionWelcome()
     } else {
       Stack({ alignContent: Alignment.Bottom }) {
@@ -1630,15 +1968,15 @@ export struct StreamStage {
           // when older history prepends above the viewport.
           ForEach(
             this.activeSessionListKeys,
-            (_sessionListKey: string) => {
+            (_sessionListKey: string): void => {
               List({
                 space: 0,
-                initialIndex: this.lastListItemIndex(),
+                initialIndex: this.initialListBottomIndex(),
                 scroller: this.listScroller
               }) {
                 LazyForEach(
                   this.store.stageRowsDataSource,
-                  (row: OrbitStageRow) => {
+                  (row: OrbitStageRow): void => {
                     ListItem() {
                       StageRowItemView({
                         row: row,
@@ -1650,7 +1988,7 @@ export struct StreamStage {
                         canForkWorktree: this.canForkWorktreeSession
                       })
                     }
-                    .backgroundColor(this.store.palette.canvas)
+                    .backgroundColor(ORBIT_COLOR.canvas)
                   },
                   (r: OrbitStageRow): string => `${r.rowKey}#${r.kind}`
                 )
@@ -1669,18 +2007,19 @@ export struct StreamStage {
                   .alignItems(HorizontalAlign.Center)
                 }
               }
-              .contentStartOffset(this.store.stageHasOlderHistory ? OrbitTokens.HIT_MIN : 0)
-              .cachedCount(6)
+              .contentStartOffset(this.effectiveTopStartOffsetVp())
+              .cachedCount(8)
               .maintainVisibleContentPosition(true)
               .width('100%')
               .height('100%')
               .scrollBar(BarState.Off)
               .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
-              .onAppear(() => {
+              .onAppear((): void => {
                 this.scheduleInitialScrollToBottom();
                 this.syncLoadOlderBarVisibility();
+                this.syncScrolledFromTopState();
               })
-              .onReachStart(() => {
+              .onReachStart((): void => {
                 this.syncLoadOlderBarVisibility();
                 if (
                   !this.isApplyingOlderAnchor &&
@@ -1692,8 +2031,13 @@ export struct StreamStage {
               })
               .onWillScroll(
                 (scrollOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
-                  this.isUserDraggingList =
-                    isUserInitiatedScrollSource(scrollSource) && scrollState === ScrollState.Scroll;
+                  const isUserScroll = isUserInitiatedScrollSource(scrollSource);
+                  this.isUserDraggingList = isUserScroll && scrollState === ScrollState.Scroll;
+                  if (isUserScroll && scrollOffset < -1) {
+                    this.isUserDraggingUpward = true;
+                  } else if (scrollOffset > 1) {
+                    this.isUserDraggingUpward = false;
+                  }
                   if (
                     this.pendingOlderRestoreActive &&
                     !this.isApplyingOlderAnchor &&
@@ -1702,7 +2046,7 @@ export struct StreamStage {
                     this.pendingOlderDriftY += scrollOffset;
                   }
                   if (
-                    isUserInitiatedScrollSource(scrollSource) &&
+                    isUserScroll &&
                     Math.abs(scrollOffset) > 1
                   ) {
                     if (
@@ -1718,7 +2062,10 @@ export struct StreamStage {
                     }
                     if (scrollOffset < -2) {
                       this.hasUserScrolledUp = true;
-                      this.atBottomEdge = false;
+                      if (this.atBottomEdge) {
+                        this.atBottomEdge = false;
+                        this.syncJumpToLatestVisibility();
+                      }
                       // Arm older-history load ONLY during an active user upward drag (never idle / spring settle).
                       if (scrollState === ScrollState.Scroll) {
                         this.olderLoadArmedByUserDrag = true;
@@ -1740,8 +2087,9 @@ export struct StreamStage {
                 }
                 this.syncScrolledFromTopState();
               })
-              .onScrollStop(() => {
+              .onScrollStop((): void => {
                 this.isUserDraggingList = false;
+                this.isUserDraggingUpward = false;
                 if (
                   this.olderLoadArmedByUserDrag &&
                   this.hasUserScrolledUp &&
@@ -1754,9 +2102,22 @@ export struct StreamStage {
                 }
                 // Always disarm once scroll settles so resting at offset 0 triggers 0 loads forever.
                 this.olderLoadArmedByUserDrag = false;
+                if (
+                  !this.isAutoAnchoringResize &&
+                  !this.isApplyingOlderAnchor &&
+                  !this.pendingOlderRestoreActive &&
+                  !this.store.stageLoadingOlder &&
+                  this.store.stageRows.length > 0 &&
+                  this.isListAtBottomSafely()
+                ) {
+                  this.atBottomEdge = true;
+                  this.hasUserScrolledUp = false;
+                  this.lastVisibleIndex = this.lastListItemIndex();
+                  this.syncJumpToLatestVisibility();
+                }
                 this.syncLoadOlderBarVisibility();
               })
-              .onScrollIndex((firstIndex: number, endIndex: number) => {
+              .onScrollIndex((firstIndex: number, endIndex: number): void => {
                 const lastRowIdx = this.lastRealRowListIndex();
                 this.firstVisibleIndex = firstIndex;
                 this.lastVisibleIndex = endIndex;
@@ -1769,8 +2130,9 @@ export struct StreamStage {
                 ) {
                   if (endIndex < lastRowIdx) {
                     this.atBottomEdge = false;
-                  } else if (this.listScroller.isAtEnd() || endIndex >= this.lastListItemIndex()) {
+                  } else if (!this.isUserDraggingUpward && this.isListAtBottomSafely()) {
                     this.atBottomEdge = true;
+                    this.hasUserScrolledUp = false;
                   }
                 }
                 this.syncJumpToLatestVisibility();
@@ -1782,8 +2144,16 @@ export struct StreamStage {
                   this.maybeAutoLoadOlder(firstIndex);
                 }
               })
-              .onReachEnd(() => {
+              .onReachEnd((): void => {
+                if (
+                  this.isUserDraggingUpward ||
+                  this.isApplyingOlderAnchor ||
+                  this.pendingOlderRestoreActive
+                ) {
+                  return;
+                }
                 this.atBottomEdge = true;
+                this.hasUserScrolledUp = false;
                 this.lastVisibleIndex = this.lastListItemIndex();
                 this.syncJumpToLatestVisibility();
               })
@@ -1795,10 +2165,9 @@ export struct StreamStage {
         .height('100%')
         .zIndex(0)
 
-        // Seamless canvas-colored feather veil matching Desktop (`from-surface-base via-surface-base/75
-        // to-transparent`): exact same RGB as main canvas (`#FCFCFE` / `#17181E`) so resting state is
-        // 100% invisible (zero dark shadow bar / zero dock background seam) while scrolled messages
-        // dissolve softly behind the floating transparent Composer.
+        // Seamless canvas-colored feather veil backed by dual-mode `ORBIT_COLOR` resources so
+        // Light/Dark switches atomically with zero flash while scrolled messages dissolve softly
+        // behind the floating transparent Composer.
         if (this.bottomDockInsetVp > 0) {
           Column()
             .width('100%')
@@ -1806,45 +2175,91 @@ export struct StreamStage {
             .hitTestBehavior(HitTestMode.None)
             .linearGradient({
               direction: GradientDirection.Bottom,
-              colors: this.bottomFeatherColors()
+              colors: this.bottomFeatherColorStops
             })
             .zIndex(1)
         }
 
         if (this.showLoadOlderBar && this.store.stageHasOlderHistory) {
           // Top "Load earlier history" overlay sits inside `List.contentStartOffset(48)` instead
-          // of occupying List index 0, so `Repeat` begins at index 0 and ArkUI
+          // of occupying List index 0, so `LazyForEach` begins at index 0 and ArkUI
           // `maintainVisibleContentPosition(true)` + post-layout anchoring keep visible rows
           // completely motionless while older turns prepend above.
           // Offline / reconnecting state is now surfaced cleanly in AdaptiveWorkspace Header Line 2
           // without blocking Load Earlier History.
           Row() {
             if (this.store.stageLoadingOlder) {
-              OrbitSpinner({
-                spinnerSize: 13,
-                tone: 'muted'
-              })
-            } else {
+              if (this.loadOlderBarAtTopBand) {
+                OrbitSpinner({
+                  spinnerSize: 13,
+                  tone: 'muted',
+                  accessibilityLabel: $r('app.string.stage_loading_older')
+                })
+              } else {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  OrbitSpinner({
+                    spinnerSize: 12,
+                    tone: 'muted'
+                  })
+                  Text($r('app.string.stage_loading_older'))
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                    .maxLines(1)
+                }
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_MD,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
+                .borderRadius(999)
+                .attributeModifier(
+                  orbitSurface(
+                    ORBIT_COLOR.overlay,
+                    ORBIT_COLOR.hairline,
+                    OrbitTokens.HAIRLINE,
+                    ShadowStyle.OUTER_DEFAULT_XS
+                  )
+                )
+                .alignItems(VerticalAlign.Center)
+                .accessibilityGroup(true)
+                .accessibilityText($r('app.string.stage_loading_older'))
+                .hitTestBehavior(HitTestMode.None)
+              }
+            } else if (this.loadOlderBarAtTopBand) {
               Button({ type: ButtonType.Capsule, stateEffect: true }) {
                 Text($r('app.string.stage_load_older'))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
               }
               .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
               .backgroundColor(Color.Transparent)
               .accessibilityText($r('app.string.stage_load_older'))
-              .onClick(() => {
+              .onClick((): void => {
                 this.triggerLoadOlderPreservingAnchor(true);
-                this.store.triggerHaptic('selection');
+                this.store.triggerHapticPreset('selection');
               })
             }
           }
-          .position({ x: 0, y: 0 })
+          .position({
+            x: 0,
+            y: this.store.stageLoadingOlder && !this.loadOlderBarAtTopBand
+              ? Math.max(0, this.topHeaderInsetVp) + OrbitTokens.HEADER_FEATHER_TAIL_VP + OrbitTokens.SPACE_XS
+              : Math.max(0, this.topHeaderInsetVp)
+          })
           .width('100%')
-          .height(OrbitTokens.HIT_MIN)
+          .constraintSize({
+            minHeight: this.store.stageLoadingOlder && !this.loadOlderBarAtTopBand
+              ? OrbitTokens.CONTROL_PILL_SM
+              : OrbitTokens.HIT_MIN
+          })
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
-          .hitTestBehavior(HitTestMode.Transparent)
+          .hitTestBehavior(this.store.stageLoadingOlder ? HitTestMode.None : HitTestMode.Transparent)
           .zIndex(2)
         }
 
@@ -1868,35 +2283,53 @@ export struct StreamStage {
           state: BarState.Auto
         })
           .height('100%')
-          .padding({ bottom: this.bottomDockInsetVp })
+          .padding({
+            top: Math.max(0, this.topHeaderInsetVp),
+            bottom: this.bottomDockInsetVp
+          })
           .position({ right: 0, top: 0 })
           .zIndex(3)
       }
       .width('100%')
       .height('100%')
-      .onAreaChange((oldArea: Area, newArea: Area) => {
+      .onAreaChange((oldArea: Area, newArea: Area): void => {
         const prevH = Number(oldArea.height);
         const nextH = Number(newArea.height);
         if (
+          Number.isFinite(prevH) &&
+          Number.isFinite(nextH) &&
           prevH > 0 &&
           nextH > 0 &&
           nextH < prevH - 4 &&
           this.atBottomEdge &&
+          !this.hasUserScrolledUp &&
+          !this.isApplyingOlderAnchor &&
+          !this.pendingOlderRestoreActive &&
           this.store.stageRows.length > 0
         ) {
-          const lastIdx = this.lastListItemIndex();
           this.isAutoAnchoringResize = true;
-          this.lastVisibleIndex = lastIdx;
-          this.listScroller.scrollToIndex(lastIdx, !this.shellStore.reducedMotion, ScrollAlign.END);
+          this.scrollToBottomSafely(false);
           if (this.resizeTimerId !== -1) {
             clearTimeout(this.resizeTimerId);
           }
-          this.resizeTimerId = setTimeout(() => {
-            if (this.atBottomEdge && this.store.stageRows.length > 0) {
-              this.listScroller.scrollEdge(Edge.Bottom);
-            }
-            this.isAutoAnchoringResize = false;
+          const expectedKey = this.activeSessionListKey;
+          this.resizeTimerId = setTimeout((): void => {
             this.resizeTimerId = -1;
+            this.isAutoAnchoringResize = false;
+            if (
+              this.activeSessionListKey === expectedKey &&
+              this.atBottomEdge &&
+              !this.hasUserScrolledUp &&
+              !this.isApplyingOlderAnchor &&
+              !this.pendingOlderRestoreActive &&
+              this.store.stageRows.length > 0
+            ) {
+              try {
+                this.listScroller.scrollEdge(Edge.Bottom);
+              } catch (_err) {
+                // Ignore detached scroller during rapid session teardown.
+              }
+            }
           }, 260);
         }
       })

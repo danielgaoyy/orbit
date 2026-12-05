@@ -9,80 +9,238 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
+  OrbitInteractiveRowModifier,
+  OrbitTextModifier,
   OrbitTokens,
   orbitButtonMeta,
-  orbitSpanMetaFont,
+  orbitInteractiveRowBg,
   orbitSpanMonoFont,
   orbitTextMeta,
   orbitTextMono
 } from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton, OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
+import {
+  handleOrbitHorizontalDidScroll,
+  handleOrbitHorizontalScrollTouch,
+  handleOrbitHorizontalWillScroll
+} from '../shell/DrawerGestureLogic';
 import { formatElapsedDurationSec } from './StageFoldLogic';
 
-function iconResourceFromRustKind(iconKind: string): Resource | null {
+export const TRACE_ICON_SLOT_VP: number = 16;
+
+export interface ToolStepIconSpec {
+  isSymbol: boolean;
+  resource: Resource;
+}
+
+const ICON_SPEC_SHELL: ToolStepIconSpec = {
+  isSymbol: false,
+  resource: $r('app.media.ic_lucide_terminal')
+};
+const ICON_SPEC_SUBAGENT: ToolStepIconSpec = {
+  isSymbol: false,
+  resource: $r('app.media.ic_lucide_git_branch')
+};
+const ICON_SPEC_MCP: ToolStepIconSpec = {
+  isSymbol: false,
+  resource: $r('app.media.ic_lucide_plug')
+};
+const ICON_SPEC_FILE_READ: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.doc_text')
+};
+const ICON_SPEC_FILE_EDIT: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.doc_plaintext_and_pencil')
+};
+const ICON_SPEC_FILE_CREATE: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.notepad_badge_plus')
+};
+const ICON_SPEC_SEARCH_FILES: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.doc_text_badge_magnifyingglass')
+};
+const ICON_SPEC_SEARCH_TEXT: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.magnifyingglass')
+};
+const ICON_SPEC_WEB: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.website')
+};
+const ICON_SPEC_TIMER: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.timer')
+};
+const ICON_SPEC_MESSAGE: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.line_message')
+};
+const ICON_SPEC_PLAN: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.list_checkmark')
+};
+const ICON_SPEC_GENERIC: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.wrench_and_screwdriver')
+};
+const ICON_SPEC_FILE_LINK: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.doc_text_badge_arrow_right')
+};
+export const STAGE_ALERT_ICON_SPEC: ToolStepIconSpec = {
+  isSymbol: true,
+  resource: $r('sys.symbol.exclamationmark_triangle')
+};
+
+const TOOL_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
+  Color.Transparent,
+  ORBIT_COLOR.headerBtnPressed,
+  true
+);
+
+// Cached chrome-capped (1.45x) monospace text modifiers matching sibling orbitTextMeta chrome scale.
+const TOOL_MONO_PRIMARY_CHROME_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgPrimary,
+  FontWeight.Medium,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+const TOOL_MONO_SECONDARY_CHROME_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgSecondary,
+  FontWeight.Normal,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+const TOOL_MONO_MUTED_CHROME_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgMuted,
+  FontWeight.Normal,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+const TOOL_MONO_DIRECT_CHROME_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.statusDirect,
+  FontWeight.Medium,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+const TOOL_MONO_DANGER_CHROME_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.statusDanger,
+  FontWeight.Medium,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+const TOOL_MONO_DANGER_NORMAL_CHROME_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.statusDanger,
+  FontWeight.Normal,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+
+// Expands 32vp (`CONTROL_PILL_MD`) capsule pills symmetrically to 40vp (`HIT_COMPACT`) vertical hit area.
+const CAPSULE_PILL_HIT_REGION: Rectangle = {
+  x: 0,
+  y: -OrbitTokens.SPACE_XS,
+  width: '100%',
+  height: OrbitTokens.HIT_COMPACT
+};
+
+function isFilePathStepKind(kind: string): boolean {
+  return (
+    kind === 'file_read' ||
+    kind === 'read' ||
+    kind === 'file_edit' ||
+    kind === 'edit' ||
+    kind === 'file_create' ||
+    kind === 'create' ||
+    kind === 'write'
+  );
+}
+
+function isFileDiffStepKind(kind: string): boolean {
+  return (
+    kind === 'edit' ||
+    kind === 'create' ||
+    kind === 'file_edit' ||
+    kind === 'file_create' ||
+    kind === 'write'
+  );
+}
+
+function iconSpecFromRustKind(iconKind: string): ToolStepIconSpec | null {
   if (iconKind === 'shell') {
-    return $r('app.media.ic_lucide_terminal');
+    return ICON_SPEC_SHELL;
   }
   if (iconKind === 'file_create') {
-    return $r('app.media.ic_lucide_file_plus_2');
+    return ICON_SPEC_FILE_CREATE;
   }
   if (iconKind === 'file_edit') {
-    return $r('app.media.ic_lucide_file_pen_line');
+    return ICON_SPEC_FILE_EDIT;
   }
   if (iconKind === 'file_read') {
-    return $r('app.media.ic_lucide_file_text');
+    return ICON_SPEC_FILE_READ;
   }
   if (iconKind === 'web') {
-    return $r('app.media.ic_lucide_globe');
+    return ICON_SPEC_WEB;
   }
   if (iconKind === 'search_files') {
-    return $r('app.media.ic_lucide_file_search');
+    return ICON_SPEC_SEARCH_FILES;
   }
   if (iconKind === 'search_text') {
-    return $r('app.media.ic_lucide_search');
+    return ICON_SPEC_SEARCH_TEXT;
   }
   if (iconKind === 'subagent') {
-    return $r('app.media.ic_lucide_git_branch');
+    return ICON_SPEC_SUBAGENT;
   }
   if (iconKind === 'timer') {
-    return $r('app.media.ic_lucide_timer');
+    return ICON_SPEC_TIMER;
   }
   if (iconKind === 'message') {
-    return $r('app.media.ic_lucide_message_square_text');
+    return ICON_SPEC_MESSAGE;
   }
   if (iconKind === 'plan') {
-    return $r('app.media.ic_lucide_list_todo');
+    return ICON_SPEC_PLAN;
   }
   if (iconKind === 'mcp') {
-    return $r('app.media.ic_lucide_plug');
+    return ICON_SPEC_MCP;
   }
   if (iconKind === 'generic') {
-    return $r('app.media.ic_lucide_wrench');
+    return ICON_SPEC_GENERIC;
   }
   return null;
 }
 
-export function resolveToolStepSymbol(desc: ToolStepDescriptorDto | null, toolName: string = ''): Resource {
+export function resolveToolStepIconSpec(
+  desc: ToolStepDescriptorDto | null,
+  toolName: string = ''
+): ToolStepIconSpec {
   if (desc !== null && desc.icon_kind !== undefined && desc.icon_kind.length > 0) {
-    const resolved = iconResourceFromRustKind(desc.icon_kind);
+    const resolved: ToolStepIconSpec | null = iconSpecFromRustKind(desc.icon_kind);
     if (resolved !== null) {
       return resolved;
     }
   }
-  const lowerTool = toolName.trim().toLowerCase();
-  const lowerVerb = desc !== null ? desc.verb.trim().toLowerCase() : '';
+  const lowerTool: string = toolName.trim().toLowerCase();
+  const lowerVerb: string = desc !== null ? desc.verb.trim().toLowerCase() : '';
   if (desc !== null) {
     if (desc.kind === 'shell') {
-      return $r('app.media.ic_lucide_terminal');
+      return ICON_SPEC_SHELL;
     }
     if (desc.kind === 'file_create' || desc.kind === 'create' || desc.kind === 'write') {
-      return $r('app.media.ic_lucide_file_plus_2');
+      return ICON_SPEC_FILE_CREATE;
     }
     if (desc.kind === 'file_edit' || desc.kind === 'edit') {
-      return $r('app.media.ic_lucide_file_pen_line');
+      return ICON_SPEC_FILE_EDIT;
     }
     if (desc.kind === 'file_read' || desc.kind === 'read') {
-      return $r('app.media.ic_lucide_file_text');
+      return ICON_SPEC_FILE_READ;
     }
     if (desc.kind === 'search') {
       if (
@@ -92,29 +250,29 @@ export function resolveToolStepSymbol(desc: ToolStepDescriptorDto | null, toolNa
         lowerVerb.includes('web') ||
         lowerVerb.includes('fetch')
       ) {
-        return $r('app.media.ic_lucide_globe');
+        return ICON_SPEC_WEB;
       }
       if (lowerTool.includes('glob') || lowerTool.includes('find_by_name') || lowerVerb.includes('find file')) {
-        return $r('app.media.ic_lucide_file_search');
+        return ICON_SPEC_SEARCH_FILES;
       }
-      return $r('app.media.ic_lucide_search');
+      return ICON_SPEC_SEARCH_TEXT;
     }
     if (desc.kind === 'subagent') {
-      return $r('app.media.ic_lucide_git_branch');
+      return ICON_SPEC_SUBAGENT;
     }
     if (desc.kind === 'timer') {
-      return $r('app.media.ic_lucide_timer');
+      return ICON_SPEC_TIMER;
     }
   }
   if (lowerTool.includes('timer') || lowerTool.includes('schedule')) {
-    return $r('app.media.ic_lucide_timer');
+    return ICON_SPEC_TIMER;
   }
   if (
     lowerTool.includes('send_message') ||
     lowerTool.includes('message_peer') ||
     lowerTool.includes('send_agent_prompt')
   ) {
-    return $r('app.media.ic_lucide_message_square_text');
+    return ICON_SPEC_MESSAGE;
   }
   if (
     lowerTool.includes('todo') ||
@@ -123,15 +281,50 @@ export function resolveToolStepSymbol(desc: ToolStepDescriptorDto | null, toolNa
     lowerVerb.includes('plan') ||
     lowerVerb.includes('todo')
   ) {
-    return $r('app.media.ic_lucide_list_todo');
+    return ICON_SPEC_PLAN;
   }
   if (lowerTool.startsWith('mcp_') || lowerTool.includes('mcp')) {
-    return $r('app.media.ic_lucide_plug');
+    return ICON_SPEC_MCP;
   }
   if (lowerTool.includes('web') || lowerTool.includes('fetch')) {
-    return $r('app.media.ic_lucide_globe');
+    return ICON_SPEC_WEB;
   }
-  return $r('app.media.ic_lucide_wrench');
+  return ICON_SPEC_GENERIC;
+}
+
+export function resolveToolStepSymbol(desc: ToolStepDescriptorDto | null, toolName: string = ''): Resource {
+  return resolveToolStepIconSpec(desc, toolName).resource;
+}
+
+@ComponentV2
+export struct StageToolStepGlyph {
+  @Param @Require spec: ToolStepIconSpec;
+  @Param iconSize: number = 13;
+  @Param iconColor: ResourceColor = ORBIT_COLOR.fgMuted;
+  @Param slotSize: number = TRACE_ICON_SLOT_VP;
+  @Param slotHeight: number = 0;
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.spec.isSymbol) {
+        SymbolGlyph(this.spec.resource)
+          .fontSize(this.iconSize)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([this.iconColor])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      } else {
+        OrbitIcon({
+          icon: this.spec.resource,
+          iconSize: this.iconSize,
+          iconColor: this.iconColor
+        })
+      }
+    }
+    .width(this.slotSize)
+    .height(this.slotHeight > 0 ? this.slotHeight : this.slotSize)
+    .flexShrink(0)
+  }
 }
 
 interface MiniDiffPreviewRow {
@@ -153,6 +346,7 @@ export struct StageToolRow {
 
   @Local private userToggled: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly diffHScroller: Scroller = new Scroller();
 
   private get effectiveHostId(): string {
     return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId;
@@ -198,8 +392,56 @@ export struct StageToolRow {
     return this.item.detailExpanded || this.item.isTrailingFailure;
   }
 
+  @Computed
+  get isRowInteractive(): boolean {
+    if (this.hasExpandableDetail) {
+      return true;
+    }
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    if (desc === null) {
+      return false;
+    }
+    if (
+      (desc.kind === 'read' || desc.kind === 'file_read') &&
+      desc.open_path !== null &&
+      desc.open_path.length > 0
+    ) {
+      return true;
+    }
+    if (isFileDiffStepKind(desc.kind) && this.firstDiffFilePath.length > 0) {
+      return true;
+    }
+    if (desc.kind === 'subagent') {
+      return true;
+    }
+    return false;
+  }
+
+  @Computed
+  get toolIconSpec(): ToolStepIconSpec {
+    return resolveToolStepIconSpec(this.item.stepDescriptor, this.item.title);
+  }
+
+  @Computed
+  get descriptorSecondaryMeta(): string {
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    if (desc === null || desc.secondary_meta === null) {
+      return '';
+    }
+    return desc.secondary_meta;
+  }
+
+  @Computed
+  get descriptorNonZeroExitCode(): number | null {
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    if (desc === null || desc.exit_code === null || desc.exit_code === 0) {
+      return null;
+    }
+    return desc.exit_code;
+  }
+
   private handleRowTap(): void {
-    const desc = this.item.stepDescriptor;
+    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
     if (!this.hasExpandableDetail) {
       if (desc !== null) {
         if (
@@ -215,10 +457,7 @@ export struct StageToolRow {
           this.store.triggerHapticPreset('selection');
           return;
         }
-        if (
-          (desc.kind === 'edit' || desc.kind === 'create' || desc.kind === 'file_edit') &&
-          this.firstDiffFilePath.length > 0
-        ) {
+        if (isFileDiffStepKind(desc.kind) && this.firstDiffFilePath.length > 0) {
           this.store.openGitInspector(
             this.firstDiffFilePath,
             this.cwd.trim().length > 0 ? this.cwd : undefined,
@@ -241,11 +480,12 @@ export struct StageToolRow {
   }
 
   private toggleExpanded(): void {
-    const nextState = !this.effectiveExpanded;
-    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
-      this.userToggled = true;
-      this.item.detailExpanded = nextState;
-    });
+    const nextState: boolean = !this.effectiveExpanded;
+    // Apply disclosure state directly without UIContext.animateTo:
+    // animated ListItem height changes inside List.maintainVisibleContentPosition(true)
+    // can cause ArkUI List to jump the scroll viewport backward by multiple screens.
+    this.userToggled = true;
+    this.item.detailExpanded = nextState;
     this.store.triggerHapticPreset('selection');
   }
 
@@ -369,161 +609,233 @@ export struct StageToolRow {
   }
 
   @Builder
-  private renderDescriptorRow() {
+  private renderDescriptorRowContent() {
     if (this.item.stepDescriptor !== null) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        if (
-          this.item.isTrailingFailure ||
-          this.item.stepDescriptor.is_failed ||
-          this.item.stepDescriptor.is_denied
-        ) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_triangle_alert'),
-            iconSize: 13,
-            iconColor: ORBIT_COLOR.statusDanger
-          })
-        } else {
-          OrbitIcon({
-            icon: resolveToolStepSymbol(this.item.stepDescriptor, this.item.title),
-            iconSize: 13,
-            iconColor: this.item.stepDescriptor.is_running
-              ? ORBIT_COLOR.fgSecondary
-              : ORBIT_COLOR.fgMuted
-          })
-        }
+      if (
+        this.item.isTrailingFailure ||
+        this.item.stepDescriptor.is_failed ||
+        this.item.stepDescriptor.is_denied
+      ) {
+        StageToolStepGlyph({
+          spec: STAGE_ALERT_ICON_SPEC,
+          iconSize: 13,
+          iconColor: ORBIT_COLOR.statusDanger,
+          slotSize: TRACE_ICON_SLOT_VP
+        })
+      } else {
+        StageToolStepGlyph({
+          spec: this.toolIconSpec,
+          iconSize: 13,
+          iconColor: this.item.stepDescriptor.is_running
+            ? ORBIT_COLOR.fgSecondary
+            : ORBIT_COLOR.fgMuted,
+          slotSize: TRACE_ICON_SLOT_VP
+        })
+      }
 
-        Text() {
-          Span(this.item.stepDescriptor.verb)
-            .font(orbitSpanMetaFont(FontWeight.Medium))
-            .fontColor(
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        Text(this.item.stepDescriptor.verb)
+          .attributeModifier(
+            orbitTextMeta(
               this.item.stepDescriptor.is_failed || this.item.stepDescriptor.is_denied
                 ? ORBIT_COLOR.statusDanger
-                : ORBIT_COLOR.fgSecondary
-            )
-          if (this.item.stepDescriptor.target.length > 0) {
-            Span(`  ${this.item.stepDescriptor.target}`)
-              .font(orbitSpanMonoFont(FontWeight.Medium))
-              .fontColor(
-                this.item.stepDescriptor.is_failed || this.item.stepDescriptor.is_denied
-                  ? ORBIT_COLOR.statusDanger
-                  : ORBIT_COLOR.fgPrimary
-              )
-          }
-          if (
-            this.item.stepDescriptor.secondary_meta !== null &&
-            this.item.stepDescriptor.secondary_meta.length > 0
-          ) {
-            Span(`  ${this.item.stepDescriptor.secondary_meta}`)
-              .font(orbitSpanMetaFont())
-              .fontColor(ORBIT_COLOR.fgMuted)
-          }
-        }
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-
-        if (this.liveStepElapsedLabel.length > 0) {
-          Text(this.liveStepElapsedLabel)
-            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
-        } else if (
-          this.item.stepDescriptor.additions > 0 ||
-          this.item.stepDescriptor.deletions > 0
-        ) {
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            if (this.item.stepDescriptor.additions > 0) {
-              Text(`+${this.item.stepDescriptor.additions}`)
-                .attributeModifier(
-                  orbitTextMeta(ORBIT_COLOR.statusDirect, FontWeight.Medium)
-                )
-            }
-            if (this.item.stepDescriptor.deletions > 0) {
-              Text(`-${this.item.stepDescriptor.deletions}`)
-                .attributeModifier(
-                  orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Medium)
-                )
-            }
-          }
-        } else if (
-          this.item.stepDescriptor.exit_code !== null &&
-          this.item.stepDescriptor.exit_code !== 0
-        ) {
-          Text(`exit ${this.item.stepDescriptor.exit_code}`)
-            .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDanger, FontWeight.Medium))
-        }
-
-        if (this.hasExpandableDetail) {
-          OrbitDisclosureChevron({
-            expanded: this.effectiveExpanded,
-            iconSize: 12,
-            slotSize: 16,
-            iconColor: ORBIT_COLOR.fgMuted
-          })
-        } else if (
-          (this.item.stepDescriptor.kind === 'read' ||
-            this.item.stepDescriptor.kind === 'file_read') &&
-          this.item.stepDescriptor.open_path !== null &&
-          this.item.stepDescriptor.open_path.length > 0
-        ) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_file_symlink'),
-            iconSize: 12,
-            iconColor: ORBIT_COLOR.fgMuted
-          })
-        }
-      }
-      .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
-      .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
-      .alignItems(VerticalAlign.Center)
-      .onClick(() => {
-        this.handleRowTap();
-      })
-    } else {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        if (this.item.isTrailingFailure || this.item.status === 'failed' || this.item.status === 'denied') {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_triangle_alert'),
-            iconSize: 13,
-            iconColor: ORBIT_COLOR.statusDanger
-          })
-        } else {
-          OrbitIcon({
-            icon: resolveToolStepSymbol(null, this.item.title),
-            iconSize: 13,
-            iconColor: ORBIT_COLOR.fgMuted
-          })
-        }
-        Text(this.item.title.length > 0 ? this.item.title : 'Tool step')
-          .attributeModifier(
-            orbitTextMono(
-              this.item.status === 'failed' || this.item.status === 'denied'
-                ? ORBIT_COLOR.statusDanger
-                : ORBIT_COLOR.fgSecondary
+                : ORBIT_COLOR.fgSecondary,
+              FontWeight.Medium
             )
           )
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-        if (this.liveStepElapsedLabel.length > 0) {
-          Text(this.liveStepElapsedLabel)
-            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+          .flexShrink(this.item.stepDescriptor.target.length > 0 ? 0 : 1)
+
+        if (this.item.stepDescriptor.target.length > 0) {
+          Text(this.item.stepDescriptor.target)
+            .attributeModifier(
+              this.item.stepDescriptor.is_failed || this.item.stepDescriptor.is_denied
+                ? TOOL_MONO_DANGER_CHROME_MOD
+                : TOOL_MONO_PRIMARY_CHROME_MOD
+            )
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .ellipsisMode(
+              isFilePathStepKind(this.item.stepDescriptor.kind)
+                ? EllipsisMode.CENTER
+                : EllipsisMode.END
+            )
+            .flexShrink(1)
         }
-        if (this.hasExpandableDetail) {
-          OrbitDisclosureChevron({
-            expanded: this.effectiveExpanded,
-            iconSize: 12,
-            slotSize: 16,
-            iconColor: ORBIT_COLOR.fgMuted
-          })
+
+        if (this.descriptorSecondaryMeta.length > 0) {
+          Text(this.descriptorSecondaryMeta)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(this.descriptorSecondaryMeta.length <= 16 ? 0 : 1)
         }
       }
-      .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
-      .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
       .alignItems(VerticalAlign.Center)
-      .onClick(() => {
-        this.handleRowTap();
+      .layoutWeight(1)
+
+      if (this.liveStepElapsedLabel.length > 0) {
+        Text(this.liveStepElapsedLabel)
+          .attributeModifier(TOOL_MONO_MUTED_CHROME_MOD)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .flexShrink(0)
+      } else if (
+        this.item.stepDescriptor.additions > 0 ||
+        this.item.stepDescriptor.deletions > 0
+      ) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          if (this.item.stepDescriptor.additions > 0) {
+            Text(`+${this.item.stepDescriptor.additions}`)
+              .attributeModifier(TOOL_MONO_DIRECT_CHROME_MOD)
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
+              .flexShrink(0)
+          }
+          if (this.item.stepDescriptor.deletions > 0) {
+            Text(`-${this.item.stepDescriptor.deletions}`)
+              .attributeModifier(TOOL_MONO_DANGER_CHROME_MOD)
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
+              .flexShrink(0)
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+      } else if (this.descriptorNonZeroExitCode !== null) {
+        Text($r('app.string.automations_exit_code', this.descriptorNonZeroExitCode ?? 0))
+          .attributeModifier(TOOL_MONO_DANGER_CHROME_MOD)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .flexShrink(0)
+      }
+
+      if (this.hasExpandableDetail) {
+        OrbitDisclosureChevron({
+          expanded: this.effectiveExpanded,
+          iconSize: 12,
+          slotSize: TRACE_ICON_SLOT_VP,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
+      } else if (
+        (this.item.stepDescriptor.kind === 'read' ||
+          this.item.stepDescriptor.kind === 'file_read') &&
+        this.item.stepDescriptor.open_path !== null &&
+        this.item.stepDescriptor.open_path.length > 0
+      ) {
+        StageToolStepGlyph({
+          spec: ICON_SPEC_FILE_LINK,
+          iconSize: 12,
+          iconColor: ORBIT_COLOR.fgMuted,
+          slotSize: TRACE_ICON_SLOT_VP
+        })
+      }
+    }
+  }
+
+  @Builder
+  private renderFallbackRowContent() {
+    if (this.item.isTrailingFailure || this.item.status === 'failed' || this.item.status === 'denied') {
+      StageToolStepGlyph({
+        spec: STAGE_ALERT_ICON_SPEC,
+        iconSize: 13,
+        iconColor: ORBIT_COLOR.statusDanger,
+        slotSize: TRACE_ICON_SLOT_VP
       })
+    } else {
+      StageToolStepGlyph({
+        spec: this.toolIconSpec,
+        iconSize: 13,
+        iconColor: ORBIT_COLOR.fgMuted,
+        slotSize: TRACE_ICON_SLOT_VP
+      })
+    }
+    Text(this.item.title.length > 0 ? this.item.title : $r('app.string.timeline_type_tool'))
+      .attributeModifier(
+        this.item.status === 'failed' || this.item.status === 'denied'
+          ? TOOL_MONO_DANGER_NORMAL_CHROME_MOD
+          : TOOL_MONO_SECONDARY_CHROME_MOD
+      )
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .layoutWeight(1)
+    if (this.liveStepElapsedLabel.length > 0) {
+      Text(this.liveStepElapsedLabel)
+        .attributeModifier(TOOL_MONO_MUTED_CHROME_MOD)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+    }
+    if (this.hasExpandableDetail) {
+      OrbitDisclosureChevron({
+        expanded: this.effectiveExpanded,
+        iconSize: 12,
+        slotSize: TRACE_ICON_SLOT_VP,
+        iconColor: ORBIT_COLOR.fgMuted
+      })
+    }
+  }
+
+  @Builder
+  private renderDescriptorRow() {
+    if (this.item.stepDescriptor !== null) {
+      if (this.isRowInteractive) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          this.renderDescriptorRowContent()
+        }
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .borderRadius(OrbitTokens.RADIUS_SM)
+        .attributeModifier(TOOL_ROW_PRESS_BG_MOD)
+        .hoverEffect(HoverEffect.Highlight)
+        .alignItems(VerticalAlign.Center)
+        .onClick((): void => {
+          this.handleRowTap();
+        })
+      } else {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          this.renderDescriptorRowContent()
+        }
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .borderRadius(OrbitTokens.RADIUS_SM)
+        .backgroundColor(Color.Transparent)
+        .hoverEffect(HoverEffect.None)
+        .hitTestBehavior(HitTestMode.None)
+        .alignItems(VerticalAlign.Center)
+      }
+    } else {
+      if (this.isRowInteractive) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          this.renderFallbackRowContent()
+        }
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .borderRadius(OrbitTokens.RADIUS_SM)
+        .attributeModifier(TOOL_ROW_PRESS_BG_MOD)
+        .hoverEffect(HoverEffect.Highlight)
+        .alignItems(VerticalAlign.Center)
+        .onClick((): void => {
+          this.handleRowTap();
+        })
+      } else {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          this.renderFallbackRowContent()
+        }
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+        .borderRadius(OrbitTokens.RADIUS_SM)
+        .backgroundColor(Color.Transparent)
+        .hoverEffect(HoverEffect.None)
+        .hitTestBehavior(HitTestMode.None)
+        .alignItems(VerticalAlign.Center)
+      }
     }
   }
 
@@ -533,7 +845,7 @@ export struct StageToolRow {
       // Scrollbar flush-edge invariant: keep outer bordered box unpadded and place padding
       // inside `Scroll()` content so scrollbars always render flush against the box edge.
       Column({ space: 0 }) {
-        Scroll() {
+        Scroll(this.diffHScroller) {
           Column({ space: 2 }) {
             ForEach(
               this.miniDiffPreviewRows,
@@ -549,33 +861,43 @@ export struct StageToolRow {
                     })
                     .maxLines(1)
                 } else if (row.line !== null) {
-                  Text(
-                    row.line.kind === 'hunk_header' || row.line.kind === 'meta'
-                      ? row.line.content
-                      : `${row.line.kind === 'added' ? '+' : row.line.kind === 'removed' ? '-' : ' '} ${row.line.content}`
-                  )
-                    .attributeModifier(
-                      orbitTextMono(
+                  if (row.line.kind === 'hunk_header' || row.line.kind === 'meta') {
+                    Text(row.line.content)
+                      .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
+                      .constraintSize({ minWidth: '100%' })
+                      .copyOption(CopyOptions.LocalDevice)
+                      .backgroundColor(Color.Transparent)
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                      .maxLines(1)
+                  } else {
+                    Text() {
+                      Span(
                         row.line.kind === 'added'
-                          ? ORBIT_COLOR.statusDirect
-                          : row.line.kind === 'removed'
-                            ? ORBIT_COLOR.statusDanger
-                            : row.line.kind === 'hunk_header' || row.line.kind === 'meta'
-                              ? ORBIT_COLOR.fgMuted
-                              : ORBIT_COLOR.fgSecondary
+                          ? '+ '
+                          : (row.line.kind === 'removed' ? '- ' : '  ')
                       )
-                    )
+                        .font(orbitSpanMonoFont(FontWeight.Medium))
+                        .fontColor(
+                          row.line.kind === 'added'
+                            ? ORBIT_COLOR.statusDirect
+                            : (row.line.kind === 'removed' ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted)
+                        )
+                      Span(row.line.content)
+                        .font(orbitSpanMonoFont(FontWeight.Normal))
+                        .fontColor(ORBIT_COLOR.fgPrimary)
+                    }
+                    .fontSize(OrbitTokens.FONT_META)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
                     .constraintSize({ minWidth: '100%' })
                     .copyOption(CopyOptions.LocalDevice)
                     .backgroundColor(
                       row.line.kind === 'added'
                         ? ORBIT_COLOR.diffAddedBg
-                        : row.line.kind === 'removed'
-                          ? ORBIT_COLOR.diffRemovedBg
-                          : Color.Transparent
+                        : (row.line.kind === 'removed' ? ORBIT_COLOR.diffRemovedBg : Color.Transparent)
                     )
                     .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                     .maxLines(1)
+                  }
                 }
               },
               (row: MiniDiffPreviewRow): string => row.key
@@ -587,6 +909,17 @@ export struct StageToolRow {
         }
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Auto)
+        .onTouch((event: TouchEvent): void => {
+          handleOrbitHorizontalScrollTouch(event, this.diffHScroller);
+        })
+        .onWillScroll(
+          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+            handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
+          }
+        )
+        .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+          handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        })
         .width('100%')
 
         Row({ space: OrbitTokens.SPACE_SM }) {
@@ -599,11 +932,20 @@ export struct StageToolRow {
               .attributeModifier(
                 orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
               )
-              .height(OrbitTokens.CONTROL_PILL_SM)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .constraintSize({
+                minWidth: OrbitTokens.HIT_COMPACT,
+                minHeight: OrbitTokens.CONTROL_PILL_MD
+              })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
               .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-              .onClick(() => {
-                const openPath = this.item.stepDescriptor?.open_path ?? null;
+              .responseRegion(CAPSULE_PILL_HIT_REGION)
+              .onClick((): void => {
+                const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
                 if (openPath !== null) {
                   if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
                     this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, openPath);
@@ -615,18 +957,28 @@ export struct StageToolRow {
           }
           OrbitCopyIconButton({
             content: this.fullStepSnippet,
-            toastLabel: 'Copied diff snippet',
+            toastLabel: $r('app.string.toast_copied_clipboard'),
             accessibilityLabel: $r('app.string.action_copy'),
-            buttonSize: OrbitTokens.CONTROL_PILL_SM,
+            buttonSize: OrbitTokens.CONTROL_PILL_MD,
+            minHitSize: OrbitTokens.HIT_COMPACT,
             iconSize: 13
           })
           Button($r('app.string.sidebar_fullDiff'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
               orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
             )
-            .height(OrbitTokens.CONTROL_PILL_SM)
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-            .onClick(() => {
+            .constraintSize({
+              minWidth: OrbitTokens.HIT_COMPACT,
+              minHeight: OrbitTokens.CONTROL_PILL_MD
+            })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .responseRegion(CAPSULE_PILL_HIT_REGION)
+            .onClick((): void => {
               this.store.openGitInspector(
                 this.firstDiffFilePath,
                 this.cwd.trim().length > 0 ? this.cwd : undefined,
@@ -639,12 +991,13 @@ export struct StageToolRow {
           left: OrbitTokens.SPACE_SM,
           right: OrbitTokens.SPACE_SM,
           top: OrbitTokens.SPACE_XS,
-          bottom: OrbitTokens.SPACE_SM
+          bottom: OrbitTokens.SPACE_XS
         })
         .border({
           width: { top: OrbitTokens.HAIRLINE },
           color: ORBIT_COLOR.hairline
         })
+        .alignItems(VerticalAlign.Center)
         .justifyContent(FlexAlign.End)
       }
       .width('100%')
@@ -662,16 +1015,25 @@ export struct StageToolRow {
           this.item.stepDescriptor.open_path !== null &&
           this.item.stepDescriptor.open_path.length > 0
         ) {
-          Row({ space: OrbitTokens.SPACE_XS }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
             Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(
                 orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
               )
-              .height(OrbitTokens.CONTROL_PILL_SM)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .constraintSize({
+                minWidth: OrbitTokens.HIT_COMPACT,
+                minHeight: OrbitTokens.CONTROL_PILL_MD
+              })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
               .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-              .onClick(() => {
-                const openPath = this.item.stepDescriptor?.open_path ?? null;
+              .responseRegion(CAPSULE_PILL_HIT_REGION)
+              .onClick((): void => {
+                const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
                 if (openPath !== null) {
                   if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
                     this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, openPath);
@@ -683,9 +1045,10 @@ export struct StageToolRow {
             Blank()
             OrbitCopyIconButton({
               content: this.fullStepSnippet,
-              toastLabel: 'Copied step detail',
+              toastLabel: $r('app.string.toast_copied_clipboard'),
               accessibilityLabel: $r('app.string.action_copy'),
-              buttonSize: OrbitTokens.CONTROL_PILL_SM,
+              buttonSize: OrbitTokens.CONTROL_PILL_MD,
+              minHitSize: OrbitTokens.HIT_COMPACT,
               iconSize: 13
             })
           }
@@ -731,7 +1094,7 @@ export struct StageToolRow {
                   left: OrbitTokens.SPACE_SM,
                   top: OrbitTokens.SPACE_SM,
                   bottom: OrbitTokens.SPACE_SM,
-                  right: OrbitTokens.CONTROL_PILL_SM + OrbitTokens.SPACE_MD
+                  right: OrbitTokens.CONTROL_PILL_MD + OrbitTokens.SPACE_LG
                 })
                 .copyOption(CopyOptions.LocalDevice)
             }
@@ -746,9 +1109,10 @@ export struct StageToolRow {
 
             OrbitCopyIconButton({
               content: this.fullStepSnippet,
-              toastLabel: 'Copied step detail',
+              toastLabel: $r('app.string.toast_copied_clipboard'),
               accessibilityLabel: $r('app.string.action_copy'),
-              buttonSize: OrbitTokens.CONTROL_PILL_SM,
+              buttonSize: OrbitTokens.CONTROL_PILL_MD,
+              minHitSize: OrbitTokens.HIT_COMPACT,
               iconSize: 13
             })
               .margin({ top: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
@@ -788,31 +1152,52 @@ export struct StageToolRow {
       }
 
       if (this.item.showStallBanner) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_triangle_alert'),
-            iconSize: 13,
-            iconColor: ORBIT_COLOR.statusWarning
-          })
-          Text($r('app.string.stage_stalled_hint'))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+        Column({ space: OrbitTokens.SPACE_SM }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            StageToolStepGlyph({
+              spec: STAGE_ALERT_ICON_SPEC,
+              iconSize: 13,
+              iconColor: ORBIT_COLOR.statusWarning,
+              slotSize: TRACE_ICON_SLOT_VP,
+              slotHeight: OrbitTokens.LINE_HEIGHT_META
+            })
+            Text($r('app.string.stage_stalled_hint'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+              .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Top)
+
           if (this.allowInterrupt) {
-            Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
-              )
-              .height(OrbitTokens.CONTROL_PILL_SM)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
-              .onClick(() => {
-                this.store.interruptAndContinueCurrentAgent(
-                  this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
-                  this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
-                );
-              })
+            Row() {
+              Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
+                )
+                .constraintSize({
+                  minWidth: OrbitTokens.HIT_COMPACT,
+                  minHeight: OrbitTokens.CONTROL_PILL_MD
+                })
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_MD,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
+                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
+                .responseRegion(CAPSULE_PILL_HIT_REGION)
+                .onClick((): void => {
+                  this.store.interruptAndContinueCurrentAgent(
+                    this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+                    this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
+                  );
+                })
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.End)
           }
         }
         .width('100%')
@@ -825,7 +1210,7 @@ export struct StageToolRow {
         .backgroundColor(ORBIT_COLOR.statusWarningSoft)
         .borderRadius(OrbitTokens.RADIUS_SM)
         .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-        .alignItems(VerticalAlign.Center)
+        .alignItems(HorizontalAlign.Start)
       }
     }
     .alignItems(HorizontalAlign.Start)

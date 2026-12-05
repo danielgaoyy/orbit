@@ -13,7 +13,10 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { OrbitIcon } from '../common/OrbitCommonControls';
-import { resolveSidePanelKindSymbol } from './OrbitSidePanelTabBar';
+import {
+  isSidePanelKindSystemSymbol,
+  resolveSidePanelKindSymbol
+} from './OrbitSidePanelTabBar';
 
 interface OrbitLaunchpadTile {
   kind: OrbitSidePanelKind;
@@ -84,6 +87,7 @@ export struct OrbitSidePanelLaunchpad {
   @Param boundHostId: string = '';
   @Param boundAgentId: string | null = null;
   @Param boundCwd: string | null = null;
+  @Param compactSheetMode: boolean = false;
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
@@ -148,9 +152,11 @@ export struct OrbitSidePanelLaunchpad {
   build() {
     Scroll() {
       Column({ space: OrbitTokens.SPACE_MD }) {
-        Column({ space: 2 }) {
-          Text($r('app.string.side_panel_launchpad_title'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
+          if (!this.compactSheetMode) {
+            Text($r('app.string.side_panel_launchpad_title'))
+              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+          }
           Text($r('app.string.side_panel_launchpad_subtitle'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
         }
@@ -160,15 +166,28 @@ export struct OrbitSidePanelLaunchpad {
         Grid() {
           ForEach(
             this.visibleTiles,
-            (tile: OrbitLaunchpadTile) => {
+            (tile: OrbitLaunchpadTile): void => {
               GridItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Column({ space: OrbitTokens.SPACE_SM }) {
-                    OrbitIcon({
-                      icon: resolveSidePanelKindSymbol(tile.kind),
-                      iconSize: 18,
-                      iconColor: this.store.palette.iconPrimary
-                    })
+                    Stack({ alignContent: Alignment.Start }) {
+                      if (isSidePanelKindSystemSymbol(tile.kind)) {
+                        SymbolGlyph(resolveSidePanelKindSymbol(tile.kind))
+                          .fontSize(20)
+                          .minFontScale(1)
+                          .maxFontScale(1)
+                          .fontColor([this.store.palette.iconPrimary])
+                          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                      } else {
+                        OrbitIcon({
+                          icon: resolveSidePanelKindSymbol(tile.kind),
+                          iconSize: 18,
+                          iconColor: this.store.palette.iconPrimary
+                        })
+                      }
+                    }
+                    .width(20)
+                    .height(20)
 
                     Column({ space: OrbitTokens.SPACE_MICRO }) {
                       Text(tile.titleRes)
@@ -208,11 +227,13 @@ export struct OrbitSidePanelLaunchpad {
         if (this.canReopenClosed) {
           Button({ type: ButtonType.Normal, stateEffect: true }) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_rotate_ccw'),
-                iconSize: 15,
-                iconColor: this.store.palette.iconSecondary
-              })
+              SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
+                .fontSize(16)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([this.store.palette.iconSecondary])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
               Text($r('app.string.side_panel_reopen_closed'))
                 .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
                 .layoutWeight(1)
@@ -222,7 +243,12 @@ export struct OrbitSidePanelLaunchpad {
           }
           .width('100%')
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
           .borderRadius(OrbitTokens.RADIUS_MD)
           .backgroundColor(this.store.palette.subtleSurface)
           .onClick(() => {

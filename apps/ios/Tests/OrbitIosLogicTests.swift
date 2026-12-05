@@ -1167,7 +1167,14 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
         try checkEqual(allocation.decisionBudget, 0)
         try checkTrue(allocation.planShelfBudget > 0 && allocation.planShelfBudget <= 212)
-        try checkTrue(allocation.autocompleteBudget > 0)
+        try checkEqual(allocation.autocompleteBudget, 0)
+        let typing = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 320, composerHeight: 96, veilHeight: 12,
+            hasDecisions: false, hasPlanShelf: true, isAutocompleteActive: true
+        )
+        try checkEqual(typing.decisionBudget, 0)
+        try checkEqual(typing.autocompleteBudget, 96)
+        try checkEqual(typing.planShelfBudget, 36)
     }
 
     func testDockBudgetsAllocateSpaceForDecisionsAlone() throws {
@@ -1186,17 +1193,46 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         for rowCount in [0, 1, 8, 3, 8, 0] {
             let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
                 viewportHeight: viewportHeight, composerHeight: baseComposerHeight, veilHeight: veilHeight,
-                hasDecisions: true, hasPlanShelf: false
+                hasDecisions: true, hasPlanShelf: false, isAutocompleteActive: rowCount > 0
             )
-            try checkTrue(abs(allocation.autocompleteBudget - 118) < 0.001)
-            try checkTrue(abs(allocation.decisionBudget - 322) < 0.001)
+            try checkEqual(allocation.autocompleteBudget, rowCount > 0 ? 176 : 0)
+            try checkTrue(abs(allocation.decisionBudget - (rowCount > 0 ? 252 : 322)) < 0.001)
             let panel = OrbitDockLayoutLogic.computeAutocompleteListHeight(
                 rowCount: rowCount, rowHeight: 36, padding: 8, maxHeight: allocation.autocompleteBudget
             )
             try checkTrue(panel.height <= allocation.autocompleteBudget)
             if rowCount == 8 {
-                try checkTrue(abs(panel.height - 118) < 0.001)
+                try checkEqual(panel.height, 176)
                 try checkTrue(panel.scrollEnabled)
+            }
+        }
+    }
+
+    func testDockBudgetsShareViewportBetweenAutocompleteAndPlanReview() throws {
+        let cases: [(viewport: CGFloat, composer: CGFloat, veil: CGFloat,
+                     idleDecision: CGFloat, typingDecision: CGFloat, autocomplete: CGFloat)] = [
+            (268, 72, 10, 119, 72, 96),
+            (380, 96, 36, 168, 72, 106.4),
+            (420, 96, 36, 176, 90.4, 117.6),
+            (700, 144, 36, 316.8, 252, 176),
+            (240, 96, 36, 72, 12, 96),
+            (240, 144, 36, 60, 0, 60),
+        ]
+        for entry in cases {
+            for active in [false, true] {
+                let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+                    viewportHeight: entry.viewport, composerHeight: entry.composer, veilHeight: entry.veil,
+                    hasDecisions: true, hasPlanShelf: true, isAutocompleteActive: active
+                )
+                let expectedDecision = active ? entry.typingDecision : entry.idleDecision
+                try checkTrue(abs(allocation.decisionBudget - expectedDecision) < 0.001)
+                try checkTrue(abs(allocation.autocompleteBudget - (active ? entry.autocomplete : 0)) < 0.001)
+                try checkTrue(allocation.planShelfBudget >= 0)
+                try checkTrue(allocation.decisionBudget + allocation.planShelfBudget + allocation.autocompleteBudget
+                    <= entry.viewport - entry.composer - entry.veil)
+                if entry.viewport == 420 {
+                    try checkEqual(allocation.planShelfBudget, active ? 0 : 32)
+                }
             }
         }
     }
@@ -1409,6 +1445,7 @@ enum OrbitLogicCliMain {
             ("testDockBudgetsAllocateSpaceForPlanShelfAlone", suite.testDockBudgetsAllocateSpaceForPlanShelfAlone),
             ("testDockBudgetsAllocateSpaceForDecisionsAlone", suite.testDockBudgetsAllocateSpaceForDecisionsAlone),
             ("testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements", suite.testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements),
+            ("testDockBudgetsShareViewportBetweenAutocompleteAndPlanReview", suite.testDockBudgetsShareViewportBetweenAutocompleteAndPlanReview),
             ("testDockBudgetsHandleZeroHeight", suite.testDockBudgetsHandleZeroHeight),
             ("testRfc3339ParsesUtcFractionsAndLeapDay", suite.testRfc3339ParsesUtcFractionsAndLeapDay),
             ("testRfc3339AppliesSignedOffsetsAcrossDays", suite.testRfc3339AppliesSignedOffsetsAcrossDays),

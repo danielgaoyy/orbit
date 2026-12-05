@@ -188,6 +188,7 @@ public final class OrbitComposerState: ObservableObject {
     @Published public var text: String = "" {
         didSet {
             if oldValue != text {
+                if text.isEmpty && isAutocompleteActive { isAutocompleteActive = false }
                 onDraftMutated?()
                 handleLocalSqliteDraftMutation()
             }
@@ -243,7 +244,12 @@ public final class OrbitComposerState: ObservableObject {
         }
     }
     @Published public var dismissedGoalIds: [String] = []
-    public var isFocused: Bool = false
+    @Published public var isAutocompleteActive: Bool = false
+    public var isFocused: Bool = false {
+        didSet {
+            if !isFocused && isAutocompleteActive { isAutocompleteActive = false }
+        }
+    }
 
     public static let defaultSendBehaviorDefaultsKey = "orbit.ios.defaultSendBehavior"
 
@@ -389,6 +395,7 @@ public final class OrbitComposerState: ObservableObject {
         let scopeChanged = activeSqliteScopeKey != nextKey
 
         if scopeChanged {
+            if isAutocompleteActive { isAutocompleteActive = false }
             sqliteDebounceTask?.cancel()
             sqliteDebounceTask = nil
             if let pending = pendingSqliteSnapshot, store.isCoreReady {
@@ -511,7 +518,10 @@ public final class OrbitComposerState: ObservableObject {
             agentId: hostId == nil ? (agentId ?? resolvedStore.selectedAgentId) : agentId
         ) ?? activeSqliteScopeKey
         guard let targetKey else { return }
-        if targetKey == activeSqliteScopeKey { sqliteHydrationEpoch &+= 1 }
+        if targetKey == activeSqliteScopeKey {
+            if isAutocompleteActive { isAutocompleteActive = false }
+            sqliteHydrationEpoch &+= 1
+        }
         if pendingSqliteSnapshot?.scopeKey == targetKey {
             sqliteDebounceTask?.cancel()
             sqliteDebounceTask = nil

@@ -2471,7 +2471,7 @@ public final class OrbitIosStore: ObservableObject {
                 case "diff", "gitdiff":
                     self.openGitDiff(preferSheet: true)
                 case "pty", "terminal":
-                    self.presentSheetSafely(.pty(hostId: self.selectedHostId, rootCwd: self.activeCwd))
+                    self.openTerminal()
                 case "model", "models", "modelpicker":
                     self.isModelPickerPresented = true
                 case "pair", "qr":
@@ -2922,8 +2922,8 @@ public final class OrbitIosStore: ObservableObject {
                 guard self.selectedHostId == hostId,
                       self.activeSheet?.isPty == true,
                       let core = self.core else { return }
-                let slot = self.currentHostDetail?.activeTerminalSlot ?? 1
-                let terminalId = self.currentHostDetail?.activeTerminalId ?? self.currentHostDetail?.terminals.first?.terminalId
+                guard let detail = self.currentHostDetail, let terminalId = detail.activeTerminalId else { return }
+                let slot = detail.activeTerminalSlot
                 let hostEpoch = self.hostSelectionEpoch
                 let screenGeneration = self.terminalState.screenGeneration
                 let revision = self.terminalState.deltaRevision(hostId: hostId, slot: slot, terminalId: terminalId)
@@ -2944,8 +2944,8 @@ public final class OrbitIosStore: ObservableObject {
                               self.terminalFetchEpoch == epoch, self.hostSelectionEpoch == hostEpoch,
                               self.selectedHostId == hostId, self.activeSheet?.isPty == true,
                               self.terminalState.screenGeneration == screenGeneration,
-                              (self.currentHostDetail?.activeTerminalSlot ?? 1) == slot,
-                              (self.currentHostDetail?.activeTerminalId ?? self.currentHostDetail?.terminals.first?.terminalId) == terminalId,
+                              self.currentHostDetail?.activeTerminalSlot == slot,
+                              self.currentHostDetail?.activeTerminalId == terminalId,
                               let delta else { return }
                         self.terminalState.applyDelta(delta, hostId: hostId, terminalId: terminalId)
                     }
@@ -3236,6 +3236,9 @@ public final class OrbitIosStore: ObservableObject {
 
     private func restoreComposerDraftForCurrentScope() {
         let nextKey = currentComposerScopeKey()
+        if activeComposerScopeKey != nextKey && composerState.isAutocompleteActive {
+            composerState.isAutocompleteActive = false
+        }
         activeComposerScopeKey = nextKey
         isRestoringDraft = true
         defer { isRestoringDraft = false }
@@ -4257,22 +4260,12 @@ public final class OrbitIosStore: ObservableObject {
         if let cwd = cwd, !cwd.isEmpty {
             let changedCwd = switchedHost || !OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd)
             updateActiveWorkspaceCwd(cwd)
-            if changedCwd, let core {
+            if changedCwd {
                 terminalState.setTerminalScreen(nil)
-                let dims = lastTerminalDimensions
-                let hostEpoch = hostSelectionEpoch
-                coreWriteQueue.async { [weak self] in
-                    core.startTerminal(hostId: hid, cwd: cwd, cols: dims.cols, rows: dims.rows)
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.core === core, self.hostSelectionEpoch == hostEpoch,
-                              self.selectedHostId == hid else { return }
-                        self.reloadHostDetail(hid)
-                    }
-                }
             }
         }
         hapticLight()
-        presentSheetSafely(.pty(hostId: hid, rootCwd: activeCwd))
+        presentSheetSafely(.pty(hostId: hid, rootCwd: activeCwd == "~" ? nil : activeCwd))
     }
 
     public func inspectGitDiff(inCwd cwd: String, hostId: String? = nil) {
@@ -6695,10 +6688,6 @@ public final class OrbitIosStore: ObservableObject {
         lastTerminalDimensions = (cols, rows)
         let targetCwd = activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = currentHostDetail
-        let pendingCmd = pendingLaunchPtyCommand
-        let shouldDispatchLaunchCmd = !ptyLaunchCmdDispatched && pendingCmd != nil
-        if shouldDispatchLaunchCmd { ptyLaunchCmdDispatched = true }
-
         coreWriteQueue.async { [weak self] in
             if let detail = detail, !detail.terminals.isEmpty {
                 let matchedTid: String? = {
@@ -6724,17 +6713,27 @@ public final class OrbitIosStore: ObservableObject {
             } else {
                 core.startTerminal(hostId: hid, cwd: targetCwd.isEmpty ? "~" : targetCwd, cols: cols, rows: rows)
             }
+            guard let tid = core.hostDetail(hostId: hid)?.activeTerminalId else { return }
             let screen = core.terminalScreen(hostId: hid)
             let scrollback = core.terminalScrollback(hostId: hid)
             Task { @MainActor [weak self] in
                 guard let self, self.selectedHostId == hid else { return }
-                let tid = self.currentHostDetail?.activeTerminalId ?? self.currentHostDetail?.terminals.first?.terminalId
                 self.terminalState.setTerminalScreen(screen, terminalId: tid, hostId: hid, coreScrollback: scrollback)
             }
         }
 
+        dispatchPendingLaunchPtyCommand()
+    }
+
+    func dispatchPendingLaunchPtyCommand(in slot: UInt8? = nil) {
         #if DEBUG
-        if let cmd = pendingCmd, shouldDispatchLaunchCmd {
+        if let cmd = pendingLaunchPtyCommand, !ptyLaunchCmdDispatched, let core {
+            ptyLaunchCmdDispatched = true
+            if let slot {
+                sendTerminalBytes(Data((cmd + "\n").utf8), slot: slot)
+                pendingLaunchPtyCommand = nil
+                return
+            }
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 600_000_000)
                 guard let self else { return }
@@ -6772,12 +6771,12 @@ public final class OrbitIosStore: ObservableObject {
         let cwd = activeCwd
         coreWriteQueue.async { [weak self] in
             core.startTerminal(hostId: hid, cwd: cwd, cols: dims.cols, rows: dims.rows)
-            let nextScreen = core.terminalScreen(hostId: hid)
-            let scrollback = core.terminalScrollback(hostId: hid)
+            let tid = core.hostDetail(hostId: hid)?.activeTerminalId
+            let nextScreen = tid == nil ? nil : core.terminalScreen(hostId: hid)
+            let scrollback = tid == nil ? [] : core.terminalScrollback(hostId: hid)
             Task { @MainActor [weak self] in
                 guard let self, self.selectedHostId == hid else { return }
                 self.reloadHostDetail(hid)
-                let tid = self.currentHostDetail?.activeTerminalId ?? self.currentHostDetail?.terminals.first?.terminalId
                 self.terminalState.setTerminalScreen(nextScreen, terminalId: tid, hostId: hid, coreScrollback: scrollback)
             }
         }
@@ -6837,11 +6836,11 @@ public final class OrbitIosStore: ObservableObject {
         guard let hid = selectedHostId, let core else { return }
         coreWriteQueue.async { [weak self] in
             core.resizeTerminal(hostId: hid, cols: clampedCols, rows: clampedRows)
+            guard let tid = core.hostDetail(hostId: hid)?.activeTerminalId else { return }
             let nextScreen = core.terminalScreen(hostId: hid)
             let scrollback = core.terminalScrollback(hostId: hid)
             Task { @MainActor [weak self] in
                 guard let self, self.selectedHostId == hid else { return }
-                let tid = self.currentHostDetail?.activeTerminalId ?? self.currentHostDetail?.terminals.first?.terminalId
                 self.terminalState.setTerminalScreen(nextScreen, terminalId: tid, hostId: hid, coreScrollback: scrollback)
             }
         }
@@ -6937,6 +6936,7 @@ public final class OrbitIosStore: ObservableObject {
         guard isCoreReady, !isResettingLocalVault else { return }
         isResettingLocalVault = true
         isCoreReady = false
+        if composerState.isAutocompleteActive { composerState.isAutocompleteActive = false }
         listenerBridge = nil
         core = nil
         for host in hosts { purgeHostCaches(host.hostId) }

@@ -1827,6 +1827,7 @@ struct HostMemoryState {
     workspace_scripts: HashMap<String, Vec<WorkspaceScriptInfo>>,
     next_workspace_scripts_ver: u64,
     workspace_scripts_snapshot_versions: HashMap<String, u64>,
+    applied_workspace_scripts_request_ids: VecDeque<Uuid>,
     workspace_script_live_versions: HashMap<(String, String), u64>,
     pending_permissions: Vec<PendingPermissionSummary>,
     provider_subagents: HashMap<String, Vec<ProviderSubagentDescriptor>>,
@@ -2079,6 +2080,7 @@ impl HostMemoryState {
             workspace_scripts: HashMap::new(),
             next_workspace_scripts_ver: 0,
             workspace_scripts_snapshot_versions: HashMap::new(),
+            applied_workspace_scripts_request_ids: VecDeque::new(),
             workspace_script_live_versions: HashMap::new(),
             pending_permissions: Vec::new(),
             provider_subagents: HashMap::new(),
@@ -8889,12 +8891,20 @@ impl OrbitAppCore {
                     notify_host = true;
                 }
                 WireMessage::WorkspaceScriptsSnapshot {
+                    request_id,
                     workspace_id,
                     scripts,
-                    ..
                 } => {
-                    state.commit_workspace_scripts_snapshot(workspace_id, scripts);
-                    notify_host = true;
+                    if let Some(index) = state
+                        .applied_workspace_scripts_request_ids
+                        .iter()
+                        .position(|id| *id == request_id)
+                    {
+                        state.applied_workspace_scripts_request_ids.remove(index);
+                    } else {
+                        state.commit_workspace_scripts_snapshot(workspace_id, scripts);
+                        notify_host = true;
+                    }
                 }
                 WireMessage::WorkspaceScriptUpdated { script } => {
                     state.next_workspace_scripts_ver =
@@ -17876,6 +17886,12 @@ impl OrbitAppCore {
                 }
             }
             state.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
+            // The inbound listener can receive the same raw reply after this merged commit.
+            let applied = &mut state.applied_workspace_scripts_request_ids;
+            if applied.len() >= 64 {
+                applied.pop_front();
+            }
+            applied.push_back(request_id);
         } else {
             return Ok(scripts);
         }
@@ -35877,7 +35893,7 @@ mod tests {
                 3,
             ),
         ] {
-            let scripts = core.runtime.block_on(async {
+            let (scripts, raw_reply) = core.runtime.block_on(async {
                 let daemon = async {
                     let Some(crate::OutboundPayload::Wire(WireMessage::ListWorkspaceScripts {
                         request_id,
@@ -35887,19 +35903,21 @@ mod tests {
                         panic!("expected list workspace scripts request");
                     };
                     assert_eq!(workspace_id, WORKSPACE);
-                    session.inject_test_wire(WireMessage::WorkspaceScriptsSnapshot {
+                    let raw_reply = WireMessage::WorkspaceScriptsSnapshot {
                         request_id,
                         workspace_id,
                         scripts: reply.clone(),
-                    });
+                    };
+                    session.inject_test_wire(raw_reply.clone());
                     // Commit the inbound message before the join polls the RPC caller again.
                     core.handle_inbound_wire(HOST, inbound);
                     if snapshot_version == 2 {
                         let hosts = core.hosts.read().expect("hosts");
                         assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], expected[..1]);
                     }
+                    raw_reply
                 };
-                let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                let (result, raw_reply) = tokio::time::timeout(Duration::from_secs(3), async {
                     tokio::join!(
                         core.list_workspace_scripts_confirmed(HOST, WORKSPACE),
                         daemon
@@ -35907,9 +35925,12 @@ mod tests {
                 })
                 .await
                 .expect("correlated exchange");
-                result.expect("confirmed scripts")
+                (result.expect("confirmed scripts"), raw_reply)
             });
             assert_eq!(scripts, expected);
+            if snapshot_version == 2 {
+                core.handle_inbound_wire(HOST, raw_reply);
+            }
             let hosts = core.hosts.read().expect("hosts");
             assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], expected);
             assert_eq!(

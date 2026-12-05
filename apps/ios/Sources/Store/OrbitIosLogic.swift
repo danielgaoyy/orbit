@@ -2688,36 +2688,46 @@ public struct OrbitDockBudgetAllocation: Equatable, Sendable {
 public enum OrbitDockLayoutLogic {
     public static func allocateDockBudgets(
         viewportHeight: CGFloat, composerHeight: CGFloat, veilHeight: CGFloat,
-        hasDecisions: Bool, hasPlanShelf: Bool
+        hasDecisions: Bool, hasPlanShelf: Bool, isAutocompleteActive: Bool = false
     ) -> OrbitDockBudgetAllocation {
         let height = max(0, viewportHeight)
         let reservedStage = min(80, height * 0.25)
         let rawAvailable = max(0, height - max(0, composerHeight) - max(0, veilHeight))
         let availableWithStage = max(0, rawAvailable - reservedStage)
-        let decisionFloor = min(rawAvailable, 72)
         let decision: CGFloat
         let shelf: CGFloat
-        switch (hasDecisions, hasPlanShelf) {
-        case (true, true):
-            let preferredDecision = min(availableWithStage, max(min(112, availableWithStage), availableWithStage * 0.65))
-            decision = min(rawAvailable, max(decisionFloor, preferredDecision))
-            shelf = max(0, min(height * 0.20, availableWithStage - decision))
-        case (true, false):
-            decision = min(rawAvailable, max(decisionFloor, min(height * 0.46, availableWithStage)))
-            shelf = 0
-        case (false, true):
-            decision = 0
-            shelf = min(height * 0.22, availableWithStage)
-        case (false, false):
-            decision = 0
-            shelf = 0
+        let autocomplete: CGFloat
+        if isAutocompleteActive {
+            autocomplete = min(rawAvailable, min(176, max(min(96, rawAvailable), height * 0.28)))
+            let remainingRaw = max(0, rawAvailable - autocomplete)
+            let remainingWithStage = max(0, availableWithStage - autocomplete)
+            if hasDecisions {
+                let decisionFloor = min(remainingRaw, 72)
+                decision = min(remainingRaw, max(decisionFloor, min(height * 0.36, remainingWithStage)))
+                shelf = hasPlanShelf ? max(0, min(height * 0.18, remainingWithStage - decision)) : 0
+            } else {
+                decision = 0
+                shelf = hasPlanShelf ? max(0, min(height * 0.20, remainingWithStage)) : 0
+            }
+        } else {
+            autocomplete = 0
+            let decisionFloor = min(rawAvailable, 72)
+            switch (hasDecisions, hasPlanShelf) {
+            case (true, true):
+                let preferredDecision = max(min(176, availableWithStage), availableWithStage * 0.72)
+                decision = min(rawAvailable, max(decisionFloor, min(availableWithStage, preferredDecision)))
+                shelf = max(0, min(height * 0.20, availableWithStage - decision))
+            case (true, false):
+                decision = min(rawAvailable, max(decisionFloor, min(height * 0.46, availableWithStage)))
+                shelf = 0
+            case (false, true):
+                decision = 0
+                shelf = min(height * 0.22, availableWithStage)
+            case (false, false):
+                decision = 0
+                shelf = 0
+            }
         }
-        let autocompleteRemaining = hasDecisions
-            ? max(0, rawAvailable - reservedStage - decision - shelf)
-            : max(0, height - reservedStage - 120)
-        let autocomplete = hasDecisions
-            ? min(height * 0.25, autocompleteRemaining)
-            : max(64, min(height * 0.25, autocompleteRemaining))
         return .init(decisionBudget: decision, planShelfBudget: shelf, autocompleteBudget: autocomplete)
     }
 

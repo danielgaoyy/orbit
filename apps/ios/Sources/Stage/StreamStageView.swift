@@ -406,6 +406,7 @@ struct StreamStageView: View {
     @State private var bottomDockHeight: CGFloat = 0
     @State private var isComposerDockMounted = false
     @State private var composerHeight: CGFloat = 0
+    @State private var isAutocompleteActive: Bool
     @State private var isPlanEditorPresented = false
     @State private var hostDisplayNames: [String: String] = [:]
     @State private var livePendingPermissionIds: Set<String> = []
@@ -422,6 +423,7 @@ struct StreamStageView: View {
     init(store: OrbitIosStore) {
         self.store = store
         self._stageState = ObservedObject(wrappedValue: store.stageState)
+        self._isAutocompleteActive = State(initialValue: store.composerState.isAutocompleteActive)
         self.turnActions = StageTurnActions(store: store)
     }
 
@@ -583,7 +585,8 @@ struct StreamStageView: View {
                         let budgets = OrbitDockLayoutLogic.allocateDockBudgets(
                             viewportHeight: viewportHeight, composerHeight: composerHeight, veilHeight: 36,
                             hasDecisions: StickyDecisionDock.hasContent(store: store),
-                            hasPlanShelf: SessionPlanShelfView.hasContent(store: store)
+                            hasPlanShelf: SessionPlanShelfView.hasContent(store: store),
+                            isAutocompleteActive: isAutocompleteActive
                         )
                         VStack(spacing: 0) {
                             StickyDecisionDock(
@@ -628,6 +631,9 @@ struct StreamStageView: View {
             publishDockHeight()
         }
         .onChange(of: rowProjectionInput, perform: updateRowProjection)
+        .onReceive(store.composerState.$isAutocompleteActive.removeDuplicates()) { active in
+            if isAutocompleteActive != active { isAutocompleteActive = active }
+        }
         .onChange(of: store.hosts, perform: updateHostDisplayNames)
         .onChange(of: store.cachedGlobalPendingDecisions, perform: updateLivePermissionIds)
         .onDisappear {

@@ -31,6 +31,7 @@ struct OmniComposerView: View {
     @State private var extraDirDraft: String = ""
     @State private var cachedSlashCommands: [FfiSlashCommand] = []
     @State private var mentionCache: MentionCache?
+    @State private var isMounted = false
     @State private var pendingAttachmentImports: Set<UUID> = []
     @State private var photoPickerScope: DraftScope?
     @State private var cameraPickerScope: DraftScope?
@@ -160,13 +161,21 @@ struct OmniComposerView: View {
     }
 
     private var autocompleteMaxHeight: CGFloat {
+        let cap = autocompleteHeightLimit > 0
+            ? autocompleteHeightLimit
+            : (verticalSizeClass == .compact ? 88 : 116)
+        let panelCap = cap - autocompleteTopPadding
         if verticalSizeClass == .compact {
-            return min(88, autocompleteHeightLimit)
+            return min(88, panelCap)
         }
         if composer.text.contains("\n") || composer.text.count > 85 {
-            return min(116, autocompleteHeightLimit)
+            return min(116, panelCap)
         }
-        return min(176, autocompleteHeightLimit)
+        return min(176, panelCap)
+    }
+
+    private var autocompleteTopPadding: CGFloat {
+        autocompleteHeightLimit > 0 ? min(OrbitSpacing.sm, autocompleteHeightLimit / 2) : OrbitSpacing.sm
     }
 
     private var isAutocompleteVisible: Bool {
@@ -200,6 +209,8 @@ struct OmniComposerView: View {
     }
 
     private func refreshAutocompleteCache() {
+        guard isMounted else { return }
+        defer { setAutocompleteActive(isAutocompleteVisible) }
         guard composer.isFocused || store.hasDemoComposerLaunch else {
             if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
             mentionCache = nil
@@ -229,10 +240,15 @@ struct OmniComposerView: View {
             let key = mentionKey(query: trig.query)
             if mentionCache?.key != key { mentionCache = nil }
             store.rankMentionCandidatesAsync(query: key.query, limit: 11) { candidates in
-                guard activeMentionKey == key else { return }
+                guard isMounted, activeMentionKey == key else { return }
                 mentionCache = MentionCache(key: key, candidates: candidates)
+                setAutocompleteActive(isAutocompleteVisible)
             }
         }
+    }
+
+    private func setAutocompleteActive(_ active: Bool) {
+        if composer.isAutocompleteActive != active { composer.isAutocompleteActive = active }
     }
 
     var body: some View {
@@ -241,13 +257,13 @@ struct OmniComposerView: View {
                 ComposerSlashCommandPanel(commands: slashMatch.commands, maxHeight: autocompleteMaxHeight) { cmd in
                     executeSlashCommand(cmd, trigger: slashMatch)
                 }
-                .padding(.top, OrbitSpacing.sm)
+                .padding(.top, autocompleteTopPadding)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let mentionMatch = activeMentionTrigger {
                 ComposerMentionPanel(candidates: mentionMatch.candidates, maxHeight: autocompleteMaxHeight) { candidate in
                     executeMentionSelect(candidate, key: mentionMatch.key)
                 }
-                .padding(.top, OrbitSpacing.sm)
+                .padding(.top, autocompleteTopPadding)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -373,6 +389,7 @@ struct OmniComposerView: View {
         }
         #endif
         .onAppear {
+            isMounted = true
             composer.syncDefaultDeliveryBehaviorFromDefaults()
             composer.bindSqliteStore(store)
             composer.activateSqliteDraftScope(
@@ -384,12 +401,15 @@ struct OmniComposerView: View {
             refreshAutocompleteCache()
         }
         .onDisappear {
+            isMounted = false
+            setAutocompleteActive(false)
             composer.flushSqliteDraftNow(store: store)
             voiceController.invalidate()
             deliveryMenuFocusScope = nil
             store.isComposerModalPresented = false
         }
         .onChange(of: currentDraftScope) { _ in
+            setAutocompleteActive(false)
             voiceController.invalidate()
             if !pendingAttachmentImports.isEmpty {
                 pendingAttachmentImports.removeAll()
@@ -992,6 +1012,7 @@ struct OmniComposerView: View {
                             if !composer.isFocused && !store.hasDemoComposerLaunch {
                                 if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
                                 mentionCache = nil
+                                setAutocompleteActive(false)
                             } else if !composer.text.isEmpty {
                                 refreshAutocompleteCache()
                             }

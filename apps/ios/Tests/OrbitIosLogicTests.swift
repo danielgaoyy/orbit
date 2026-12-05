@@ -1156,7 +1156,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             hasDecisions: true, hasPlanShelf: true
         )
         try checkEqual(allocation.decisionBudget, 60)
-        try checkTrue(allocation.decisionBudget + allocation.planShelfBudget <= 60)
+        try checkEqual(allocation.planShelfBudget, 0)
         try checkEqual(allocation.autocompleteBudget, 0)
     }
 
@@ -1166,7 +1166,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             hasDecisions: false, hasPlanShelf: true
         )
         try checkEqual(allocation.decisionBudget, 0)
-        try checkTrue(allocation.planShelfBudget > 0 && allocation.planShelfBudget <= 212)
+        try checkTrue(abs(allocation.planShelfBudget - 70.4) < 0.001)
         try checkEqual(allocation.autocompleteBudget, 0)
         let typing = OrbitDockLayoutLogic.allocateDockBudgets(
             viewportHeight: 320, composerHeight: 96, veilHeight: 12,
@@ -1183,7 +1183,8 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             hasDecisions: true, hasPlanShelf: false
         )
         try checkEqual(allocation.planShelfBudget, 0)
-        try checkTrue(allocation.decisionBudget > 0 && allocation.decisionBudget <= 212)
+        try checkEqual(allocation.decisionBudget, 212)
+        try checkEqual(allocation.autocompleteBudget, 0)
     }
 
     func testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements() throws {
@@ -1197,6 +1198,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             )
             try checkEqual(allocation.autocompleteBudget, rowCount > 0 ? 176 : 0)
             try checkTrue(abs(allocation.decisionBudget - (rowCount > 0 ? 252 : 322)) < 0.001)
+            try checkEqual(allocation.planShelfBudget, 0)
             let panel = OrbitDockLayoutLogic.computeAutocompleteListHeight(
                 rowCount: rowCount, rowHeight: 36, padding: 8, maxHeight: allocation.autocompleteBudget
             )
@@ -1208,15 +1210,17 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         }
     }
 
-    func testDockBudgetsShareViewportBetweenAutocompleteAndPlanReview() throws {
+    func testDockBudgetsShareCompactAndRegularViewportsWithPlanReview() throws {
         let cases: [(viewport: CGFloat, composer: CGFloat, veil: CGFloat,
-                     idleDecision: CGFloat, typingDecision: CGFloat, autocomplete: CGFloat)] = [
-            (268, 72, 10, 119, 72, 96),
-            (380, 96, 36, 168, 72, 106.4),
-            (420, 96, 36, 176, 90.4, 117.6),
-            (700, 144, 36, 316.8, 252, 176),
-            (240, 96, 36, 72, 12, 96),
-            (240, 144, 36, 60, 0, 60),
+                     idleDecision: CGFloat, typingDecision: CGFloat, autocomplete: CGFloat,
+                     idleShelf: CGFloat, typingShelf: CGFloat)] = [
+            (268, 72, 10, 186, 72, 96, 0, 0),
+            (380, 96, 36, 224, 72, 106.4, 0, 0),
+            (380, 120, 36, 224, 72, 106.4, 0, 0),
+            (420, 96, 36, 224, 90.4, 117.6, 0, 0),
+            (700, 144, 36, 316.8, 252, 176, 123.2, 12),
+            (240, 96, 36, 108, 54, 54, 0, 0),
+            (240, 144, 36, 60, 30, 30, 0, 0),
         ]
         for entry in cases {
             for active in [false, true] {
@@ -1225,14 +1229,12 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
                     hasDecisions: true, hasPlanShelf: true, isAutocompleteActive: active
                 )
                 let expectedDecision = active ? entry.typingDecision : entry.idleDecision
+                let expectedShelf = active ? entry.typingShelf : entry.idleShelf
                 try checkTrue(abs(allocation.decisionBudget - expectedDecision) < 0.001)
                 try checkTrue(abs(allocation.autocompleteBudget - (active ? entry.autocomplete : 0)) < 0.001)
-                try checkTrue(allocation.planShelfBudget >= 0)
+                try checkTrue(abs(allocation.planShelfBudget - expectedShelf) < 0.001)
                 try checkTrue(allocation.decisionBudget + allocation.planShelfBudget + allocation.autocompleteBudget
                     <= entry.viewport - entry.composer - entry.veil)
-                if entry.viewport == 420 {
-                    try checkEqual(allocation.planShelfBudget, active ? 0 : 32)
-                }
             }
         }
     }
@@ -1445,7 +1447,7 @@ enum OrbitLogicCliMain {
             ("testDockBudgetsAllocateSpaceForPlanShelfAlone", suite.testDockBudgetsAllocateSpaceForPlanShelfAlone),
             ("testDockBudgetsAllocateSpaceForDecisionsAlone", suite.testDockBudgetsAllocateSpaceForDecisionsAlone),
             ("testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements", suite.testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements),
-            ("testDockBudgetsShareViewportBetweenAutocompleteAndPlanReview", suite.testDockBudgetsShareViewportBetweenAutocompleteAndPlanReview),
+            ("testDockBudgetsShareCompactAndRegularViewportsWithPlanReview", suite.testDockBudgetsShareCompactAndRegularViewportsWithPlanReview),
             ("testDockBudgetsHandleZeroHeight", suite.testDockBudgetsHandleZeroHeight),
             ("testRfc3339ParsesUtcFractionsAndLeapDay", suite.testRfc3339ParsesUtcFractionsAndLeapDay),
             ("testRfc3339AppliesSignedOffsetsAcrossDays", suite.testRfc3339AppliesSignedOffsetsAcrossDays),

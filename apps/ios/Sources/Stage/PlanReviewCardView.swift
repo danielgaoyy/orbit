@@ -1,5 +1,26 @@
 import SwiftUI
 
+private struct PlanReviewHeaderHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct PlanReviewControlsHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct PlanShelfHeaderHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Dedicated inline Plan Review Card matching Desktop's `PlanReviewCard` safety contract:
 /// - Previews the proposed plan and edits Markdown in a sheet
 /// - Surfaces plan file path and requested `allowedPrompts`
@@ -41,8 +62,10 @@ struct PlanReviewCardView: View {
     @State private var controlsHeight: CGFloat = 0
 
     private var previewHeight: CGFloat {
-        let chromeHeight = headerHeight + controlsHeight + 2 * (OrbitSpacing.sm + OrbitSpacing.md)
-        return min(isExpanded ? 172 : 104, max(0, viewportBudget - chromeHeight))
+        guard headerHeight > 0, controlsHeight > 0 else { return 0 }
+        let chromeHeight = headerHeight + controlsHeight + 2 * OrbitSpacing.md + 2 * OrbitSpacing.sm + 16
+        let remaining = viewportBudget - chromeHeight
+        return remaining >= 28 ? min(isExpanded ? 172 : 104, remaining) : 0
     }
 
     private var isModified: Bool {
@@ -126,33 +149,38 @@ struct PlanReviewCardView: View {
                     .background(palette.accentSky.opacity(0.12), in: Capsule())
                 }
             }
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(key: PlanReviewHeaderHeightKey.self, value: geo.size.height)
+                }
+            }
+            .onPreferenceChange(PlanReviewHeaderHeightKey.self) { headerHeight = $0 }
 
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
-
-            let bodyText = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
-            OrbitBoundedDockScroll(
-                maxHeight: previewHeight
-            ) {
-                RichMarkdownView(
-                    blocks: preview?.text == bodyText ? preview?.blocks ?? [] : [],
-                    fallbackText: bodyText
+            let previewHeight = self.previewHeight
+            if previewHeight > 0 {
+                let bodyText = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
+                OrbitBoundedDockScroll(maxHeight: previewHeight) {
+                    RichMarkdownView(
+                        blocks: preview?.text == bodyText ? preview?.blocks ?? [] : [],
+                        fallbackText: bodyText
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(OrbitSpacing.sm + 2)
+                }
+                .task(id: bodyText) {
+                    let parsed = await Task.detached(priority: .userInitiated) {
+                        parseMarkdownPreview(markdown: bodyText, streaming: false)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    preview = (bodyText, parsed)
+                }
+                .background(palette.recessed)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(OrbitSpacing.sm + 2)
             }
-            .task(id: bodyText) {
-                let parsed = await Task.detached(priority: .userInitiated) {
-                    parseMarkdownPreview(markdown: bodyText, streaming: false)
-                }.value
-                guard !Task.isCancelled else { return }
-                preview = (bodyText, parsed)
-            }
-            .background(palette.recessed)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
 
             VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
                 // Requested Allowed Prompts
@@ -244,7 +272,12 @@ struct PlanReviewCardView: View {
                 .disabled(isSubmitting)
                 .opacity(isSubmitting ? 0.6 : 1.0)
             }
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { controlsHeight = $0 }
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(key: PlanReviewControlsHeightKey.self, value: geo.size.height)
+                }
+            }
+            .onPreferenceChange(PlanReviewControlsHeightKey.self) { controlsHeight = $0 }
         }
         .padding(OrbitSpacing.md)
         .background(palette.elevated)
@@ -478,7 +511,12 @@ struct SessionPlanShelfView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { shelfHeaderHeight = $0 }
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(key: PlanShelfHeaderHeightKey.self, value: geo.size.height)
+                    }
+                }
+                .onPreferenceChange(PlanShelfHeaderHeightKey.self) { shelfHeaderHeight = $0 }
 
                 let stepsBudget = min(172, viewportCap - shelfHeaderHeight - OrbitSpacing.xs - 1)
                 if isExpanded && stepsBudget > 0 {

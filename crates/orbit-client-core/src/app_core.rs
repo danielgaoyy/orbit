@@ -1775,6 +1775,7 @@ struct HostMemoryState {
     pending_slot_create_by_req: HashMap<Uuid, (u8, u64)>,
     pending_slot_attach_by_slot: HashMap<u8, PendingTerminalSlotAttach>,
     pending_slot_attach_by_req: HashMap<Uuid, (u8, u64)>,
+    rebinding_drop_slots: HashMap<u8, Uuid>,
     /// Legacy-daemon temporary slots auto-allocated during an explicit-slot mismatch rebind (`R4-P0`).
     /// While present, inbound output/snapshot/resize frames for that slot are dropped and outbound
     /// slot input/resize frames are rejected until the user explicitly binds that slot.
@@ -1827,6 +1828,7 @@ struct HostMemoryState {
     workspace_scripts: HashMap<String, Vec<WorkspaceScriptInfo>>,
     next_workspace_scripts_ver: u64,
     workspace_scripts_snapshot_versions: HashMap<String, u64>,
+    pending_workspace_scripts_requests: HashMap<Uuid, u64>,
     applied_workspace_scripts_request_ids: VecDeque<Uuid>,
     workspace_script_live_versions: HashMap<(String, String), u64>,
     pending_permissions: Vec<PendingPermissionSummary>,
@@ -1849,11 +1851,87 @@ impl HostMemoryState {
         scripts: Vec<WorkspaceScriptInfo>,
     ) {
         self.next_workspace_scripts_ver = self.next_workspace_scripts_ver.saturating_add(1);
-        self.workspace_script_live_versions
-            .retain(|(id, _), _| id != &workspace_id);
         self.workspace_scripts_snapshot_versions
             .insert(workspace_id.clone(), self.next_workspace_scripts_ver);
         self.workspace_scripts.insert(workspace_id, scripts);
+    }
+
+    fn commit_workspace_scripts_reply(
+        &mut self,
+        request_id: Option<Uuid>,
+        workspace_id: String,
+        mut scripts: Vec<WorkspaceScriptInfo>,
+    ) -> (bool, Vec<WorkspaceScriptInfo>) {
+        if let Some(request_id) = request_id {
+            if let Some(prev_ver) = self.pending_workspace_scripts_requests.remove(&request_id) {
+                if self.applied_workspace_scripts_request_ids.len() >= 64 {
+                    self.applied_workspace_scripts_request_ids.pop_front();
+                }
+                self.applied_workspace_scripts_request_ids
+                    .push_back(request_id);
+                let snapshot_ver = self
+                    .workspace_scripts_snapshot_versions
+                    .get(&workspace_id)
+                    .copied()
+                    .unwrap_or(0);
+                if snapshot_ver > prev_ver {
+                    return (
+                        false,
+                        self.workspace_scripts
+                            .get(&workspace_id)
+                            .cloned()
+                            .unwrap_or(scripts),
+                    );
+                }
+                // Live updates can create a partial list while the full snapshot is in flight.
+                for script in self
+                    .workspace_scripts
+                    .get(&workspace_id)
+                    .into_iter()
+                    .flatten()
+                {
+                    let key = (workspace_id.clone(), script.name.clone());
+                    if self
+                        .workspace_script_live_versions
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(0)
+                        > prev_ver
+                    {
+                        if let Some(existing) =
+                            scripts.iter_mut().find(|item| item.name == script.name)
+                        {
+                            *existing = script.clone();
+                        } else {
+                            scripts.push(script.clone());
+                        }
+                    }
+                }
+                // Keep the versions of the overlaid entries for other requests still in flight.
+                self.workspace_script_live_versions
+                    .retain(|(id, _), ver| id != &workspace_id || *ver > prev_ver);
+                self.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
+                return (true, scripts);
+            }
+            if let Some(index) = self
+                .applied_workspace_scripts_request_ids
+                .iter()
+                .position(|id| *id == request_id)
+            {
+                self.applied_workspace_scripts_request_ids.remove(index);
+                return (
+                    false,
+                    self.workspace_scripts
+                        .get(&workspace_id)
+                        .cloned()
+                        .unwrap_or(scripts),
+                );
+            }
+        }
+        self.workspace_script_live_versions
+            .retain(|(id, _), _| id != &workspace_id);
+        self.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
+        (true, scripts)
     }
 
     fn new(profile: SavedHostProfile) -> Self {
@@ -2031,6 +2109,7 @@ impl HostMemoryState {
             pending_slot_create_by_req: HashMap::new(),
             pending_slot_attach_by_slot: HashMap::new(),
             pending_slot_attach_by_req: HashMap::new(),
+            rebinding_drop_slots: HashMap::new(),
             suppressed_legacy_temp_slots: HashMap::new(),
             blocked_terminal_slots: HashSet::new(),
             board_cas_supported: false,
@@ -2080,6 +2159,7 @@ impl HostMemoryState {
             workspace_scripts: HashMap::new(),
             next_workspace_scripts_ver: 0,
             workspace_scripts_snapshot_versions: HashMap::new(),
+            pending_workspace_scripts_requests: HashMap::new(),
             applied_workspace_scripts_request_ids: VecDeque::new(),
             workspace_script_live_versions: HashMap::new(),
             pending_permissions: Vec::new(),
@@ -2642,6 +2722,7 @@ impl HostMemoryState {
         }
         self.pending_slot_create_by_req
             .insert(request_id, (slot, bind_gen));
+        self.rebinding_drop_slots.remove(&slot);
         self.suppressed_legacy_temp_slots.remove(&slot);
         self.slot_confirmed_gen.remove(&slot);
         self.slot_terminal_ids.remove(&slot);
@@ -2663,6 +2744,13 @@ impl HostMemoryState {
     ) -> u64 {
         self.next_terminal_slot_bind_gen = self.next_terminal_slot_bind_gen.saturating_add(1);
         let attach_gen = self.next_terminal_slot_bind_gen;
+        let previous_id = self.slot_terminal_ids.get(&slot);
+        if previous_id.is_some_and(|id| id != &terminal_id)
+            || self.rebinding_drop_slots.contains_key(&slot)
+        {
+            // A superseding attach must keep dropping output until its own confirmation.
+            self.rebinding_drop_slots.insert(slot, request_id);
+        }
         if let Some(old_create) = self.pending_slot_create_by_slot.remove(&slot) {
             self.pending_slot_create_by_req
                 .remove(&old_create.request_id);
@@ -2694,6 +2782,7 @@ impl HostMemoryState {
             self.pending_slot_attach_by_req
                 .remove(&old_attach.request_id);
         }
+        self.rebinding_drop_slots.remove(&slot);
         self.pending_slot_frames.remove(&slot);
         self.blocked_terminal_slots.remove(&slot);
     }
@@ -7359,6 +7448,7 @@ impl OrbitAppCore {
                 }
                 h.connect_attempt_gen = h.connect_attempt_gen.wrapping_add(1);
                 h.session = None;
+                h.rebinding_drop_slots.clear();
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
                 reset_host_composer_draft_session_state(h);
@@ -7779,6 +7869,7 @@ impl OrbitAppCore {
             h.pending_slot_create_by_req.clear();
             h.pending_slot_attach_by_slot.clear();
             h.pending_slot_attach_by_req.clear();
+            h.rebinding_drop_slots.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
             if h.transient_requests.is_empty()
@@ -8027,6 +8118,8 @@ impl OrbitAppCore {
                     });
                     h.pending_slot_attach_by_req
                         .retain(|req_id, _| queued_create_ids.contains(req_id));
+                    h.rebinding_drop_slots
+                        .retain(|_, req_id| queued_create_ids.contains(req_id));
                     let resubs: Vec<(String, u64)> = h
                         .timelines
                         .iter()
@@ -8619,6 +8712,7 @@ impl OrbitAppCore {
             h.pending_slot_create_by_req.clear();
             h.pending_slot_attach_by_slot.clear();
             h.pending_slot_attach_by_req.clear();
+            h.rebinding_drop_slots.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
             if h.transient_requests.is_empty()
@@ -8895,16 +8989,12 @@ impl OrbitAppCore {
                     workspace_id,
                     scripts,
                 } => {
-                    if let Some(index) = state
-                        .applied_workspace_scripts_request_ids
-                        .iter()
-                        .position(|id| *id == request_id)
-                    {
-                        state.applied_workspace_scripts_request_ids.remove(index);
-                    } else {
-                        state.commit_workspace_scripts_snapshot(workspace_id, scripts);
-                        notify_host = true;
-                    }
+                    let (did_mutate, _) = state.commit_workspace_scripts_reply(
+                        Some(request_id),
+                        workspace_id,
+                        scripts,
+                    );
+                    notify_host |= did_mutate;
                 }
                 WireMessage::WorkspaceScriptUpdated { script } => {
                     state.next_workspace_scripts_ver =
@@ -12404,6 +12494,7 @@ impl OrbitAppCore {
                                             .suppressed_legacy_temp_slots
                                             .insert(slot, tid.clone());
                                         state.slot_terminal_ids.remove(&slot);
+                                        state.rebinding_drop_slots.remove(&slot);
                                         state.slot_attach_dispatched_gen.remove(&slot);
                                         state.slot_confirmed_gen.remove(&slot);
                                         state.pending_slot_frames.remove(&slot);
@@ -12473,6 +12564,9 @@ impl OrbitAppCore {
                                 && entry.terminal_id == tid
                             {
                                 state.pending_slot_attach_by_slot.remove(&expected_slot);
+                                if state.rebinding_drop_slots.get(&slot) == Some(&request_id) {
+                                    state.rebinding_drop_slots.remove(&slot);
+                                }
                                 (true, None, entry.silent)
                             } else {
                                 (false, None, false)
@@ -13644,6 +13738,9 @@ impl OrbitAppCore {
                         // R4-P0: Legacy daemon continues streaming on its auto-allocated
                         // temporary slot after we rebound the PTY to `requested_slot`.
                         // Drop all inbound frames so the unclaimed slot stays completely blank.
+                        return;
+                    }
+                    if state.rebinding_drop_slots.contains_key(&slot) {
                         return;
                     }
                     state.emulator_slot_mut(slot).process(&data);
@@ -17822,19 +17919,16 @@ impl OrbitAppCore {
         host_id: &str,
         workspace_id: &str,
     ) -> Result<Vec<WorkspaceScriptInfo>, String> {
-        let prev_ver = self
-            .hosts
-            .read()
-            .ok()
-            .and_then(|hosts| {
-                hosts
-                    .get(host_id)
-                    .map(|state| state.next_workspace_scripts_ver)
-            })
-            .unwrap_or(0);
         let request_id = Uuid::new_v4();
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(state) = hosts.get_mut(host_id)
+        {
+            state
+                .pending_workspace_scripts_requests
+                .insert(request_id, state.next_workspace_scripts_ver);
+        }
         let requested_workspace_id = workspace_id.to_string();
-        let WireMessage::WorkspaceScriptsSnapshot { workspace_id, mut scripts, .. } = self
+        let reply = self
             .correlated_host_rpc(
                 host_id,
                 request_id,
@@ -17843,60 +17937,43 @@ impl OrbitAppCore {
                 move |m| matches!(m, WireMessage::WorkspaceScriptsSnapshot { request_id: rid, workspace_id, .. }
                     if *rid == request_id && *workspace_id == requested_workspace_id),
             )
-            .await?
-        else {
-            return Err("unexpected daemon reply for list_workspace_scripts".into());
-        };
-        if let Ok(mut hosts) = self.hosts.write()
-            && let Some(state) = hosts.get_mut(host_id)
-        {
-            let snapshot_ver = state
-                .workspace_scripts_snapshot_versions
-                .get(&workspace_id)
-                .copied()
-                .unwrap_or(0);
-            if snapshot_ver > prev_ver {
-                return Ok(state
-                    .workspace_scripts
-                    .get(&workspace_id)
-                    .cloned()
-                    .unwrap_or(scripts));
-            }
-            // Live updates can create a partial list while the full snapshot is in flight.
-            for script in state
-                .workspace_scripts
-                .get(&workspace_id)
-                .into_iter()
-                .flatten()
-            {
-                let key = (workspace_id.clone(), script.name.clone());
-                if state
-                    .workspace_script_live_versions
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0)
-                    > prev_ver
+            .await;
+        match reply {
+            Ok(WireMessage::WorkspaceScriptsSnapshot {
+                workspace_id,
+                scripts,
+                ..
+            }) => {
+                let (did_mutate, scripts) = if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(state) = hosts.get_mut(host_id)
                 {
-                    if let Some(existing) = scripts.iter_mut().find(|item| item.name == script.name)
+                    state.commit_workspace_scripts_reply(Some(request_id), workspace_id, scripts)
+                } else {
+                    (false, scripts)
+                };
+                if did_mutate {
+                    self.emit_confirmed_host_changed(host_id);
+                }
+                Ok(scripts)
+            }
+            other => {
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(state) = hosts.get_mut(host_id)
+                {
+                    state.pending_workspace_scripts_requests.remove(&request_id);
+                    if let Some(index) = state
+                        .applied_workspace_scripts_request_ids
+                        .iter()
+                        .position(|id| *id == request_id)
                     {
-                        *existing = script.clone();
-                    } else {
-                        scripts.push(script.clone());
+                        state.applied_workspace_scripts_request_ids.remove(index);
                     }
                 }
+                Err(other
+                    .err()
+                    .unwrap_or_else(|| "unexpected daemon reply for list_workspace_scripts".into()))
             }
-            state.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
-            // The inbound listener can receive the same raw reply after this merged commit.
-            let applied = &mut state.applied_workspace_scripts_request_ids;
-            if applied.len() >= 64 {
-                applied.pop_front();
-            }
-            applied.push_back(request_id);
-        } else {
-            return Ok(scripts);
         }
-        self.emit_confirmed_host_changed(host_id);
-        Ok(scripts)
     }
 
     pub async fn start_workspace_script_confirmed(
@@ -35829,7 +35906,16 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_script_snapshot_preserves_newer_live_status() {
+    fn confirmed_script_snapshot_preserves_newer_live_status_when_rpc_is_first() {
+        assert_confirmed_script_snapshot_preserves_newer_live_status(false);
+    }
+
+    #[test]
+    fn confirmed_script_snapshot_preserves_newer_live_status_when_inbound_is_first() {
+        assert_confirmed_script_snapshot_preserves_newer_live_status(true);
+    }
+
+    fn assert_confirmed_script_snapshot_preserves_newer_live_status(inbound_first: bool) {
         use orbit_protocol::{WorkspaceScriptKind, WorkspaceScriptStatus};
 
         const HOST: &str = "script-test-host";
@@ -35880,8 +35966,8 @@ mod tests {
         };
         let reply = vec![stopped, other.clone()];
         let expected = vec![running.clone(), other];
-        // The first exchange starts with an empty cache. The second verifies that a complete
-        // snapshot delivered by the inbound listener takes precedence over the RPC reply.
+        // Exchange 1 overlays a live WorkspaceScriptUpdated while the RPC is in flight.
+        // Exchange 2 keeps a newer complete WorkspaceScriptsSnapshot ahead of the stale RPC reply.
         for (inbound, snapshot_version) in [
             (WireMessage::WorkspaceScriptUpdated { script: running }, 2),
             (
@@ -35903,18 +35989,26 @@ mod tests {
                         panic!("expected list workspace scripts request");
                     };
                     assert_eq!(workspace_id, WORKSPACE);
-                    let raw_reply = WireMessage::WorkspaceScriptsSnapshot {
-                        request_id,
-                        workspace_id,
-                        scripts: reply.clone(),
-                    };
-                    session.inject_test_wire(raw_reply.clone());
-                    // Commit the inbound message before the join polls the RPC caller again.
                     core.handle_inbound_wire(HOST, inbound);
                     if snapshot_version == 2 {
                         let hosts = core.hosts.read().expect("hosts");
                         assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], expected[..1]);
                     }
+                    let raw_reply = WireMessage::WorkspaceScriptsSnapshot {
+                        request_id,
+                        workspace_id,
+                        scripts: reply.clone(),
+                    };
+                    if inbound_first {
+                        core.handle_inbound_wire(HOST, raw_reply.clone());
+                        let hosts = core.hosts.read().expect("hosts");
+                        assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], expected);
+                        assert_eq!(
+                            hosts[HOST].workspace_scripts_snapshot_versions[WORKSPACE],
+                            snapshot_version
+                        );
+                    }
+                    session.inject_test_wire(raw_reply.clone());
                     raw_reply
                 };
                 let (result, raw_reply) = tokio::time::timeout(Duration::from_secs(3), async {
@@ -35928,15 +36022,18 @@ mod tests {
                 (result.expect("confirmed scripts"), raw_reply)
             });
             assert_eq!(scripts, expected);
-            if snapshot_version == 2 {
+            if !inbound_first {
                 core.handle_inbound_wire(HOST, raw_reply);
             }
             let hosts = core.hosts.read().expect("hosts");
-            assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], expected);
+            let state = &hosts[HOST];
+            assert_eq!(state.workspace_scripts[WORKSPACE], expected);
             assert_eq!(
-                hosts[HOST].workspace_scripts_snapshot_versions[WORKSPACE],
+                state.workspace_scripts_snapshot_versions[WORKSPACE],
                 snapshot_version
             );
+            assert!(state.pending_workspace_scripts_requests.is_empty());
+            assert!(state.applied_workspace_scripts_request_ids.is_empty());
         }
     }
 
@@ -38447,6 +38544,95 @@ mod tests {
         assert_eq!(
             h.slot_terminal_ids.get(&1).map(String::as_str),
             Some("term-a")
+        );
+    }
+
+    #[test]
+    fn terminal_slot_rebind_drops_output_until_matching_attach() {
+        const HOST: &str = "terminal-rebind";
+        const SLOT: u8 = 2;
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let mut state = HostMemoryState::new(SavedHostProfile {
+            host_id: HOST.into(),
+            hostname: HOST.into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: "test-key".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "paired".into(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        let (session, _out) = HostSessionHandle::new_test_channel();
+        state.session = Some(session);
+        state.slot_terminal_ids.insert(SLOT, "term_a".into());
+        core.hosts
+            .write()
+            .expect("hosts")
+            .insert(HOST.into(), state);
+
+        let output = |data: &[u8]| {
+            core.handle_inbound_terminal(
+                HOST,
+                TerminalBinaryFrame::Output {
+                    slot: SLOT,
+                    data: data.to_vec(),
+                },
+            );
+        };
+        let confirm = |request_id| {
+            core.handle_inbound_wire(
+                HOST,
+                WireMessage::TerminalAttached {
+                    request_id,
+                    terminal: TerminalSummary {
+                        terminal_id: "term_b".into(),
+                        title: "repo B".into(),
+                        cwd: "/tmp/repo_b".into(),
+                        cols: 80,
+                        rows: 24,
+                        created_at: Utc::now(),
+                    },
+                    slot: SLOT,
+                },
+            );
+        };
+        let pending_request = || {
+            core.hosts.read().expect("hosts")[HOST].pending_slot_attach_by_slot[&SLOT].request_id
+        };
+        let screen_text = || {
+            core.terminal_screen_delta_slot(HOST, SLOT, 0)
+                .expect("slot 2 screen")
+                .changed_rows
+                .iter()
+                .flat_map(|row| row.spans.iter().map(|span| span.text.as_str()))
+                .collect::<String>()
+        };
+
+        core.attach_terminal(HOST, "term_b", SLOT);
+        let superseded = pending_request();
+        core.attach_terminal(HOST, "term_b", SLOT);
+        let request_id = pending_request();
+        confirm(superseded);
+        output(b"REPO_A_LEAK");
+        assert!(!screen_text().contains("REPO_A_LEAK"));
+        assert!(
+            !core.hosts.read().expect("hosts")[HOST]
+                .terminal_raw_history
+                .contains_key("term_b")
+        );
+
+        confirm(request_id);
+        output(b"REPO_B_OUTPUT");
+        assert!(screen_text().contains("REPO_B_OUTPUT"));
+        assert_eq!(
+            core.hosts.read().expect("hosts")[HOST].terminal_raw_history["term_b"],
+            b"REPO_B_OUTPUT"
         );
     }
 

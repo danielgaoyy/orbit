@@ -2698,11 +2698,12 @@ public enum OrbitDockLayoutLogic {
         let shelf: CGFloat
         let autocomplete: CGFloat
         if isAutocompleteActive {
-            autocomplete = min(rawAvailable, min(176, max(min(96, rawAvailable), height * 0.28)))
+            let decisionFloor = hasDecisions ? min(rawAvailable * 0.5, 72) : 0
+            let maxForAutocomplete = max(0, rawAvailable - decisionFloor)
+            autocomplete = min(maxForAutocomplete, min(176, max(min(96, maxForAutocomplete), height * 0.28)))
             let remainingRaw = max(0, rawAvailable - autocomplete)
             let remainingWithStage = max(0, availableWithStage - autocomplete)
             if hasDecisions {
-                let decisionFloor = min(remainingRaw, 72)
                 decision = min(remainingRaw, max(decisionFloor, min(height * 0.36, remainingWithStage)))
                 shelf = hasPlanShelf ? max(0, min(height * 0.18, remainingWithStage - decision)) : 0
             } else {
@@ -2711,14 +2712,18 @@ public enum OrbitDockLayoutLogic {
             }
         } else {
             autocomplete = 0
-            let decisionFloor = min(rawAvailable, 72)
             switch (hasDecisions, hasPlanShelf) {
             case (true, true):
-                let preferredDecision = max(min(176, availableWithStage), availableWithStage * 0.72)
-                decision = min(rawAvailable, max(decisionFloor, min(availableWithStage, preferredDecision)))
+                let decisionFloor = min(rawAvailable, 72)
+                let preferredDecision = max(min(224, rawAvailable), availableWithStage * 0.72)
+                let decisionCap = max(availableWithStage, min(224, rawAvailable))
+                decision = min(rawAvailable, max(decisionFloor, min(decisionCap, preferredDecision)))
                 shelf = max(0, min(height * 0.20, availableWithStage - decision))
             case (true, false):
-                decision = min(rawAvailable, max(decisionFloor, min(height * 0.46, availableWithStage)))
+                let decisionFloor = min(rawAvailable, 72)
+                let preferredDecision = max(min(224, rawAvailable), min(height * 0.46, availableWithStage))
+                let decisionCap = max(availableWithStage, min(224, rawAvailable))
+                decision = min(rawAvailable, max(decisionFloor, min(decisionCap, preferredDecision)))
                 shelf = 0
             case (false, true):
                 decision = 0

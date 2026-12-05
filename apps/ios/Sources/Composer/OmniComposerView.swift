@@ -1389,7 +1389,7 @@ struct OmniComposerView: View {
                     voiceController.toggleRecording(
                         currentDraft: composer.text,
                         draftScopeKey: scope.draftScopeKey,
-                        currentScopeKey: { [weak store] in store?.composerDraftScopeKey },
+                        currentScopeKey: { [weak store = store] in store?.composerDraftScopeKey },
                         onTranscriptChanged: { updated in
                             guard currentDraftScope == scope else { return }
                             composer.text = updated

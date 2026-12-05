@@ -313,6 +313,7 @@ private fun detectAutocompleteTrigger(
 private fun slashCommandLucideIcon(id: String): Int = when (id) {
     "plan" -> OrbitLucideIcons.ListTodo
     "review" -> OrbitLucideIcons.FileSearch
+    "verify" -> OrbitLucideIcons.ShieldCheck
     "diff" -> OrbitLucideIcons.FileDiff
     "compact" -> OrbitLucideIcons.FoldVertical
     "btw" -> OrbitLucideIcons.MessageSquareText
@@ -346,6 +347,7 @@ private fun parseSlashDirectiveForCompose(raw: String?): FfiSlashDirective? =
         "plan" -> FfiSlashDirective.PLAN
         "goal" -> FfiSlashDirective.GOAL
         "review" -> FfiSlashDirective.REVIEW
+        "verify" -> FfiSlashDirective.VERIFY
         "compact" -> FfiSlashDirective.COMPACT
         "orbit" -> FfiSlashDirective.ORBIT
         "orbit-handoff" -> FfiSlashDirective.ORBIT_HANDOFF

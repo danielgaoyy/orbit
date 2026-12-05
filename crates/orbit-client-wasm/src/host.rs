@@ -254,6 +254,51 @@ impl WasmHost {
                     h.goal_runs.insert(0, goal);
                 }
             }
+            TaskRoutingPolicySnapshot {
+                policy,
+                effective_routes,
+                ready_provider_count,
+                distinct_family_count,
+                ..
+            } => {
+                h.task_routing_policy = Some(policy);
+                h.effective_task_routes = effective_routes;
+                h.routing_ready_provider_count = ready_provider_count;
+                h.routing_distinct_family_count = distinct_family_count;
+            }
+            QaVerificationSnapshot {
+                agent_id, verdict, ..
+            } => {
+                if let Some(v) = verdict {
+                    h.qa_verdicts_by_agent.insert(agent_id, v);
+                } else {
+                    h.qa_verdicts_by_agent.remove(&agent_id);
+                }
+            }
+            AccountSlotsSnapshot {
+                slots,
+                capabilities,
+                policy,
+                active_failovers,
+                ..
+            } => {
+                h.account_slots = slots;
+                h.account_capabilities = capabilities;
+                h.account_failover_policy = policy;
+                h.active_failovers = active_failovers;
+            }
+            AccountSlotCreated { slot, .. } => {
+                h.account_slots
+                    .retain(|s| !(s.provider == slot.provider && s.slot_id == slot.slot_id));
+                h.account_slots.push(slot);
+            }
+            ConversationAccountSwitched { state: fstate, .. }
+            | ConversationFailoverUpdated { state: fstate, .. } => {
+                h.active_failovers.retain(|f| f.agent_id != fstate.agent_id);
+                if fstate.status != orbit_protocol::ConversationFailoverStatus::Idle {
+                    h.active_failovers.push(fstate);
+                }
+            }
             DirectoryEntriesResponse {
                 current_path,
                 parent_path,

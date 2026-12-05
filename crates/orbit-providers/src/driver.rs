@@ -8,7 +8,8 @@ use std::sync::atomic::AtomicU64;
 use orbit_protocol::{
     ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, BackgroundTaskInfo,
     PlanApprovalAction, PlanApprovalPayload, ProviderKind, ProviderSubagentDescriptor,
-    QuestionItem, ReasoningEffort, SessionMode, TimelinePayload, ToolCallDetail, ToolCallStatus,
+    QuestionItem, QuotaSignal, QuotaSignalKind, ReasoningEffort, SessionMode, TimelinePayload,
+    ToolCallDetail, ToolCallStatus,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -7977,6 +7978,108 @@ pub fn classify_acp_session_update_for_target(
     }
 }
 
+/// Authoritative typed classifier separating transient HTTP 429 burst backoff from true
+/// entitlement/quota window depletion and authentication failures.
+pub fn classify_provider_quota_signal(
+    _provider: ProviderKind,
+    status_code: Option<u16>,
+    message: &str,
+    retry_after_secs: Option<u64>,
+    resets_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> QuotaSignal {
+    let trimmed = message.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    let is_auth = matches!(status_code, Some(401 | 403))
+        || lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("authentication")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid token")
+        || lower.contains("expired token")
+        || lower.contains("invalid_grant")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("status 401")
+        || lower.contains("status 403");
+
+    if is_auth
+        && !lower.contains("quota")
+        && !lower.contains("usage limit")
+        && !lower.contains("rate limit")
+    {
+        return QuotaSignal {
+            kind: QuotaSignalKind::AuthRequired,
+            status_code,
+            retry_after_secs,
+            resets_at,
+            message: trimmed.to_string(),
+        };
+    }
+
+    let explicit_entitlement_phrase = lower.contains("usage_limit_reached")
+        || lower.contains("usage limit reached")
+        || lower.contains("quota exhausted")
+        || lower.contains("quota exceeded")
+        || lower.contains("out of quota")
+        || lower.contains("insufficient_quota")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("weekly limit")
+        || lower.contains("5-hour limit")
+        || lower.contains("5h limit")
+        || lower.contains("billing hard limit")
+        || lower.contains("credits depleted")
+        || lower.contains("credit balance is too low");
+
+    let resets_far_ahead = resets_at.is_some_and(|r| {
+        let diff_secs = (r - chrono::Utc::now()).num_seconds();
+        diff_secs > 600
+    });
+
+    if explicit_entitlement_phrase
+        || (resets_far_ahead
+            && (status_code == Some(429) || lower.contains("limit") || lower.contains("quota")))
+    {
+        return QuotaSignal {
+            kind: QuotaSignalKind::EntitlementExhausted,
+            status_code,
+            retry_after_secs,
+            resets_at,
+            message: trimmed.to_string(),
+        };
+    }
+
+    let is_burst = status_code == Some(429)
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("overloaded")
+        || lower.contains("try again in")
+        || retry_after_secs.is_some_and(|s| s <= 120);
+
+    if is_burst {
+        return QuotaSignal {
+            kind: QuotaSignalKind::BurstBackoff,
+            status_code,
+            retry_after_secs,
+            resets_at,
+            message: trimmed.to_string(),
+        };
+    }
+
+    QuotaSignal {
+        kind: QuotaSignalKind::Unknown,
+        status_code,
+        retry_after_secs,
+        resets_at,
+        message: trimmed.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DriverCommand, PromptDeliveryReceipt, PromptMessageIdDeduper, PromptOrigin};
@@ -9204,5 +9307,35 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_signal_separates_burst_429_entitlement_exhausted_and_auth() {
+        let burst = super::classify_provider_quota_signal(
+            super::ProviderKind::Codex,
+            Some(429),
+            "HTTP 429 Too Many Requests: rate limit exceeded, please retry in 15s",
+            Some(15),
+            None,
+        );
+        assert_eq!(burst.kind, super::QuotaSignalKind::BurstBackoff);
+
+        let exhausted = super::classify_provider_quota_signal(
+            super::ProviderKind::Codex,
+            Some(429),
+            "usage_limit_reached: You've hit your 5-hour limit",
+            None,
+            Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+        );
+        assert_eq!(exhausted.kind, super::QuotaSignalKind::EntitlementExhausted);
+
+        let auth = super::classify_provider_quota_signal(
+            super::ProviderKind::ClaudeCode,
+            Some(401),
+            "HTTP 401 Unauthorized: expired token",
+            None,
+            None,
+        );
+        assert_eq!(auth.kind, super::QuotaSignalKind::AuthRequired);
     }
 }

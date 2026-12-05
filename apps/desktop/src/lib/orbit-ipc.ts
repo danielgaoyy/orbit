@@ -1536,6 +1536,7 @@ export interface QuotaWindow {
 
 export interface ProviderQuotaSnapshot {
   provider: ProviderKind;
+  account_slot_id?: string | null;
   account_label: string | null;
   windows: QuotaWindow[];
   credits_remaining: number | null;
@@ -1681,6 +1682,312 @@ export interface HostDetailView {
   goal_runs?: GoalRunRecord[];
   monitor_watches?: MonitorWatchRecord[];
   workflow_runs?: WorkflowRunRecord[];
+  task_routing_policy?: TaskRoutingPolicy | null;
+  effective_task_routes?: EffectiveTaskRouteView[];
+  routing_ready_provider_count?: number;
+  routing_distinct_family_count?: number;
+  account_slots?: ProviderAccountSlot[];
+  account_capabilities?: ProviderMultiAccountCapability[];
+  account_failover_policy?: AccountFailoverPolicy;
+  active_failovers?: ConversationFailoverState[];
+  qa_verdicts_by_agent?: Record<string, QaVerdictRecord>;
+}
+
+export type CanonicalTaskRole =
+  | "architecture"
+  | "coding"
+  | "debug"
+  | "qa_verify"
+  | "ui_design"
+  | "research"
+  | "writing"
+  | "proofread"
+  | "frontier"
+  | "quick";
+
+export type TaskRole = CanonicalTaskRole | string;
+
+export type PinStrictness = "soft_pin" | "strict_pin";
+
+export type TaskRoutingPreset =
+  | "auto_zero_config"
+  | "quality_first"
+  | "cost_saver"
+  | "custom";
+
+export interface TaskRoleRule {
+  role: TaskRole;
+  enabled: boolean;
+  preferred_providers: ProviderKind[];
+  preferred_models: string[];
+  effort: ReasoningEffort | null;
+  mode: SessionMode | null;
+  prefer_distinct_family: boolean;
+  fan_out: number;
+  fallback_to_parent: boolean;
+}
+
+export interface ProjectRoutePin {
+  workspace_cwd: string;
+  role: TaskRole | null;
+  provider: ProviderKind;
+  model: string | null;
+  account_slot_id: string | null;
+  strictness: PinStrictness;
+}
+
+export interface QaBudget {
+  max_tool_calls: number;
+  wall_clock_secs: number;
+  max_verdict_tokens: number;
+  small_diff_budget_tokens: number;
+  large_diff_budget_tokens: number;
+  chunk_large_diffs: boolean;
+}
+
+export interface TaskRoutingPolicy {
+  version: number;
+  enabled: boolean;
+  preset: TaskRoutingPreset;
+  role_rules: TaskRoleRule[];
+  project_pins: ProjectRoutePin[];
+  qa_self_recall_floor: number;
+  qa_budget: QaBudget;
+}
+
+export type QaVerificationMode =
+  | "distinct_family"
+  | "same_family"
+  | "self_check"
+  | "deterministic_only";
+
+export type TaskRouteReason =
+  | "matched_multi_sub_rule"
+  | "single_sub_model_tiering"
+  | "distinct_family_selected"
+  | "fallback_same_family"
+  | "fallback_parent_self"
+  | "fallback_unknown_role"
+  | "project_pin_applied"
+  | "strict_pin_blocked"
+  | "soft_pin_degraded"
+  | "explicit_override";
+
+export interface TaskRouteTarget {
+  provider: ProviderKind;
+  model: string | null;
+  effort: ReasoningEffort;
+  mode: SessionMode;
+  account_slot_id: string | null;
+  model_family: string;
+}
+
+export interface TaskRouteDecision {
+  role: TaskRole;
+  resolved_provider: ProviderKind | null;
+  resolved_model: string | null;
+  resolved_effort: ReasoningEffort | null;
+  resolved_mode: SessionMode | null;
+  resolved_account_slot_id: string | null;
+  fan_out_targets: TaskRouteTarget[];
+  verification_mode: QaVerificationMode | null;
+  blocked_reason: string | null;
+  reason: TaskRouteReason;
+  reason_detail: string;
+  classifier_confidence: number | null;
+}
+
+export interface EffectiveTaskRouteView {
+  role: TaskRole;
+  role_label: string;
+  resolved_provider: ProviderKind | null;
+  resolved_model: string | null;
+  effort: ReasoningEffort | null;
+  mode: SessionMode | null;
+  account_slot_id: string | null;
+  fan_out_count: number;
+  prefer_distinct_family: boolean;
+  reason: TaskRouteReason;
+  reason_detail: string;
+}
+
+export interface TaskRoutingPolicySnapshotView {
+  policy: TaskRoutingPolicy;
+  effective_routes: EffectiveTaskRouteView[];
+  ready_provider_count: number;
+  distinct_family_count: number;
+}
+
+export type QaVerdictStatus = "pass" | "fail" | "inconclusive" | "stale";
+
+export type QaStagePhase =
+  | "reading_diff"
+  | "deriving_checks"
+  | "running_checks"
+  | "rendering_verdict"
+  | "completed";
+
+export interface QaCheckCriterion {
+  id: string;
+  title: string;
+  command_hint: string | null;
+  required: boolean;
+}
+
+export interface QaArtifactEvidence {
+  artifact_id: string;
+  command: string;
+  exit_code: number;
+  stdout_excerpt: string;
+  stderr_excerpt: string;
+  recorded_at: string;
+  revision: string;
+}
+
+export interface QaCheckResult {
+  criterion_id: string;
+  status: QaVerdictStatus;
+  artifact_id: string;
+  summary: string;
+}
+
+export interface QaFinding {
+  severity: string;
+  criterion_id: string;
+  file_path: string | null;
+  line: number | null;
+  message: string;
+  suggested_fix: string | null;
+}
+
+export interface QaVerdictRecord {
+  verification_id: string;
+  agent_id: string;
+  workspace_cwd: string;
+  revision: string;
+  status: QaVerdictStatus;
+  phase: QaStagePhase;
+  authoritative_mode: QaVerificationMode;
+  implementer_provider: ProviderKind | null;
+  verifier_provider: ProviderKind | null;
+  verifier_model: string | null;
+  verifier_account_slot_id: string | null;
+  criteria: QaCheckCriterion[];
+  checks: QaCheckResult[];
+  artifacts: QaArtifactEvidence[];
+  findings: QaFinding[];
+  budget: QaBudget;
+  tool_calls_used: number;
+  elapsed_ms: number;
+  inconclusive_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AccountIsolationKind =
+  | "env_dir"
+  | "gcp_adc"
+  | "api_key"
+  | "single_host_unsupported"
+  | "wrapper_pinned_unsupported";
+
+export type AccountSlotAuthState =
+  | "ready"
+  | "unauthenticated"
+  | "auth_required"
+  | "cooldown"
+  | "exhausted"
+  | "unknown";
+
+export interface ProviderAccountSlot {
+  slot_id: string;
+  provider: ProviderKind;
+  label: string;
+  isolation_kind: AccountIsolationKind;
+  principal_hash: string | null;
+  is_default: boolean;
+  auth_state: AccountSlotAuthState;
+  cooldown_until: string | null;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface ProviderMultiAccountCapability {
+  provider: ProviderKind;
+  supported: boolean;
+  max_slots: number;
+  isolation_kind: AccountIsolationKind;
+  supported_isolation_kinds?: AccountIsolationKind[];
+  reason: string | null;
+  alternatives: string[];
+}
+
+export type AccountFailoverMode = "manual" | "auto_after_opt_in";
+
+export interface AccountFailoverPolicy {
+  mode: AccountFailoverMode;
+  opt_in_confirmed: boolean;
+  max_burst_retries: number;
+  spare_probe_interval_secs: number;
+}
+
+export type ConversationFailoverStatus =
+  | "idle"
+  | "burst_backoff"
+  | "offer_available"
+  | "switching"
+  | "paused_partial_turn"
+  | "delivery_uncertain"
+  | "all_exhausted";
+
+export interface FailoverCandidateSummary {
+  slot_id: string;
+  label: string;
+  remaining_percent: number | null;
+  resets_at: string | null;
+}
+
+export interface ConversationFailoverState {
+  agent_id: string;
+  provider: ProviderKind;
+  current_slot_id: string | null;
+  status: ConversationFailoverStatus;
+  epoch: number;
+  generation: number;
+  burst_retries: number;
+  pending_msg_id: string | null;
+  candidates: FailoverCandidateSummary[];
+  earliest_reset_at: string | null;
+  partial_turn_summary: string | null;
+  detail: string | null;
+  updated_at: string;
+}
+
+export type FailoverReconcileAction =
+  | "check_if_delivered"
+  | "manual_resend"
+  | "cancel_pending";
+
+export interface AccountSlotsSnapshotView {
+  slots: ProviderAccountSlot[];
+  capabilities: ProviderMultiAccountCapability[];
+  policy: AccountFailoverPolicy;
+  active_failovers: ConversationFailoverState[];
+}
+
+export interface AccountSlotCreatedView {
+  slot: ProviderAccountSlot;
+  login_command: string | null;
+  login_hint: string;
+}
+
+export interface ConversationAccountSwitchedView {
+  agent_id: string;
+  from_slot_id: string | null;
+  to_slot_id: string;
+  generation: number;
+  transfer_tier: string;
+  state: ConversationFailoverState;
 }
 
 export type WorkflowKind = "batch_csv" | "dag" | "best_of_n";
@@ -3404,6 +3711,7 @@ export type SlashDirective =
   | "plan"
   | "goal"
   | "review"
+  | "verify"
   | "compact"
   | "orbit"
   | "orbit-handoff"
@@ -3549,6 +3857,7 @@ export interface UsageProjectBreakdown {
 
 export interface QuotaDepletionForecast {
   provider: string;
+  account_slot_id?: string | null;
   window_label: string;
   remaining_percent: number;
   burn_rate_pct_per_hour: number;
@@ -7937,6 +8246,213 @@ export const orbitIpc = {
     return invoke<UsageInsightsSnapshot>("get_usage_insights", {
       hostId,
       days,
+    });
+  },
+
+  getTaskRoutingPolicy: async (hostId: string): Promise<TaskRoutingPolicySnapshotView> => {
+    if (!transport()) {
+      return {
+        policy: {
+          version: 1,
+          enabled: true,
+          preset: "auto_zero_config",
+          role_rules: [],
+          project_pins: [],
+          qa_self_recall_floor: 0.6,
+          qa_budget: {
+            max_tool_calls: 20,
+            wall_clock_secs: 90,
+            max_verdict_tokens: 2000,
+            small_diff_budget_tokens: 12000,
+            large_diff_budget_tokens: 40000,
+            chunk_large_diffs: true,
+          },
+        },
+        effective_routes: [],
+        ready_provider_count: 0,
+        distinct_family_count: 0,
+      };
+    }
+    return invoke<TaskRoutingPolicySnapshotView>("get_task_routing_policy", { hostId });
+  },
+
+  updateTaskRoutingPolicy: async (
+    hostId: string,
+    policy: TaskRoutingPolicy,
+  ): Promise<TaskRoutingPolicySnapshotView> => {
+    if (!transport()) {
+      return {
+        policy,
+        effective_routes: [],
+        ready_provider_count: 0,
+        distinct_family_count: 0,
+      };
+    }
+    return invoke<TaskRoutingPolicySnapshotView>("update_task_routing_policy", {
+      hostId,
+      policy,
+    });
+  },
+
+  resolveTaskRoute: async (params: {
+    hostId: string;
+    prompt: string;
+    explicitRole?: TaskRole | null;
+    workspaceCwd?: string | null;
+    parentProvider?: ProviderKind | null;
+    parentModel?: string | null;
+    parentAccountSlotId?: string | null;
+  }): Promise<TaskRouteDecision> => {
+    if (!transport()) {
+      return {
+        role: params.explicitRole ?? "coding",
+        resolved_provider: params.parentProvider ?? null,
+        resolved_model: params.parentModel ?? null,
+        resolved_effort: "medium",
+        resolved_mode: "accept_edits",
+        resolved_account_slot_id: params.parentAccountSlotId ?? null,
+        fan_out_targets: [],
+        verification_mode: null,
+        blocked_reason: null,
+        reason: "fallback_parent_self",
+        reason_detail: "offline",
+        classifier_confidence: null,
+      };
+    }
+    return invoke<TaskRouteDecision>("resolve_task_route", {
+      hostId: params.hostId,
+      prompt: params.prompt,
+      explicitRole: params.explicitRole ?? null,
+      workspaceCwd: params.workspaceCwd ?? null,
+      parentProvider: params.parentProvider ?? null,
+      parentModel: params.parentModel ?? null,
+      parentAccountSlotId: params.parentAccountSlotId ?? null,
+    });
+  },
+
+  runQaVerification: async (
+    hostId: string,
+    agentId: string,
+    workspaceCwd: string,
+    options?: {
+      criteriaOverride?: QaCheckCriterion[] | null;
+      budgetOverride?: QaBudget | null;
+      deterministicOnly?: boolean;
+    },
+  ): Promise<QaVerdictRecord | null> => {
+    if (!transport()) return null;
+    return invoke<QaVerdictRecord>("run_qa_verification", {
+      hostId,
+      agentId,
+      workspaceCwd,
+      criteriaOverride: options?.criteriaOverride ?? null,
+      budgetOverride: options?.budgetOverride ?? null,
+      deterministicOnly: options?.deterministicOnly ?? false,
+    });
+  },
+
+  getQaVerification: async (
+    hostId: string,
+    agentId: string,
+  ): Promise<QaVerdictRecord | null> => {
+    if (!transport()) return null;
+    return invoke<QaVerdictRecord | null>("get_qa_verification", { hostId, agentId });
+  },
+
+  listAccountSlots: async (hostId: string): Promise<AccountSlotsSnapshotView> => {
+    if (!transport()) {
+      return {
+        slots: [],
+        capabilities: [],
+        policy: {
+          mode: "manual",
+          opt_in_confirmed: false,
+          max_burst_retries: 3,
+          spare_probe_interval_secs: 900,
+        },
+        active_failovers: [],
+      };
+    }
+    return invoke<AccountSlotsSnapshotView>("list_account_slots", { hostId });
+  },
+
+  createAccountSlot: async (
+    hostId: string,
+    provider: ProviderKind,
+    label: string,
+    isolationKind?: AccountIsolationKind | null,
+  ): Promise<AccountSlotCreatedView | null> => {
+    if (!transport()) return null;
+    return invoke<AccountSlotCreatedView>("create_account_slot", {
+      hostId,
+      provider,
+      label,
+      isolationKind: isolationKind ?? null,
+    });
+  },
+
+  deleteAccountSlot: async (
+    hostId: string,
+    provider: ProviderKind,
+    slotId: string,
+  ): Promise<AccountSlotsSnapshotView | null> => {
+    if (!transport()) return null;
+    return invoke<AccountSlotsSnapshotView>("delete_account_slot", {
+      hostId,
+      provider,
+      slotId,
+    });
+  },
+
+  setDefaultAccountSlot: async (
+    hostId: string,
+    provider: ProviderKind,
+    slotId: string,
+  ): Promise<AccountSlotsSnapshotView | null> => {
+    if (!transport()) return null;
+    return invoke<AccountSlotsSnapshotView>("set_default_account_slot", {
+      hostId,
+      provider,
+      slotId,
+    });
+  },
+
+  setAccountFailoverPolicy: async (
+    hostId: string,
+    policy: AccountFailoverPolicy,
+  ): Promise<AccountSlotsSnapshotView | null> => {
+    if (!transport()) return null;
+    return invoke<AccountSlotsSnapshotView>("set_account_failover_policy", {
+      hostId,
+      policy,
+    });
+  },
+
+  switchConversationAccount: async (
+    hostId: string,
+    agentId: string,
+    targetSlotId?: string | null,
+    resumePartialTurn = false,
+  ): Promise<ConversationAccountSwitchedView | null> => {
+    if (!transport()) return null;
+    return invoke<ConversationAccountSwitchedView>("switch_conversation_account", {
+      hostId,
+      agentId,
+      targetSlotId: targetSlotId ?? null,
+      resumePartialTurn,
+    });
+  },
+
+  reconcileConversationFailover: async (
+    hostId: string,
+    agentId: string,
+    action: FailoverReconcileAction,
+  ): Promise<ConversationFailoverState | null> => {
+    if (!transport()) return null;
+    return invoke<ConversationFailoverState>("reconcile_conversation_failover", {
+      hostId,
+      agentId,
+      action,
     });
   },
 

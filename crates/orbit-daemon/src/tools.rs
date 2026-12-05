@@ -441,6 +441,9 @@ fn resolve_composite_dispatch(name: &str, args: &Value) -> anyhow::Result<&'stat
             "recommend_permission" | "recommend_to_permission" => Ok("recommend_permission"),
             "list_projects" | "projects" => Ok("list_projects"),
             "inspect_project_context" | "project_context" => Ok("inspect_project_context"),
+            "resolve_task_route" => Ok("resolve_task_route"),
+            "get_task_routing_policy" => Ok("get_task_routing_policy"),
+            "run_qa_verification" => Ok("run_qa_verification"),
             other => anyhow::bail!("unsupported `orbit_control` action `{other}`"),
         },
         "orbit_browser" => match req_action()? {
@@ -1184,10 +1187,41 @@ async fn execute_tool_inner(
             };
             let explicit_provider = opt_str(args, "provider");
             let explicit_acp_agent_id = opt_str(args, "acp_agent_id");
+            let task_type_arg = opt_str(args, "task_type").or_else(|| opt_str(args, "task_role"));
+            let prompt_for_route = opt_str(args, "initial_prompt")
+                .or_else(|| opt_str(args, "prompt"))
+                .unwrap_or_default();
+            let route_cwd = opt_str(args, "cwd");
+            let task_route_decision = if let Some(ref role_raw) = task_type_arg {
+                let decision = rt
+                    .resolve_task_route_for_runtime(
+                        &prompt_for_route,
+                        Some(orbit_protocol::TaskRole::from_slug_or_custom(role_raw)),
+                        route_cwd.as_deref(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        caller.as_ref().map(|c| c.provider),
+                        caller.as_ref().and_then(|c| c.model.as_deref()),
+                        None,
+                    )
+                    .await;
+                if let Some(ref blocked) = decision.blocked_reason {
+                    anyhow::bail!("{blocked}");
+                }
+                Some(decision)
+            } else {
+                None
+            };
             let (provider, inline_model) = if let Some(provider_raw) = explicit_provider {
                 parse_provider_and_model(&provider_raw)?
             } else if let Some(ref prof) = selected_profile {
                 (prof.provider, None)
+            } else if let Some(ref decision) = task_route_decision
+                && let Some(routed_provider) = decision.resolved_provider
+            {
+                (routed_provider, None)
             } else if caller_is_router
                 && caller
                     .as_ref()
@@ -1224,10 +1258,20 @@ async fn execute_tool_inner(
                 });
             let model = opt_str(args, "model")
                 .or(inline_model)
-                .or_else(|| selected_profile.as_ref().and_then(|p| p.model.clone()));
+                .or_else(|| selected_profile.as_ref().and_then(|p| p.model.clone()))
+                .or_else(|| {
+                    task_route_decision
+                        .as_ref()
+                        .and_then(|d| d.resolved_model.clone())
+                });
             let effort = opt_str(args, "effort")
                 .and_then(|s| ReasoningEffort::from_slug(&s))
-                .or_else(|| selected_profile.as_ref().and_then(|p| p.effort));
+                .or_else(|| selected_profile.as_ref().and_then(|p| p.effort))
+                .or_else(|| {
+                    task_route_decision
+                        .as_ref()
+                        .and_then(|d| d.resolved_effort)
+                });
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
             let explicit_mode_req = parse_spawn_mode_arg(opt_str(args, "mode").as_deref());
             let resolved_mode = resolve_spawned_session_mode(
@@ -1513,6 +1557,15 @@ async fn execute_tool_inner(
                     permission_context: None,
                 });
                 let mut init_labels = HashMap::new();
+                if let Some(ref decision) = task_route_decision {
+                    init_labels.insert(orbit_protocol::LABEL_TASK_ROLE.to_string(), decision.role.slug());
+                    if let Some(ref slot_id) = decision.resolved_account_slot_id {
+                        init_labels.insert(
+                            orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+                            slot_id.clone(),
+                        );
+                    }
+                }
                 if caller_is_router && let Some(cid) = caller_agent_id {
                     init_labels.insert(
                         orbit_protocol::LABEL_ROUTED_BY_AGENT.to_string(),
@@ -3776,6 +3829,73 @@ async fn execute_tool_inner_collab(
             Ok(serde_json::to_value(packet)?)
         }
 
+        "resolve_task_route" => {
+            let prompt = opt_str(args, "prompt").unwrap_or_default();
+            let explicit_role = opt_str(args, "task_type")
+                .or_else(|| opt_str(args, "role"))
+                .map(|r| orbit_protocol::TaskRole::from_slug_or_custom(&r));
+            let workspace_cwd =
+                opt_str(args, "cwd").or_else(|| caller.as_ref().map(|c| c.cwd.clone()));
+            let decision = rt
+                .resolve_task_route_for_runtime(
+                    &prompt,
+                    explicit_role,
+                    workspace_cwd.as_deref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    caller.as_ref().map(|c| c.provider),
+                    caller.as_ref().and_then(|c| c.model.as_deref()),
+                    None,
+                )
+                .await;
+            Ok(serde_json::to_value(decision)?)
+        }
+
+        "get_task_routing_policy" => {
+            let WireMessage::TaskRoutingPolicySnapshot {
+                policy,
+                effective_routes,
+                ready_provider_count,
+                distinct_family_count,
+                ..
+            } = rt.build_task_routing_snapshot(Uuid::new_v4()).await
+            else {
+                anyhow::bail!("unexpected task routing snapshot variant");
+            };
+            Ok(json!({
+                "policy": policy,
+                "effective_routes": effective_routes,
+                "ready_provider_count": ready_provider_count,
+                "distinct_family_count": distinct_family_count,
+            }))
+        }
+
+        "run_qa_verification" => {
+            let target_agent_id = opt_str(args, "agent_id")
+                .or_else(|| caller_agent_id.map(ToOwned::to_owned))
+                .ok_or_else(|| anyhow::anyhow!("`agent_id` is required for run_qa_verification"))?;
+            let cwd = opt_str(args, "cwd")
+                .or_else(|| caller.as_ref().map(|c| c.cwd.clone()))
+                .ok_or_else(|| anyhow::anyhow!("`cwd` is required for run_qa_verification"))?;
+            let deterministic_only = args
+                .get("deterministic_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let verdict = rt
+                .run_qa_verification_for_agent(
+                    &target_agent_id,
+                    &cwd,
+                    None,
+                    None,
+                    deterministic_only,
+                )
+                .await
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            Ok(serde_json::to_value(verdict)?)
+        }
+
         // ==================== MISSION WORKSPACE COLLABORATION ====================
         "workspace_peers" => {
             let ws_id = opt_str(args, "workspace_id")
@@ -4083,11 +4203,42 @@ async fn execute_tool_inner_collab(
                 };
                 let explicit_provider = opt_str(args, "provider");
                 let explicit_acp_agent_id = opt_str(args, "acp_agent_id");
+                let task_type_arg =
+                    opt_str(args, "task_type").or_else(|| opt_str(args, "task_role"));
+                let prompt_for_route = opt_str(args, "initial_prompt")
+                    .or_else(|| opt_str(args, "prompt"))
+                    .unwrap_or_default();
+                let task_route_decision = if let Some(ref role_raw) = task_type_arg {
+                    let decision = rt
+                        .resolve_task_route_for_runtime(
+                            &prompt_for_route,
+                            Some(orbit_protocol::TaskRole::from_slug_or_custom(role_raw)),
+                            Some(&ws.cwd),
+                            None,
+                            None,
+                            None,
+                            None,
+                            caller.as_ref().map(|c| c.provider),
+                            caller.as_ref().and_then(|c| c.model.as_deref()),
+                            None,
+                        )
+                        .await;
+                    if let Some(ref blocked) = decision.blocked_reason {
+                        anyhow::bail!("{blocked}");
+                    }
+                    Some(decision)
+                } else {
+                    None
+                };
                 let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
                 let (provider, inline_model) = if let Some(provider_raw) = explicit_provider {
                     parse_provider_and_model(&provider_raw)?
                 } else if let Some(ref prof) = local_profile {
                     (prof.provider, None)
+                } else if let Some(ref decision) = task_route_decision
+                    && let Some(routed_provider) = decision.resolved_provider
+                {
+                    (routed_provider, None)
                 } else if caller_is_router
                     && caller
                         .as_ref()
@@ -4110,10 +4261,16 @@ async fn execute_tool_inner_collab(
                 });
                 let model = opt_str(args, "model")
                     .or(inline_model)
-                    .or_else(|| local_profile.as_ref().and_then(|p| p.model.clone()));
+                    .or_else(|| local_profile.as_ref().and_then(|p| p.model.clone()))
+                    .or_else(|| {
+                        task_route_decision
+                            .as_ref()
+                            .and_then(|d| d.resolved_model.clone())
+                    });
                 let effort = opt_str(args, "effort")
                     .and_then(|s| ReasoningEffort::from_slug(&s))
-                    .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
+                    .or_else(|| local_profile.as_ref().and_then(|p| p.effort))
+                    .or_else(|| task_route_decision.as_ref().and_then(|d| d.resolved_effort));
                 let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
                 let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
                 let caller_ceiling = resolve_caller_authority_ceiling(
@@ -4174,6 +4331,18 @@ async fn execute_tool_inner_collab(
                 let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
                 let creates_primary = caller_agent_id.is_none() || caller_is_router;
                 let mut peer_labels = HashMap::new();
+                if let Some(ref decision) = task_route_decision {
+                    peer_labels.insert(
+                        orbit_protocol::LABEL_TASK_ROLE.to_string(),
+                        decision.role.slug(),
+                    );
+                    if let Some(ref slot_id) = decision.resolved_account_slot_id {
+                        peer_labels.insert(
+                            orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+                            slot_id.clone(),
+                        );
+                    }
+                }
                 if caller_is_router && let Some(cid) = caller_agent_id {
                     peer_labels.insert(
                         orbit_protocol::LABEL_ROUTED_BY_AGENT.to_string(),
@@ -8476,6 +8645,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "branch": { "type": "string" },
                         "base_ref": { "type": "string" },
                         "title": { "type": "string" },
+                        "task_type": { "type": "string" },
                         "initial_prompt": { "type": "string" },
                         "wait": { "type": "boolean" },
                         "timeout_seconds": { "type": "integer" },
@@ -8490,12 +8660,12 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "handoff_worktree",
-                description: "Preview (`dry_run: true`) or execute (`apply`/`move`) bidirectional Git Worktree <-> Local checkout handoff with backup ref safety and optional `--3way` conflict markers. Pass `agent_id`/`@handle` for Mission Workspace peer worktrees.",
+                description: "Preview (`dry_run: true`) or apply/move Git Worktree <-> Local handoff (`--3way`, optional `agent_id`/`@handle`).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "workspace_id": { "type": "string" },
-                        "agent_id": { "type": "string", "description": "Optional peer agent_id or @handle whose worktree to hand off." },
+                        "agent_id": { "type": "string", "description": "Peer agent_id or @handle." },
                         "direction": { "type": "string", "enum": ["worktree_to_local", "local_to_worktree"], "default": "worktree_to_local" },
                         "mode": { "type": "string", "enum": ["apply", "move"], "default": "apply" },
                         "target_workspace_id": { "type": "string" },
@@ -8530,6 +8700,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "base_ref": { "type": "string" },
                         "branch": { "type": "string" },
                         "title": { "type": "string" },
+                        "task_type": { "type": "string" },
                         "initial_prompt": { "type": "string" },
                         "background": { "type": "boolean" },
                         "auto_archive": { "type": "boolean" },
@@ -8593,6 +8764,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "branch": { "type": "string" },
                         "base_ref": { "type": "string" },
                         "title": { "type": "string" },
+                        "task_type": { "type": "string" },
                         "initial_prompt": { "type": "string" },
                         "notify_on_finish": { "type": "boolean" },
                         "summary_note": { "type": "string" },
@@ -8664,14 +8836,16 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "orbit_control",
-                description: "Inspect profiles, providers, models, hosts, projects & context, or list/respond/recommend on child permissions.",
+                description: "Inspect profiles/providers/models/hosts/projects, handle permissions, or resolve task routes & run QA.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list_profiles", "list_providers", "list_models", "list_hosts", "list_projects", "inspect_project_context", "list_pending_permissions", "respond_permission", "recommend_permission"] },
+                        "action": { "type": "string", "enum": ["list_profiles", "list_providers", "list_models", "list_hosts", "list_projects", "inspect_project_context", "list_pending_permissions", "respond_permission", "recommend_permission", "resolve_task_route", "get_task_routing_policy", "run_qa_verification"] },
                         "provider": { "type": "string" },
                         "cwd": { "type": "string", "description": "Project path for `inspect_project_context`." },
                         "agent_id": { "type": "string" },
+                        "task_type": { "type": "string" },
+                        "prompt": { "type": "string" },
                         "request_id": { "type": "string" },
                         "decision": { "type": "string", "enum": ["allow", "deny"] },
                         "reason": { "type": "string" },

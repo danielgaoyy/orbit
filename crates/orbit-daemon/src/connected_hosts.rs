@@ -1252,10 +1252,17 @@ fn extract_response_request_id(msg: &WireMessage) -> Option<Uuid> {
         | WireMessage::McpResourceResponse { request_id, .. }
         | WireMessage::ArtifactMcpToolResponse { request_id, .. }
         | WireMessage::PersonalAgentActivitySnapshot { request_id, .. }
+        | WireMessage::TaskRoutingPolicySnapshot { request_id, .. }
+        | WireMessage::TaskRouteResolved { request_id, .. }
+        | WireMessage::AccountSlotCreated { request_id, .. }
+        | WireMessage::ConversationAccountSwitched { request_id, .. }
         | WireMessage::RewindPreviewResult { request_id, .. } => Some(*request_id),
         WireMessage::QuotaReport { request_id, .. }
         | WireMessage::ArtifactUpdated { request_id, .. }
         | WireMessage::ArtifactDeleted { request_id, .. }
+        | WireMessage::QaVerificationSnapshot { request_id, .. }
+        | WireMessage::AccountSlotsSnapshot { request_id, .. }
+        | WireMessage::ConversationFailoverUpdated { request_id, .. }
         | WireMessage::RpcError { request_id, .. } => *request_id,
         _ => None,
     }

@@ -923,7 +923,11 @@ export const OmniComposer = memo(function OmniComposer({
     quotes.length > 0;
   const localSubmission = resolveComposerSubmission(slashDirective, draftText).kind !== "prompt";
   const hasPayload =
-    localSubmission || hasSubstantiveInput || slashDirective === "review" || slashDirective === "compact";
+    localSubmission ||
+    hasSubstantiveInput ||
+    slashDirective === "review" ||
+    slashDirective === "verify" ||
+    slashDirective === "compact";
 
   const triggerSubmit = useCallback(
     (steerImmediately: boolean) => {
@@ -935,6 +939,26 @@ export const OmniComposer = memo(function OmniComposer({
           trimmed ? `${t("common.actionFailed")} (${trimmed})` : t("common.actionFailed"),
         );
       };
+      if (
+        slashDirective === "verify" &&
+        !isDraft &&
+        hasCurrentAgent &&
+        selectedHostId &&
+        selectedAgentId &&
+        !draftText.trim()
+      ) {
+        if (isSubmitting) return;
+        orbitActions.setSlashDirective(null);
+        setIsSubmitting(true);
+        setHistoryCursor(null);
+        void orbitIpc
+          .runQaVerification(selectedHostId, selectedAgentId, selectedCwd || "~")
+          .catch(reportSubmitRejection)
+          .finally(() => {
+            setIsSubmitting(false);
+          });
+        return;
+      }
       if (localSubmission) {
         setHistoryCursor(null);
         void orbitActions.submitComposer().catch(reportSubmitRejection);
@@ -950,7 +974,19 @@ export const OmniComposer = memo(function OmniComposer({
           setIsSubmitting(false);
         });
     },
-    [hasPayload, isSubmitting, localSubmission, t],
+    [
+      draftText,
+      hasCurrentAgent,
+      hasPayload,
+      isDraft,
+      isSubmitting,
+      localSubmission,
+      selectedAgentId,
+      selectedCwd,
+      selectedHostId,
+      slashDirective,
+      t,
+    ],
   );
 
   const handleSelectMode = useCallback(
@@ -1004,6 +1040,7 @@ export const OmniComposer = memo(function OmniComposer({
       case "btw":
       case "plan":
       case "review":
+      case "verify":
       case "orbit":
       case "orbit-handoff":
       case "orbit-committee":
@@ -2153,6 +2190,8 @@ export const OmniComposer = memo(function OmniComposer({
         return t("composer.placeholderPlan");
       case "review":
         return t("composer.placeholderReview");
+      case "verify":
+        return t("composer.placeholderVerify");
       case "compact":
         return t("composer.placeholderCompact");
       case "orbit":

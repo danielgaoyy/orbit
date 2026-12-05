@@ -190,6 +190,7 @@ pub(super) fn extra_contracts(host: &str) -> Result<Vec<(String, Value)>, Box<dy
                 }],
                 forecasts: vec![QuotaDepletionForecast {
                     provider: "claude".into(),
+                    account_slot_id: None,
                     window_label: "5h".into(),
                     remaining_percent: 68.5,
                     burn_rate_pct_per_hour: 4.2,

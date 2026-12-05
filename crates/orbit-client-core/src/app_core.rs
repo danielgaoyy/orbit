@@ -15,26 +15,30 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use orbit_crypto::PairingOffer;
 use orbit_protocol::{
-    AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ActiveTurnBehavior, AgentProfile,
-    AgentStatus, AgentSummary, ArtifactDetail, ArtifactSummary, AttentionState,
-    BrowserPolicyConfig, BrowserSessionSummary, ConditionalTimerRecord, ConditionalTimerState,
-    ConnectedHostSummary, ContextOccupancyBreakdown, DiscoveredProject, EventTriggerDelivery,
-    ExternalMcpServerRecord, FimConfig, GitCollabQueryResult, GitCommitResult,
-    GitConflictListResult, GitConflictResolution, GitCreatePrResult, GitGeneratedCommitMessage,
-    GitMutationOutcome, GitPrStatus, GitPushResult, GitRebaseActionResult, GitRebaseStatus,
-    GitResolveConflictResult, GitStashListResult, GitStashMutationResult, GitStatusSnapshot,
-    GoalRunRecord, GuardianAuditEntry, GuardianPolicyConfig, HookExecutionRecord, HookScope,
-    HostProjectEntry, HostSyncState, ImChannelRecord, ImPlatform, ImThreadBinding, InlineEditInput,
-    InlineEditResult, KeepAwakeStatus, LifecycleHookRule, LspCodeAction, LspCompletionItem,
-    LspDiagnostic, LspHoverInfo, LspLocation, LspReferenceLocation, LspServerStatus, LspSymbolInfo,
+    AccountFailoverPolicy, AccountIsolationKind, AcpAgentAvailability, AcpAgentSpec,
+    AcpProbeResult, ActiveTurnBehavior, AgentProfile, AgentStatus, AgentSummary, ArtifactDetail,
+    ArtifactSummary, AttentionState, BrowserPolicyConfig, BrowserSessionSummary,
+    ConditionalTimerRecord, ConditionalTimerState, ConnectedHostSummary, ContextOccupancyBreakdown,
+    ConversationFailoverState, ConversationFailoverStatus, DiscoveredProject,
+    EffectiveTaskRouteView, EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction,
+    FimConfig, GitCollabQueryResult, GitCommitResult, GitConflictListResult, GitConflictResolution,
+    GitCreatePrResult, GitGeneratedCommitMessage, GitMutationOutcome, GitPrStatus, GitPushResult,
+    GitRebaseActionResult, GitRebaseStatus, GitResolveConflictResult, GitStashListResult,
+    GitStashMutationResult, GitStatusSnapshot, GoalRunRecord, GuardianAuditEntry,
+    GuardianPolicyConfig, HookExecutionRecord, HookScope, HostProjectEntry, HostSyncState,
+    ImChannelRecord, ImPlatform, ImThreadBinding, InlineEditInput, InlineEditResult,
+    KeepAwakeStatus, LifecycleHookRule, LspCodeAction, LspCompletionItem, LspDiagnostic,
+    LspHoverInfo, LspLocation, LspReferenceLocation, LspServerStatus, LspSymbolInfo,
     LspWorkspaceEdit, LspWorkspaceEditResult, ManagedSkillRecord, McpProbeResult,
     McpResourceContent, McpToolCallOutcome, MeshMemberSpec, MeshScope, ModelOption,
     MonitorWatchRecord, OrchestrationConfig, OrchestrationSkillInfo, PathScopedRule,
     PendingPermissionSummary, PermissionRuleRecord, PlanApprovalAction, PrPatrolReport,
-    PromptBadge, ProviderKind, ProviderModelCatalog, ProviderQuotaSnapshot,
-    ProviderSubagentDescriptor, ProviderSubagentEvent, PushDeviceRecord, PushPreferences,
-    QueuedPromptView, ReasoningEffort, RemoteMessageSearchHit, ResolvePermissionsBatchResult,
-    RuleTriggerMode, ScheduleRunRecord, ScheduleSpec, ScheduleTarget, SessionMode, SkillWriteScope,
+    PromptBadge, ProviderAccountSlot, ProviderKind, ProviderModelCatalog,
+    ProviderMultiAccountCapability, ProviderQuotaSnapshot, ProviderSubagentDescriptor,
+    ProviderSubagentEvent, PushDeviceRecord, PushPreferences, QaBudget, QaCheckCriterion,
+    QaVerdictRecord, QueuedPromptView, ReasoningEffort, RemoteMessageSearchHit,
+    ResolvePermissionsBatchResult, RuleTriggerMode, ScheduleRunRecord, ScheduleSpec,
+    ScheduleTarget, SessionMode, SkillWriteScope, TaskRole, TaskRouteDecision, TaskRoutingPolicy,
     TerminalBinaryFrame, TerminalSummary, TimelineEvent, TimelineOutlinePrompt, TimelinePayload,
     TimerCondition, ToolCallDetail, ToolCallStatus, UpsertPermissionRuleInput,
     UsageInsightsSnapshot, WireMessage, WorkflowRunRecord, WorkspaceBoardSnapshot,
@@ -66,8 +70,9 @@ use crate::cloud_sync::{
     stored_host_from_synced, unlock_remote_vault_with_passphrase, vault_fingerprint,
 };
 pub use crate::contract::{
-    AuditChainExportView, BrowserActionResponseView, BrowserSessionsSnapshotView,
-    CancelWorkflowRunRequest, ControlGoalRunRequest, ConversationSearchHit,
+    AccountSlotCreatedView, AccountSlotsSnapshotView, AuditChainExportView,
+    BrowserActionResponseView, BrowserSessionsSnapshotView, CancelWorkflowRunRequest,
+    ControlGoalRunRequest, ConversationAccountSwitchedView, ConversationSearchHit,
     CreateBrowserSessionRequest, CreateWorkspaceEntryRequest, DeletePathRuleRequest,
     DeleteWorkspaceEntryRequest, EventTriggersSnapshotView, ExecuteBrowserActionRequest,
     ExecuteWorktreeHandoffRequest, ForkAgentRequest, ForkAgentResultView,
@@ -78,10 +83,10 @@ pub use crate::contract::{
     SaveInstructionFileRequest, SearchMessagesRequest, SearchMessagesResponse,
     SelectBestOfNWinnerRequest, StartBatchFanoutRequest, StartBestOfNRequest,
     StartDagWorkflowRequest, StartGoalRunRequest, StartMonitorWatchRequest,
-    StopMonitorWatchRequest, UpdateGoalRunRequest, UpsertArtifactRequest,
-    UpsertEventTriggerRequest, UpsertExternalMcpServerRequest, UpsertPathRuleRequest,
-    UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView, WorkspaceFileWriteResultView,
-    WriteWorkspaceFileRequest,
+    StopMonitorWatchRequest, TaskRoutingPolicySnapshotView, UpdateGoalRunRequest,
+    UpsertArtifactRequest, UpsertEventTriggerRequest, UpsertExternalMcpServerRequest,
+    UpsertPathRuleRequest, UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView,
+    WorkspaceFileWriteResultView, WriteWorkspaceFileRequest,
 };
 use crate::contract::{GitReposInspectionView, SpawnWorkspacePeerRequest};
 use crate::viewmodel::*;
@@ -1651,6 +1656,23 @@ struct HostMemoryState {
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<LspWorkspaceEditResult, String>>>,
     pending_usage_insights:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<UsageInsightsSnapshot, String>>>,
+    pending_task_routing_policy:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<TaskRoutingPolicySnapshotView, String>>>,
+    pending_task_route_resolve:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<TaskRouteDecision, String>>>,
+    pending_qa_verifications:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<Option<QaVerdictRecord>, String>>>,
+    pending_account_slots:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<AccountSlotsSnapshotView, String>>>,
+    pending_account_slot_creates:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<AccountSlotCreatedView, String>>>,
+    pending_account_switches: HashMap<
+        Uuid,
+        tokio::sync::oneshot::Sender<Result<ConversationAccountSwitchedView, String>>,
+    >,
+    pending_failover_reconciles:
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<ConversationFailoverState, String>>>,
+    background_routing_account_reqs: HashSet<Uuid>,
     pending_context_occupancy:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<ContextOccupancyBreakdown, String>>>,
     pending_control_op_status: HashMap<
@@ -1842,6 +1864,15 @@ struct HostMemoryState {
     goal_runs: Vec<GoalRunRecord>,
     monitor_watches: Vec<MonitorWatchRecord>,
     workflow_runs: Vec<WorkflowRunRecord>,
+    task_routing_policy: Option<TaskRoutingPolicy>,
+    effective_task_routes: Vec<EffectiveTaskRouteView>,
+    routing_ready_provider_count: usize,
+    routing_distinct_family_count: usize,
+    account_slots: Vec<ProviderAccountSlot>,
+    account_capabilities: Vec<ProviderMultiAccountCapability>,
+    account_failover_policy: AccountFailoverPolicy,
+    active_failovers: Vec<ConversationFailoverState>,
+    qa_verdicts_by_agent: HashMap<String, QaVerdictRecord>,
 }
 
 impl HostMemoryState {
@@ -2032,6 +2063,14 @@ impl HostMemoryState {
             pending_lsp_code_actions: HashMap::new(),
             pending_lsp_workspace_edits: HashMap::new(),
             pending_usage_insights: HashMap::new(),
+            pending_task_routing_policy: HashMap::new(),
+            pending_task_route_resolve: HashMap::new(),
+            pending_qa_verifications: HashMap::new(),
+            pending_account_slots: HashMap::new(),
+            pending_account_slot_creates: HashMap::new(),
+            pending_account_switches: HashMap::new(),
+            pending_failover_reconciles: HashMap::new(),
+            background_routing_account_reqs: HashSet::new(),
             pending_context_occupancy: HashMap::new(),
             pending_control_op_status: HashMap::new(),
             pending_lifecycle_hooks: HashMap::new(),
@@ -2178,6 +2217,15 @@ impl HostMemoryState {
             goal_runs: Vec::new(),
             monitor_watches: Vec::new(),
             workflow_runs: Vec::new(),
+            task_routing_policy: None,
+            effective_task_routes: Vec::new(),
+            routing_ready_provider_count: 0,
+            routing_distinct_family_count: 0,
+            account_slots: Vec::new(),
+            account_capabilities: Vec::new(),
+            account_failover_policy: AccountFailoverPolicy::default(),
+            active_failovers: Vec::new(),
+            qa_verdicts_by_agent: HashMap::new(),
         }
     }
 
@@ -3508,6 +3556,15 @@ impl OrbitAppCore {
             goal_runs: state.goal_runs.clone(),
             monitor_watches: state.monitor_watches.clone(),
             workflow_runs: state.workflow_runs.clone(),
+            task_routing_policy: state.task_routing_policy.clone(),
+            effective_task_routes: state.effective_task_routes.clone(),
+            routing_ready_provider_count: state.routing_ready_provider_count,
+            routing_distinct_family_count: state.routing_distinct_family_count,
+            account_slots: state.account_slots.clone(),
+            account_capabilities: state.account_capabilities.clone(),
+            account_failover_policy: state.account_failover_policy.clone(),
+            active_failovers: state.active_failovers.clone(),
+            qa_verdicts_by_agent: state.qa_verdicts_by_agent.clone(),
         })
     }
 
@@ -8330,6 +8387,27 @@ impl OrbitAppCore {
                         request_id: Uuid::new_v4(),
                     })
                     .await;
+                let slots_req = Uuid::new_v4();
+                let routing_req = Uuid::new_v4();
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(h) = hosts.get_mut(host_id)
+                {
+                    if h.background_routing_account_reqs.len() >= 64 {
+                        h.background_routing_account_reqs.clear();
+                    }
+                    h.background_routing_account_reqs.insert(slots_req);
+                    h.background_routing_account_reqs.insert(routing_req);
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListAccountSlots {
+                        request_id: slots_req,
+                    })
+                    .await;
+                let _ = handle
+                    .send_wire(WireMessage::GetTaskRoutingPolicy {
+                        request_id: routing_req,
+                    })
+                    .await;
                 let list_artifacts_req_id = Uuid::new_v4();
                 if let Ok(mut hosts) = self.hosts.write()
                     && let Some(h) = hosts.get_mut(host_id)
@@ -11993,6 +12071,144 @@ impl OrbitAppCore {
                         let _ = tx.send(Ok(snapshot));
                     }
                 }
+                WireMessage::TaskRoutingPolicySnapshot {
+                    request_id,
+                    policy,
+                    effective_routes,
+                    ready_provider_count,
+                    distinct_family_count,
+                } => {
+                    state.background_routing_account_reqs.remove(&request_id);
+                    let snap = TaskRoutingPolicySnapshotView {
+                        policy: policy.clone(),
+                        effective_routes: effective_routes.clone(),
+                        ready_provider_count,
+                        distinct_family_count,
+                    };
+                    state.task_routing_policy = Some(policy);
+                    state.effective_task_routes = effective_routes;
+                    state.routing_ready_provider_count = ready_provider_count;
+                    state.routing_distinct_family_count = distinct_family_count;
+                    notify_host = true;
+                    if let Some(tx) = state.pending_task_routing_policy.remove(&request_id) {
+                        let _ = tx.send(Ok(snap));
+                    }
+                }
+                WireMessage::TaskRouteResolved {
+                    request_id,
+                    decision,
+                } => {
+                    if let Some(tx) = state.pending_task_route_resolve.remove(&request_id) {
+                        let _ = tx.send(Ok(decision));
+                    }
+                }
+                WireMessage::QaVerificationSnapshot {
+                    request_id,
+                    agent_id,
+                    verdict,
+                } => {
+                    if let Some(ref v) = verdict {
+                        state.qa_verdicts_by_agent.insert(agent_id, v.clone());
+                    } else {
+                        state.qa_verdicts_by_agent.remove(&agent_id);
+                    }
+                    notify_host = true;
+                    if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_qa_verifications.remove(&req_id)
+                    {
+                        let _ = tx.send(Ok(verdict));
+                    }
+                }
+                WireMessage::AccountSlotsSnapshot {
+                    request_id,
+                    slots,
+                    capabilities,
+                    policy,
+                    active_failovers,
+                } => {
+                    if let Some(req_id) = request_id {
+                        state.background_routing_account_reqs.remove(&req_id);
+                    }
+                    let snap = AccountSlotsSnapshotView {
+                        slots: slots.clone(),
+                        capabilities: capabilities.clone(),
+                        policy: policy.clone(),
+                        active_failovers: active_failovers.clone(),
+                    };
+                    state.account_slots = slots;
+                    state.account_capabilities = capabilities;
+                    state.account_failover_policy = policy;
+                    state.active_failovers = active_failovers;
+                    notify_host = true;
+                    if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_account_slots.remove(&req_id)
+                    {
+                        let _ = tx.send(Ok(snap));
+                    }
+                }
+                WireMessage::AccountSlotCreated {
+                    request_id,
+                    slot,
+                    login_command,
+                    login_hint,
+                } => {
+                    state
+                        .account_slots
+                        .retain(|s| !(s.provider == slot.provider && s.slot_id == slot.slot_id));
+                    state.account_slots.push(slot.clone());
+                    notify_host = true;
+                    if let Some(tx) = state.pending_account_slot_creates.remove(&request_id) {
+                        let _ = tx.send(Ok(AccountSlotCreatedView {
+                            slot,
+                            login_command,
+                            login_hint,
+                        }));
+                    }
+                }
+                WireMessage::ConversationAccountSwitched {
+                    request_id,
+                    agent_id,
+                    from_slot_id,
+                    to_slot_id,
+                    generation,
+                    transfer_tier,
+                    state: fstate,
+                } => {
+                    state
+                        .active_failovers
+                        .retain(|f| f.agent_id != fstate.agent_id);
+                    if fstate.status != ConversationFailoverStatus::Idle {
+                        state.active_failovers.push(fstate.clone());
+                    }
+                    notify_host = true;
+                    if let Some(tx) = state.pending_account_switches.remove(&request_id) {
+                        let _ = tx.send(Ok(ConversationAccountSwitchedView {
+                            agent_id,
+                            from_slot_id,
+                            to_slot_id,
+                            generation,
+                            transfer_tier,
+                            state: fstate,
+                        }));
+                    }
+                }
+                WireMessage::ConversationFailoverUpdated {
+                    request_id,
+                    state: fstate,
+                } => {
+                    state
+                        .active_failovers
+                        .retain(|f| f.agent_id != fstate.agent_id);
+                    if fstate.status != ConversationFailoverStatus::Idle {
+                        state.active_failovers.push(fstate.clone());
+                    }
+                    notify_host = true;
+                    if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_failover_reconciles.remove(&req_id)
+                    {
+                        let _ = tx.send(Ok(fstate));
+                    }
+                }
                 WireMessage::ContextOccupancyResponse {
                     request_id,
                     breakdown,
@@ -13055,6 +13271,38 @@ impl OrbitAppCore {
                         && let Some(tx) = state.pending_usage_insights.remove(&req_id)
                     {
                         let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_task_routing_policy.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_task_route_resolve.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_qa_verifications.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_account_slots.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_account_slot_creates.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_account_switches.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && let Some(tx) = state.pending_failover_reconciles.remove(&req_id)
+                    {
+                        let _ = tx.send(Err(formatted_err));
+                    } else if let Some(req_id) = request_id
+                        && state.background_routing_account_reqs.remove(&req_id)
+                    {
+                        // Ignore unsupported bootstrap routing/account RPCs on older daemons.
                     } else if let Some(req_id) = request_id
                         && let Some(tx) = state.pending_context_occupancy.remove(&req_id)
                     {
@@ -14218,6 +14466,10 @@ impl OrbitAppCore {
                     | WireMessage::ListWorkspaceFiles { .. }
                     | WireMessage::ListWorkspaceScripts { .. }
                     | WireMessage::RefreshQuotas { .. }
+                    | WireMessage::GetTaskRoutingPolicy { .. }
+                    | WireMessage::ResolveTaskRoute { .. }
+                    | WireMessage::GetQaVerification { .. }
+                    | WireMessage::ListAccountSlots { .. }
             ) {
                 if let Some(handle) = h.session.clone() {
                     self.runtime.spawn(async move {
@@ -28415,6 +28667,931 @@ impl OrbitAppCore {
             .map_err(|_| "usage insights task cancelled".to_string())?
     }
 
+    /// Inspect the host's persisted 10-role Task Routing policy and live effective routes.
+    pub async fn get_task_routing_policy_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+    ) -> Result<TaskRoutingPolicySnapshotView, String> {
+        let host_id = host_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| {
+            "Host is disconnected; reconnect to inspect task routing policy".to_string()
+        })?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_task_routing_policy.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => {
+                        Some("Host disconnected before reading task routing policy".to_string())
+                    }
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::GetTaskRoutingPolicy { request_id: req_id })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_task_routing_policy.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to request task routing policy: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => {
+                    Err("Host disconnected while fetching task routing policy".to_string())
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_task_routing_policy.remove(&req_id);
+                    }
+                    Err("Timed out waiting for task routing policy".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "task routing policy task cancelled".to_string())?
+    }
+
+    /// Update the host's persistent 10-role Task Routing policy and return recomputed effective routes.
+    pub async fn update_task_routing_policy_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        policy: TaskRoutingPolicy,
+    ) -> Result<TaskRoutingPolicySnapshotView, String> {
+        let host_id = host_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| {
+            "Host is disconnected; reconnect to update task routing policy".to_string()
+        })?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_task_routing_policy.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => {
+                        Some("Host disconnected before updating task routing policy".to_string())
+                    }
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::UpdateTaskRoutingPolicy {
+                    request_id: req_id,
+                    policy,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_task_routing_policy.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to update task routing policy: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => {
+                    Err("Host disconnected while updating task routing policy".to_string())
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_task_routing_policy.remove(&req_id);
+                    }
+                    Err("Timed out waiting for updated task routing policy".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "update task routing policy task cancelled".to_string())?
+    }
+
+    /// Resolve a task role & target provider/model/slot via the daemon's 4-layer TaskRouter.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_task_route_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        prompt: String,
+        explicit_role: Option<TaskRole>,
+        workspace_cwd: Option<String>,
+        parent_provider: Option<ProviderKind>,
+        parent_model: Option<String>,
+        parent_account_slot_id: Option<String>,
+    ) -> Result<TaskRouteDecision, String> {
+        let host_id = host_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to resolve task route".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_task_route_resolve.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some("Host disconnected before resolving task route".to_string()),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::ResolveTaskRoute {
+                    request_id: req_id,
+                    prompt,
+                    explicit_role,
+                    workspace_cwd,
+                    parent_provider,
+                    parent_model,
+                    parent_account_slot_id,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_task_route_resolve.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to resolve task route: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while resolving task route".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_task_route_resolve.remove(&req_id);
+                    }
+                    Err("Timed out waiting for task route resolution".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "resolve task route task cancelled".to_string())?
+    }
+
+    /// Run a revision-bound Verification / QA subagent pass on `host_id` for `agent_id`.
+    pub async fn run_qa_verification_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        workspace_cwd: &str,
+        criteria_override: Option<Vec<QaCheckCriterion>>,
+        budget_override: Option<QaBudget>,
+        deterministic_only: bool,
+    ) -> Result<QaVerdictRecord, String> {
+        let host_id = host_id.to_string();
+        let agent_id = agent_id.to_string();
+        let workspace_cwd = workspace_cwd.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to run QA verification".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_qa_verifications.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => {
+                        Some("Host disconnected before starting QA verification".to_string())
+                    }
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::RunQaVerification {
+                    request_id: req_id,
+                    agent_id,
+                    workspace_cwd,
+                    criteria_override,
+                    budget_override,
+                    deterministic_only,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_qa_verifications.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to start QA verification: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(120), ack_rx).await {
+                Ok(Ok(Ok(Some(v)))) => Ok(v),
+                Ok(Ok(Ok(None))) => Err("QA verification completed with empty verdict".to_string()),
+                Ok(Ok(Err(e))) => Err(e),
+                Ok(Err(_)) => Err("Host disconnected during QA verification".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_qa_verifications.remove(&req_id);
+                    }
+                    Err("Timed out waiting for QA verification".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "run QA verification task cancelled".to_string())?
+    }
+
+    /// Fetch the latest QA verification verdict for `agent_id` (marking `Stale` if tree changed).
+    pub async fn get_qa_verification_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<QaVerdictRecord>, String> {
+        let host_id = host_id.to_string();
+        let agent_id = agent_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to check QA verdict".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_qa_verifications.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some("Host disconnected before checking QA verdict".to_string()),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::GetQaVerification {
+                    request_id: req_id,
+                    agent_id,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_qa_verifications.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to fetch QA verdict: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while fetching QA verdict".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_qa_verifications.remove(&req_id);
+                    }
+                    Err("Timed out waiting for QA verdict".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "get QA verification task cancelled".to_string())?
+    }
+
+    /// List configured account slots, honest multi-account capabilities, and failover policy.
+    pub async fn list_account_slots_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+    ) -> Result<AccountSlotsSnapshotView, String> {
+        let host_id = host_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to list account slots".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_account_slots.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some("Host disconnected before listing account slots".to_string()),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::ListAccountSlots { request_id: req_id })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_account_slots.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to list account slots: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while listing account slots".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_account_slots.remove(&req_id);
+                    }
+                    Err("Timed out waiting for account slots".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "list account slots task cancelled".to_string())?
+    }
+
+    /// Create a new isolated account slot (<= 3 per `(host, provider)`).
+    pub async fn create_account_slot_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        provider: ProviderKind,
+        label: &str,
+        isolation_kind: Option<AccountIsolationKind>,
+    ) -> Result<AccountSlotCreatedView, String> {
+        let host_id = host_id.to_string();
+        let label = label.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to create account slot".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_account_slot_creates.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some("Host disconnected before creating account slot".to_string()),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::CreateAccountSlot {
+                    request_id: req_id,
+                    provider,
+                    label,
+                    isolation_kind,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_account_slot_creates.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to create account slot: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while creating account slot".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_account_slot_creates.remove(&req_id);
+                    }
+                    Err("Timed out waiting for created account slot".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "create account slot task cancelled".to_string())?
+    }
+
+    /// Remove a configured account slot (monotonic counter is preserved so deleted IDs are never reused).
+    pub async fn delete_account_slot_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        provider: ProviderKind,
+        slot_id: &str,
+    ) -> Result<AccountSlotsSnapshotView, String> {
+        let host_id = host_id.to_string();
+        let slot_id = slot_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to remove account slot".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_account_slots.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some("Host disconnected before deleting account slot".to_string()),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::DeleteAccountSlot {
+                    request_id: req_id,
+                    provider,
+                    slot_id,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_account_slots.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to delete account slot: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while deleting account slot".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_account_slots.remove(&req_id);
+                    }
+                    Err("Timed out waiting for account slot removal".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "delete account slot task cancelled".to_string())?
+    }
+
+    /// Promote a configured account slot as the default for new sessions of `provider`.
+    pub async fn set_default_account_slot_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        provider: ProviderKind,
+        slot_id: &str,
+    ) -> Result<AccountSlotsSnapshotView, String> {
+        let host_id = host_id.to_string();
+        let slot_id = slot_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to set default account slot".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_account_slots.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => {
+                        Some("Host disconnected before setting default account slot".to_string())
+                    }
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::SetDefaultAccountSlot {
+                    request_id: req_id,
+                    provider,
+                    slot_id,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_account_slots.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to set default account slot: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => {
+                    Err("Host disconnected while setting default account slot".to_string())
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_account_slots.remove(&req_id);
+                    }
+                    Err("Timed out waiting for default account slot update".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "set default account slot task cancelled".to_string())?
+    }
+
+    /// Persist the host's account failover policy (`Manual` vs `AutoAfterOptIn`).
+    pub async fn set_account_failover_policy_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        policy: AccountFailoverPolicy,
+    ) -> Result<AccountSlotsSnapshotView, String> {
+        let host_id = host_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to update failover policy".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_account_slots.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => {
+                        Some("Host disconnected before updating failover policy".to_string())
+                    }
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::SetAccountFailoverPolicy {
+                    request_id: req_id,
+                    policy,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_account_slots.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to update failover policy: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while updating failover policy".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_account_slots.remove(&req_id);
+                    }
+                    Err("Timed out waiting for failover policy update".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "set account failover policy task cancelled".to_string())?
+    }
+
+    /// Seamlessly switch `agent_id` in place to `target_slot_id` (or auto-picked best spare slot).
+    pub async fn switch_conversation_account_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        target_slot_id: Option<String>,
+        resume_partial_turn: bool,
+    ) -> Result<ConversationAccountSwitchedView, String> {
+        let host_id = host_id.to_string();
+        let agent_id = agent_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| {
+            "Host is disconnected; reconnect to switch conversation account".to_string()
+        })?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_account_switches.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => {
+                        Some("Host disconnected before switching conversation account".to_string())
+                    }
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::SwitchConversationAccount {
+                    request_id: req_id,
+                    agent_id,
+                    target_slot_id,
+                    resume_partial_turn,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_account_switches.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to switch conversation account: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(45), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => {
+                    Err("Host disconnected while switching conversation account".to_string())
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_account_switches.remove(&req_id);
+                    }
+                    Err("Timed out waiting for conversation account switch".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "switch conversation account task cancelled".to_string())?
+    }
+
+    /// Reconcile a `DeliveryUncertain` conversation failover state safely without duplicate sends.
+    pub async fn reconcile_conversation_failover_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        action: FailoverReconcileAction,
+    ) -> Result<ConversationFailoverState, String> {
+        let host_id = host_id.to_string();
+        let agent_id = agent_id.to_string();
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        }
+        .ok_or_else(|| "Host is disconnected; reconnect to reconcile failover".to_string())?;
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let reg_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_failover_reconciles.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some("Host disconnected before reconciling failover".to_string()),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = reg_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::ReconcileConversationFailover {
+                    request_id: req_id,
+                    agent_id,
+                    action,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_failover_reconciles.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to reconcile failover: {e}")));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while reconciling failover".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_failover_reconciles.remove(&req_id);
+                    }
+                    Err("Timed out waiting for failover reconciliation".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "reconcile conversation failover task cancelled".to_string())?
+    }
+
     /// Persist a per-conversation composer draft in SQLite (`composer_drafts`).
     pub fn set_composer_draft(&self, draft_key: &str, draft_json: &str) -> Result<(), String> {
         self.store
@@ -33964,6 +35141,28 @@ fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) {
     for (_, tx) in h.pending_usage_insights.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
+    for (_, tx) in h.pending_task_routing_policy.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_task_route_resolve.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_qa_verifications.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_account_slots.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_account_slot_creates.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_account_switches.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    for (_, tx) in h.pending_failover_reconciles.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    h.background_routing_account_reqs.clear();
     for (_, tx) in h.pending_context_occupancy.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }

@@ -380,16 +380,22 @@ pub use acp_registry::{
     save_persisted_acp_registry, upsert_custom_acp_agent, validate_acp_agent_spec,
     validate_remote_registry_url,
 };
+pub use claude::{
+    ClaudeTransferReport, encode_claude_project_dir_name, probe_claude_quota_in_dir,
+    transfer_claude_session,
+};
 pub use claude::{reap_snapshotted_claude_mcp_configs, snapshot_claude_mcp_config_files};
+pub use codex::{CodexTransferReport, probe_codex_quota_in_dir, transfer_codex_rollout};
 pub use driver::{
     DeferredPromptPriority, DriverCommand, DriverEvent, DriverReadiness, OrbitMcpLaunchSpec,
     PersistedBackgroundTask, PersistedDeferredPrompt, PromptDeliveryReceipt, PromptOrigin,
     ProviderSessionHandle, SessionLaunchConfig, cancel_prompt_receipt_if_pending,
+    classify_provider_quota_signal,
 };
 pub use pi::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files};
 pub use readiness::{
     PRIMARY_READINESS_PROVIDERS, ProviderAuthStatus, ProviderReadinessInfo,
-    probe_local_provider_readiness,
+    detect_pi_wrapper_override, probe_local_provider_readiness,
 };
 pub use shell_snapshot::{
     ShellSnapshotCache, ShellSnapshotStats, apply_cached_shell_env, apply_cached_std_shell_env,

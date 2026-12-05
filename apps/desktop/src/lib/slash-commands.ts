@@ -4,7 +4,7 @@ import type { SlashCommandView, SlashDirective } from "./orbit-ipc.ts";
 export type ComposerInlineDirective = SlashDirective | "btw";
 
 const inlineDirectives: ReadonlySet<string> = new Set<ComposerInlineDirective>([
-  "btw", "goal", "plan", "review", "compact", "orbit",
+  "btw", "goal", "plan", "review", "verify", "compact", "orbit",
   "orbit-handoff", "orbit-committee", "orbit-advisor",
 ]);
 
@@ -73,6 +73,7 @@ export const SLASH_DESC_KEY_BY_ID: Readonly<Record<string, MessageKey>> = {
   plan: "composer.slashDescPlan",
   goal: "composer.slashDescGoal",
   review: "composer.slashDescReview",
+  verify: "composer.slashDescVerify",
   diff: "composer.slashDescDiff",
   files: "composer.slashDescFiles",
   browser: "composer.slashDescBrowser",
@@ -108,6 +109,7 @@ export function resolveSlashCommandGroup(cmd: SlashCommandView): SlashCommandGro
   switch (cmd.id) {
     case "plan":
     case "review":
+    case "verify":
     case "compact":
     case "goal":
     case "btw":

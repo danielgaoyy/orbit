@@ -182,6 +182,9 @@ pub enum DaemonBroadcast {
         draft: orbit_protocol::ComposerDraftState,
     },
     OrchestrationConfigUpdated(OrchestrationConfig),
+    QaVerificationUpdated(orbit_protocol::QaVerdictRecord),
+    AccountSlotsUpdated,
+    ConversationFailoverUpdated(orbit_protocol::ConversationFailoverState),
     /// Emitted authoritatively when a top-level foreground session genuinely settles
     /// (turn ended cleanly, not manually interrupted, no queued follow-up, and zero pending
     /// async subagents, finish subscriptions, background waits, timers, or active goals).
@@ -519,6 +522,27 @@ fn strip_internal_thinking_tags(raw: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+fn has_turn_partial_output_or_mutating_tool(store: &OrbitStore, agent_id: &str) -> bool {
+    let Ok((events, _)) = store.fetch_timeline_tail(agent_id, 60) else {
+        return false;
+    };
+    for ev in events.iter().rev() {
+        match &ev.payload {
+            TimelinePayload::UserPrompt { .. } => break,
+            TimelinePayload::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                return true;
+            }
+            TimelinePayload::ToolCall { detail, .. } => match detail {
+                orbit_protocol::ToolCallDetail::FileRead { .. }
+                | orbit_protocol::ToolCallDetail::Search { .. } => {}
+                _ => return true,
+            },
+            _ => {}
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2750,6 +2774,7 @@ pub struct AgentOrchestrator {
     conditional_timers: RwLock<Option<Arc<crate::timers::ConditionalTimerEngine>>>,
     message_delivery: RwLock<Option<Arc<AgentMessageDelivery>>>,
     personal_router: RwLock<Option<Arc<crate::personal_router::PersonalRouterManager>>>,
+    account_slots: RwLock<Option<Arc<crate::account_slots::AccountSlotsManager>>>,
     workspace_watcher: RwLock<Option<Arc<crate::workspace_watcher::WorkspaceWatcherManager>>>,
     live_composer_drafts: std::sync::Mutex<LiveComposerDraftStore>,
     pub broadcast_tx: broadcast::Sender<DaemonBroadcast>,
@@ -2925,6 +2950,7 @@ impl AgentOrchestrator {
             conditional_timers: RwLock::new(None),
             message_delivery: RwLock::new(None),
             personal_router: RwLock::new(None),
+            account_slots: RwLock::new(None),
             workspace_watcher: RwLock::new(None),
             live_composer_drafts: std::sync::Mutex::new(LiveComposerDraftStore::default()),
             broadcast_tx,
@@ -3122,6 +3148,16 @@ impl AgentOrchestrator {
         &self,
     ) -> Option<Arc<crate::personal_router::PersonalRouterManager>> {
         self.personal_router.read().await.clone()
+    }
+
+    pub async fn set_account_slots(&self, mgr: Arc<crate::account_slots::AccountSlotsManager>) {
+        *self.account_slots.write().await = Some(mgr);
+    }
+
+    pub(crate) async fn account_slots(
+        &self,
+    ) -> Option<Arc<crate::account_slots::AccountSlotsManager>> {
+        self.account_slots.read().await.clone()
     }
 
     pub async fn set_workspace_watcher(
@@ -12631,6 +12667,7 @@ impl AgentOrchestrator {
         record_human_prompt: bool,
         _allow_redeliver_if_persisted: bool,
     ) -> anyhow::Result<()> {
+        let prompt_for_blocked = prompt.clone();
         let prepared = self
             .prepare_user_prompt_dispatch(
                 agent_id,
@@ -12643,6 +12680,10 @@ impl AgentOrchestrator {
             .await;
         let committed_msg_id = prepared.msg_id.clone();
         let committed_turn_id = prepared.turn_id.clone();
+        if record_human_prompt && let Some(mgr) = self.account_slots().await {
+            mgr.record_blocked_prompt(agent_id, committed_msg_id.clone(), prompt_for_blocked)
+                .await;
+        }
         let (committed_opt, deferred_driver_prompt) = self
             .commit_prepared_user_prompt_dispatch(agent_id, prepared, behavior, record_human_prompt)
             .await?;
@@ -12672,21 +12713,116 @@ impl AgentOrchestrator {
         Ok(())
     }
 
+    fn format_handoff_tool_call(
+        call_id: &str,
+        status: orbit_protocol::ToolCallStatus,
+        detail: &orbit_protocol::ToolCallDetail,
+    ) -> Option<String> {
+        let status_slug = match status {
+            orbit_protocol::ToolCallStatus::Running => "running",
+            orbit_protocol::ToolCallStatus::Completed => "completed",
+            orbit_protocol::ToolCallStatus::Failed => "failed",
+            orbit_protocol::ToolCallStatus::Denied => "denied",
+        };
+        let clip = |raw: &str, cap: usize| -> String {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() <= cap {
+                trimmed.to_string()
+            } else {
+                let prefix: String = trimmed.chars().take(cap.saturating_sub(14)).collect();
+                format!("{prefix} ...[clipped]")
+            }
+        };
+        match detail {
+            orbit_protocol::ToolCallDetail::Shell {
+                command,
+                exit_code,
+                output_preview,
+                ..
+            } => {
+                let mut line = format!(
+                    "Tool call [{call_id}] ({status_slug}) Shell: `{}`",
+                    clip(command, 240)
+                );
+                if let Some(code) = exit_code {
+                    line.push_str(&format!(" -> rc={code}"));
+                }
+                if let Some(out) = output_preview.as_deref().filter(|s| !s.trim().is_empty()) {
+                    line.push_str(&format!(" | {}", clip(out, 400)));
+                }
+                Some(line)
+            }
+            orbit_protocol::ToolCallDetail::FileRead {
+                path,
+                start_line,
+                end_line,
+            } => {
+                let range = match (start_line, end_line) {
+                    (Some(s), Some(e)) => format!(":{s}-{e}"),
+                    (Some(s), None) => format!(":{s}"),
+                    _ => String::new(),
+                };
+                Some(format!(
+                    "Tool call [{call_id}] ({status_slug}) FileRead: {path}{range}"
+                ))
+            }
+            orbit_protocol::ToolCallDetail::FileEdit { path, unified_diff } => {
+                let mut line = format!("Tool call [{call_id}] ({status_slug}) FileEdit: {path}");
+                if let Some(diff) = unified_diff.as_deref().filter(|s| !s.trim().is_empty()) {
+                    line.push_str(&format!("\n{}", clip(diff, 600)));
+                }
+                Some(line)
+            }
+            orbit_protocol::ToolCallDetail::Search { query, scope } => {
+                let sc = scope
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("*");
+                Some(format!(
+                    "Tool call [{call_id}] ({status_slug}) Search `{}` in {sc}",
+                    clip(query, 200)
+                ))
+            }
+            orbit_protocol::ToolCallDetail::Subagent {
+                role,
+                prompt_preview,
+                ..
+            } => Some(format!(
+                "Tool call [{call_id}] ({status_slug}) Subagent({role}): {}",
+                clip(prompt_preview, 240)
+            )),
+            orbit_protocol::ToolCallDetail::Generic {
+                tool_name,
+                arguments_json,
+            } => Some(format!(
+                "Tool call [{call_id}] ({status_slug}) {tool_name} {}",
+                clip(arguments_json, 320)
+            )),
+        }
+    }
+
     fn build_handoff_context_from_store(store: &OrbitStore, agent_id: &str) -> Option<String> {
-        let (events, _) = store.fetch_timeline_since(agent_id, 0, 2000).ok()?;
-        let mut turns: Vec<(bool, String, String)> = Vec::new();
+        const TAIL_FETCH_LIMIT: usize = 2_000;
+        const MAX_HANDOFF_CHARS: usize = 65_536;
+        const HEADER: &str = "[Prior Conversation Context in this Workspace]\n";
+        const RECENT_CAP: usize = 4_000;
+        const OLDER_CAP: usize = 600;
+
+        let (events, total_events) = store.fetch_timeline_tail(agent_id, TAIL_FETCH_LIMIT).ok()?;
+        let pre_window_omitted = total_events.saturating_sub(events.len());
+        let mut entries: Vec<String> = Vec::new();
         for ev in events {
             match ev.payload {
                 TimelinePayload::UserPrompt { text, badges, .. } => {
                     let body = if !text.trim().is_empty() {
-                        text
+                        text.trim().to_string()
                     } else if !badges.is_empty() {
                         let summary: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
                         summary.join(" ")
                     } else {
                         continue;
                     };
-                    turns.push((true, "User: ".to_string(), body));
+                    entries.push(format!("User: {body}"));
                 }
                 TimelinePayload::AssistantMessage {
                     text,
@@ -12695,76 +12831,101 @@ impl AgentOrchestrator {
                 } => {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        turns.push((false, "Assistant: ".to_string(), trimmed.to_string()));
+                        entries.push(format!("Assistant: {trimmed}"));
+                    }
+                }
+                TimelinePayload::ToolCall {
+                    call_id,
+                    status,
+                    detail,
+                    ..
+                } => {
+                    if let Some(formatted) =
+                        Self::format_handoff_tool_call(&call_id, status, &detail)
+                    {
+                        entries.push(formatted);
+                    }
+                }
+                TimelinePayload::PermissionRequest {
+                    plan_approval: Some(plan),
+                    ..
+                } => {
+                    let title = plan
+                        .plan_title
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Implementation Plan");
+                    let body = plan.plan_markdown.trim();
+                    if !body.is_empty() {
+                        entries.push(format!("Plan ({title}): {body}"));
                     }
                 }
                 _ => {}
             }
         }
-        if turns.is_empty() {
+        if entries.is_empty() {
             return None;
         }
-        const MAX_HANDOFF_CHARS: usize = 65_536;
-        let recent_assistant_keep = turns.len().saturating_sub(12);
-        let formatted: Vec<String> = turns
-            .iter()
-            .enumerate()
-            .map(|(idx, (is_user, prefix, body))| {
-                if *is_user {
-                    format!("{prefix}{body}")
-                } else {
-                    let cap = if idx >= recent_assistant_keep {
-                        1200
-                    } else {
-                        240
-                    };
-                    let clipped: String = body.chars().take(cap).collect();
-                    format!("{prefix}{clipped}")
-                }
-            })
-            .collect();
-        let mut joined = formatted.join("\n\n");
-        if joined.chars().count() > MAX_HANDOFF_CHARS {
-            // Re-pack preserving EVERY UserPrompt turn verbatim first, clipping older assistants tighter.
-            let compact: Vec<String> = turns
-                .iter()
-                .enumerate()
-                .map(|(idx, (is_user, prefix, body))| {
-                    if *is_user {
-                        let max_user = MAX_HANDOFF_CHARS / 2;
-                        let clipped: String = body.chars().take(max_user).collect();
-                        format!("{prefix}{clipped}")
-                    } else {
-                        let cap = if idx >= recent_assistant_keep {
-                            600
-                        } else {
-                            80
-                        };
-                        let clipped: String = body.chars().take(cap).collect();
-                        format!("{prefix}{clipped}")
-                    }
-                })
-                .collect();
-            joined = compact.join("\n\n");
-            if joined.chars().count() > MAX_HANDOFF_CHARS {
-                // Keep all user prompts + tail assistant turns within budget.
-                let mut user_only: Vec<String> = turns
-                    .iter()
-                    .filter(|(is_user, _, _)| *is_user)
-                    .map(|(_, prefix, body)| {
-                        let clipped: String = body.chars().take(2000).collect();
-                        format!("{prefix}{clipped}")
-                    })
+
+        // Pack newest entries first (tail-first) within strict char budget, then reverse back to
+        // chronological order so the most recent turns, tools, and plans are never dropped.
+        let omission_reserve = 96usize;
+        let budget = MAX_HANDOFF_CHARS
+            .saturating_sub(HEADER.chars().count())
+            .saturating_sub(omission_reserve)
+            .max(256);
+
+        let mut kept_rev: Vec<String> = Vec::new();
+        let mut used_chars = 0usize;
+        for (rev_idx, raw_entry) in entries.iter().rev().enumerate() {
+            let entry_cap = if rev_idx < 16 { RECENT_CAP } else { OLDER_CAP };
+            let entry = if raw_entry.chars().count() <= entry_cap {
+                raw_entry.clone()
+            } else {
+                let prefix: String = raw_entry
+                    .chars()
+                    .take(entry_cap.saturating_sub(14))
                     .collect();
-                for entry in formatted.iter().rev().take(6) {
-                    user_only.push(entry.clone());
+                format!("{prefix} ...[clipped]")
+            };
+            let sep_chars = if kept_rev.is_empty() { 0 } else { 2 };
+            let entry_chars = entry.chars().count();
+            if used_chars + sep_chars + entry_chars > budget {
+                if kept_rev.is_empty() {
+                    let hard_cap = budget.saturating_sub(14).max(32);
+                    let clipped: String = entry.chars().take(hard_cap).collect();
+                    kept_rev.push(format!("{clipped} ...[clipped]"));
                 }
-                joined = user_only.join("\n\n");
+                break;
+            }
+            kept_rev.push(entry);
+            used_chars += sep_chars + entry_chars;
+        }
+
+        let packed_omitted = entries.len().saturating_sub(kept_rev.len());
+        let total_omitted = pre_window_omitted.saturating_add(packed_omitted);
+        let mut ordered: Vec<String> = Vec::with_capacity(kept_rev.len() + 1);
+        if total_omitted > 0 {
+            ordered.push(format!(
+                "[... omitted {total_omitted} earlier timeline items due to handoff budget ...]"
+            ));
+        }
+        ordered.extend(kept_rev.into_iter().rev());
+
+        let mut out = format!("{HEADER}{}", ordered.join("\n\n"));
+        if out.chars().count() > MAX_HANDOFF_CHARS {
+            // Hard clamp preserving tail context strictly under MAX_HANDOFF_CHARS.
+            let body_cap = MAX_HANDOFF_CHARS.saturating_sub(HEADER.chars().count() + 48);
+            let joined = ordered.join("\n\n");
+            let total_c = joined.chars().count();
+            let skip = total_c.saturating_sub(body_cap);
+            let tail: String = joined.chars().skip(skip).collect();
+            out = format!("{HEADER}[... omitted earlier prefix ...]\n\n{tail}");
+            if out.chars().count() > MAX_HANDOFF_CHARS {
+                out = out.chars().take(MAX_HANDOFF_CHARS).collect();
             }
         }
-        Some(format!(
-            "[Prior Conversation Context in this Workspace]\n{joined}"
-        ))
+        Some(out)
     }
 
     #[cfg(test)]
@@ -14029,6 +14190,254 @@ impl AgentOrchestrator {
                 .send(DaemonBroadcast::AgentUpdated(updated));
         }
         Ok(())
+    }
+
+    /// Seamlessly switch a live conversation (`agent_id` unchanged) to another slot of the SAME
+    /// harness without disturbing sibling running sessions (`Tier-1` native rollout/JSONL
+    /// transfer with `Tier-2` tail-first structured handoff fallback).
+    pub async fn switch_conversation_account(
+        self: &Arc<Self>,
+        agent_id: &str,
+        target_slot_id: Option<String>,
+        resume_partial_turn: bool,
+    ) -> anyhow::Result<(
+        Option<String>,
+        String,
+        u64,
+        String,
+        orbit_protocol::ConversationFailoverState,
+    )> {
+        let mgr = self
+            .account_slots()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("account slots manager is unavailable"))?;
+        let aid = agent_id.to_string();
+        let summary = self
+            .try_store(move |s| s.get_agent(&aid))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
+        let from_slot_id = summary
+            .account_slot_id()
+            .map(ToOwned::to_owned)
+            .or(mgr.default_slot_for(summary.provider).await);
+
+        let lock_key = format!(
+            "{}:{}:{}",
+            summary.provider.slug(),
+            agent_id,
+            from_slot_id.as_deref().unwrap_or("default")
+        );
+        if !mgr.try_begin_single_flight(&lock_key).await {
+            anyhow::bail!("account failover switch is already in progress for `{agent_id}`");
+        }
+
+        let res = self
+            .switch_conversation_account_inner(
+                &mgr,
+                &summary,
+                from_slot_id,
+                target_slot_id,
+                resume_partial_turn,
+            )
+            .await;
+        mgr.finish_single_flight(&lock_key).await;
+        res
+    }
+
+    async fn switch_conversation_account_inner(
+        self: &Arc<Self>,
+        mgr: &Arc<crate::account_slots::AccountSlotsManager>,
+        summary: &AgentSummary,
+        from_slot_id: Option<String>,
+        target_slot_id: Option<String>,
+        resume_partial_turn: bool,
+    ) -> anyhow::Result<(
+        Option<String>,
+        String,
+        u64,
+        String,
+        orbit_protocol::ConversationFailoverState,
+    )> {
+        let agent_id = &summary.agent_id;
+        if let Some(state) = mgr.get_failover_state(agent_id).await
+            && state.status == orbit_protocol::ConversationFailoverStatus::PausedPartialTurn
+            && !resume_partial_turn
+        {
+            anyhow::bail!(
+                "conversation `{agent_id}` paused after partial output or side-effecting tool; confirm `resume_partial_turn` to continue"
+            );
+        }
+
+        let quotas = mgr.cached_quotas().await;
+        let target_slot = if let Some(explicit_id) = target_slot_id {
+            let slot = mgr
+                .get_slot(summary.provider, &explicit_id)
+                .await
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "account slot `{explicit_id}` not found for {}",
+                        summary.provider.slug()
+                    )
+                })?;
+            if matches!(
+                slot.auth_state,
+                orbit_protocol::AccountSlotAuthState::AuthRequired
+                    | orbit_protocol::AccountSlotAuthState::Unauthenticated
+            ) {
+                anyhow::bail!("target account slot `{explicit_id}` requires authentication");
+            }
+            slot
+        } else {
+            mgr.pick_best_spare_slot(summary.provider, from_slot_id.as_deref(), &quotas)
+                .await
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no ready spare account slot available for {}",
+                        summary.provider.display_name()
+                    )
+                })?
+        };
+
+        let to_slot_id = target_slot.slot_id.clone();
+        if from_slot_id.as_deref() == Some(to_slot_id.as_str()) {
+            anyhow::bail!("conversation is already running on `{to_slot_id}`");
+        }
+
+        // 1. Stop ONLY this agent's shim so source SQLite locks flush without evicting siblings.
+        let _stopped_gen = self.stop_and_wait_driver(agent_id).await;
+
+        let aid_pref = agent_id.to_string();
+        let pref = self
+            .try_store(move |s| s.get_persistence_ref(&aid_pref))
+            .await?
+            .filter(|s| !s.trim().is_empty());
+
+        // 2. Attempt Tier-1 native session migration; fall back cleanly to Tier-2 tail handoff.
+        let (transfer_tier, clear_persistence_ref) = if let (Some(src_id), Some(session_ref)) =
+            (from_slot_id.as_deref(), pref.as_deref())
+        {
+            let src_dir = mgr.slot_dir(summary.provider, src_id);
+            let dst_dir = mgr.slot_dir(summary.provider, &to_slot_id);
+            let cwd_buf = PathBuf::from(&summary.cwd);
+            match summary.provider {
+                ProviderKind::Codex => {
+                    match orbit_providers::transfer_codex_rollout(&src_dir, &dst_dir, session_ref) {
+                        Ok(_) => ("tier1_codex_rollout".to_string(), false),
+                        Err(_) => ("tier2_tail_handoff".to_string(), true),
+                    }
+                }
+                ProviderKind::ClaudeCode => {
+                    match orbit_providers::transfer_claude_session(
+                        &src_dir,
+                        &dst_dir,
+                        session_ref,
+                        &cwd_buf,
+                    ) {
+                        Ok(report) if !report.mid_tool_loop || resume_partial_turn => {
+                            ("tier1_claude_jsonl".to_string(), false)
+                        }
+                        Ok(report) => {
+                            let _ = std::fs::remove_file(&report.target_jsonl_path);
+                            ("tier2_tail_handoff".to_string(), true)
+                        }
+                        Err(_) => ("tier2_tail_handoff".to_string(), true),
+                    }
+                }
+                _ => ("tier2_tail_handoff".to_string(), true),
+            }
+        } else {
+            ("tier2_tail_handoff".to_string(), true)
+        };
+
+        let next_generation = summary.account_generation().saturating_add(1);
+        let aid_upd = agent_id.to_string();
+        let to_slot_db = to_slot_id.clone();
+        let prov_name = summary.provider.display_name().to_string();
+        let slot_label = target_slot.label.clone();
+        let (updated_agent, divider_ev) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let updated = s.update_agent_account_slot(
+                    &aid_upd,
+                    &to_slot_db,
+                    next_generation,
+                    clear_persistence_ref,
+                )?;
+                let ev = s
+                    .append_timeline_event(
+                        &aid_upd,
+                        1,
+                        None,
+                        TimelinePayload::Notice {
+                            level: "info".into(),
+                            message: format!("─── Switched to {prov_name} · {slot_label} ───"),
+                        },
+                    )
+                    .ok();
+                Ok((updated, ev))
+            })
+            .await?;
+
+        if let Some(ev) = divider_ev {
+            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+        }
+        if let Some(updated) = updated_agent {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::AgentUpdated(updated));
+        }
+
+        let state = mgr
+            .record_completed_switch(agent_id, summary.provider, &to_slot_id, next_generation)
+            .await;
+        let _ = self
+            .broadcast_tx
+            .send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
+
+        if let Some(blocked) = mgr.take_blocked_prompt(agent_id).await {
+            let aid_h = agent_id.to_string();
+            let handoff_context = if clear_persistence_ref {
+                self.try_store(move |s| {
+                    anyhow::Ok(Self::build_handoff_context_from_store(s, &aid_h))
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let replay_msg_id = format!("{}_gen{}", blocked.msg_id, next_generation);
+            let _ = self.get_or_resume_driver(agent_id).await?;
+            self.wait_for_driver_ready(agent_id).await?;
+            if let Err(err) = self
+                .dispatch_user_prompt_with_handoff(
+                    agent_id,
+                    blocked.prompt,
+                    None,
+                    Vec::new(),
+                    handoff_context,
+                    ActiveTurnBehavior::Queue,
+                    Some(replay_msg_id),
+                    false,
+                    true,
+                )
+                .await
+            {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    to_slot_id = %to_slot_id,
+                    error = %err,
+                    "failed to replay blocked prompt after account failover switch"
+                );
+            }
+        }
+
+        Ok((
+            from_slot_id,
+            to_slot_id,
+            next_generation,
+            transfer_tier,
+            state,
+        ))
     }
 
     async fn record_pending_request(
@@ -21459,6 +21868,16 @@ impl AgentOrchestrator {
                 format!("ws://127.0.0.1:{daemon_port}/ws"),
             );
         }
+        if let Some(mgr) = self.account_slots().await {
+            let effective_slot = summary
+                .account_slot_id()
+                .map(ToOwned::to_owned)
+                .or(mgr.default_slot_for(summary.provider).await);
+            if let Some(ref sid) = effective_slot {
+                let slot_env = mgr.slot_env_for(summary.provider, sid).await;
+                extra_env.extend(slot_env);
+            }
+        }
         if matches!(summary.provider, ProviderKind::ClaudeCode) && daemon_port > 0 {
             extra_env.insert("ORBIT_PRE_TOOL_HOOK".into(), "1".into());
         } else if matches!(summary.provider, ProviderKind::Codex) {
@@ -24272,11 +24691,13 @@ impl AgentOrchestrator {
                             ],
                             last_call_prompt_tokens.unwrap_or(input_tokens),
                         );
+                        let account_slot_id = ag.account_slot_id().map(ToOwned::to_owned);
                         let entry = orbit_protocol::UsageLedgerEntry {
                             id: format!("ul_{}", Uuid::new_v4().simple()),
                             agent_id: aid_bg,
                             workspace_cwd: ag.cwd,
                             provider: provider_slug,
+                            account_slot_id,
                             model: effective_model,
                             input_tokens,
                             output_tokens,
@@ -24381,11 +24802,13 @@ impl AgentOrchestrator {
                             ],
                             last_call_prompt_tokens.unwrap_or(input_tokens),
                         );
+                        let account_slot_id = ag.account_slot_id().map(ToOwned::to_owned);
                         let entry = orbit_protocol::UsageLedgerEntry {
                             id: format!("ul_{}", Uuid::new_v4().simple()),
                             agent_id: aid_bg,
                             workspace_cwd: ag.cwd,
                             provider: provider_slug,
+                            account_slot_id,
                             model: effective_model,
                             input_tokens,
                             output_tokens,
@@ -24561,6 +24984,10 @@ impl AgentOrchestrator {
                         }
                         if was_running_turn {
                             completed_running_turn = true;
+                            if let Some(mgr) = self.account_slots().await {
+                                mgr.take_blocked_prompt(agent_id).await;
+                                mgr.record_turn_succeeded(agent_id).await;
+                            }
                         }
                         if was_foreground_busy && !was_initializing {
                             should_touch_activity = true;
@@ -24586,6 +25013,10 @@ impl AgentOrchestrator {
                         }
                         if was_running_turn {
                             completed_running_turn = true;
+                            if let Some(mgr) = self.account_slots().await {
+                                mgr.take_blocked_prompt(agent_id).await;
+                                mgr.record_turn_succeeded(agent_id).await;
+                            }
                         }
                         if was_foreground_busy {
                             should_touch_activity = true;
@@ -24623,6 +25054,69 @@ impl AgentOrchestrator {
                         );
                         should_touch_activity = true;
                         if let Some(ref ag) = prev {
+                            let signal = orbit_providers::classify_provider_quota_signal(
+                                ag.provider,
+                                None,
+                                message,
+                                None,
+                                None,
+                            );
+                            if matches!(
+                                signal.kind,
+                                orbit_protocol::QuotaSignalKind::BurstBackoff
+                                    | orbit_protocol::QuotaSignalKind::EntitlementExhausted
+                            ) && let Some(mgr) = self.account_slots().await
+                                && mgr
+                                    .list_slots()
+                                    .await
+                                    .iter()
+                                    .any(|s| s.provider == ag.provider)
+                            {
+                                let has_partial =
+                                    has_turn_partial_output_or_mutating_tool(&self.store, agent_id);
+                                let quotas = mgr.cached_quotas().await;
+                                let curr_slot = ag
+                                    .account_slot_id()
+                                    .map(ToOwned::to_owned)
+                                    .or(mgr.default_slot_for(ag.provider).await);
+                                let (directive, fstate) = mgr
+                                    .on_quota_signal(
+                                        agent_id,
+                                        ag.provider,
+                                        curr_slot.as_deref(),
+                                        &signal,
+                                        has_partial,
+                                        None,
+                                        &quotas,
+                                    )
+                                    .await;
+                                let _ = self
+                                    .broadcast_tx
+                                    .send(DaemonBroadcast::ConversationFailoverUpdated(fstate));
+                                if let crate::account_slots::FailoverDirective::AutoSwitch {
+                                    target_slot_id,
+                                } = directive
+                                {
+                                    let orch_sw = Arc::clone(self);
+                                    let aid_sw = agent_id.to_string();
+                                    tokio::spawn(async move {
+                                        if let Err(err) = orch_sw
+                                            .switch_conversation_account(
+                                                &aid_sw,
+                                                Some(target_slot_id),
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                agent_id = %aid_sw,
+                                                error = %err,
+                                                "auto account failover switch failed"
+                                            );
+                                        }
+                                    });
+                                }
+                            }
                             if !ag.background {
                                 next_attention = Some(AttentionState::Error);
                             } else if prev_was_permission {
@@ -26432,6 +26926,7 @@ impl AgentOrchestrator {
                     let home = self.home_dir.clone();
                     let broadcast = self.broadcast_tx.clone();
                     let provider_slug = ag.provider.slug().to_string();
+                    let account_slot_bg = ag.account_slot_id().map(ToOwned::to_owned);
                     let effective_model = ag
                         .model
                         .as_deref()
@@ -26480,6 +26975,7 @@ impl AgentOrchestrator {
                                     agent_id: aid_bg,
                                     workspace_cwd: cwd_bg,
                                     provider: provider_slug,
+                                    account_slot_id: account_slot_bg,
                                     model: effective_model,
                                     input_tokens,
                                     output_tokens,
@@ -87274,5 +87770,138 @@ while True:
 
         stub_driver.abort();
         let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn build_handoff_context_retains_tail_tools_and_chronological_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_handoff_tail_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = OrbitStore::open(dir.join("orbit.db")).expect("open store");
+        let cwd_str = dir.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_handoff_tail", &cwd_str);
+        let mut ag = make_settlement_test_agent(
+            "ag_handoff_1000",
+            "ws_handoff_tail",
+            &cwd_str,
+            AgentStatus::Idle,
+            None,
+        );
+        ag.provider = ProviderKind::Codex;
+        store.upsert_agent(&ag, None).expect("upsert");
+
+        // 1,000 turns * 3 events = 3,000 events (> 2,000 window).
+        for i in 0..1000u32 {
+            let tid = format!("t_{i}");
+            store
+                .append_timeline_event(
+                    &ag.agent_id,
+                    1,
+                    Some(&tid),
+                    TimelinePayload::UserPrompt {
+                        message_id: format!("m_{i}"),
+                        text: format!("U{i:05} {}", "x".repeat(40)),
+                        badges: Vec::new(),
+                    },
+                )
+                .expect("user");
+            store
+                .append_timeline_event(
+                    &ag.agent_id,
+                    1,
+                    Some(&tid),
+                    TimelinePayload::ToolCall {
+                        call_id: format!("c_{i}"),
+                        status: orbit_protocol::ToolCallStatus::Completed,
+                        detail: orbit_protocol::ToolCallDetail::FileEdit {
+                            path: format!("src/file_{i}.rs"),
+                            unified_diff: None,
+                        },
+                        background_task: None,
+                    },
+                )
+                .expect("tool");
+            store
+                .append_timeline_event(
+                    &ag.agent_id,
+                    1,
+                    Some(&tid),
+                    TimelinePayload::AssistantMessage {
+                        item_id: format!("a_{i}"),
+                        text: format!("A{i:05} {}", "y".repeat(600)),
+                        streaming: false,
+                    },
+                )
+                .expect("assistant");
+        }
+
+        let ctx = AgentOrchestrator::build_handoff_context_from_store(&store, &ag.agent_id)
+            .expect("handoff context");
+        assert!(ctx.chars().count() <= 65_536);
+        assert!(ctx.contains("U00999"), "latest user prompt missing: {ctx}");
+        assert!(ctx.contains("A00999"), "latest assistant missing");
+        assert!(ctx.contains("src/file_999.rs"), "latest tool call missing");
+        assert!(ctx.contains("omitted"), "omission marker missing");
+        assert!(
+            !ctx.contains("U00000"),
+            "oldest turn must be omitted before newest"
+        );
+        let pos_990 = ctx.find("U00990").expect("U00990");
+        let pos_999 = ctx.find("U00999").expect("U00999");
+        assert!(
+            pos_990 < pos_999,
+            "handoff must preserve chronological order"
+        );
+
+        // Second agent: 60 giant turns (3,000-char user + 900-char assistant) must stay <= 65,536
+        // chars and chronological.
+        let mut ag2 = make_settlement_test_agent(
+            "ag_handoff_60_giant",
+            "ws_handoff_tail",
+            &cwd_str,
+            AgentStatus::Idle,
+            None,
+        );
+        ag2.provider = ProviderKind::ClaudeCode;
+        store.upsert_agent(&ag2, None).expect("upsert2");
+        for i in 0..60u32 {
+            let tid = format!("tg_{i}");
+            store
+                .append_timeline_event(
+                    &ag2.agent_id,
+                    1,
+                    Some(&tid),
+                    TimelinePayload::UserPrompt {
+                        message_id: format!("mg_{i}"),
+                        text: format!("UG{i:03} {}", "u".repeat(3000)),
+                        badges: Vec::new(),
+                    },
+                )
+                .expect("user2");
+            store
+                .append_timeline_event(
+                    &ag2.agent_id,
+                    1,
+                    Some(&tid),
+                    TimelinePayload::AssistantMessage {
+                        item_id: format!("ag_{i}"),
+                        text: format!("AG{i:03} {}", "a".repeat(900)),
+                        streaming: false,
+                    },
+                )
+                .expect("assistant2");
+        }
+        let ctx2 = AgentOrchestrator::build_handoff_context_from_store(&store, &ag2.agent_id)
+            .expect("handoff2");
+        assert!(ctx2.chars().count() <= 65_536);
+        assert!(ctx2.contains("UG059"), "latest giant prompt missing");
+        assert!(
+            ctx2.find("UG055").expect("UG055") < ctx2.find("UG059").expect("UG059"),
+            "giant turn handoff must remain chronological"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

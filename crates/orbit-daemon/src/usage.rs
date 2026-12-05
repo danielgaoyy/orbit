@@ -478,11 +478,12 @@ pub fn quota_snapshots_to_samples(snapshots: &[ProviderQuotaSnapshot]) -> Vec<Qu
         }
         let sampled_at_ms = snap.updated_at.timestamp_millis();
         for w in &snap.windows {
-            if w.label.trim().is_empty() || !w.used_percent.is_finite() {
+            if w.unknown || w.label.trim().is_empty() || !w.used_percent.is_finite() {
                 continue;
             }
             out.push(QuotaSampleRecord {
                 provider: snap.provider.slug().to_string(),
+                account_slot_id: snap.account_slot_id.clone(),
                 window_label: w.label.clone(),
                 used_percent: f64::from(w.used_percent).clamp(0.0, 100.0),
                 resets_at_ms: w.resets_at.map(|t| t.timestamp_millis()),
@@ -509,13 +510,18 @@ pub fn compute_quota_depletion_forecasts(
     samples: &[QuotaSampleRecord],
     now: DateTime<Utc>,
 ) -> Vec<QuotaDepletionForecast> {
-    let mut grouped: BTreeMap<(String, String), Vec<&QuotaSampleRecord>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String, Option<String>, String), Vec<&QuotaSampleRecord>> =
+        BTreeMap::new();
     for s in samples {
         if !s.used_percent.is_finite() {
             continue;
         }
         grouped
-            .entry((s.provider.clone(), s.window_label.clone()))
+            .entry((
+                s.provider.clone(),
+                s.account_slot_id.clone(),
+                s.window_label.clone(),
+            ))
             .or_default()
             .push(s);
     }
@@ -523,7 +529,7 @@ pub fn compute_quota_depletion_forecasts(
     let now_ms = now.timestamp_millis();
     let mut forecasts = Vec::with_capacity(grouped.len());
 
-    for ((provider, window_label), mut series) in grouped {
+    for ((provider, account_slot_id, window_label), mut series) in grouped {
         series.sort_by_key(|s| s.sampled_at_ms);
         let Some(latest) = series.last().copied() else {
             continue;
@@ -597,6 +603,7 @@ pub fn compute_quota_depletion_forecasts(
 
         forecasts.push(QuotaDepletionForecast {
             provider,
+            account_slot_id,
             window_label,
             remaining_percent,
             burn_rate_pct_per_hour,
@@ -1206,6 +1213,7 @@ mod tests {
             agent_id: "agent".into(),
             workspace_cwd: ".".into(),
             provider: "test".into(),
+            account_slot_id: None,
             model: "test".into(),
             input_tokens: 1,
             output_tokens: 0,
@@ -1458,6 +1466,7 @@ mod tests {
             // Previous 5h window reached 92% used before resetting
             QuotaSampleRecord {
                 provider: "claude_code".into(),
+                account_slot_id: Some("slot_1".into()),
                 window_label: "5h window".into(),
                 used_percent: 70.0,
                 resets_at_ms: Some(now_ms - 2 * hour_ms),
@@ -1465,6 +1474,7 @@ mod tests {
             },
             QuotaSampleRecord {
                 provider: "claude_code".into(),
+                account_slot_id: Some("slot_1".into()),
                 window_label: "5h window".into(),
                 used_percent: 92.0,
                 resets_at_ms: Some(now_ms - 2 * hour_ms),
@@ -1474,6 +1484,7 @@ mod tests {
             // Remaining = 50%, ETA = 50/30 hr = 6000s (~1h40m), resets in 3h (10800s) -> likely to exhaust!
             QuotaSampleRecord {
                 provider: "claude_code".into(),
+                account_slot_id: Some("slot_1".into()),
                 window_label: "5h window".into(),
                 used_percent: 20.0,
                 resets_at_ms: Some(now_ms + 3 * hour_ms),
@@ -1481,6 +1492,7 @@ mod tests {
             },
             QuotaSampleRecord {
                 provider: "claude_code".into(),
+                account_slot_id: Some("slot_1".into()),
                 window_label: "5h window".into(),
                 used_percent: 50.0,
                 resets_at_ms: Some(now_ms + 3 * hour_ms),
@@ -1489,6 +1501,7 @@ mod tests {
             // Second series: slow burn, will NOT exhaust before reset
             QuotaSampleRecord {
                 provider: "codex".into(),
+                account_slot_id: Some("slot_2".into()),
                 window_label: "Weekly".into(),
                 used_percent: 10.0,
                 resets_at_ms: Some(now_ms + 4 * hour_ms),
@@ -1496,6 +1509,7 @@ mod tests {
             },
             QuotaSampleRecord {
                 provider: "codex".into(),
+                account_slot_id: Some("slot_2".into()),
                 window_label: "Weekly".into(),
                 used_percent: 14.0,
                 resets_at_ms: Some(now_ms + 4 * hour_ms),
@@ -1523,6 +1537,54 @@ mod tests {
             .expect("codex forecast");
         assert!((codex.burn_rate_pct_per_hour - 2.0).abs() < 1e-3);
         assert!(!codex.likely_to_exhaust_before_reset);
+
+        // Two different slots on the SAME provider keep completely independent forecasts.
+        let slot_samples = vec![
+            QuotaSampleRecord {
+                provider: "codex".into(),
+                account_slot_id: Some("slot_1".into()),
+                window_label: "5h".into(),
+                used_percent: 40.0,
+                resets_at_ms: Some(now_ms + hour_ms),
+                sampled_at_ms: now_ms - hour_ms,
+            },
+            QuotaSampleRecord {
+                provider: "codex".into(),
+                account_slot_id: Some("slot_1".into()),
+                window_label: "5h".into(),
+                used_percent: 80.0,
+                resets_at_ms: Some(now_ms + hour_ms),
+                sampled_at_ms: now_ms,
+            },
+            QuotaSampleRecord {
+                provider: "codex".into(),
+                account_slot_id: Some("slot_2".into()),
+                window_label: "5h".into(),
+                used_percent: 10.0,
+                resets_at_ms: Some(now_ms + hour_ms),
+                sampled_at_ms: now_ms - hour_ms,
+            },
+            QuotaSampleRecord {
+                provider: "codex".into(),
+                account_slot_id: Some("slot_2".into()),
+                window_label: "5h".into(),
+                used_percent: 12.0,
+                resets_at_ms: Some(now_ms + hour_ms),
+                sampled_at_ms: now_ms,
+            },
+        ];
+        let slot_forecasts = compute_quota_depletion_forecasts(&slot_samples, now);
+        assert_eq!(slot_forecasts.len(), 2);
+        let s1 = slot_forecasts
+            .iter()
+            .find(|f| f.account_slot_id.as_deref() == Some("slot_1"))
+            .expect("s1");
+        let s2 = slot_forecasts
+            .iter()
+            .find(|f| f.account_slot_id.as_deref() == Some("slot_2"))
+            .expect("s2");
+        assert!((s1.remaining_percent - 20.0).abs() < 1e-6);
+        assert!((s2.remaining_percent - 88.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1542,6 +1604,7 @@ mod tests {
                 agent_id: "ag_1".into(),
                 workspace_cwd: "/work/orbit".into(),
                 provider: "claude_code".into(),
+                account_slot_id: None,
                 model: "claude-sonnet-4-5".into(),
                 input_tokens: 10_000,
                 output_tokens: 2_000,
@@ -1560,6 +1623,7 @@ mod tests {
                 agent_id: "ag_2".into(),
                 workspace_cwd: "/work/api".into(),
                 provider: "codex".into(),
+                account_slot_id: None,
                 model: "gpt-5.4".into(),
                 input_tokens: 20_000,
                 output_tokens: 4_000,
@@ -1835,6 +1899,7 @@ mod tests {
                 agent_id: "ag_multi".into(),
                 workspace_cwd: "/nonexistent/repo".into(),
                 provider: "claude_code".into(),
+                account_slot_id: None,
                 model: "claude-sonnet-4-5".into(),
                 input_tokens: 40_000,
                 output_tokens: 5_000,
@@ -1905,6 +1970,7 @@ mod tests {
                 agent_id: "ag_nan".into(),
                 workspace_cwd: "/work/orbit".into(),
                 provider: "claude_code".into(),
+                account_slot_id: None,
                 model: "claude-sonnet-4-5".into(),
                 input_tokens: 1_000,
                 output_tokens: 500,
@@ -1920,6 +1986,7 @@ mod tests {
             &[
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
+                    account_slot_id: None,
                     window_label: "5h".into(),
                     used_percent: f64::NAN,
                     resets_at_ms: None,
@@ -1927,6 +1994,7 @@ mod tests {
                 },
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
+                    account_slot_id: None,
                     window_label: "5h".into(),
                     used_percent: f64::INFINITY,
                     resets_at_ms: None,

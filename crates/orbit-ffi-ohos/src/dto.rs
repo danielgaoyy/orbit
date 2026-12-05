@@ -219,3 +219,41 @@ pub(crate) struct OhosUpdateWorkspaceBoardCasPayload {
     #[serde(default)]
     pub(crate) expected_revision: Option<u64>,
 }
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OhosResolveTaskRoutePayload {
+    pub(crate) host_id: String,
+    pub(crate) prompt: String,
+    #[serde(default)]
+    pub(crate) explicit_role: Option<String>,
+    #[serde(default)]
+    pub(crate) workspace_cwd: Option<String>,
+    #[serde(default)]
+    pub(crate) parent_provider: Option<String>,
+    #[serde(default)]
+    pub(crate) parent_model: Option<String>,
+    #[serde(default)]
+    pub(crate) parent_account_slot_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OhosRunQaVerificationPayload {
+    pub(crate) host_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) workspace_cwd: String,
+    #[serde(default)]
+    pub(crate) criteria_override: Option<Vec<orbit_protocol::QaCheckCriterion>>,
+    #[serde(default)]
+    pub(crate) budget_override: Option<orbit_protocol::QaBudget>,
+    #[serde(default)]
+    pub(crate) deterministic_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OhosCreateAccountSlotPayload {
+    pub(crate) host_id: String,
+    pub(crate) provider: String,
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) isolation_kind: Option<orbit_protocol::AccountIsolationKind>,
+}

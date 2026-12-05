@@ -275,6 +275,18 @@ export class OrbitHarmonyCore {
   listPluginsJson(hostId: string): Promise<string>;
   setPluginEnabledJson(hostId: string, pluginId: string, enabled: boolean): Promise<void>;
   getSandboxConfigJson(hostId: string): Promise<string>;
+  getTaskRoutingPolicyJson(hostId: string): Promise<string>;
+  updateTaskRoutingPolicyJson(hostId: string, policyJson: string): Promise<string>;
+  resolveTaskRouteJson(reqJson: string): Promise<string>;
+  runQaVerificationJson(reqJson: string): Promise<string>;
+  getQaVerificationJson(hostId: string, agentId: string): Promise<string>;
+  listAccountSlotsJson(hostId: string): Promise<string>;
+  createAccountSlotJson(reqJson: string): Promise<string>;
+  deleteAccountSlotJson(hostId: string, provider: string, slotId: string): Promise<string>;
+  setDefaultAccountSlotJson(hostId: string, provider: string, slotId: string): Promise<string>;
+  setAccountFailoverPolicyJson(hostId: string, policyJson: string): Promise<string>;
+  switchConversationAccountJson(hostId: string, agentId: string, targetSlotId: string | null | undefined, resumePartialTurn: boolean): Promise<string>;
+  reconcileConversationFailoverJson(hostId: string, agentId: string, action: string): Promise<string>;
   setHostMeshParticipateJson(hostId: string, participate: boolean): string;
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
   agentStageTurnsSliceJson(hostId: string, agentId: string, startTurnIndex: number, count: number): string;

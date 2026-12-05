@@ -6,6 +6,7 @@
 //! Daemon-to-Daemon Connected Host links, and optionally registers outbound to Relay with full
 //! `Noise_NKpsk0_25519_ChaChaPoly_SHA256` mutually authenticated end-to-end encryption.
 
+pub mod account_slots;
 pub mod artifacts;
 pub mod attachments;
 pub mod browser;
@@ -43,6 +44,7 @@ pub mod platform;
 pub mod plugins;
 pub mod pr_patrol;
 pub mod push;
+pub mod qa_verifier;
 pub mod rules;
 pub mod sandbox;
 pub mod scheduler;
@@ -51,6 +53,7 @@ pub mod side_session;
 pub mod skills;
 pub mod skills_manager;
 pub mod symbols;
+pub mod task_router;
 pub mod telemetry;
 pub mod timers;
 pub mod tools;
@@ -610,6 +613,9 @@ pub struct DaemonRuntime {
     pub hooks: Arc<HooksEngine>,
     pub im_channels: Arc<ImChannelBridge>,
     pub personal_router: Arc<crate::personal_router::PersonalRouterManager>,
+    pub account_slots: Arc<crate::account_slots::AccountSlotsManager>,
+    pub task_router: Arc<crate::task_router::TaskRouterManager>,
+    pub qa_verifier: Arc<crate::qa_verifier::QaVerifierManager>,
     pub push: Arc<PushManager>,
     voice: voice::VoiceService,
     provider_catalogs: Arc<RwLock<Option<Vec<ProviderModelCatalog>>>>,
@@ -950,9 +956,16 @@ impl DaemonRuntime {
             orchestrator.clone(),
             connected_hosts.clone(),
         );
+        let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir);
+        let task_router = crate::task_router::TaskRouterManager::open(home_dir);
+        let qa_verifier = crate::qa_verifier::QaVerifierManager::with_orbit_home(
+            orchestrator.broadcast_tx.clone(),
+            home_dir.to_path_buf(),
+        );
         orchestrator
             .set_personal_router(personal_router.clone())
             .await;
+        orchestrator.set_account_slots(account_slots.clone()).await;
         im_channels
             .set_personal_router(personal_router.clone())
             .await;
@@ -1056,6 +1069,9 @@ impl DaemonRuntime {
             hooks,
             im_channels,
             personal_router,
+            account_slots,
+            task_router,
+            qa_verifier,
             push,
             voice: voice::VoiceService::new(home_dir),
             provider_catalogs,
@@ -1208,7 +1224,14 @@ impl DaemonRuntime {
     }
 
     pub async fn get_or_probe_provider_quotas(&self) -> (Vec<ProviderQuotaSnapshot>, bool) {
-        get_or_probe_provider_quotas_with(
+        self.refresh_provider_quotas_with_spares(false).await
+    }
+
+    pub async fn refresh_provider_quotas_with_spares(
+        &self,
+        force_spares: bool,
+    ) -> (Vec<ProviderQuotaSnapshot>, bool) {
+        let (mut snapshots, freshly_probed) = get_or_probe_provider_quotas_with(
             &self.quota_cache,
             &self.quota_refresh_lock,
             || {
@@ -1218,7 +1241,214 @@ impl DaemonRuntime {
             std::time::Instant::now,
             probe_provider_quotas_with_options,
         )
+        .await;
+        let slot_snaps = self
+            .account_slots
+            .probe_configured_slot_quotas(force_spares)
+            .await;
+        if !slot_snaps.is_empty() {
+            snapshots.extend(slot_snaps);
+            self.account_slots.update_cached_quotas(&snapshots).await;
+            return (snapshots, true);
+        }
+        self.account_slots.update_cached_quotas(&snapshots).await;
+        (snapshots, freshly_probed)
+    }
+
+    pub async fn build_task_routing_snapshot(&self, request_id: Uuid) -> WireMessage {
+        let policy = self.task_router.get_policy().await;
+        let readiness =
+            tokio::task::spawn_blocking(orbit_providers::probe_local_provider_readiness)
+                .await
+                .unwrap_or_default();
+        let catalogs = self
+            .provider_catalogs
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default();
+        let quotas = self
+            .quota_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.snapshots.clone())
+            .unwrap_or_default();
+        let slot_avail = self.account_slots.routing_slot_availability(&quotas).await;
+        let (effective_routes, ready_provider_count, distinct_family_count) = self
+            .task_router
+            .effective_route_table(&readiness, &catalogs, &quotas, &slot_avail, None)
+            .await;
+        WireMessage::TaskRoutingPolicySnapshot {
+            request_id,
+            policy,
+            effective_routes,
+            ready_provider_count,
+            distinct_family_count,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_task_route_for_runtime(
+        &self,
+        prompt: &str,
+        explicit_role: Option<orbit_protocol::TaskRole>,
+        workspace_cwd: Option<&str>,
+        explicit_provider: Option<ProviderKind>,
+        explicit_model: Option<&str>,
+        explicit_effort: Option<orbit_protocol::ReasoningEffort>,
+        explicit_mode: Option<orbit_protocol::SessionMode>,
+        parent_provider: Option<ProviderKind>,
+        parent_model: Option<&str>,
+        parent_slot_id: Option<&str>,
+    ) -> orbit_protocol::TaskRouteDecision {
+        let readiness =
+            tokio::task::spawn_blocking(orbit_providers::probe_local_provider_readiness)
+                .await
+                .unwrap_or_default();
+        let catalogs = self
+            .provider_catalogs
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default();
+        let quotas = self
+            .quota_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.snapshots.clone())
+            .unwrap_or_default();
+        let slot_avail = self.account_slots.routing_slot_availability(&quotas).await;
+        self.task_router
+            .resolve_route(&crate::task_router::RoutingResolutionInput {
+                prompt,
+                explicit_role,
+                workspace_cwd,
+                explicit_provider,
+                explicit_model,
+                explicit_effort,
+                explicit_mode,
+                parent_provider,
+                parent_model,
+                parent_slot_id,
+                readiness: &readiness,
+                catalogs: &catalogs,
+                quotas: &quotas,
+                account_slots: &slot_avail,
+            })
+            .await
+    }
+
+    pub async fn build_account_slots_snapshot(&self, request_id: Option<Uuid>) -> WireMessage {
+        WireMessage::AccountSlotsSnapshot {
+            request_id,
+            slots: self.account_slots.list_slots().await,
+            capabilities: self.account_slots.capabilities(),
+            policy: self.account_slots.get_policy().await,
+            active_failovers: self.account_slots.list_active_failovers().await,
+        }
+    }
+
+    pub async fn run_qa_verification_for_agent(
+        &self,
+        agent_id: &str,
+        workspace_cwd: &str,
+        criteria_override: Option<Vec<orbit_protocol::QaCheckCriterion>>,
+        budget_override: Option<orbit_protocol::QaBudget>,
+        deterministic_only: bool,
+    ) -> Result<orbit_protocol::QaVerdictRecord, String> {
+        let resolved_cwd = expand_host_path(workspace_cwd);
+        let authorized_cwd = authorize_workspace_mutation_cwd(&self.store, &resolved_cwd)
+            .await
+            .map_err(|e| format!("unauthorized QA workspace: {e}"))?;
+
+        let policy = self.task_router.get_policy().await;
+        let aid_lookup = agent_id.to_string();
+        let store = self.store.clone();
+        let agent = tokio::task::spawn_blocking(move || store.get_agent(&aid_lookup))
+            .await
+            .map_err(|e| format!("agent lookup failed: {e}"))?
+            .map_err(|e| format!("agent lookup error: {e}"))?;
+        if let Some(ref ag) = agent {
+            let ag_cwd = expand_host_path(&ag.cwd);
+            if let Ok(canon_ag) = canonicalize_workspace_root(&ag_cwd)
+                && authorized_cwd != canon_ag
+                && !authorized_cwd.starts_with(&canon_ag)
+            {
+                return Err(format!(
+                    "QA workspace `{}` is outside agent `{agent_id}` workspace `{}`",
+                    authorized_cwd.display(),
+                    canon_ag.display()
+                ));
+            }
+        }
+        let implementer_provider = agent.as_ref().map(|a| a.provider);
+        let implementer_model = agent.as_ref().and_then(|a| a.model.clone());
+        let authorized_cwd_str = authorized_cwd.to_string_lossy().to_string();
+        let decision = self
+            .resolve_task_route_for_runtime(
+                "verify changes",
+                Some(orbit_protocol::TaskRole::QaVerify),
+                Some(&authorized_cwd_str),
+                None,
+                None,
+                None,
+                None,
+                implementer_provider,
+                implementer_model.as_deref(),
+                None,
+            )
+            .await;
+
+        let authoritative_mode = if deterministic_only {
+            orbit_protocol::QaVerificationMode::DeterministicOnly
+        } else {
+            decision
+                .verification_mode
+                .unwrap_or(orbit_protocol::QaVerificationMode::SelfCheck)
+        };
+        let aid_tail = agent_id.to_string();
+        let store_tail = self.store.clone();
+        let last_user_prompt = tokio::task::spawn_blocking(move || {
+            store_tail
+                .fetch_timeline_tail(&aid_tail, 40)
+                .ok()
+                .and_then(|(events, _)| {
+                    events.into_iter().rev().find_map(|ev| match ev.payload {
+                        orbit_protocol::TimelinePayload::UserPrompt { text, .. } => Some(text),
+                        _ => None,
+                    })
+                })
+        })
         .await
+        .ok()
+        .flatten();
+        let budget = budget_override.unwrap_or_else(|| policy.qa_budget.clone());
+        let observed_recall = self
+            .qa_verifier
+            .observed_self_recall_score(
+                decision.resolved_provider,
+                decision.resolved_model.as_deref(),
+            )
+            .await;
+        Ok(self
+            .qa_verifier
+            .run_verification(
+                agent_id,
+                &authorized_cwd,
+                criteria_override,
+                budget,
+                authoritative_mode,
+                implementer_provider,
+                decision.resolved_provider,
+                decision.resolved_model,
+                decision.resolved_account_slot_id,
+                last_user_prompt.as_deref(),
+                observed_recall,
+                policy.qa_self_recall_floor,
+            )
+            .await)
     }
 
     /// Read the currently active persisted pairing secret from `$ORBIT_HOME/pairing-secret`.
@@ -3877,6 +4107,44 @@ async fn run_client_session_loop(
                             None
                         }
                     }
+                    DaemonBroadcast::QaVerificationUpdated(verdict) => {
+                        if is_agent_id_visible_to_session(
+                            &runtime,
+                            &auth,
+                            session_scope.as_ref(),
+                            &verdict.agent_id,
+                        ) {
+                            Some(WireMessage::QaVerificationSnapshot {
+                                request_id: None,
+                                agent_id: verdict.agent_id.clone(),
+                                verdict: Some(verdict),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    DaemonBroadcast::AccountSlotsUpdated => {
+                        if !auth.is_mesh_token() {
+                            Some(runtime.build_account_slots_snapshot(None).await)
+                        } else {
+                            None
+                        }
+                    }
+                    DaemonBroadcast::ConversationFailoverUpdated(state) => {
+                        if is_agent_id_visible_to_session(
+                            &runtime,
+                            &auth,
+                            session_scope.as_ref(),
+                            &state.agent_id,
+                        ) {
+                            Some(WireMessage::ConversationFailoverUpdated {
+                                request_id: None,
+                                state,
+                            })
+                        } else {
+                            None
+                        }
+                    }
                 };
                 if let Some(msg) = maybe_msg
                     && out_tx
@@ -4537,7 +4805,19 @@ fn check_mesh_token_forbidden_request_id(req: &WireMessage) -> Option<Uuid> {
         | WireMessage::ListPermissionRules { request_id, .. }
         | WireMessage::ListEventTriggers { request_id, .. }
         | WireMessage::TestEventTrigger { request_id, .. }
-        | WireMessage::UpdateBrowserPolicy { request_id, .. } => Some(*request_id),
+        | WireMessage::UpdateBrowserPolicy { request_id, .. }
+        | WireMessage::GetTaskRoutingPolicy { request_id, .. }
+        | WireMessage::UpdateTaskRoutingPolicy { request_id, .. }
+        | WireMessage::ResolveTaskRoute { request_id, .. }
+        | WireMessage::RunQaVerification { request_id, .. }
+        | WireMessage::GetQaVerification { request_id, .. }
+        | WireMessage::ListAccountSlots { request_id, .. }
+        | WireMessage::CreateAccountSlot { request_id, .. }
+        | WireMessage::DeleteAccountSlot { request_id, .. }
+        | WireMessage::SetDefaultAccountSlot { request_id, .. }
+        | WireMessage::SetAccountFailoverPolicy { request_id, .. }
+        | WireMessage::SwitchConversationAccount { request_id, .. }
+        | WireMessage::ReconcileConversationFailover { request_id, .. } => Some(*request_id),
         _ => None,
     }
 }
@@ -11275,7 +11555,8 @@ async fn handle_wire_rpc(
             let tx = out_tx.clone();
             let zstd = *use_zstd;
             tokio::spawn(async move {
-                let (snapshots, freshly_probed) = rt.get_or_probe_provider_quotas().await;
+                let (snapshots, freshly_probed) =
+                    rt.refresh_provider_quotas_with_spares(true).await;
                 if freshly_probed {
                     let samples = crate::usage::quota_snapshots_to_samples(&snapshots);
                     if !samples.is_empty() {
@@ -12204,6 +12485,330 @@ async fn handle_wire_rpc(
                     revision,
                 });
             Some(WireMessage::Ack { request_id })
+        }
+        WireMessage::GetTaskRoutingPolicy { request_id } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = rt.build_task_routing_snapshot(request_id).await;
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::UpdateTaskRoutingPolicy { request_id, policy } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match rt.task_router.update_policy(policy).await {
+                    Ok(_) => rt.build_task_routing_snapshot(request_id).await,
+                    Err(e) => rpc_err(request_id, "update_task_routing_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::ResolveTaskRoute {
+            request_id,
+            prompt,
+            explicit_role,
+            workspace_cwd,
+            parent_provider,
+            parent_model,
+            parent_account_slot_id,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let decision = rt
+                    .resolve_task_route_for_runtime(
+                        &prompt,
+                        explicit_role,
+                        workspace_cwd.as_deref(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        parent_provider,
+                        parent_model.as_deref(),
+                        parent_account_slot_id.as_deref(),
+                    )
+                    .await;
+                let _ = tx
+                    .send(SessionFrame::Wire {
+                        msg: WireMessage::TaskRouteResolved {
+                            request_id,
+                            decision,
+                        },
+                        zstd,
+                    })
+                    .await;
+            });
+            None
+        }
+        WireMessage::GetQaVerification {
+            request_id,
+            agent_id,
+        } => {
+            let verdict = runtime.qa_verifier.get_verdict(&agent_id).await;
+            Some(WireMessage::QaVerificationSnapshot {
+                request_id: Some(request_id),
+                agent_id,
+                verdict,
+            })
+        }
+        WireMessage::RunQaVerification {
+            request_id,
+            agent_id,
+            workspace_cwd,
+            criteria_override,
+            budget_override,
+            deterministic_only,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match rt
+                    .run_qa_verification_for_agent(
+                        &agent_id,
+                        &workspace_cwd,
+                        criteria_override,
+                        budget_override,
+                        deterministic_only,
+                    )
+                    .await
+                {
+                    Ok(verdict) => WireMessage::QaVerificationSnapshot {
+                        request_id: Some(request_id),
+                        agent_id,
+                        verdict: Some(verdict),
+                    },
+                    Err(message) => WireMessage::RpcError {
+                        request_id: Some(request_id),
+                        code: "qa_unauthorized".to_string(),
+                        message,
+                    },
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::ListAccountSlots { request_id } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = rt.build_account_slots_snapshot(Some(request_id)).await;
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::CreateAccountSlot {
+            request_id,
+            provider,
+            label,
+            isolation_kind,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match rt
+                    .account_slots
+                    .create_slot(provider, label, isolation_kind)
+                    .await
+                {
+                    Ok((slot, login_command, login_hint)) => {
+                        let _ = rt
+                            .orchestrator
+                            .broadcast_tx
+                            .send(DaemonBroadcast::AccountSlotsUpdated);
+                        WireMessage::AccountSlotCreated {
+                            request_id,
+                            slot,
+                            login_command,
+                            login_hint,
+                        }
+                    }
+                    Err(e) => rpc_err(request_id, "create_account_slot_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::DeleteAccountSlot {
+            request_id,
+            provider,
+            slot_id,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match rt.account_slots.delete_slot(provider, &slot_id).await {
+                    Ok(()) => {
+                        let _ = rt
+                            .orchestrator
+                            .broadcast_tx
+                            .send(DaemonBroadcast::AccountSlotsUpdated);
+                        rt.build_account_slots_snapshot(Some(request_id)).await
+                    }
+                    Err(e) => rpc_err(request_id, "delete_account_slot_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::SetDefaultAccountSlot {
+            request_id,
+            provider,
+            slot_id,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match rt.account_slots.set_default_slot(provider, &slot_id).await {
+                    Ok(()) => {
+                        let _ = rt
+                            .orchestrator
+                            .broadcast_tx
+                            .send(DaemonBroadcast::AccountSlotsUpdated);
+                        rt.build_account_slots_snapshot(Some(request_id)).await
+                    }
+                    Err(e) => rpc_err(request_id, "set_default_slot_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::SetAccountFailoverPolicy { request_id, policy } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match rt.account_slots.set_policy(policy).await {
+                    Ok(_) => {
+                        let _ = rt
+                            .orchestrator
+                            .broadcast_tx
+                            .send(DaemonBroadcast::AccountSlotsUpdated);
+                        rt.build_account_slots_snapshot(Some(request_id)).await
+                    }
+                    Err(e) => rpc_err(request_id, "set_failover_policy_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::SwitchConversationAccount {
+            request_id,
+            agent_id,
+            target_slot_id,
+            resume_partial_turn,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match rt
+                    .orchestrator
+                    .switch_conversation_account(&agent_id, target_slot_id, resume_partial_turn)
+                    .await
+                {
+                    Ok((from_slot_id, to_slot_id, generation, transfer_tier, state)) => {
+                        WireMessage::ConversationAccountSwitched {
+                            request_id,
+                            agent_id,
+                            from_slot_id,
+                            to_slot_id,
+                            generation,
+                            transfer_tier,
+                            state,
+                        }
+                    }
+                    Err(e) => rpc_err(request_id, "switch_conversation_account_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
+        WireMessage::ReconcileConversationFailover {
+            request_id,
+            agent_id,
+            action,
+        } => {
+            let rt = Arc::clone(runtime);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let agent = rt.store.get_agent(&agent_id).ok().flatten();
+                let provider = agent
+                    .as_ref()
+                    .map(|a| a.provider)
+                    .unwrap_or(ProviderKind::Codex);
+                let pending_msg = rt
+                    .account_slots
+                    .get_failover_state(&agent_id)
+                    .await
+                    .and_then(|s| s.pending_msg_id);
+                let delivered = match pending_msg.as_deref() {
+                    Some(mid) => rt
+                        .store
+                        .has_user_prompt_message_id(&agent_id, mid)
+                        .unwrap_or(false),
+                    None => false,
+                };
+                let state = rt
+                    .account_slots
+                    .reconcile_delivery(&agent_id, provider, action, delivered)
+                    .await;
+                let _ = rt
+                    .orchestrator
+                    .broadcast_tx
+                    .send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
+                if action == orbit_protocol::FailoverReconcileAction::ManualResend
+                    && let Some(blocked) = rt.account_slots.take_blocked_prompt(&agent_id).await
+                {
+                    let resend_msg_id = format!(
+                        "{}_resend_{}",
+                        blocked.msg_id,
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    );
+                    if let Err(err) = rt
+                        .orchestrator
+                        .send_prompt_with_options_with_human_flag(
+                            &agent_id,
+                            blocked.prompt,
+                            None,
+                            Vec::new(),
+                            orbit_protocol::ActiveTurnBehavior::Queue,
+                            Some(resend_msg_id),
+                            false,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            error = %err,
+                            "manual resend after failover reconcile failed"
+                        );
+                    }
+                }
+                let _ = tx
+                    .send(SessionFrame::Wire {
+                        msg: WireMessage::ConversationFailoverUpdated {
+                            request_id: Some(request_id),
+                            state,
+                        },
+                        zstd,
+                    })
+                    .await;
+            });
+            None
         }
         _ => None,
     }
@@ -16098,6 +16703,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         let make_snap =
             |provider: ProviderKind, used: f32, err: Option<&str>| ProviderQuotaSnapshot {
                 provider,
+                account_slot_id: None,
                 account_label: Some("Pro".into()),
                 windows: if err.is_some() {
                     Vec::new()
@@ -16106,6 +16712,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
                         label: "5h".into(),
                         used_percent: used,
                         resets_at: None,
+                        unknown: false,
                     }]
                 },
                 credits_remaining: None,

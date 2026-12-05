@@ -2290,6 +2290,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               if (
                 rawCmd === "plan" ||
                 rawCmd === "review" ||
+                rawCmd === "verify" ||
                 rawCmd === "compact" ||
                 rawCmd === "orbit" ||
                 rawCmd === "orbit-handoff" ||

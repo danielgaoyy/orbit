@@ -1,5 +1,6 @@
 //! Core wire types, state machines, timeline events, git/worktree models, orchestration models, and binary terminal framing.
 
+pub mod accounts;
 pub mod acp;
 pub mod artifacts;
 pub mod browser;
@@ -19,6 +20,7 @@ pub mod plan_approval;
 pub mod plugins;
 pub mod push;
 pub mod router;
+pub mod routing;
 pub mod rules;
 pub mod runtime_notice;
 pub mod side_question;
@@ -29,6 +31,7 @@ pub mod ui_prefs;
 pub mod usage;
 pub mod voice;
 pub mod workflows;
+pub use accounts::*;
 pub use acp::*;
 pub use artifacts::*;
 pub use browser::*;
@@ -48,6 +51,7 @@ pub use plan_approval::*;
 pub use plugins::*;
 pub use push::*;
 pub use router::*;
+pub use routing::*;
 pub use rules::*;
 pub use runtime_notice::*;
 pub use side_question::*;
@@ -1099,11 +1103,17 @@ pub struct QuotaWindow {
     pub label: String,
     pub used_percent: f32,
     pub resets_at: Option<DateTime<Utc>>,
+    /// True when the upstream payload omitted quota usage/remaining fraction.
+    /// Must NEVER be interpreted as 100% remaining (`used_percent == 0.0`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderQuotaSnapshot {
     pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slot_id: Option<String>,
     pub account_label: Option<String>,
     pub windows: Vec<QuotaWindow>,
     pub credits_remaining: Option<f64>,
@@ -4801,6 +4811,127 @@ pub enum WireMessage {
         revision: u64,
     },
 
+    // 10-Role Zero-Config Task Routing & Hardened Verification / QA Subagent
+    GetTaskRoutingPolicy {
+        request_id: Uuid,
+    },
+    UpdateTaskRoutingPolicy {
+        request_id: Uuid,
+        policy: TaskRoutingPolicy,
+    },
+    ResolveTaskRoute {
+        request_id: Uuid,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explicit_role: Option<TaskRole>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_provider: Option<ProviderKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_account_slot_id: Option<String>,
+    },
+    TaskRoutingPolicySnapshot {
+        request_id: Uuid,
+        policy: TaskRoutingPolicy,
+        effective_routes: Vec<EffectiveTaskRouteView>,
+        ready_provider_count: usize,
+        distinct_family_count: usize,
+    },
+    TaskRouteResolved {
+        request_id: Uuid,
+        decision: TaskRouteDecision,
+    },
+    RunQaVerification {
+        request_id: Uuid,
+        agent_id: String,
+        workspace_cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        criteria_override: Option<Vec<QaCheckCriterion>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_override: Option<QaBudget>,
+        #[serde(default)]
+        deterministic_only: bool,
+    },
+    GetQaVerification {
+        request_id: Uuid,
+        agent_id: String,
+    },
+    QaVerificationSnapshot {
+        request_id: Option<Uuid>,
+        agent_id: String,
+        verdict: Option<QaVerdictRecord>,
+    },
+
+    // Same-Harness Multi-Account Slots (<= 3 per provider) & Seamless Failover
+    ListAccountSlots {
+        request_id: Uuid,
+    },
+    AccountSlotsSnapshot {
+        request_id: Option<Uuid>,
+        slots: Vec<ProviderAccountSlot>,
+        capabilities: Vec<ProviderMultiAccountCapability>,
+        policy: AccountFailoverPolicy,
+        active_failovers: Vec<ConversationFailoverState>,
+    },
+    CreateAccountSlot {
+        request_id: Uuid,
+        provider: ProviderKind,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation_kind: Option<AccountIsolationKind>,
+    },
+    AccountSlotCreated {
+        request_id: Uuid,
+        slot: ProviderAccountSlot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login_command: Option<String>,
+        login_hint: String,
+    },
+    DeleteAccountSlot {
+        request_id: Uuid,
+        provider: ProviderKind,
+        slot_id: String,
+    },
+    SetDefaultAccountSlot {
+        request_id: Uuid,
+        provider: ProviderKind,
+        slot_id: String,
+    },
+    SetAccountFailoverPolicy {
+        request_id: Uuid,
+        policy: AccountFailoverPolicy,
+    },
+    SwitchConversationAccount {
+        request_id: Uuid,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_slot_id: Option<String>,
+        #[serde(default)]
+        resume_partial_turn: bool,
+    },
+    ConversationAccountSwitched {
+        request_id: Uuid,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_slot_id: Option<String>,
+        to_slot_id: String,
+        generation: u64,
+        transfer_tier: String,
+        state: ConversationFailoverState,
+    },
+    ReconcileConversationFailover {
+        request_id: Uuid,
+        agent_id: String,
+        action: FailoverReconcileAction,
+    },
+    ConversationFailoverUpdated {
+        request_id: Option<Uuid>,
+        state: ConversationFailoverState,
+    },
+
     RpcError {
         request_id: Option<Uuid>,
         code: String,
@@ -6576,6 +6707,7 @@ mod tests {
                     }],
                     forecasts: vec![QuotaDepletionForecast {
                         provider: "claude_code".into(),
+                        account_slot_id: None,
                         window_label: "5h window".into(),
                         remaining_percent: 42.0,
                         burn_rate_pct_per_hour: 12.5,

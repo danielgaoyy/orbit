@@ -327,6 +327,14 @@ fn build_pi_spawn_spec(
     }
 
     let mut env = cfg.extra_env.clone();
+    if let Some(session_dir) = env
+        .remove("ORBIT_PI_SESSION_DIR")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--session-dir".to_string());
+        args.push(session_dir);
+    }
     env.insert("NO_COLOR".into(), "1".into());
     crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
 
@@ -5374,6 +5382,39 @@ done
         assert!(!stale_path.exists());
         assert!(fresh_path.exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_spawn_spec_passes_session_dir_and_strips_internal_marker() {
+        let root = std::env::temp_dir().join(format!("orbit_pi_sdir_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let sock = root.join("shim.sock");
+        let seq = Arc::new(AtomicU64::new(0));
+        let mut cfg = make_test_cfg("ag_sdir", &root.join("mock-pi"), &sock, &root, seq);
+        cfg.extra_env.insert(
+            "ORBIT_PI_SESSION_DIR".into(),
+            root.join("slot-sessions").to_string_lossy().to_string(),
+        );
+        cfg.extra_env.insert(
+            "PI_CODING_AGENT_DIR".into(),
+            root.join("slot-agent").to_string_lossy().to_string(),
+        );
+        let spec = build_pi_spawn_spec(&cfg, false, None);
+        let pos = spec
+            .args
+            .iter()
+            .position(|a| a == "--session-dir")
+            .expect("--session-dir arg must be passed");
+        assert_eq!(
+            spec.args.get(pos + 1).map(String::as_str),
+            Some(root.join("slot-sessions").to_string_lossy().as_ref())
+        );
+        assert!(
+            !spec.env.contains_key("ORBIT_PI_SESSION_DIR"),
+            "internal ORBIT_PI_SESSION_DIR marker must not leak into child env"
+        );
+        assert!(spec.env.contains_key("PI_CODING_AGENT_DIR"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

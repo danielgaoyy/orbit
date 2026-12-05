@@ -524,10 +524,18 @@ fn probe_provider_auth_status(
             if has_non_empty_env(
                 env_lookup,
                 &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
-            ) || home.is_some_and(|h| {
-                read_json_capped(&h.join(".pi").join("agent").join("auth.json"))
-                    .is_some_and(|d| json_object_non_empty(&d))
-            }) {
+            ) || env_lookup("PI_CODING_AGENT_DIR")
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .is_some_and(|dir| {
+                    read_json_capped(&dir.join("auth.json"))
+                        .is_some_and(|d| json_object_non_empty(&d))
+                })
+                || home.is_some_and(|h| {
+                    read_json_capped(&h.join(".pi").join("agent").join("auth.json"))
+                        .is_some_and(|d| json_object_non_empty(&d))
+                })
+            {
                 ProviderAuthStatus::Authenticated
             } else {
                 ProviderAuthStatus::Unauthenticated
@@ -611,6 +619,38 @@ fn provider_hints(kind: ProviderKind) -> (&'static str, &'static str) {
         ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
         ProviderKind::Acp => ("", ""),
     }
+}
+
+/// Inspect a `pi` executable path for a shell wrapper that unconditionally exports
+/// `PI_CODING_AGENT_DIR=...`, overriding per-slot `extra_env` isolation.
+///
+/// Returns `Some(exported_dir)` when such an override is detected so Orbit refuses to treat
+/// the wrapper-pinned install as multi-account capable instead of silently sharing one auth store.
+pub fn detect_pi_wrapper_override(executable: &Path) -> Option<String> {
+    let file = std::fs::File::open(executable).ok()?;
+    let mut buf = Vec::new();
+    use std::io::Read;
+    file.take(16 * 1024).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    if !text.starts_with("#!") {
+        return None;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("export ") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix("PI_CODING_AGENT_DIR=") {
+                let clean = val.trim().trim_matches('"').trim_matches('\'').to_string();
+                if !clean.is_empty() && !clean.contains("${PI_CODING_AGENT_DIR") {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Convenience helper for resolving provider executable against an explicit search path in tests.
@@ -883,6 +923,55 @@ mod tests {
             probe_claude_auth(Some(&home_dir), &empty_env),
             ProviderAuthStatus::Unauthenticated
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pi_probe_respects_pi_coding_agent_dir_and_detects_wrapper_override() {
+        let tmp = make_temp_dir("pi_dir_and_wrapper");
+        let home_dir = tmp.join("home");
+        let slot_dir = tmp.join("pi-slot-2");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::create_dir_all(&slot_dir).expect("mkdir slot");
+
+        let empty_env = |_k: &str| -> Option<String> { None };
+        assert_eq!(
+            probe_provider_auth_status(ProviderKind::Pi, Some(&home_dir), &empty_env),
+            ProviderAuthStatus::Unauthenticated
+        );
+
+        std::fs::write(
+            slot_dir.join("auth.json"),
+            r#"{"openai":{"apiKey":"sk-test"}}"#,
+        )
+        .expect("write slot auth");
+        let slot_env = |k: &str| -> Option<String> {
+            (k == "PI_CODING_AGENT_DIR").then(|| slot_dir.to_string_lossy().to_string())
+        };
+        assert_eq!(
+            probe_provider_auth_status(ProviderKind::Pi, Some(&home_dir), &slot_env),
+            ProviderAuthStatus::Authenticated
+        );
+
+        let wrapper_path = tmp.join("pi-wrapper.sh");
+        std::fs::write(
+            &wrapper_path,
+            "#!/bin/sh\nexport PI_CODING_AGENT_DIR=/pinned/pi/agent\nexec node cli.js \"$@\"\n",
+        )
+        .expect("write wrapper");
+        assert_eq!(
+            detect_pi_wrapper_override(&wrapper_path).as_deref(),
+            Some("/pinned/pi/agent")
+        );
+
+        let clean_wrapper = tmp.join("pi-passthrough.sh");
+        std::fs::write(
+            &clean_wrapper,
+            "#!/bin/sh\nexport PI_CODING_AGENT_DIR=\"${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}\"\nexec node cli.js \"$@\"\n",
+        )
+        .expect("write passthrough");
+        assert_eq!(detect_pi_wrapper_override(&clean_wrapper), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

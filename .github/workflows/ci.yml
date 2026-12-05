@@ -64,7 +64,7 @@ jobs:
             args: "-p orbit-cli --test e2e_relay_and_pty --test e2e_multi_user_isolation --test e2e_browser_noise"
           - suite: orchestration
             label: "Orchestration & Fleet Mesh"
-            args: "-p orbit-cli --test e2e_orchestration --test e2e_scoped_mesh --test e2e_voice"
+            args: "-p orbit-cli --test e2e_orchestration --test e2e_scoped_mesh --test e2e_voice --test e2e_routing_and_failover"
           - suite: workspace-sync-worktree
             label: "Workspace Sync & Worktree"
             args: "-p orbit-cli --test e2e_workspace_sync_and_worktree"

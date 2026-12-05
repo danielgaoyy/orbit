@@ -15822,6 +15822,7 @@ async fn probe_antigravity_quota_with_config(
         Err(err) => {
             return ProviderQuotaSnapshot {
                 provider: ProviderKind::Antigravity,
+                account_slot_id: None,
                 account_label: None,
                 windows: Vec::new(),
                 credits_remaining: None,
@@ -15849,8 +15850,13 @@ async fn probe_antigravity_quota_with_config(
                 credits_remaining = data.remaining_credits.filter(|c| *c > 0.0);
                 for grp in data.groups.unwrap_or_default() {
                     for b in grp.buckets.unwrap_or_default() {
-                        let rem = b.remaining_fraction.unwrap_or(1.0).clamp(0.0, 1.0);
-                        let used_pct = ((1.0 - rem) * 1000.0).round() / 10.0;
+                        let (used_pct, unknown) = match b.remaining_fraction {
+                            Some(raw) if raw.is_finite() => {
+                                let rem = raw.clamp(0.0, 1.0);
+                                (((1.0 - rem) * 1000.0).round() / 10.0, false)
+                            }
+                            _ => (0.0, true),
+                        };
                         let resets_at = b
                             .reset_time
                             .as_deref()
@@ -15860,6 +15866,7 @@ async fn probe_antigravity_quota_with_config(
                             label: format!("{} · {}", grp.name, b.name),
                             used_percent: used_pct,
                             resets_at,
+                            unknown,
                         });
                     }
                 }
@@ -15892,6 +15899,7 @@ async fn probe_antigravity_quota_with_config(
 
     ProviderQuotaSnapshot {
         provider: ProviderKind::Antigravity,
+        account_slot_id: None,
         account_label,
         windows,
         credits_remaining,
@@ -31622,6 +31630,62 @@ finally:
             other => panic!("expected TurnUsage, got {other:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_antigravity_quota_marks_missing_remaining_fraction_as_unknown() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_agy_unknown_frac_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let mock_agy = root.join("mock_agy");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["-p", "/usage"]:
+    print(json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "data": {
+                "tier": "Pro",
+                "groups": [{
+                    "name": "Gemini",
+                    "buckets": [
+                        {"name": "5h", "reset_time": "2026-12-03T00:00:00Z"},
+                        {"name": "weekly", "remaining_fraction": 0.4, "reset_time": "2026-12-08T00:00:00Z"}
+                    ]
+                }]
+            }
+        }
+    }))
+    sys.exit(0)
+if args[:2] == ["-p", "/credits"]:
+    print(json.dumps({"status": "SUCCESS", "command": {"data": {}}}))
+    sys.exit(0)
+sys.exit(1)
+"#;
+        write_executable_mock_agy_script(&mock_agy, script);
+        let probe_mutex = tokio::sync::Mutex::new(());
+        let snap = probe_antigravity_quota_with_config(
+            &mock_agy,
+            &probe_mutex,
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.windows.len(), 2);
+        assert!(
+            snap.windows[0].unknown,
+            "missing remaining_fraction must be unknown"
+        );
+        assert!(!snap.windows[1].unknown);
+        assert!((snap.windows[1].used_percent - 60.0).abs() < 0.01);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

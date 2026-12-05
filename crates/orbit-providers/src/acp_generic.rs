@@ -408,21 +408,24 @@ impl std::fmt::Display for BootRpcError {
 }
 
 fn is_auth_or_http_error(msg: &str) -> bool {
+    let signal = crate::driver::classify_provider_quota_signal(
+        orbit_protocol::ProviderKind::Acp,
+        None,
+        msg,
+        None,
+        None,
+    );
+    if matches!(
+        signal.kind,
+        orbit_protocol::QuotaSignalKind::BurstBackoff
+            | orbit_protocol::QuotaSignalKind::EntitlementExhausted
+    ) {
+        return false;
+    }
     let lower = msg.to_ascii_lowercase();
-    lower.contains("unauthorized")
+    signal.kind == orbit_protocol::QuotaSignalKind::AuthRequired
         || lower.contains("forbidden")
-        || lower.contains("authentication")
-        || lower.contains("unauthenticated")
-        || lower.contains("invalid api key")
-        || lower.contains("invalid token")
-        || lower.contains("expired token")
         || lower.contains("cookie")
-        || lower.contains("http 401")
-        || lower.contains("http 403")
-        || lower.contains("status 401")
-        || lower.contains("status 403")
-        || lower.contains("rate limit")
-        || lower.contains("quota")
 }
 
 fn is_missing_session_error(msg: &str) -> bool {
@@ -7704,5 +7707,17 @@ done
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         shim_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_rate_limit_and_quota_are_not_misclassified_as_auth_errors() {
+        assert!(!super::is_auth_or_http_error(
+            "HTTP 429 rate limit exceeded"
+        ));
+        assert!(!super::is_auth_or_http_error(
+            "quota exceeded for current window"
+        ));
+        assert!(super::is_auth_or_http_error("HTTP 401 Unauthorized"));
+        assert!(super::is_auth_or_http_error("invalid cookie session"));
     }
 }

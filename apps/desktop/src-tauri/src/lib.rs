@@ -51,7 +51,8 @@ use orbit_client_core::composer::{
     SlashCommandView,
 };
 use orbit_client_core::contract::{
-    AcpRegistryRefreshView, AuditChainExportView, BridgeInfoView, ConversationSearchHit,
+    AccountSlotCreatedView, AccountSlotsSnapshotView, AcpRegistryRefreshView, AuditChainExportView,
+    BridgeInfoView, ConversationAccountSwitchedView, ConversationSearchHit,
     CreateWorkspaceEntryRequest, DeletePathRuleRequest, DeleteWorkspaceEntryRequest,
     EventTriggersSnapshotView, ExecuteWorktreeHandoffRequest, FleetSidebarRequest,
     ForkAgentRequest, ForkAgentResultView, GitReposInspectionView, InstructionFileContentView,
@@ -60,10 +61,10 @@ use orbit_client_core::contract::{
     PathRulesSnapshotView, PreviewWorktreeHandoffRequest, ReadInstructionFileRequest,
     RenameWorkspaceEntryRequest, RenderDiagramRequest, RenderDiagramView, RewindPreviewView,
     SaveInstructionFileRequest, SearchMessagesRequest, SearchMessagesResponse,
-    SearchWorkspaceSymbolsRequest, SpawnWorkspacePeerRequest, UpsertArtifactRequest,
-    UpsertEventTriggerRequest, UpsertExternalMcpServerRequest, UpsertPathRuleRequest,
-    UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView, WorkspaceFileWriteResultView,
-    WorkspaceSymbolsView, WriteWorkspaceFileRequest,
+    SearchWorkspaceSymbolsRequest, SpawnWorkspacePeerRequest, TaskRoutingPolicySnapshotView,
+    UpsertArtifactRequest, UpsertEventTriggerRequest, UpsertExternalMcpServerRequest,
+    UpsertPathRuleRequest, UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView,
+    WorkspaceFileWriteResultView, WorkspaceSymbolsView, WriteWorkspaceFileRequest,
 };
 use orbit_client_core::desktop_ops::{
     ExternalEditorInfo, ExternalEditorKind, LocalMachineInfo, SshHostItem, StagedAttachmentInfo,
@@ -82,25 +83,28 @@ use orbit_client_core::render::{
 use orbit_client_core::sidebar::FleetSidebarView;
 use orbit_client_core::stage::{AgentStageDeltaView, AgentStageView, StageTurnView};
 use orbit_protocol::{
-    AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ActiveTurnBehavior, AgentProfile,
-    ArtifactDetail, ArtifactSummary, AuditChainVerification, ConditionalTimerRecord,
-    ContextOccupancyBreakdown, EventTriggerDelivery, ExternalMcpServerRecord, FimConfig,
-    ForkTarget, GitCommitResult, GitConflictListResult, GitConflictResolution, GitCreatePrResult,
-    GitGeneratedCommitMessage, GitMutationOutcome, GitPrStatus, GitPushResult,
-    GitRebaseActionResult, GitRebaseStatus, GitResolveConflictResult, GitStashListResult,
-    GitStashMutationResult, GuardianPolicyConfig, HookExecutionRecord, HookScope, InlineEditInput,
-    InlineEditResult, InstalledPluginView, LifecycleHookRule, LspCodeAction, LspCompletionItem,
-    LspDiagnostic, LspHoverInfo, LspLocation, LspReferenceLocation, LspServerStatus, LspSymbolInfo,
-    LspWorkspaceEdit, LspWorkspaceEditResult, ManagedSkillRecord, McpProbeResult,
-    McpResourceContent, McpToolCallOutcome, MemoryCategory, MemoryStatus, MigrationConflict,
-    OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig, PermissionRuleRecord,
-    PrPatrolReport, ProjectMemoryItem, ProjectMemorySearchHit, PromptBadge, ProviderKind,
-    ProviderModelCatalog, ProviderSubagentEvent, ReasoningEffort, ResolvePermissionsBatchResult,
-    SandboxPolicy, ScheduleRunRecord, ScheduleTarget, SessionMode, SideQuestionAttachment,
-    SideQuestionQuote, SkillWriteScope, TimerCondition, UpsertPermissionRuleInput,
-    UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
-    VoiceTranscriptionResult, WorkspaceBoardSnapshot, WorkspaceEventRecord, WorkspaceIsolation,
-    WorktreeCreateMode, WorktreeHandoffOutcome, WorktreeHandoffPreview,
+    AccountFailoverPolicy, AccountIsolationKind, AcpAgentAvailability, AcpAgentSpec,
+    AcpProbeResult, ActiveTurnBehavior, AgentProfile, ArtifactDetail, ArtifactSummary,
+    AuditChainVerification, ConditionalTimerRecord, ContextOccupancyBreakdown,
+    ConversationFailoverState, EventTriggerDelivery, ExternalMcpServerRecord,
+    FailoverReconcileAction, FimConfig, ForkTarget, GitCommitResult, GitConflictListResult,
+    GitConflictResolution, GitCreatePrResult, GitGeneratedCommitMessage, GitMutationOutcome,
+    GitPrStatus, GitPushResult, GitRebaseActionResult, GitRebaseStatus, GitResolveConflictResult,
+    GitStashListResult, GitStashMutationResult, GuardianPolicyConfig, HookExecutionRecord,
+    HookScope, InlineEditInput, InlineEditResult, InstalledPluginView, LifecycleHookRule,
+    LspCodeAction, LspCompletionItem, LspDiagnostic, LspHoverInfo, LspLocation,
+    LspReferenceLocation, LspServerStatus, LspSymbolInfo, LspWorkspaceEdit, LspWorkspaceEditResult,
+    ManagedSkillRecord, McpProbeResult, McpResourceContent, McpToolCallOutcome, MemoryCategory,
+    MemoryStatus, MigrationConflict, OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig,
+    PermissionRuleRecord, PrPatrolReport, ProjectMemoryItem, ProjectMemorySearchHit, PromptBadge,
+    ProviderKind, ProviderModelCatalog, ProviderSubagentEvent, QaBudget, QaCheckCriterion,
+    QaVerdictRecord, ReasoningEffort, ResolvePermissionsBatchResult, SandboxPolicy,
+    ScheduleRunRecord, ScheduleTarget, SessionMode, SideQuestionAttachment, SideQuestionQuote,
+    SkillWriteScope, TaskRole, TaskRouteDecision, TaskRoutingPolicy, TimerCondition,
+    UpsertPermissionRuleInput, UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig,
+    VoiceConfigState, VoiceSpeechResult, VoiceTranscriptionResult, WorkspaceBoardSnapshot,
+    WorkspaceEventRecord, WorkspaceIsolation, WorktreeCreateMode, WorktreeHandoffOutcome,
+    WorktreeHandoffPreview,
 };
 use orbit_providers::{
     ProviderReadinessInfo, SideQuestionSpec,
@@ -3355,6 +3359,179 @@ async fn get_usage_insights(
 }
 
 #[tauri::command]
+async fn get_task_routing_policy(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+) -> Result<TaskRoutingPolicySnapshotView, String> {
+    state.core.get_task_routing_policy_on_host(&host_id).await
+}
+
+#[tauri::command]
+async fn update_task_routing_policy(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    policy: TaskRoutingPolicy,
+) -> Result<TaskRoutingPolicySnapshotView, String> {
+    state
+        .core
+        .update_task_routing_policy_on_host(&host_id, policy)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn resolve_task_route(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    prompt: String,
+    explicit_role: Option<TaskRole>,
+    workspace_cwd: Option<String>,
+    parent_provider: Option<ProviderKind>,
+    parent_model: Option<String>,
+    parent_account_slot_id: Option<String>,
+) -> Result<TaskRouteDecision, String> {
+    state
+        .core
+        .resolve_task_route_on_host(
+            &host_id,
+            prompt,
+            explicit_role,
+            workspace_cwd,
+            parent_provider,
+            parent_model,
+            parent_account_slot_id,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn run_qa_verification(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+    workspace_cwd: String,
+    criteria_override: Option<Vec<QaCheckCriterion>>,
+    budget_override: Option<QaBudget>,
+    deterministic_only: Option<bool>,
+) -> Result<QaVerdictRecord, String> {
+    state
+        .core
+        .run_qa_verification_on_host(
+            &host_id,
+            &agent_id,
+            &workspace_cwd,
+            criteria_override,
+            budget_override,
+            deterministic_only.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn get_qa_verification(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+) -> Result<Option<QaVerdictRecord>, String> {
+    state
+        .core
+        .get_qa_verification_on_host(&host_id, &agent_id)
+        .await
+}
+
+#[tauri::command]
+async fn list_account_slots(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+) -> Result<AccountSlotsSnapshotView, String> {
+    state.core.list_account_slots_on_host(&host_id).await
+}
+
+#[tauri::command]
+async fn create_account_slot(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    provider: ProviderKind,
+    label: String,
+    isolation_kind: Option<AccountIsolationKind>,
+) -> Result<AccountSlotCreatedView, String> {
+    state
+        .core
+        .create_account_slot_on_host(&host_id, provider, &label, isolation_kind)
+        .await
+}
+
+#[tauri::command]
+async fn delete_account_slot(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    provider: ProviderKind,
+    slot_id: String,
+) -> Result<AccountSlotsSnapshotView, String> {
+    state
+        .core
+        .delete_account_slot_on_host(&host_id, provider, &slot_id)
+        .await
+}
+
+#[tauri::command]
+async fn set_default_account_slot(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    provider: ProviderKind,
+    slot_id: String,
+) -> Result<AccountSlotsSnapshotView, String> {
+    state
+        .core
+        .set_default_account_slot_on_host(&host_id, provider, &slot_id)
+        .await
+}
+
+#[tauri::command]
+async fn set_account_failover_policy(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    policy: AccountFailoverPolicy,
+) -> Result<AccountSlotsSnapshotView, String> {
+    state
+        .core
+        .set_account_failover_policy_on_host(&host_id, policy)
+        .await
+}
+
+#[tauri::command]
+async fn switch_conversation_account(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+    target_slot_id: Option<String>,
+    resume_partial_turn: Option<bool>,
+) -> Result<ConversationAccountSwitchedView, String> {
+    state
+        .core
+        .switch_conversation_account_on_host(
+            &host_id,
+            &agent_id,
+            target_slot_id,
+            resume_partial_turn.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn reconcile_conversation_failover(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+    action: FailoverReconcileAction,
+) -> Result<ConversationFailoverState, String> {
+    state
+        .core
+        .reconcile_conversation_failover_on_host(&host_id, &agent_id, action)
+        .await
+}
+
+#[tauri::command]
 async fn get_context_occupancy(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -5820,6 +5997,18 @@ pub fn run() {
             lsp_apply_workspace_edit,
             restart_lsp_server,
             get_usage_insights,
+            get_task_routing_policy,
+            update_task_routing_policy,
+            resolve_task_route,
+            run_qa_verification,
+            get_qa_verification,
+            list_account_slots,
+            create_account_slot,
+            delete_account_slot,
+            set_default_account_slot,
+            set_account_failover_policy,
+            switch_conversation_account,
+            reconcile_conversation_failover,
             get_context_occupancy,
             list_lifecycle_hooks,
             upsert_lifecycle_hook,

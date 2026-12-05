@@ -74,7 +74,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
     custom_direct_endpoint: null,
     via_ssh_tunnel: false,
     last_ping_ms: 1,
-    daemon_version: "0.12.1",
+    daemon_version: "0.13.0",
     os_arch: "darwin/aarch64",
     daemon_pubkey_b64: "",
     direct_endpoints: ["127.0.0.1:6868"],
@@ -204,9 +204,9 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "subscribe_core_events":
           return null;
         case "get_bridge_info":
-          return { protocol_version: 2, core_version: "0.12.1", capabilities: [] };
+          return { protocol_version: 2, core_version: "0.13.0", capabilities: [] };
         case "get_app_version":
-          return "0.12.1";
+          return "0.13.0";
         case "export_host_pairing_uri":
           return "orbit://pair/smoke-fixture";
         case "render_qr_svg":
@@ -353,6 +353,17 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             monitor_watches: [],
             workflow_runs: [],
             provider_subagents: {},
+            effective_task_routes: [],
+            account_slots: [],
+            account_capabilities: [],
+            account_failover_policy: {
+              mode: "manual",
+              opt_in_confirmed: false,
+              max_burst_retries: 3,
+              spare_probe_interval_secs: 900,
+            },
+            active_failovers: [],
+            qa_verdicts_by_agent: {},
           };
         case "get_fleet_sidebar":
           return {
@@ -407,6 +418,42 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
           return null;
         case "list_permission_rules":
           return [];
+        case "list_account_slots":
+          return {
+            slots: [],
+            capabilities: [],
+            policy: {
+              mode: "manual",
+              opt_in_confirmed: false,
+              max_burst_retries: 3,
+              spare_probe_interval_secs: 900,
+            },
+            active_failovers: [],
+          };
+        case "get_task_routing_policy":
+          return {
+            policy: {
+              version: 1,
+              enabled: true,
+              preset: "auto_zero_config",
+              role_rules: [],
+              project_pins: [],
+              qa_self_recall_floor: 0.6,
+              qa_budget: {
+                max_tool_calls: 20,
+                wall_clock_secs: 90,
+                max_verdict_tokens: 2000,
+                small_diff_budget_tokens: 12000,
+                large_diff_budget_tokens: 40000,
+                chunk_large_diffs: true,
+              },
+            },
+            effective_routes: [],
+            ready_provider_count: 0,
+            distinct_family_count: 0,
+          };
+        case "get_qa_verification":
+          return null;
         case "upsert_permission_rule":
           return {
             id: args.rule?.id ?? "pr_smoke_1",

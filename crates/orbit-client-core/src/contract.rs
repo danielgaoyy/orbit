@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 
 use orbit_protocol::{
-    AcpAgentAvailability, ArtifactKind, ForkTarget, InstructionFileEntry, McpTransportKind,
-    McpWriteScope, NestedGitRepo, PromptBadge, ProviderKind, ReasoningEffort, SessionMode,
-    WorkspaceSummary, WorktreeHandoffDirection, WorktreeHandoffMode,
+    AccountFailoverPolicy, AcpAgentAvailability, ArtifactKind, ConversationFailoverState,
+    EffectiveTaskRouteView, ForkTarget, InstructionFileEntry, McpTransportKind, McpWriteScope,
+    NestedGitRepo, PromptBadge, ProviderAccountSlot, ProviderKind, ProviderMultiAccountCapability,
+    ReasoningEffort, SessionMode, TaskRoutingPolicy, WorkspaceSummary, WorktreeHandoffDirection,
+    WorktreeHandoffMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -933,4 +935,44 @@ pub fn validate_git_discard_path(raw_path: &str) -> Result<(), String> {
         return Err("git discard path must not start with `-`".into());
     }
     Ok(())
+}
+
+/// Snapshot view returned for `get_task_routing_policy` / `update_task_routing_policy`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRoutingPolicySnapshotView {
+    pub policy: TaskRoutingPolicy,
+    pub effective_routes: Vec<EffectiveTaskRouteView>,
+    pub ready_provider_count: usize,
+    pub distinct_family_count: usize,
+}
+
+/// Snapshot view returned for `list_account_slots` / `delete_account_slot` /
+/// `set_default_account_slot` / `set_account_failover_policy`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountSlotsSnapshotView {
+    pub slots: Vec<ProviderAccountSlot>,
+    pub capabilities: Vec<ProviderMultiAccountCapability>,
+    pub policy: AccountFailoverPolicy,
+    pub active_failovers: Vec<ConversationFailoverState>,
+}
+
+/// Response view returned when provisioning an isolated account slot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountSlotCreatedView {
+    pub slot: ProviderAccountSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_command: Option<String>,
+    pub login_hint: String,
+}
+
+/// Response view returned after switching a conversation between account slots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationAccountSwitchedView {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_slot_id: Option<String>,
+    pub to_slot_id: String,
+    pub generation: u64,
+    pub transfer_tier: String,
+    pub state: ConversationFailoverState,
 }

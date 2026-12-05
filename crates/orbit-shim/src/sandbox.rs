@@ -979,6 +979,9 @@ const ORBIT_HOME_SECRET_ENTRIES: &[&str] = &[
     "daemon.pid",
     "daemon.relay",
     "cloudflared-tunnel.env",
+    "accounts.json",
+    "account_slots",
+    "task_routing.json",
 ];
 
 /// Expanded `/btw` credential paths hidden in addition to `SANDBOX_CREDENTIAL_PATHS`.

@@ -1,4 +1,5 @@
 import CoreText
+import Combine
 import SwiftUI
 import UIKit
 import WebKit
@@ -7,7 +8,9 @@ import WebKit
 
 struct WorkspaceFilesSheet: View {
     @ObservedObject var store: OrbitIosStore
-    let initialPath: String?
+    var initialPath: String? = nil
+    var targetHostId: String? = nil
+    var targetRootCwd: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
@@ -16,11 +19,12 @@ struct WorkspaceFilesSheet: View {
         WorkspaceFilesPanel(
             store: store,
             initialPath: initialPath,
-            onOpenDiff: { path in
+            targetHostId: targetHostId,
+            targetRootCwd: targetRootCwd,
+            onOpenDiff: { path, hostId, cwd in
                 dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    store.openGitDiff(focusFilePath: path)
-                }
+                store.inspectGitDiff(inCwd: cwd, hostId: hostId)
+                store.jumpToDiffFilePath = path
             },
             onClose: { dismiss() }
         )
@@ -31,7 +35,9 @@ struct WorkspaceFilesSheet: View {
 struct WorkspaceFilesPanel: View {
     @ObservedObject var store: OrbitIosStore
     var initialPath: String? = nil
-    var onOpenDiff: ((String) -> Void)? = nil
+    var targetHostId: String? = nil
+    var targetRootCwd: String? = nil
+    var onOpenDiff: ((String, String, String) -> Void)? = nil
     var onClose: (() -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
@@ -41,6 +47,11 @@ struct WorkspaceFilesPanel: View {
     @State private var currentDir = ""
     @State private var showHiddenFiles = false
     @State private var openedFromExplorer = false
+    @State private var inventoryRevision: UInt64 = 0
+    @State private var directoryCache: [DirectoryCacheKey: [ExplorerEntry]] = [:]
+    @State private var hiddenFileCount = 0
+    @State private var scopedInventory: (scopeKey: String, paths: [String])? = nil
+    @State private var scopedPreviewPath: String?
 
     // Read-only file preview state (strictly scoped + auto-fresh via monotonic `openNonce`)
     @State private var openNonce: UInt64 = 0
@@ -54,6 +65,7 @@ struct WorkspaceFilesPanel: View {
     @State private var isLoadingFile = false
     @State private var fileErrorMessage: String? = nil
     @State private var isLoadingNextChunk = false
+    @State private var chunkErrorMessage: String?
     @State private var loadedByteOffset: UInt64 = 0
     @State private var chunkBinaryTailLocked = false
     @State private var chunkSequenceLocked = false
@@ -69,6 +81,7 @@ struct WorkspaceFilesPanel: View {
 
     private struct FileTargetIdentity: Equatable {
         let hostId: String
+        let hostEpoch: UInt64
         let cwd: String
         let path: String
     }
@@ -111,26 +124,60 @@ struct WorkspaceFilesPanel: View {
     private static let chunkSizeBytes: UInt64 = 2 * 1024 * 1024
     private static let maxChunkedCapBytes: UInt64 = 16 * 1024 * 1024
 
-    private var activePreviewPath: String? {
-        guard let p = store.activeWorkspaceFilePath?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else {
-            return nil
+    private var effectiveHostId: String {
+        if let targetHostId, !targetHostId.isEmpty { return targetHostId }
+        return store.selectedHostId ?? ""
+    }
+
+    private var effectiveCwd: String {
+        if let targetRootCwd, !targetRootCwd.isEmpty { return targetRootCwd }
+        return effectiveHostId == store.selectedHostId ? store.activeCwd : "~"
+    }
+
+    private var usesScopedPreview: Bool {
+        targetHostId?.isEmpty == false || targetRootCwd?.isEmpty == false
+    }
+
+    private var matchesStoreTarget: Bool {
+        effectiveHostId == store.selectedHostId
+            && OrbitPathLogic.areCanonicalPathsEqual(effectiveCwd, store.activeCwd)
+    }
+
+    private var workspaceScopeKey: String {
+        OrbitPathLogic.workspaceScopeKey(hostId: effectiveHostId, cwd: effectiveCwd)
+    }
+
+    private var workspacePaths: [String] {
+        if matchesStoreTarget {
+            return store.workspaceFilesScopeKey == workspaceScopeKey ? store.workspaceFilesList : []
         }
-        return p
+        return scopedInventory?.scopeKey == workspaceScopeKey ? scopedInventory?.paths ?? [] : []
+    }
+
+    private var activePreviewPath: String? {
+        let path = usesScopedPreview ? scopedPreviewPath : store.activeWorkspaceFilePath
+        guard let path, !path.isEmpty else { return nil }
+        return path
+    }
+
+    private func setPreviewPath(_ path: String?, line: Int? = nil, endLine: Int? = nil) {
+        activeFocusStartLine = line
+        activeFocusEndLine = endLine ?? line
+        if usesScopedPreview {
+            scopedPreviewPath = path
+        } else {
+            store.activeWorkspaceFileLine = line
+            store.activeWorkspaceFileEndLine = endLine ?? line
+            store.activeWorkspaceFilePath = path
+        }
+        if path == nil { resetPreviewState() }
     }
 
     private var rootFolderName: String {
-        let cwd = store.activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cwd = effectiveCwd
         guard !cwd.isEmpty else { return OrbitL10n.tr("Files") }
         let name = OrbitFormatters.shortPath(cwd)
         return name.isEmpty ? cwd : name
-    }
-
-    private var hiddenFileCount: Int {
-        store.workspaceFilesList.reduce(into: 0) { count, path in
-            if Self.isHiddenOrNoisePath(path) {
-                count += 1
-            }
-        }
     }
 
     private var isSearching: Bool {
@@ -146,7 +193,7 @@ struct WorkspaceFilesPanel: View {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return [] }
         let includeHidden = showHiddenFiles || q.hasPrefix(".")
-        return store.workspaceFilesList.filter { path in
+        return workspacePaths.filter { path in
             if !includeHidden && Self.isHiddenOrNoisePath(path) {
                 return false
             }
@@ -154,13 +201,49 @@ struct WorkspaceFilesPanel: View {
         }
     }
 
+    private struct DirectoryCacheKey: Hashable {
+        let workspaceScopeKey: String
+        let inventoryRevision: UInt64
+        let directory: String
+        let showHiddenFiles: Bool
+    }
+
+    private var directoryCacheKey: DirectoryCacheKey {
+        DirectoryCacheKey(
+            workspaceScopeKey: workspaceScopeKey,
+            inventoryRevision: inventoryRevision,
+            directory: currentDir,
+            showHiddenFiles: showHiddenFiles
+        )
+    }
+
     private var directoryEntries: [ExplorerEntry] {
-        let prefix = currentDir.isEmpty ? "" : "\(currentDir)/"
+        directoryCache[directoryCacheKey] ?? []
+    }
+
+    private func inventoryDidChange(_ paths: [String]) {
+        inventoryRevision &+= 1
+        directoryCache.removeAll()
+        hiddenFileCount = paths.reduce(into: 0) { count, path in
+            if Self.isHiddenOrNoisePath(path) { count += 1 }
+        }
+        cacheDirectoryEntries(paths, key: directoryCacheKey)
+    }
+
+    private func cacheDirectoryEntries(_ paths: [String], key: DirectoryCacheKey) {
+        guard directoryCache[key] == nil else { return }
+        // Bound the number of cached directories for very large inventories.
+        if directoryCache.count >= 16 { directoryCache.removeAll() }
+        directoryCache[key] = buildDirectoryEntries(paths, key: key)
+    }
+
+    private func buildDirectoryEntries(_ paths: [String], key: DirectoryCacheKey) -> [ExplorerEntry] {
+        let prefix = key.directory.isEmpty ? "" : "\(key.directory)/"
         var dirCounts: [String: Int] = [:]
         var directFiles: [ExplorerEntry] = []
 
-        for raw in store.workspaceFilesList {
-            if !showHiddenFiles && Self.isHiddenOrNoisePath(raw) {
+        for raw in paths {
+            if !key.showHiddenFiles && Self.isHiddenOrNoisePath(raw) {
                 continue
             }
             if !prefix.isEmpty && !raw.hasPrefix(prefix) {
@@ -206,6 +289,7 @@ struct WorkspaceFilesPanel: View {
     private var canLoadNextChunk: Bool {
         guard let file = activeFile,
               file.truncated,
+              file.contentKind == "text",
               !isLoadingNextChunk,
               !chunkBinaryTailLocked,
               !chunkSequenceLocked else {
@@ -218,9 +302,29 @@ struct WorkspaceFilesPanel: View {
             && loadedByteOffset < file.sizeBytes
     }
 
+    private struct PendingLineChunkKey: Equatable {
+        let generation: UInt64
+        let offset: UInt64
+    }
+
+    private var pendingLineChunkKey: PendingLineChunkKey? {
+        guard let line = activeFocusStartLine, line > codeModel.lineCount,
+              chunkErrorMessage == nil, canLoadNextChunk else { return nil }
+        return PendingLineChunkKey(generation: loadGeneration, offset: loadedByteOffset)
+    }
+
+    private var hasTerminalPreview: Bool {
+        guard let file = activeFile else { return false }
+        let etag = (file.etag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !file.truncated || loadedByteOffset >= Self.maxChunkedCapBytes
+            || loadedByteOffset >= file.sizeBytes || loadedByteOffset == 0 || etag.isEmpty
+            || chunkBinaryTailLocked || chunkSequenceLocked
+    }
+
     private var dirtyPaths: Set<String> {
         guard let review = store.gitReview,
-              review.hostId == store.selectedHostId else {
+              review.hostId == effectiveHostId,
+              OrbitPathLogic.areCanonicalPathsEqual(review.cwd, effectiveCwd) else {
             return []
         }
         return Set(review.changedFiles.map(\.path))
@@ -228,8 +332,9 @@ struct WorkspaceFilesPanel: View {
 
     private func currentTargetIdentity(for path: String) -> FileTargetIdentity {
         FileTargetIdentity(
-            hostId: store.selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            cwd: store.activeCwd,
+            hostId: effectiveHostId,
+            hostEpoch: store.hostSelectionEpoch,
+            cwd: effectiveCwd,
             path: path
         )
     }
@@ -244,27 +349,42 @@ struct WorkspaceFilesPanel: View {
         }
         .background(palette.canvas.ignoresSafeArea())
         .onAppear {
-            activeScope = store.captureHostScope()
             lastObservedStoreOpenNonce = store.workspaceFileOpenNonce
-            if store.workspaceFilesList.isEmpty {
-                store.refreshWorkspaceFiles()
-            }
-            if let initPath = initialPath?.trimmingCharacters(in: .whitespacesAndNewlines), !initPath.isEmpty {
+            if let path = initialPath, !path.isEmpty {
                 openedFromExplorer = false
-                activeFocusStartLine = store.activeWorkspaceFileLine
-                activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
-                triggerFreshOpen(path: initPath, preferSourceForLineTarget: activeFocusStartLine != nil)
-                if store.activeWorkspaceFilePath != initPath {
-                    store.activeWorkspaceFilePath = initPath
+                let matchesStoreFile = matchesStoreTarget && path == store.activeWorkspaceFilePath
+                setPreviewPath(
+                    path,
+                    line: matchesStoreFile ? store.activeWorkspaceFileLine : nil,
+                    endLine: matchesStoreFile ? store.activeWorkspaceFileEndLine : nil
+                )
+                triggerFreshOpen(path: path, preferSourceForLineTarget: activeFocusStartLine != nil)
+            } else if let path = activePreviewPath {
+                if !usesScopedPreview {
+                    activeFocusStartLine = store.activeWorkspaceFileLine
+                    activeFocusEndLine = store.activeWorkspaceFileEndLine ?? activeFocusStartLine
                 }
-            } else if let existingPath = activePreviewPath {
-                activeFocusStartLine = store.activeWorkspaceFileLine
-                activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
-                triggerFreshOpen(path: existingPath, preferSourceForLineTarget: activeFocusStartLine != nil)
+                triggerFreshOpen(path: path, preferSourceForLineTarget: activeFocusStartLine != nil)
             }
         }
+        .task(id: currentTargetIdentity(for: "")) {
+            currentDir = ""
+            searchQuery = ""
+            scopedInventory = nil
+            inventoryDidChange(workspacePaths)
+            if let path = activePreviewPath, requestedTarget != currentTargetIdentity(for: path) {
+                triggerFreshOpen(path: path, preferSourceForLineTarget: activeFocusStartLine != nil)
+            }
+            if workspacePaths.isEmpty { await refreshExplorerInventory() }
+        }
+        .onChange(of: workspacePaths) { paths in
+            inventoryDidChange(paths)
+        }
+        .onChange(of: directoryCacheKey) { key in
+            cacheDirectoryEntries(workspacePaths, key: key)
+        }
         .onChange(of: store.workspaceFileOpenNonce) { newNonce in
-            guard newNonce != lastObservedStoreOpenNonce else { return }
+            guard !usesScopedPreview, newNonce != lastObservedStoreOpenNonce else { return }
             lastObservedStoreOpenNonce = newNonce
             activeFocusStartLine = store.activeWorkspaceFileLine
             activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
@@ -273,6 +393,7 @@ struct WorkspaceFilesPanel: View {
             }
         }
         .onChange(of: store.activeWorkspaceFilePath) { newPath in
+            guard !usesScopedPreview else { return }
             guard let clean = newPath?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
                 resetPreviewState()
                 return
@@ -285,6 +406,7 @@ struct WorkspaceFilesPanel: View {
             }
         }
         .onChange(of: store.activeWorkspaceFileLine) { newLine in
+            guard !usesScopedPreview else { return }
             activeFocusStartLine = newLine
             activeFocusEndLine = store.activeWorkspaceFileEndLine ?? newLine
             if newLine != nil {
@@ -292,18 +414,14 @@ struct WorkspaceFilesPanel: View {
             }
         }
         .onChange(of: store.activeWorkspaceFileEndLine) { newEndLine in
+            guard !usesScopedPreview else { return }
             activeFocusEndLine = newEndLine ?? activeFocusStartLine
         }
-        .onChange(of: store.hostSelectionEpoch) { _ in
-            // Guard against cross-host switch (H-47)
-            activeScope = store.captureHostScope()
-            currentDir = ""
-            searchQuery = ""
-            if let path = activePreviewPath {
-                triggerFreshOpen(path: path)
-            } else {
-                resetPreviewState()
-                store.refreshWorkspaceFiles()
+        .onChange(of: pendingLineChunkKey) { key in
+            guard let key else { return }
+            Task { @MainActor in
+                guard key == pendingLineChunkKey else { return }
+                await loadNextFileChunk()
             }
         }
         .task(id: openNonce) {
@@ -324,7 +442,7 @@ struct WorkspaceFilesPanel: View {
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
-                    let visibleCount = max(0, store.workspaceFilesList.count - (showHiddenFiles ? 0 : hiddenFileCount))
+                    let visibleCount = max(0, workspacePaths.count - (showHiddenFiles ? 0 : hiddenFileCount))
                     Text("\(rootFolderName) · \(OrbitL10n.fmt("%d files", visibleCount))")
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
@@ -408,7 +526,7 @@ struct WorkspaceFilesPanel: View {
             .padding(.vertical, OrbitSpacing.xs)
 
             // Minimalist inline breadcrumb trail (parity with DirectoryBrowserSheet, H-40)
-            if !isSearching && (!currentDir.isEmpty || !store.workspaceFilesList.isEmpty) {
+            if !isSearching && (!currentDir.isEmpty || !workspacePaths.isEmpty) {
                 explorerInlineBreadcrumbs
             }
 
@@ -588,7 +706,7 @@ struct WorkspaceFilesPanel: View {
                             .font(.system(size: 26))
                             .foregroundStyle(palette.fgMuted)
                         Text(
-                            store.workspaceFilesList.isEmpty
+                            workspacePaths.isEmpty
                                 ? OrbitL10n.tr("Loading workspace files…")
                                 : OrbitL10n.tr("No files in this directory")
                         )
@@ -650,6 +768,15 @@ struct WorkspaceFilesPanel: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                if !entry.isDir, dirtyPaths.contains(entry.fullPath), let onOpenDiff {
+                                    Button {
+                                        onOpenDiff(entry.fullPath, effectiveHostId, effectiveCwd)
+                                    } label: {
+                                        Label(OrbitL10n.tr("Open Diff"), systemImage: "arrow.left.arrow.right")
+                                    }
+                                }
+                            }
 
                             OrbitHairline()
                                 .padding(.leading, 46)
@@ -690,9 +817,7 @@ struct WorkspaceFilesPanel: View {
                         Button {
                             OrbitHaptics.trigger(.selection)
                             openedFromExplorer = false
-                            store.activeWorkspaceFileLine = nil
-                            store.activeWorkspaceFileEndLine = nil
-                            store.activeWorkspaceFilePath = nil
+                            setPreviewPath(nil)
                         } label: {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: 14, weight: .semibold))
@@ -787,6 +912,41 @@ struct WorkspaceFilesPanel: View {
             .background(palette.canvas)
 
             OrbitHairline()
+
+            if let file, file.contentKind == "text", file.truncated {
+                let reachedCap = loadedByteOffset >= Self.maxChunkedCapBytes
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                    Text(OrbitL10n.fmt(
+                        "Loaded bytes 0–%@ of %@",
+                        (max(1, loadedByteOffset) - 1).formatted(), file.sizeBytes.formatted()
+                    ))
+                    .foregroundStyle(palette.fgMuted)
+                    if reachedCap {
+                        Label(OrbitL10n.tr("Preview limit reached (16 MiB)."), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(palette.warning)
+                    }
+                    if let error = chunkErrorMessage {
+                        HStack {
+                            Text(error).foregroundStyle(palette.danger)
+                            Spacer()
+                            Button(OrbitL10n.tr("Retry")) {
+                                Task { await loadNextFileChunk() }
+                            }
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .disabled(isLoadingNextChunk)
+                        }
+                    }
+                    if hasTerminalPreview, let target = activeFocusStartLine, target > codeModel.lineCount {
+                        Text(OrbitL10n.fmt("Line %d is outside the loaded preview.", target))
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .font(OrbitTypography.meta(.regular))
+                .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.vertical, OrbitSpacing.xs)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.subtleFill)
+            }
 
             // Main content surface
             if isLoadingFile && file == nil {
@@ -884,17 +1044,11 @@ struct WorkspaceFilesPanel: View {
                                 workspaceCwd: file.cwd,
                                 onOpenFileLink: { target in
                                     let resolved = OrbitPathLogic.resolveWorkspaceFilePath(target.path, rootCwd: file.cwd)
-                                    activeFocusStartLine = target.line
-                                    activeFocusEndLine = target.endLine ?? target.line
-                                    store.activeWorkspaceFileLine = target.line
-                                    store.activeWorkspaceFileEndLine = target.endLine ?? target.line
+                                    setPreviewPath(resolved, line: target.line, endLine: target.endLine)
                                     triggerFreshOpen(path: resolved, preferSourceForLineTarget: target.line != nil)
-                                    if store.activeWorkspaceFilePath != resolved {
-                                        store.activeWorkspaceFilePath = resolved
-                                    }
                                 }
                             )
-                            if canLoadNextChunk {
+                            if canLoadNextChunk && chunkErrorMessage == nil {
                                 Color.clear
                                     .frame(height: 1)
                                     .onAppear {
@@ -923,7 +1077,8 @@ struct WorkspaceFilesPanel: View {
                         targetStartLine: activeFocusStartLine,
                         targetEndLine: activeFocusEndLine ?? activeFocusStartLine,
                         isLoadingNextChunk: isLoadingNextChunk,
-                        canLoadNextChunk: canLoadNextChunk,
+                        canLoadNextChunk: canLoadNextChunk && chunkErrorMessage == nil,
+                        hasTerminalPreview: hasTerminalPreview,
                         palette: palette,
                         onRequestHighlightPage: { pageIdx, codeSlice, generation in
                             Task {
@@ -953,14 +1108,8 @@ struct WorkspaceFilesPanel: View {
     private func openFileFromExplorer(path: String) {
         OrbitHaptics.trigger(.selection)
         openedFromExplorer = true
-        activeFocusStartLine = nil
-        activeFocusEndLine = nil
-        store.activeWorkspaceFileLine = nil
-        store.activeWorkspaceFileEndLine = nil
+        setPreviewPath(path)
         triggerFreshOpen(path: path)
-        if store.activeWorkspaceFilePath != path {
-            store.activeWorkspaceFilePath = path
-        }
     }
 
     private func triggerFreshOpen(path: String, preferSourceForLineTarget: Bool = false) {
@@ -982,6 +1131,7 @@ struct WorkspaceFilesPanel: View {
         fileErrorMessage = nil
         isLoadingNextChunk = false
         loadedByteOffset = 0
+        chunkErrorMessage = nil
         chunkBinaryTailLocked = false
         chunkSequenceLocked = false
         etagAutoRetried = false
@@ -991,17 +1141,46 @@ struct WorkspaceFilesPanel: View {
 
     private func pullRefreshExplorer() async {
         OrbitHaptics.trigger(.selection)
-        store.refreshWorkspaceFiles()
-        try? await Task.sleep(nanoseconds: 180_000_000)
+        await refreshExplorerInventory()
+    }
+
+    private func refreshExplorerInventory() async {
+        if matchesStoreTarget {
+            store.refreshWorkspaceFiles()
+            return
+        }
+        guard let scope = store.captureHostScope(hostId: effectiveHostId) else { return }
+        let target = currentTargetIdentity(for: "")
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            core.fetchWorkspaceFiles(hostId: hid, cwd: target.cwd)
+            return core.workspaceFiles(hostId: hid, cwd: target.cwd)
+        }
+        guard !Task.isCancelled, store.isScopeCurrent(scope),
+              target == currentTargetIdentity(for: ""), !matchesStoreTarget else { return }
+        if case let .success(paths) = outcome {
+            scopedInventory = (workspaceScopeKey, paths)
+        }
+        // The inventory fetch is queued. Read the same host/repo cache again as its reply arrives.
+        for _ in 0..<8 {
+            do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+            let snapshot = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                core.workspaceFiles(hostId: hid, cwd: target.cwd)
+            }
+            guard !Task.isCancelled, store.isScopeCurrent(scope),
+                  target == currentTargetIdentity(for: ""), !matchesStoreTarget else { return }
+            if case let .success(paths) = snapshot, paths != scopedInventory?.paths {
+                scopedInventory = (workspaceScopeKey, paths)
+                return
+            }
+        }
     }
 
     private func fetchFreshFile(path: String) async {
-        guard let scope = store.captureHostScope() else {
+        guard let scope = store.captureHostScope(hostId: effectiveHostId) else {
             fileErrorMessage = OrbitL10n.tr("No host connected")
             return
         }
-        let cwd = store.activeCwd
-        let target = FileTargetIdentity(hostId: scope.hostId, cwd: cwd, path: path)
+        let target = currentTargetIdentity(for: path)
 
         loadGeneration &+= 1
         activeHighlightGeneration &+= 1
@@ -1017,6 +1196,7 @@ struct WorkspaceFilesPanel: View {
         isDecodingPreviewImage = false
         isLoadingNextChunk = false
         loadedByteOffset = 0
+        chunkErrorMessage = nil
         chunkBinaryTailLocked = false
         chunkSequenceLocked = false
         etagAutoRetried = false
@@ -1025,14 +1205,15 @@ struct WorkspaceFilesPanel: View {
 
         let outcome = await store.readWorkspaceFileChunk(
             hostId: scope.hostId,
-            cwd: cwd,
+            cwd: target.cwd,
             path: path,
             offsetBytes: 0,
             maxBytes: Self.chunkSizeBytes,
             expectedEtag: nil
         )
 
-        guard expectedGen == loadGeneration, store.isScopeCurrent(scope) else {
+        guard !Task.isCancelled, expectedGen == loadGeneration, store.isScopeCurrent(scope),
+              target == currentTargetIdentity(for: path) else {
             return
         }
         isLoadingFile = false
@@ -1099,20 +1280,24 @@ struct WorkspaceFilesPanel: View {
             cwd: target.cwd,
             path: target.path,
             offsetBytes: offset,
-            maxBytes: Self.chunkSizeBytes,
+            maxBytes: min(Self.chunkSizeBytes, Self.maxChunkedCapBytes - offset),
             expectedEtag: expectedEtag
         )
 
-        guard expectedGen == loadGeneration,
+        guard !Task.isCancelled, expectedGen == loadGeneration,
               store.isScopeCurrent(scope),
+              target == currentTargetIdentity(for: target.path),
               let latest = activeFile else {
             return
         }
 
         switch outcome {
-        case .stale, .failure:
+        case .stale:
             return
+        case let .failure(error):
+            chunkErrorMessage = error
         case let .success(chunk):
+            chunkErrorMessage = nil
             let merged = OrbitWorkspaceFileChunkMerge.merge(
                 current: latest,
                 currentLoadedRawBytes: offset,
@@ -1639,6 +1824,7 @@ private struct OrbitCodeTableView: UIViewRepresentable {
     let targetEndLine: Int?
     let isLoadingNextChunk: Bool
     let canLoadNextChunk: Bool
+    let hasTerminalPreview: Bool
     let palette: OrbitPalette
     let onRequestHighlightPage: (Int, String, UInt64) -> Void
     let onRequestNextChunk: () -> Void
@@ -1790,7 +1976,9 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             }
 
             if let target = parent.targetStartLine, target >= 1 {
-                if totalChunks > 0 && totalCodeRows > 0 && (target != lastTargetStart || parent.targetEndLine != lastTargetEnd) {
+                if totalChunks > 0 && totalCodeRows > 0
+                    && (target <= totalCodeRows || parent.hasTerminalPreview)
+                    && (target != lastTargetStart || parent.targetEndLine != lastTargetEnd) {
                     let lineIndex = min(max(0, target - 1), max(0, totalCodeRows - 1))
                     let chunkIdx = lineIndex / Self.chunkSize
                     if chunkIdx >= 0 && chunkIdx < totalChunks {
@@ -1802,6 +1990,7 @@ private struct OrbitCodeTableView: UIViewRepresentable {
                         )
                         let expectedPath = parent.path
                         let expectedStructureRev = parent.model.structureRevision
+                        let expectedEnd = parent.targetEndLine
                         let targetLineY = CGFloat(lineIndex) * Self.fixedLineHeight
                         lastTargetStart = target
                         lastTargetEnd = parent.targetEndLine
@@ -1810,6 +1999,7 @@ private struct OrbitCodeTableView: UIViewRepresentable {
                                   let tableView,
                                   self.lastPath == expectedPath,
                                   self.lastStructureRevision == expectedStructureRev,
+                                  self.lastTargetStart == target, self.lastTargetEnd == expectedEnd,
                                   tableView.numberOfSections > 0,
                                   chunkIdx >= 0,
                                   chunkIdx < tableView.numberOfRows(inSection: 0) else { return }

@@ -118,6 +118,13 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(OrbitPathLogic.compactPath("/var/log/orbit.log"), "/var/log/orbit.log")
     }
 
+    func testCanonicalPathsKeepDifferentHomeDirectoriesSeparate() throws {
+        try checkFalse(OrbitPathLogic.areCanonicalPathsEqual("/home/alice/repo", "/home/bob/repo"))
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("/home/alice/repo/", "/home/alice/repo"))
+        try checkFalse(OrbitPathLogic.areCanonicalPathsEqual("", ""))
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("~", "~"))
+    }
+
     func testPathShortPathRetainsTrailingOrientation() throws {
         try checkEqual(OrbitPathLogic.shortPath("/Users/murphy/go/src/orbit/apps/ios/Sources"), ".../ios/Sources")
         try checkEqual(OrbitPathLogic.shortPath("/Users/murphy/project"), "~/project")
@@ -862,7 +869,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
     func testAuditP1AndP2LogicHelpersAndTerminalScrollbackRingBuffer() throws {
         // 1. Humanized FFI error formatting
         let rawErr = "FfiOrbitError.Core(detail: \"failed to reach ws://192.168.1.5:6868: Connection refused (os error 61)\")"
-        let friendly = OrbitErrorFormatter.humanize(rawErr)
+        let friendly = OrbitErrorFormattingLogic.humanize(rawErr)
         try checkFalse(friendly.contains("FfiOrbitError"), "Raw UniFFI wrapper must be stripped")
         try checkTrue(friendly.lowercased().contains("reach") || friendly.lowercased().contains("offline") || friendly.lowercased().contains("connection"))
 
@@ -1101,6 +1108,281 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             []
         )
     }
+
+    func testModalQueuePresentsRequestsInDismissalOrder() throws {
+        let queuedB = OrbitModalQueueLogic.enqueue("B", into: [], currentlyPresented: "A", isDismissing: true)
+        let queuedBoth = OrbitModalQueueLogic.enqueue("C", into: queuedB, currentlyPresented: "A", isDismissing: true)
+
+        let first = OrbitModalQueueLogic.dequeue(from: queuedBoth)
+        try checkEqual(first.next, "B")
+        try checkEqual(first.remaining, ["C"])
+
+        let second = OrbitModalQueueLogic.dequeue(from: first.remaining)
+        try checkEqual(second.next, "C")
+        try checkEqual(second.remaining, [])
+        try checkNil(OrbitModalQueueLogic.dequeue(from: second.remaining).next)
+    }
+
+    func testModalQueueSuppressesAdjacentDuplicates() throws {
+        let duplicate = OrbitModalQueueLogic.enqueue("B", into: ["B"], currentlyPresented: "A", isDismissing: true)
+        try checkEqual(duplicate, ["B"])
+        let distinct = OrbitModalQueueLogic.enqueue("B", into: ["B", "C"], currentlyPresented: "A", isDismissing: true)
+        try checkEqual(distinct, ["B", "C", "B"])
+    }
+
+    func testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal() throws {
+        let presented = OrbitModalQueueLogic.enqueue("A", into: [], currentlyPresented: "A", isDismissing: false)
+        try checkEqual(presented, [])
+        let dismissing = OrbitModalQueueLogic.enqueue("A", into: [], currentlyPresented: "A", isDismissing: true)
+        try checkEqual(dismissing, ["A"])
+    }
+
+    func testDockBudgetsKeepDecisionsScrollableInCompactViewport() throws {
+        let viewport: CGFloat = 268
+        let composer: CGFloat = 72
+        let veil: CGFloat = 10
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: viewport, composerHeight: composer, veilHeight: veil,
+            hasDecisions: true, hasPlanShelf: true
+        )
+        try checkTrue(allocation.decisionBudget > 0)
+        try checkTrue(allocation.planShelfBudget >= 0)
+        try checkTrue(allocation.decisionBudget + allocation.planShelfBudget <= viewport - composer - veil)
+    }
+
+    func testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 240, composerHeight: 144, veilHeight: 36,
+            hasDecisions: true, hasPlanShelf: true
+        )
+        try checkEqual(allocation.decisionBudget, 60)
+        try checkEqual(allocation.planShelfBudget, 0)
+        try checkEqual(allocation.autocompleteBudget, 0)
+    }
+
+    func testDockBudgetsAllocateSpaceForPlanShelfAlone() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 320, composerHeight: 96, veilHeight: 12,
+            hasDecisions: false, hasPlanShelf: true
+        )
+        try checkEqual(allocation.decisionBudget, 0)
+        try checkTrue(abs(allocation.planShelfBudget - 70.4) < 0.001)
+        try checkEqual(allocation.autocompleteBudget, 0)
+        let typing = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 320, composerHeight: 96, veilHeight: 12,
+            hasDecisions: false, hasPlanShelf: true, isAutocompleteActive: true
+        )
+        try checkEqual(typing.decisionBudget, 0)
+        try checkEqual(typing.autocompleteBudget, 96)
+        try checkEqual(typing.planShelfBudget, 36)
+    }
+
+    func testDockBudgetsAllocateSpaceForDecisionsAlone() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 320, composerHeight: 96, veilHeight: 12,
+            hasDecisions: true, hasPlanShelf: false
+        )
+        try checkEqual(allocation.planShelfBudget, 0)
+        try checkEqual(allocation.decisionBudget, 212)
+        try checkEqual(allocation.autocompleteBudget, 0)
+    }
+
+    func testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements() throws {
+        let baseComposerHeight: CGFloat = 144
+        let viewportHeight: CGFloat = 700
+        let veilHeight: CGFloat = 36
+        for rowCount in [0, 1, 8, 3, 8, 0] {
+            let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+                viewportHeight: viewportHeight, composerHeight: baseComposerHeight, veilHeight: veilHeight,
+                hasDecisions: true, hasPlanShelf: false, isAutocompleteActive: rowCount > 0
+            )
+            try checkEqual(allocation.autocompleteBudget, rowCount > 0 ? 176 : 0)
+            try checkTrue(abs(allocation.decisionBudget - (rowCount > 0 ? 252 : 322)) < 0.001)
+            try checkEqual(allocation.planShelfBudget, 0)
+            let panel = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+                rowCount: rowCount, rowHeight: 36, padding: 8, maxHeight: allocation.autocompleteBudget
+            )
+            try checkTrue(panel.height <= allocation.autocompleteBudget)
+            if rowCount == 8 {
+                try checkEqual(panel.height, 176)
+                try checkTrue(panel.scrollEnabled)
+            }
+        }
+    }
+
+    func testDockBudgetsShareCompactAndRegularViewportsWithPlanReview() throws {
+        let cases: [(viewport: CGFloat, composer: CGFloat, veil: CGFloat,
+                     idleDecision: CGFloat, typingDecision: CGFloat, autocomplete: CGFloat,
+                     idleShelf: CGFloat, typingShelf: CGFloat)] = [
+            (268, 72, 10, 186, 72, 96, 0, 0),
+            (380, 96, 36, 224, 72, 106.4, 0, 0),
+            (380, 120, 36, 224, 72, 106.4, 0, 0),
+            (420, 96, 36, 224, 90.4, 117.6, 0, 0),
+            (460, 96, 36, 200, 119.2, 128.8, 48, 0),
+            (700, 144, 36, 316.8, 252, 176, 123.2, 12),
+            (240, 96, 36, 108, 54, 54, 0, 0),
+            (240, 144, 36, 60, 30, 30, 0, 0),
+        ]
+        for entry in cases {
+            for active in [false, true] {
+                let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+                    viewportHeight: entry.viewport, composerHeight: entry.composer, veilHeight: entry.veil,
+                    hasDecisions: true, hasPlanShelf: true, isAutocompleteActive: active
+                )
+                let expectedDecision = active ? entry.typingDecision : entry.idleDecision
+                let expectedShelf = active ? entry.typingShelf : entry.idleShelf
+                try checkTrue(abs(allocation.decisionBudget - expectedDecision) < 0.001)
+                try checkTrue(abs(allocation.autocompleteBudget - (active ? entry.autocomplete : 0)) < 0.001)
+                try checkTrue(abs(allocation.planShelfBudget - expectedShelf) < 0.001)
+                try checkTrue(allocation.decisionBudget + allocation.planShelfBudget + allocation.autocompleteBudget
+                    <= entry.viewport - entry.composer - entry.veil)
+            }
+        }
+    }
+
+    func testDockBudgetsHandleZeroHeight() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 0, composerHeight: 72, veilHeight: 12,
+            hasDecisions: true, hasPlanShelf: true
+        )
+        try checkEqual(allocation.decisionBudget, 0)
+        try checkEqual(allocation.planShelfBudget, 0)
+        try checkTrue(allocation.autocompleteBudget.isFinite && allocation.autocompleteBudget >= 0)
+    }
+
+    func testRfc3339ParsesUtcFractionsAndLeapDay() throws {
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T00:00:00Z"), 0)
+        let milliseconds = OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T00:00:00.123Z")
+        let nanoseconds = OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T00:00:00.123456789Z")
+        try checkTrue(milliseconds.map { abs($0 - 0.123) < 1e-12 } ?? false)
+        try checkTrue(nanoseconds.map { abs($0 - 0.123456789) < 1e-12 } ?? false)
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("2024-02-29T12:00:00Z"), 1_709_208_000)
+    }
+
+    func testRfc3339AppliesSignedOffsetsAcrossDays() throws {
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T07:00:00+08:00"), -3_600)
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("1969-12-31T19:30:00-05:30"), 3_600)
+    }
+
+    func testRfc3339RejectsInvalidDatesAndZones() throws {
+        for invalid in [
+            "2023-02-29T12:00:00Z", "2024-04-31T12:00:00Z", "2024-00-01T12:00:00Z",
+            "2024-13-01T12:00:00Z", "2024-01-00T12:00:00Z", "2024-01-01T24:00:00Z",
+            "2024-01-01T12:00:00+05:60", "2024-01-01T12:00:00.Z", "2024-01-01T12:00:00"
+        ] {
+            try checkNil(OrbitDateLogic.parseRfc3339EpochSeconds(invalid), invalid)
+        }
+    }
+
+    func testDockClearanceVeilBudgetAndAnchorRestore() throws {
+        // 36pt feather veil must be completely absorbed inside trailing clearance (never eating 16pt into content)
+        try checkEqual(OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: 112, veilHeight: 36), 148)
+        try checkEqual(OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: 180, veilHeight: 36), 216)
+
+        // Only restore bottom anchor when user was pinned to bottom AND dock grew
+        try checkTrue(
+            OrbitDockLayoutLogic.shouldRestoreBottomAnchorAfterDockGrowth(
+                wasPinnedToBottom: true,
+                oldDockHeight: 112,
+                newDockHeight: 162
+            )
+        )
+        try checkFalse(
+            OrbitDockLayoutLogic.shouldRestoreBottomAnchorAfterDockGrowth(
+                wasPinnedToBottom: false,
+                oldDockHeight: 112,
+                newDockHeight: 162
+            )
+        )
+        try checkFalse(
+            OrbitDockLayoutLogic.shouldRestoreBottomAnchorAfterDockGrowth(
+                wasPinnedToBottom: true,
+                oldDockHeight: 162,
+                newDockHeight: 112
+            )
+        )
+
+        // Unobscured stage viewport height & jump-to-bottom pill gating
+        try checkEqual(OrbitDockLayoutLogic.computeUnobscuredStageViewportHeight(totalHeight: 700, dockHeight: 180), 520)
+        try checkEqual(OrbitDockLayoutLogic.computeUnobscuredStageViewportHeight(totalHeight: 140, dockHeight: 200), 0)
+        try checkFalse(
+            OrbitDockLayoutLogic.computeScrollToBottomPillVisibility(
+                hasRows: true,
+                isBottomAnchorMounted: false,
+                unobscuredViewportHeight: 90,
+                minimumViewportHeight: 140
+            )
+        )
+        try checkTrue(
+            OrbitDockLayoutLogic.computeScrollToBottomPillVisibility(
+                hasRows: true,
+                isBottomAnchorMounted: false,
+                unobscuredViewportHeight: 320,
+                minimumViewportHeight: 140
+            )
+        )
+    }
+
+    func testAutocompleteHeightAndOverflowScrolling() throws {
+        // 2 rows at 44pt + 4pt = 92pt fits under 176pt without scrolling
+        let portraitSmall = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: 2, rowHeight: 44, padding: 4, maxHeight: 176
+        )
+        try checkEqual(portraitSmall.height, 92)
+        try checkFalse(portraitSmall.scrollEnabled)
+
+        // 4 rows = 180pt > 176pt: MUST enable scrolling even when <= 5 rows
+        let portraitFour = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: 4, rowHeight: 44, padding: 4, maxHeight: 176
+        )
+        try checkEqual(portraitFour.height, 176)
+        try checkTrue(portraitFour.scrollEnabled)
+
+        // Compact/landscape 88pt cap with 3 rows = 136pt > 88pt: MUST enable scrolling
+        let compactThree = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: 3, rowHeight: 44, padding: 4, maxHeight: 88
+        )
+        try checkEqual(compactThree.height, 88)
+        try checkTrue(compactThree.scrollEnabled)
+    }
+
+    func testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering() throws {
+        let readyOnly = OrbitAttachmentReadinessLogic.evaluateReadiness(attachments: [.ready, .ready])
+        try checkTrue(readyOnly.canSubmit)
+        try checkFalse(readyOnly.hasFailed)
+        try checkFalse(readyOnly.hasUploading)
+
+        let withFailure = OrbitAttachmentReadinessLogic.evaluateReadiness(attachments: [.ready, .failed])
+        try checkFalse(withFailure.canSubmit)
+        try checkTrue(withFailure.hasFailed)
+
+        let withUploading = OrbitAttachmentReadinessLogic.evaluateReadiness(attachments: [.uploading, .ready])
+        try checkFalse(withUploading.canSubmit)
+        try checkTrue(withUploading.hasUploading)
+
+        try checkTrue(OrbitDraftMutationOrderLogic.isCurrent(generation: 7, latestGeneration: 7))
+        try checkFalse(OrbitDraftMutationOrderLogic.isCurrent(generation: 6, latestGeneration: 7))
+        try checkFalse(OrbitDraftMutationOrderLogic.isCurrent(generation: 1, latestGeneration: nil))
+    }
+
+    func testFullMentionTokenReplacementAtMidTokenCaret() throws {
+        // Caret inside existing `@src/foo|bar.swift` must replace the entire token so no `bar.swift` residue remains
+        let text = "Check @src/foobar.swift please"
+        let prefixUpToCaret = "Check @src/foo"
+        let range = OrbitTokenReplacementLogic.mentionRange(
+            in: text,
+            caretUTF16Offset: prefixUpToCaret.utf16.count
+        )
+        try checkTrue(range != nil, "Expected mentionRange inside @src/foobar.swift")
+        if let range {
+            let ns = text as NSString
+            try checkEqual(ns.substring(with: range), "@src/foobar.swift")
+        }
+
+        // Email address should not trigger mention replacement
+        let emailText = "mail dev@orbit.dev soon"
+        try checkNil(OrbitTokenReplacementLogic.mentionRange(in: emailText, caretUTF16Offset: emailText.utf16.count))
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -1110,6 +1392,7 @@ enum OrbitLogicCliMain {
         let suite = OrbitIosLogicTests()
         let cases: [(String, () throws -> Void)] = [
             ("testPathNormalizeAndCompactHomePrefixes", suite.testPathNormalizeAndCompactHomePrefixes),
+            ("testCanonicalPathsKeepDifferentHomeDirectoriesSeparate", suite.testCanonicalPathsKeepDifferentHomeDirectoriesSeparate),
             ("testPathShortPathRetainsTrailingOrientation", suite.testPathShortPathRetainsTrailingOrientation),
             ("testPathStripWorkspacePrefixInsideAndOutsideCwd", suite.testPathStripWorkspacePrefixInsideAndOutsideCwd),
             ("testPathShortFileLabelAndResolveWorkspaceFilePath", suite.testPathShortFileLabelAndResolveWorkspaceFilePath),
@@ -1157,6 +1440,23 @@ enum OrbitLogicCliMain {
             ("testHostConnectionRefreshGating", suite.testHostConnectionRefreshGating),
             ("testFleetHealthSummaryPillGating", suite.testFleetHealthSummaryPillGating),
             ("testExternalLinkClassificationAndLaunchOrder", suite.testExternalLinkClassificationAndLaunchOrder),
+            ("testModalQueuePresentsRequestsInDismissalOrder", suite.testModalQueuePresentsRequestsInDismissalOrder),
+            ("testModalQueueSuppressesAdjacentDuplicates", suite.testModalQueueSuppressesAdjacentDuplicates),
+            ("testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal", suite.testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal),
+            ("testDockBudgetsKeepDecisionsScrollableInCompactViewport", suite.testDockBudgetsKeepDecisionsScrollableInCompactViewport),
+            ("testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom", suite.testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom),
+            ("testDockBudgetsAllocateSpaceForPlanShelfAlone", suite.testDockBudgetsAllocateSpaceForPlanShelfAlone),
+            ("testDockBudgetsAllocateSpaceForDecisionsAlone", suite.testDockBudgetsAllocateSpaceForDecisionsAlone),
+            ("testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements", suite.testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements),
+            ("testDockBudgetsShareCompactAndRegularViewportsWithPlanReview", suite.testDockBudgetsShareCompactAndRegularViewportsWithPlanReview),
+            ("testDockBudgetsHandleZeroHeight", suite.testDockBudgetsHandleZeroHeight),
+            ("testRfc3339ParsesUtcFractionsAndLeapDay", suite.testRfc3339ParsesUtcFractionsAndLeapDay),
+            ("testRfc3339AppliesSignedOffsetsAcrossDays", suite.testRfc3339AppliesSignedOffsetsAcrossDays),
+            ("testRfc3339RejectsInvalidDatesAndZones", suite.testRfc3339RejectsInvalidDatesAndZones),
+            ("testDockClearanceVeilBudgetAndAnchorRestore", suite.testDockClearanceVeilBudgetAndAnchorRestore),
+            ("testAutocompleteHeightAndOverflowScrolling", suite.testAutocompleteHeightAndOverflowScrolling),
+            ("testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering", suite.testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering),
+            ("testFullMentionTokenReplacementAtMidTokenCaret", suite.testFullMentionTokenReplacementAtMidTokenCaret),
         ]
 
         var passed = 0

@@ -26,9 +26,56 @@ final class OrbitStyledTextCache: @unchecked Sendable {
         return cache
     }()
 
-    private let textMeasurements: NSCache<NSString, NSValue> = {
-        let cache = NSCache<NSString, NSValue>()
+    private final class SegmentBox: NSObject {
+        let segments: [MarkdownRenderSegment]
+        init(_ segments: [MarkdownRenderSegment]) { self.segments = segments }
+    }
+
+    private let markdownSegments: NSCache<NSString, SegmentBox> = {
+        let cache = NSCache<NSString, SegmentBox>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    fileprivate func segments(
+        forKey key: String, build: () -> [MarkdownRenderSegment]
+    ) -> [MarkdownRenderSegment] {
+        let key = key as NSString
+        if let cached = markdownSegments.object(forKey: key) { return cached.segments }
+        let segments = build()
+        markdownSegments.setObject(SegmentBox(segments), forKey: key)
+        return segments
+    }
+
+    struct MeasurementKey: Hashable {
+        // NSAttributedString equality compares runs, including fonts and paragraph styles.
+        let text: NSAttributedString
+        let width: CGFloat?
+        let maxLines: Int
+        let stretchesToWidth: Bool
+        let contentSizeCategory: UIContentSizeCategory
+        let layoutDirection: UIUserInterfaceLayoutDirection
+    }
+
+    private final class MeasurementCacheKey: NSObject {
+        let value: MeasurementKey
+
+        init(_ value: MeasurementKey) {
+            self.value = value
+        }
+
+        override var hash: Int { value.hashValue }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? MeasurementCacheKey else { return false }
+            return value == other.value
+        }
+    }
+
+    private let textMeasurements: NSCache<MeasurementCacheKey, NSValue> = {
+        let cache = NSCache<MeasurementCacheKey, NSValue>()
         cache.countLimit = 4096
+        cache.totalCostLimit = 8 * 1024 * 1024
         return cache
     }()
 
@@ -50,6 +97,7 @@ final class OrbitStyledTextCache: @unchecked Sendable {
         attributedStrings.removeAllObjects()
         swiftAttributedStrings.removeAllObjects()
         textMeasurements.removeAllObjects()
+        markdownSegments.removeAllObjects()
         colorLock.lock()
         hexColorMap.removeAll(keepingCapacity: false)
         colorLock.unlock()
@@ -128,13 +176,13 @@ final class OrbitStyledTextCache: @unchecked Sendable {
         return built
     }
 
-    func measuredSize(forKey key: String, build: () -> CGSize) -> CGSize {
-        let nsKey = key as NSString
+    func measuredSize(forKey key: MeasurementKey, build: () -> CGSize) -> CGSize {
+        let nsKey = MeasurementCacheKey(key)
         if let hit = textMeasurements.object(forKey: nsKey) {
             return hit.cgSizeValue
         }
         let size = build()
-        textMeasurements.setObject(NSValue(cgSize: size), forKey: nsKey)
+        textMeasurements.setObject(NSValue(cgSize: size), forKey: nsKey, cost: max(1, key.text.length * 2))
         return size
     }
 
@@ -591,47 +639,6 @@ enum OrbitStageLinkLogic {
 // MARK: - Native Auto-Sizing Selectable TextView (Genuine iOS Range Selection)
 
 struct OrbitSelectableTextView: UIViewRepresentable {
-    private static var didPrewarmTextSystem = false
-
-    @MainActor
-    static func prewarmTextSystemIfNeeded() {
-        guard !didPrewarmTextSystem else { return }
-        didPrewarmTextSystem = true
-        let sample = NSMutableAttributedString(
-            string: "Orbit ",
-            attributes: [.font: UIFont.systemFont(ofSize: 15, weight: .regular)]
-        )
-        sample.append(NSAttributedString(
-            string: "中文 ",
-            attributes: [.font: UIFont.systemFont(ofSize: 15, weight: .semibold)]
-        ))
-        sample.append(NSAttributedString(
-            string: "0123",
-            attributes: [.font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)]
-        ))
-        _ = sample.boundingRect(
-            with: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            context: nil
-        )
-        let warmView = UITextView(usingTextLayoutManager: false)
-        warmView.isEditable = false
-        warmView.isScrollEnabled = false
-        warmView.attributedText = sample
-        _ = warmView.sizeThatFits(CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
-        _ = UITextInputMode.activeInputModes
-        DispatchQueue.global(qos: .utility).async {
-            let checker = UITextChecker()
-            _ = checker.rangeOfMisspelledWord(
-                in: "hello",
-                range: NSRange(location: 0, length: 5),
-                startingAt: 0,
-                wrap: false,
-                language: "en_US"
-            )
-        }
-    }
-
     let attributedText: NSAttributedString
     var stretchesToProposedWidth: Bool = true
     var maxLines: Int = 0
@@ -676,11 +683,17 @@ struct OrbitSelectableTextView: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         context.coordinator.parent = self
 
-        let widthBucket = proposal.width.flatMap { $0.isFinite && $0 > 1 ? Int(($0 / 4.0).rounded()) * 4 : nil } ?? -1
-        let measureKey = "\(attributedText.length):\(attributedText.string.hashValue):\(isDarkAppearance ? 1 : 0):\(maxLines):\(stretchesToProposedWidth ? 1 : 0):\(widthBucket)"
+        let measurementWidth = proposal.width.flatMap { $0.isFinite && $0 > 1 ? $0 : nil }
+        let measureKey = OrbitStyledTextCache.MeasurementKey(
+            text: attributedText,
+            width: measurementWidth,
+            maxLines: maxLines,
+            stretchesToWidth: stretchesToProposedWidth,
+            contentSizeCategory: uiView.traitCollection.preferredContentSizeCategory,
+            layoutDirection: uiView.effectiveUserInterfaceLayoutDirection
+        )
         return OrbitStyledTextCache.shared.measuredSize(forKey: measureKey) {
-            if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 1 {
-                let safeProposed = proposedWidth
+            if let safeProposed = measurementWidth {
                 let measured = attributedText.boundingRect(
                     with: CGSize(width: safeProposed, height: .greatestFiniteMagnitude),
                     options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -858,6 +871,18 @@ struct RichMarkdownView: View {
     @State private var mathLightboxContent: OrbitLightboxContent? = nil
 
     private var segments: [MarkdownRenderSegment] {
+        let key: String
+        if blocks.isEmpty {
+            key = "fallback|\(fallbackText.utf8.count)|\(fallbackText.hashValue)"
+        } else if let rowKey, let blockVersion {
+            key = "row|\(rowKey.utf8.count):\(rowKey)|\(blockVersion)"
+        } else {
+            key = "blocks|\(blocks.count)|\(blocks.hashValue)"
+        }
+        return OrbitStyledTextCache.shared.segments(forKey: key) { buildSegments() }
+    }
+
+    private func buildSegments() -> [MarkdownRenderSegment] {
         guard !blocks.isEmpty else {
             return parseFallbackSegments(from: fallbackText)
         }
@@ -942,8 +967,9 @@ struct RichMarkdownView: View {
     }
 
     var body: some View {
+        let renderSegments = segments
         Group {
-            if segments.isEmpty {
+            if renderSegments.isEmpty {
                 if !fallbackText.isEmpty {
                     OrbitSelectableTextView(
                         attributedText: buildPlainNSAttributed(fallbackText, color: UIColor(palette.fgPrimary)),
@@ -958,7 +984,7 @@ struct RichMarkdownView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(segments.enumerated()), id: \.offset) { segIdx, segment in
+                    ForEach(Array(renderSegments.enumerated()), id: \.offset) { segIdx, segment in
                         segmentView(segment, segmentIndex: segIdx)
                     }
                 }
@@ -1081,11 +1107,14 @@ struct RichMarkdownView: View {
                 onOpenFileLink: onOpenFileLink,
                 onOpenMathLightbox: { mathLightboxContent = $0 },
                 buildAttributed: { spans, baseColor, isHeader, cellKey in
-                    buildTableCellAttributed(
+                    let cacheKey = blockVersion.flatMap { version in
+                        segRowKey.map { "\($0)|\(version)|\(cellKey)|\(isHeader ? 1 : 0)|\(palette.isDark ? 1 : 0)" }
+                    }
+                    return buildTableCellAttributed(
                         spans,
                         baseColor: baseColor,
                         isHeader: isHeader,
-                        cacheKey: segRowKey.map { "\($0)|\(blockVersion ?? "")|\(cellKey)|\(isHeader ? 1 : 0)|\(palette.isDark ? 1 : 0)" }
+                        cacheKey: cacheKey
                     )
                 }
             )
@@ -1293,7 +1322,7 @@ struct RichMarkdownView: View {
     }
 
     private func buildPlainNSAttributed(_ text: String, color: UIColor) -> NSAttributedString {
-        if let rk = rowKey, let bv = blockVersion, !isStreaming {
+        if let rk = rowKey, let bv = blockVersion {
             return OrbitStyledTextCache.shared.styledProse(
                 rowKey: rk,
                 blockVersion: bv,
@@ -1330,7 +1359,7 @@ struct RichMarkdownView: View {
         baseColor: UIColor,
         paragraphStyle: NSParagraphStyle
     ) -> NSAttributedString {
-        if let rk = cacheRowKey, let bv = blockVersion, !isStreaming {
+        if let rk = cacheRowKey, let bv = blockVersion {
             return OrbitStyledTextCache.shared.styledProse(
                 rowKey: rk,
                 blockVersion: bv,
@@ -1344,9 +1373,6 @@ struct RichMarkdownView: View {
     }
 
     private func buildMergedProseNSAttributed(_ proseBlocks: [FfiRichBlock], cacheRowKey: String?) -> NSAttributedString {
-        if isStreaming {
-            return buildMergedProseNSAttributedUncached(proseBlocks)
-        }
         if let rk = cacheRowKey, let bv = blockVersion {
             let leadingHeading: UInt8 = {
                 if case let .heading(lvl, _)? = proseBlocks.first { return lvl }
@@ -1670,7 +1696,7 @@ struct RichMarkdownView: View {
             }
             return result
         }
-        if let cacheKey, !isStreaming {
+        if let cacheKey {
             return OrbitStyledTextCache.shared.swiftAttributedString(forKey: cacheKey, build: builder)
         }
         return builder()
@@ -1955,14 +1981,13 @@ struct CodeBlockView: View {
     @State private var showAllLines = false
 
     private static let maxPreviewLineCount = 80
-    private static let collapseThresholdLineCount = 120
 
     private var displayLanguage: String {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "code" : trimmed.lowercased()
     }
 
-    private var fallbackLines: [String] {
+    private var splitRawLines: [String] {
         var split = rawCode.components(separatedBy: "\n")
         if split.count > 1 && split.last == "" {
             split.removeLast()
@@ -1970,11 +1995,11 @@ struct CodeBlockView: View {
         return split
     }
 
-    private var effectiveLineCount: Int {
-        lines.isEmpty ? fallbackLines.count : lines.count
-    }
-
     var body: some View {
+        let displayLanguage = displayLanguage
+        let isDiff = displayLanguage == "diff" || displayLanguage == "patch"
+        let fallbackLines = lines.isEmpty || isDiff ? splitRawLines : []
+        let effectiveLineCount = lines.isEmpty || isDiff ? fallbackLines.count : lines.count
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: OrbitSpacing.xs) {
                 HStack(spacing: 6) {
@@ -2032,11 +2057,10 @@ struct CodeBlockView: View {
             OrbitHairline()
 
             ScrollView(.horizontal, showsIndicators: true) {
-                let isLarge = effectiveLineCount > Self.collapseThresholdLineCount && !showAllLines
-                let visibleCap = isLarge ? Self.maxPreviewLineCount : Int.max
-                if displayLanguage == "diff" || displayLanguage == "patch" {
+                let visibleCap = showAllLines ? Int.max : Self.maxPreviewLineCount
+                if isDiff {
                     OrbitSelectableTextView(
-                        attributedText: buildDiffCodeNSAttributed(maxLinesCount: visibleCap, includeLineNumbers: showLineNumbers),
+                        attributedText: buildDiffCodeNSAttributed(fallbackLines: fallbackLines, maxLinesCount: visibleCap, includeLineNumbers: showLineNumbers),
                         stretchesToProposedWidth: false,
                         isDarkAppearance: palette.isDark,
                         linkColor: UIColor(palette.primary)
@@ -2044,7 +2068,7 @@ struct CodeBlockView: View {
                     .padding(OrbitSpacing.md)
                 } else if lines.isEmpty {
                     OrbitSelectableTextView(
-                        attributedText: buildFallbackCodeNSAttributed(maxLinesCount: visibleCap, includeLineNumbers: showLineNumbers),
+                        attributedText: buildFallbackCodeNSAttributed(fallbackLines: fallbackLines, maxLinesCount: visibleCap, includeLineNumbers: showLineNumbers),
                         stretchesToProposedWidth: false,
                         isDarkAppearance: palette.isDark,
                         linkColor: UIColor(palette.primary)
@@ -2061,7 +2085,7 @@ struct CodeBlockView: View {
                 }
             }
 
-            if effectiveLineCount > Self.collapseThresholdLineCount {
+            if effectiveLineCount > Self.maxPreviewLineCount {
                 OrbitHairline()
                 Button {
                     showAllLines.toggle()
@@ -2142,7 +2166,7 @@ struct CodeBlockView: View {
         return OrbitStyledTextCache.shared.attributedString(forKey: fallbackKey, build: build)
     }
 
-    private func buildDiffCodeNSAttributed(maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
+    private func buildDiffCodeNSAttributed(fallbackLines: [String], maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
         let visibleCount = min(fallbackLines.count, maxLinesCount)
         let key = "codediff:\(palette.isDark ? 1 : 0):\(includeLineNumbers ? 1 : 0):\(visibleCount):\(rawCode.hashValue):\(rawCode.utf8.count)"
         return cachedCode(kindTag: "diff", visibleCount: visibleCount, includeLineNumbers: includeLineNumbers, fallbackKey: key) {
@@ -2190,7 +2214,7 @@ struct CodeBlockView: View {
         }
     }
 
-    private func buildFallbackCodeNSAttributed(maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
+    private func buildFallbackCodeNSAttributed(fallbackLines: [String], maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
         let visibleCount = min(fallbackLines.count, maxLinesCount)
         let key = "codefb:\(palette.isDark ? 1 : 0):\(includeLineNumbers ? 1 : 0):\(visibleCount):\(rawCode.hashValue):\(rawCode.utf8.count)"
         return cachedCode(kindTag: "fb", visibleCount: visibleCount, includeLineNumbers: includeLineNumbers, fallbackKey: key) {

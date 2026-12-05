@@ -34,7 +34,7 @@ use super::{
     FfiAgentCard, FfiDiffFile, FfiGitReview, FfiHighlightedLine, FfiOrbitError,
     FfiPendingPlanApproval, FfiPromptBadge, FfiProviderKind, FfiReasoningEffort,
     FfiSessionInsights, FfiSessionMode, FfiStageTurn, FfiTerminalRow, FfiTimelineItem,
-    FfiWorkspaceBoardSnapshot, OrbitMobileCore,
+    FfiWorkspaceBoardSnapshot, FfiWorkspaceScriptInfo, OrbitMobileCore,
 };
 
 // ---------------------------------------------------------------------------
@@ -1600,10 +1600,24 @@ impl OrbitMobileCore {
         host_id: String,
         workspace_id: String,
     ) -> Result<(), FfiOrbitError> {
+        self.fetch_workspace_scripts_confirmed(host_id, workspace_id)
+            .map(|_| ())
+    }
+
+    pub fn fetch_workspace_scripts_confirmed(
+        &self,
+        host_id: String,
+        workspace_id: String,
+    ) -> Result<Vec<FfiWorkspaceScriptInfo>, FfiOrbitError> {
         let host_id = normalize_required_id(&host_id, "host_id")?;
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
-        self.inner.list_workspace_scripts(&host_id, &workspace_id);
-        Ok(())
+        self.inner
+            .run_mobile_rpc(
+                self.inner
+                    .list_workspace_scripts_confirmed(&host_id, &workspace_id),
+            )
+            .map(|scripts| scripts.into_iter().map(Into::into).collect())
+            .map_err(|detail| FfiOrbitError::Core { detail })
     }
 
     pub fn start_workspace_script(
@@ -1616,8 +1630,12 @@ impl OrbitMobileCore {
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
         let script_name = normalize_required_id(&script_name, "script_name")?;
         self.inner
-            .start_workspace_script(&host_id, &workspace_id, &script_name);
-        Ok(())
+            .run_mobile_rpc(self.inner.start_workspace_script_confirmed(
+                &host_id,
+                &workspace_id,
+                &script_name,
+            ))
+            .map_err(|detail| FfiOrbitError::Core { detail })
     }
 
     pub fn stop_workspace_script(
@@ -1630,8 +1648,12 @@ impl OrbitMobileCore {
         let workspace_id = normalize_required_id(&workspace_id, "workspace_id")?;
         let script_name = normalize_required_id(&script_name, "script_name")?;
         self.inner
-            .stop_workspace_script(&host_id, &workspace_id, &script_name);
-        Ok(())
+            .run_mobile_rpc(self.inner.stop_workspace_script_confirmed(
+                &host_id,
+                &workspace_id,
+                &script_name,
+            ))
+            .map_err(|detail| FfiOrbitError::Core { detail })
     }
 
     // --- Group 3: Tools (Files / Git / Terminal / Board / Automations) (7 + 1 helper) ---

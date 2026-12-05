@@ -882,6 +882,22 @@ struct SettingsAndQuotasSheet: View {
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.md)
             }
+            .refreshable {
+                let hostId = resolvedHostId
+                await OrbitSettingsRefreshHelper.settle {
+                    store.reloadFleet()
+                    store.refreshCloudSyncStatus()
+                    guard !hostId.isEmpty else { return }
+                    store.reloadHostDetail(hostId)
+                    if hostId == store.selectedHostId {
+                        store.refreshQuotas()
+                    } else {
+                        _ = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
+                            core.refreshQuotas(hostId: hid)
+                        }
+                    }
+                }
+            }
             .scrollDismissesKeyboard(.interactively)
             .background(palette.groupedCanvas.ignoresSafeArea())
             .navigationTitle(OrbitL10n.tr("Settings"))

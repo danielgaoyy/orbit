@@ -57,22 +57,21 @@ public struct RawPtyInputView: UIViewRepresentable {
         }
 
         func handleRawText(_ text: String, hardwareCtrl: Bool = false, hardwareAlt: Bool = false) {
+            guard !text.isEmpty else { return }
             let useCtrl = hardwareCtrl || parent.isCtrlArmed
             let useAlt = hardwareAlt || parent.isAltArmed
+            parent.isCtrlArmed = false
+            parent.isAltArmed = false
             let bytes = OrbitPtyInputLogic.encodeText(text, ctrl: useCtrl, alt: useAlt)
             if !bytes.isEmpty {
                 parent.onSendBytes(bytes)
-            }
-            if parent.isCtrlArmed {
-                DispatchQueue.main.async { self.parent.isCtrlArmed = false }
-            }
-            if parent.isAltArmed {
-                DispatchQueue.main.async { self.parent.isAltArmed = false }
             }
         }
 
         func handleSpecialKey(_ key: OrbitPtySpecialKey, hardwareAlt: Bool = false) {
             let useAlt = hardwareAlt || parent.isAltArmed
+            parent.isCtrlArmed = false
+            parent.isAltArmed = false
             var bytes = OrbitPtyInputLogic.encodeSpecialKey(key)
             if useAlt && key != .escape {
                 var prefixed = Data([0x1B])
@@ -81,9 +80,6 @@ public struct RawPtyInputView: UIViewRepresentable {
             }
             if !bytes.isEmpty {
                 parent.onSendBytes(bytes)
-            }
-            if parent.isAltArmed {
-                DispatchQueue.main.async { self.parent.isAltArmed = false }
             }
         }
 

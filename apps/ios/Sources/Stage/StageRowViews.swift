@@ -970,7 +970,7 @@ enum OrbitStageRowBuilder {
                         )
                     )
                 } else {
-                    let version = "code:\(language):\(rawCode.utf8.count):\(rawCode.hashValue)"
+                    let version = blockChunkVersion([block])
                     append(
                         "md::\(itemKey)::code-\(bIdx)",
                         turn,
@@ -1160,53 +1160,55 @@ enum OrbitStageRowBuilder {
 
 @MainActor
 final class StageRowExpansionStore: ObservableObject {
-    @Published private(set) var expandedGroupIds: Set<String> = []
-    /// Live step groups default collapsed (`H-17`); only explicitly expanded IDs open.
-    @Published private(set) var expandedLiveGroupIds: Set<String> = []
-    private var autoInitializedGroupIds: Set<String> = []
+    private var groups: [String: StageGroupExpansion] = [:]
 
-    func isGroupExpanded(_ groupId: String) -> Bool {
-        expandedGroupIds.contains(groupId)
-    }
-
-    func toggleGroup(_ groupId: String) {
-        if expandedGroupIds.contains(groupId) {
-            expandedGroupIds.remove(groupId)
-        } else {
-            expandedGroupIds.insert(groupId)
-        }
-    }
-
-    func setGroupExpanded(_ groupId: String, expanded: Bool) {
-        if expanded {
-            expandedGroupIds.insert(groupId)
-        } else {
-            expandedGroupIds.remove(groupId)
-        }
-    }
-
-    func ensureDefaultExpansionIfNeeded(groupId: String, shouldExpandByDefault: Bool) {
-        guard shouldExpandByDefault, !autoInitializedGroupIds.contains(groupId) else { return }
-        autoInitializedGroupIds.insert(groupId)
-        expandedGroupIds.insert(groupId)
-    }
-
-    func isLiveGroupCollapsed(_ groupId: String) -> Bool {
-        !expandedLiveGroupIds.contains(groupId)
-    }
-
-    func toggleLiveGroupCollapsed(_ groupId: String) {
-        if expandedLiveGroupIds.contains(groupId) {
-            expandedLiveGroupIds.remove(groupId)
-        } else {
-            expandedLiveGroupIds.insert(groupId)
-        }
+    fileprivate func group(for id: String) -> StageGroupExpansion {
+        if let group = groups[id] { return group }
+        let group = StageGroupExpansion()
+        groups[id] = group
+        return group
     }
 
     func reset() {
-        expandedGroupIds.removeAll()
-        expandedLiveGroupIds.removeAll()
-        autoInitializedGroupIds.removeAll()
+        groups.removeAll()
+    }
+}
+
+@MainActor
+private final class StageGroupExpansion: ObservableObject {
+    @Published var isExpanded = false
+    @Published var isLiveCollapsed = true
+    private var didApplyDefault = false
+
+    func expandByDefaultIfNeeded(_ shouldExpand: Bool) {
+        guard shouldExpand, !didApplyDefault else { return }
+        didApplyDefault = true
+        if !isExpanded { isExpanded = true }
+    }
+}
+
+extension StageDisplayRow {
+    var permissionContext: FfiPermissionCheckpointRef? {
+        guard case let .agentMessage(item, false) = kind,
+              case let .agentMessage(
+                _, _, _, _, _, _, _, _, _, _, _, _, context, _, _, _, _, _, _, visibility, _, _, _
+              ) = item,
+              visibility != .hidden else { return nil }
+        return context
+    }
+
+    var isPersonalAgentReport: Bool {
+        if case .agentMessage(_, true) = kind { return true }
+        return false
+    }
+
+    var reportSourceHostId: String? {
+        guard case let .agentMessage(item, true) = kind,
+              case let .agentMessage(
+                _, _, _, _, sourceHost, _, _, _, displayHost, _, _, _, _, _, _, _, _, _, _, _, _, _, _
+              ) = item
+        else { return nil }
+        return displayHost ?? sourceHost
     }
 }
 
@@ -1221,24 +1223,40 @@ struct StageDisplayRowView: View, Equatable {
     let expandAllWorkGroupsByDefault: Bool
     let expandFirstStepByDefault: Bool
     let expandFirstTurnByDefault: Bool
-    let livePendingPermissionIds: Set<String>
-    let hostDisplayNames: [String: String]
+    let isPermissionLive: Bool
+    let hostName: String?
     let actions: StageTurnActions
     let expansionStore: StageRowExpansionStore
     let onRequestRewind: (UInt64, String) -> Void
     let onOpenImageGallery: (PromptImageGalleryPresentation) -> Void
 
     static func == (lhs: StageDisplayRowView, rhs: StageDisplayRowView) -> Bool {
-        lhs.row == rhs.row
-            && lhs.activeCwd == rhs.activeCwd
-            && lhs.selectedHostId == rhs.selectedHostId
-            && lhs.isHostOnline == rhs.isHostOnline
-            && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
-            && lhs.expandAllWorkGroupsByDefault == rhs.expandAllWorkGroupsByDefault
-            && lhs.expandFirstStepByDefault == rhs.expandFirstStepByDefault
-            && lhs.expandFirstTurnByDefault == rhs.expandFirstTurnByDefault
-            && lhs.livePendingPermissionIds == rhs.livePendingPermissionIds
-            && lhs.hostDisplayNames == rhs.hostDisplayNames
+        guard lhs.row == rhs.row else { return false }
+        switch lhs.row.kind {
+        case .prompt:
+            return lhs.activeCwd == rhs.activeCwd && lhs.selectedHostId == rhs.selectedHostId
+                && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
+        case .stepGroup:
+            return lhs.selectedHostId == rhs.selectedHostId && lhs.isHostOnline == rhs.isHostOnline
+                && lhs.expansionStore === rhs.expansionStore
+                && lhs.expandAllWorkGroupsByDefault == rhs.expandAllWorkGroupsByDefault
+                && lhs.expandFirstStepByDefault == rhs.expandFirstStepByDefault
+                && lhs.expandFirstTurnByDefault == rhs.expandFirstTurnByDefault
+        case .tool, .thinking, .personalAgentReportDetail:
+            return lhs.selectedHostId == rhs.selectedHostId
+        case .markdownBlock, .changesBar:
+            return lhs.activeCwd == rhs.activeCwd
+        case .agentMessage(_, true):
+            return lhs.selectedHostId == rhs.selectedHostId && lhs.hostName == rhs.hostName
+        case .agentMessage(_, false):
+            return lhs.selectedHostId == rhs.selectedHostId && lhs.activeCwd == rhs.activeCwd
+                && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
+                && lhs.isPermissionLive == rhs.isPermissionLive
+        case .trailingActivity:
+            return lhs.isHostOnline == rhs.isHostOnline
+        case .diagram, .notice, .turnFooter, .wakeup, .compaction:
+            return true
+        }
     }
 
     @Environment(\.orbitPalette) private var palette
@@ -1311,7 +1329,7 @@ struct StageDisplayRowView: View, Equatable {
                 isFirstStepBearingTurn: isFirstStepBearingTurn,
                 isFirstTurn: isFirstTurn,
                 actions: actions,
-                expansionStore: expansionStore,
+                expansion: expansionStore.group(for: groupId),
                 items: items,
                 summary: summary,
                 settledLabel: settledLabel,
@@ -1392,7 +1410,7 @@ struct StageDisplayRowView: View, Equatable {
                         sourceTitle: resolvedSourceTitle,
                         event: resolvedEvent,
                         text: resolvedBody,
-                        hostDisplayNames: hostDisplayNames,
+                        hostName: hostName,
                         actions: actions
                     )
                 } else if visibility != .hidden {
@@ -1406,7 +1424,7 @@ struct StageDisplayRowView: View, Equatable {
                         event: resolvedEvent,
                         text: resolvedBody,
                         permissionContext: permissionContext,
-                        isPermissionStillLive: permissionContext.map { livePendingPermissionIds.contains($0.permissionRequestId) } ?? false,
+                        isPermissionStillLive: isPermissionLive,
                         deliveryStatus: deliveryStatus,
                         queuedAtMs: queuedAtMs,
                         dispatchedAtMs: dispatchedAtMs,
@@ -1484,7 +1502,7 @@ private struct StageRowStepGroupHostView: View {
     let isFirstStepBearingTurn: Bool
     let isFirstTurn: Bool
     let actions: StageTurnActions
-    @ObservedObject var expansionStore: StageRowExpansionStore
+    @ObservedObject var expansion: StageGroupExpansion
     let items: [FfiTimelineItem]
     let summary: FfiWorkSummaryResult
     let settledLabel: String
@@ -1528,24 +1546,10 @@ private struct StageRowStepGroupHostView: View {
             isLiveActive: isLiveActive,
             showInlineDiffStat: showInlineDiffStat,
             foldHint: foldHint,
-            isManualExpanded: Binding(
-                get: { expansionStore.isGroupExpanded(groupId) },
-                set: { next in expansionStore.setGroupExpanded(groupId, expanded: next) }
-            ),
-            isLiveCollapsedOverride: Binding(
-                get: { expansionStore.isLiveGroupCollapsed(groupId) },
-                set: { collapsed in
-                    if collapsed != expansionStore.isLiveGroupCollapsed(groupId) {
-                        expansionStore.toggleLiveGroupCollapsed(groupId)
-                    }
-                }
-            )
+            isManualExpanded: $expansion.isExpanded,
+            isLiveCollapsedOverride: $expansion.isLiveCollapsed
         )
-        .onAppear {
-            expansionStore.ensureDefaultExpansionIfNeeded(
-                groupId: groupId,
-                shouldExpandByDefault: shouldDefaultExpand
-            )
-        }
+        .onAppear { expansion.expandByDefaultIfNeeded(shouldDefaultExpand) }
+        .onChange(of: shouldDefaultExpand) { expansion.expandByDefaultIfNeeded($0) }
     }
 }

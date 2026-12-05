@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -9,6 +10,11 @@ import UIKit
 @MainActor
 final class OrbitPromptImageCache {
     static let shared = OrbitPromptImageCache()
+
+    enum Resolution: String, Sendable {
+        case thumbnail
+        case full
+    }
 
     private let memoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -33,21 +39,19 @@ final class OrbitPromptImageCache {
         }
     }
 
-    static func cacheKey(hostId: String, path: String) -> String {
-        "\(hostId)::\(path)"
+    private static func cacheKey(hostId: String, cwd: String, path: String, resolution: Resolution) -> String {
+        let path = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = path.hasPrefix("/") ? "" : cwd
+        return "\(resolution.rawValue)::\(hostId)::\(base.utf8.count):\(base)\(path)"
     }
 
-    func cachedImage(hostId: String, path: String) -> UIImage? {
-        let key = Self.cacheKey(hostId: hostId, path: path) as NSString
-        return memoryCache.object(forKey: key)
+    func cachedImage(hostId: String, cwd: String, path: String, resolution: Resolution = .full) -> UIImage? {
+        let key = Self.cacheKey(hostId: hostId, cwd: cwd, path: path, resolution: resolution)
+        return memoryCache.object(forKey: key as NSString)
     }
 
-    func isFailed(hostId: String, path: String) -> Bool {
-        failedKeys.contains(Self.cacheKey(hostId: hostId, path: path))
-    }
-
-    func clearFailure(hostId: String, path: String) {
-        failedKeys.remove(Self.cacheKey(hostId: hostId, path: path))
+    func isFailed(hostId: String, cwd: String, path: String, resolution: Resolution) -> Bool {
+        failedKeys.contains(Self.cacheKey(hostId: hostId, cwd: cwd, path: path, resolution: resolution))
     }
 
     func evictAll() {
@@ -59,13 +63,14 @@ final class OrbitPromptImageCache {
         hostId: String,
         cwd: String,
         path: String,
+        resolution: Resolution = .full,
         forceRetry: Bool = false,
         reader: @escaping @Sendable (_ hostId: String, _ cwd: String, _ path: String) async -> FfiWorkspaceFile?
     ) async -> UIImage? {
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { return nil }
 
-        let key = Self.cacheKey(hostId: hostId, path: trimmedPath)
+        let key = Self.cacheKey(hostId: hostId, cwd: cwd, path: trimmedPath, resolution: resolution)
         let nsKey = key as NSString
 
         if let hit = memoryCache.object(forKey: nsKey) {
@@ -84,12 +89,12 @@ final class OrbitPromptImageCache {
 
         let task = Task<UIImage?, Never> {
             // Fast local-path check (e.g., simulator or local attachment path)
-            if trimmedPath.hasPrefix("/") && FileManager.default.fileExists(atPath: trimmedPath) {
+            if trimmedPath.hasPrefix("/") {
                 let localDecoded: UIImage? = await Task.detached(priority: .userInitiated) {
                     guard let data = try? Data(contentsOf: URL(fileURLWithPath: trimmedPath)) else {
                         return nil
                     }
-                    return UIImage(data: data)
+                    return Self.decode(data, resolution: resolution)
                 }.value
                 if let localDecoded {
                     return localDecoded
@@ -100,7 +105,7 @@ final class OrbitPromptImageCache {
             guard let file = await reader(hostId, cwd, trimmedPath) else {
                 return nil
             }
-            return await Self.decodeWorkspaceImage(file)
+            return await Self.decodeWorkspaceImage(file, resolution: resolution)
         }
 
         inflightTasks[key] = task
@@ -117,7 +122,7 @@ final class OrbitPromptImageCache {
         }
     }
 
-    private nonisolated static func decodeWorkspaceImage(_ file: FfiWorkspaceFile) async -> UIImage? {
+    private nonisolated static func decodeWorkspaceImage(_ file: FfiWorkspaceFile, resolution: Resolution) async -> UIImage? {
         await Task.detached(priority: .userInitiated) {
             let kind = file.contentKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let raw = file.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -131,13 +136,28 @@ final class OrbitPromptImageCache {
             }
 
             if kind == "image" || kind == "image_base64" || kind == "binary" || OrbitPathLogic.isPreviewableImagePath(file.path) {
-                if let data = Data(base64Encoded: base64Body, options: .ignoreUnknownCharacters),
-                   let image = UIImage(data: data) {
-                    return image
+                if let data = Data(base64Encoded: base64Body, options: .ignoreUnknownCharacters) {
+                    return decode(data, resolution: resolution)
                 }
             }
             return nil
         }.value
+    }
+
+    private nonisolated static func decode(_ data: Data, resolution: Resolution) -> UIImage? {
+        guard resolution == .thumbnail else { return UIImage(data: data) }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 56 * 3
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: image)
     }
 
     private nonisolated static func estimatedMemoryCost(for image: UIImage) -> Int {
@@ -208,9 +228,9 @@ struct OrbitPromptImageThumbnailView: View {
         self.label = label
         self.reader = reader
         self.onTap = onTap
-        let cached = OrbitPromptImageCache.shared.cachedImage(hostId: hostId, path: path)
+        let cached = OrbitPromptImageCache.shared.cachedImage(hostId: hostId, cwd: cwd, path: path, resolution: .thumbnail)
         self._loadedImage = State(initialValue: cached)
-        self._didFail = State(initialValue: cached == nil && OrbitPromptImageCache.shared.isFailed(hostId: hostId, path: path))
+        self._didFail = State(initialValue: cached == nil && OrbitPromptImageCache.shared.isFailed(hostId: hostId, cwd: cwd, path: path, resolution: .thumbnail))
     }
 
     var body: some View {
@@ -265,8 +285,8 @@ struct OrbitPromptImageThumbnailView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(OrbitL10n.fmt("Preview image %@", label))
-        .task(id: "\(hostId)::\(path)") {
-            if let hit = OrbitPromptImageCache.shared.cachedImage(hostId: hostId, path: path) {
+        .task(id: "\(hostId)::\(cwd)::\(path)") {
+            if let hit = OrbitPromptImageCache.shared.cachedImage(hostId: hostId, cwd: cwd, path: path, resolution: .thumbnail) {
                 loadedImage = hit
                 didFail = false
                 return
@@ -275,6 +295,7 @@ struct OrbitPromptImageThumbnailView: View {
                 hostId: hostId,
                 cwd: cwd,
                 path: path,
+                resolution: .thumbnail,
                 reader: reader
             )
             guard !Task.isCancelled else { return }
@@ -454,7 +475,7 @@ private struct ZoomablePromptImagePage: View {
         self.isActivePage = isActivePage
         self.reduceMotion = reduceMotion
         self.reader = reader
-        let cached = OrbitPromptImageCache.shared.cachedImage(hostId: item.hostId, path: item.path)
+        let cached = OrbitPromptImageCache.shared.cachedImage(hostId: item.hostId, cwd: item.cwd, path: item.path)
         self._image = State(initialValue: cached)
         self._isLoading = State(initialValue: cached == nil)
         self._loadFailed = State(initialValue: false)
@@ -534,9 +555,10 @@ private struct ZoomablePromptImagePage: View {
                 dragTranslation = .zero
             }
         }
-        .task(id: "\(item.id)::\(retryNonce)") {
+        .task(id: "\(item.id)::\(isActivePage)::\(retryNonce)") {
+            guard isActivePage else { return }
             let forceRetry = retryNonce > 0
-            if !forceRetry, let hit = OrbitPromptImageCache.shared.cachedImage(hostId: item.hostId, path: item.path) {
+            if !forceRetry, let hit = OrbitPromptImageCache.shared.cachedImage(hostId: item.hostId, cwd: item.cwd, path: item.path) {
                 image = hit
                 isLoading = false
                 loadFailed = false

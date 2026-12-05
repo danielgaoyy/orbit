@@ -38,7 +38,16 @@ public enum OrbitScopedOutcome<Value> {
     }
 }
 
+public typealias OrbitScopedRpcOutcome<Value> = OrbitScopedOutcome<Value>
+
 extension OrbitScopedOutcome: Sendable where Value: Sendable {}
+
+#if compiler(<6)
+// Match UniFFI's Swift 6 conformances for the confirmed RPC value DTOs.
+extension FfiDirectoryListing: @unchecked Sendable {}
+extension FfiScheduleRunRecord: @unchecked Sendable {}
+extension FfiWorkspaceScriptInfo: @unchecked Sendable {}
+#endif
 
 // MARK: - HarmonyOS 1:1 Parity Store Bridge (Wave 0 / WS-CORE / H-62)
 
@@ -89,9 +98,9 @@ extension OrbitIosStore {
         let target = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let selected = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let target, !target.isEmpty, target != selected {
-            return "Working directory is required for non-selected host"
+            return OrbitL10n.tr("Working directory is required for non-selected host")
         }
-        return "Working directory is required"
+        return OrbitL10n.tr("Working directory is required")
     }
 
     /// Runs a blocking UniFFI core call off the main actor while guarding against host switches and task cancellation.
@@ -102,10 +111,10 @@ extension OrbitIosStore {
     ) async -> OrbitScopedOutcome<T> {
         guard !Task.isCancelled else { return .stale }
         guard let core else {
-            return .failure("Orbit core is not ready")
+            return .failure(OrbitL10n.tr("Orbit core is not ready"))
         }
         guard let scope = captureHostScope(hostId: hostId) else {
-            return .failure("No host selected")
+            return .failure(OrbitL10n.tr("No host selected"))
         }
         let capturedHostId = scope.hostId
         let detached = Task.detached(priority: priority) {
@@ -210,23 +219,25 @@ extension OrbitIosStore {
 
     public func loadLocalComposerDraft(draftKey: String) async throws -> String? {
         guard let core else { return nil }
-        return try await Task.detached(priority: .utility) {
-            try core.getComposerDraft(draftKey: draftKey)
-        }.value
+        return try await runLocalDraftIO { try core.getComposerDraft(draftKey: draftKey) }
     }
 
     public func saveLocalComposerDraft(draftKey: String, draftJson: String) async throws {
         guard let core else { return }
-        try await Task.detached(priority: .utility) {
-            try core.setComposerDraft(draftKey: draftKey, draftJson: draftJson)
-        }.value
+        try await runLocalDraftIO { try core.setComposerDraft(draftKey: draftKey, draftJson: draftJson) }
     }
 
     public func deleteLocalComposerDraft(draftKey: String) async throws {
         guard let core else { return }
-        try await Task.detached(priority: .utility) {
-            try core.deleteComposerDraft(draftKey: draftKey)
-        }.value
+        try await runLocalDraftIO { try core.deleteComposerDraft(draftKey: draftKey) }
+    }
+
+    private func runLocalDraftIO<Value>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            localComposerDraftIOQueue.async {
+                continuation.resume(with: Result { try operation() })
+            }
+        }
     }
 
     public func markAgentReadOnCore(hostId: String, agentId: String) {
@@ -320,6 +331,14 @@ extension OrbitIosStore {
                 workspaceId: workspaceId,
                 title: title
             )
+        }
+    }
+
+    public func fetchWorkspaceScriptsConfirmed(
+        hostId: String? = nil, workspaceId: String
+    ) async -> OrbitScopedRpcOutcome<[FfiWorkspaceScriptInfo]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.fetchWorkspaceScriptsConfirmed(hostId: hid, workspaceId: workspaceId)
         }
     }
 

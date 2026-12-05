@@ -188,6 +188,7 @@ public final class OrbitComposerState: ObservableObject {
     @Published public var text: String = "" {
         didSet {
             if oldValue != text {
+                if text.isEmpty && isAutocompleteActive { isAutocompleteActive = false }
                 onDraftMutated?()
                 handleLocalSqliteDraftMutation()
             }
@@ -243,7 +244,12 @@ public final class OrbitComposerState: ObservableObject {
         }
     }
     @Published public var dismissedGoalIds: [String] = []
-    public var isFocused: Bool = false
+    @Published public var isAutocompleteActive: Bool = false
+    public var isFocused: Bool = false {
+        didSet {
+            if !isFocused && isAutocompleteActive { isAutocompleteActive = false }
+        }
+    }
 
     public static let defaultSendBehaviorDefaultsKey = "orbit.ios.defaultSendBehavior"
 
@@ -254,6 +260,42 @@ public final class OrbitComposerState: ObservableObject {
     private var defaultsObserver: NSObjectProtocol? = nil
     private weak var sqliteStore: OrbitIosStore?
     private var activeSqliteScopeKey: String? = nil
+    private var sqliteMutationSequence: UInt64 = 0
+    private var sqliteMutations: [String: (generation: UInt64, task: Task<Void, Never>)] = [:]
+
+    private func enqueueSqliteMutation(store: OrbitIosStore, key: String, json: String?) {
+        guard let core = store.core else { return }
+        let previous = sqliteMutations[key]?.task
+        sqliteMutationSequence &+= 1
+        let generation = sqliteMutationSequence
+        let task = Task { @MainActor [weak self, weak store] in
+            await previous?.value
+            guard let self, let store else { return }
+            defer {
+                if OrbitDraftMutationOrderLogic.isCurrent(
+                    generation: generation, latestGeneration: self.sqliteMutations[key]?.generation
+                ) {
+                    self.sqliteMutations.removeValue(forKey: key)
+                }
+            }
+            guard store.core === core else { return }
+            do {
+                if let json {
+                    try await store.saveLocalComposerDraft(draftKey: key, draftJson: json)
+                } else {
+                    try await store.deleteLocalComposerDraft(draftKey: key)
+                }
+            } catch {
+                if OrbitDraftMutationOrderLogic.isCurrent(
+                    generation: generation, latestGeneration: self.sqliteMutations[key]?.generation
+                ) {
+                    self.lastPersistedSignatureByScope.removeValue(forKey: key)
+                }
+            }
+        }
+        sqliteMutations[key] = (generation, task)
+    }
+
     private var isHydratingSqliteDraft: Bool = false
     private var sqliteHydrationEpoch: UInt64 = 0
     private var sqliteDebounceTask: Task<Void, Never>? = nil
@@ -353,6 +395,7 @@ public final class OrbitComposerState: ObservableObject {
         let scopeChanged = activeSqliteScopeKey != nextKey
 
         if scopeChanged {
+            if isAutocompleteActive { isAutocompleteActive = false }
             sqliteDebounceTask?.cancel()
             sqliteDebounceTask = nil
             if let pending = pendingSqliteSnapshot, store.isCoreReady {
@@ -383,6 +426,8 @@ public final class OrbitComposerState: ObservableObject {
 
         Task { @MainActor [weak self, weak store] in
             guard let self, let store else { return }
+            await self.sqliteMutations[targetKey]?.task.value
+            guard self.sqliteHydrationEpoch == capturedEpoch else { return }
             let rawJson: String?
             do {
                 rawJson = try await store.loadLocalComposerDraft(draftKey: targetKey)
@@ -409,7 +454,7 @@ public final class OrbitComposerState: ObservableObject {
                   !envelope.isEmpty else {
                 // Corrupt, empty, or expired (>30 days) — prune from SQLite immediately.
                 self.lastPersistedSignatureByScope.removeValue(forKey: targetKey)
-                try? await store.deleteLocalComposerDraft(draftKey: targetKey)
+                self.enqueueSqliteMutation(store: store, key: targetKey, json: nil)
                 return
             }
 
@@ -467,21 +512,23 @@ public final class OrbitComposerState: ObservableObject {
     /// Immediately cancels any pending debounced write and deletes the active scope's SQLite draft.
     public func clearSqliteDraftNow(store: OrbitIosStore? = nil, hostId: String? = nil, agentId: String? = nil) {
         let resolvedStore = store ?? sqliteStore
-        sqliteDebounceTask?.cancel()
-        sqliteDebounceTask = nil
         guard let resolvedStore, resolvedStore.isCoreReady else { return }
         let targetKey = OrbitPersistedSqliteDraftEnvelope.scopeKey(
             hostId: hostId ?? resolvedStore.selectedHostId,
-            agentId: agentId ?? resolvedStore.selectedAgentId
+            agentId: hostId == nil ? (agentId ?? resolvedStore.selectedAgentId) : agentId
         ) ?? activeSqliteScopeKey
         guard let targetKey else { return }
+        if targetKey == activeSqliteScopeKey {
+            if isAutocompleteActive { isAutocompleteActive = false }
+            sqliteHydrationEpoch &+= 1
+        }
         if pendingSqliteSnapshot?.scopeKey == targetKey {
+            sqliteDebounceTask?.cancel()
+            sqliteDebounceTask = nil
             pendingSqliteSnapshot = nil
         }
         lastPersistedSignatureByScope.removeValue(forKey: targetKey)
-        Task { [weak resolvedStore] in
-            try? await resolvedStore?.deleteLocalComposerDraft(draftKey: targetKey)
-        }
+        enqueueSqliteMutation(store: resolvedStore, key: targetKey, json: nil)
     }
 
     private func handleLocalSqliteDraftMutation() {
@@ -500,6 +547,7 @@ public final class OrbitComposerState: ObservableObject {
             return
         }
 
+        sqliteHydrationEpoch &+= 1
         let textSnapshot = text
         let directiveRaw = slashDirective?.rawValue
         let isCleared = textSnapshot.isEmpty && directiveRaw == nil
@@ -512,9 +560,7 @@ public final class OrbitComposerState: ObservableObject {
             // and local sends can NEVER race with a pending 350ms write and resurrect cleared text.
             pendingSqliteSnapshot = nil
             lastPersistedSignatureByScope.removeValue(forKey: currentKey)
-            Task { [weak store] in
-                try? await store?.deleteLocalComposerDraft(draftKey: currentKey)
-            }
+            enqueueSqliteMutation(store: store, key: currentKey, json: nil)
             return
         }
 
@@ -552,9 +598,7 @@ public final class OrbitComposerState: ObservableObject {
     ) {
         if textSnapshot.isEmpty && directiveRaw == nil {
             lastPersistedSignatureByScope.removeValue(forKey: scopeKey)
-            Task { [weak store] in
-                try? await store?.deleteLocalComposerDraft(draftKey: scopeKey)
-            }
+            enqueueSqliteMutation(store: store, key: scopeKey, json: nil)
             return
         }
         let signature = Self.draftSignature(text: textSnapshot, directiveRaw: directiveRaw)
@@ -570,9 +614,7 @@ public final class OrbitComposerState: ObservableObject {
             return
         }
         lastPersistedSignatureByScope[scopeKey] = signature
-        Task { [weak store] in
-            try? await store?.saveLocalComposerDraft(draftKey: scopeKey, draftJson: json)
-        }
+        enqueueSqliteMutation(store: store, key: scopeKey, json: json)
     }
 
     private static func draftSignature(text: String, directiveRaw: String?) -> String {
@@ -610,12 +652,9 @@ extension OrbitIosStore {
     /// - Busy + `.steer`: composes through core and sends via `sendPromptWithBehavior(...)`
     ///   with immediate local SQLite draft clear and lossless rollback on RPC failure.
     public func submitComposerWithDeliveryBehavior(_ requested: OrbitComposerDeliveryBehavior) {
-        guard !hasUploadingAttachments else {
-            showToast(OrbitL10n.tr("Waiting for attachment upload…"))
-            return
-        }
+        guard checkComposerAttachments(attachedContexts) else { return }
         guard let hid = selectedHostId else {
-            activeSheet = .qrPair
+            presentSheetSafely(.qrPair)
             return
         }
 
@@ -625,7 +664,6 @@ extension OrbitIosStore {
               let aid = selectedAgentId,
               !aid.isEmpty else {
             submitComposer()
-            composerState.clearSqliteDraftNow(store: self, hostId: hid, agentId: selectedAgentId)
             return
         }
 
@@ -636,7 +674,6 @@ extension OrbitIosStore {
 
         if effectiveBehavior == .queue {
             enqueueComposerPrompt()
-            composerState.clearSqliteDraftNow(store: self, hostId: hid, agentId: aid)
             return
         }
 
@@ -653,12 +690,13 @@ extension OrbitIosStore {
                 mergedContexts.append(reg.item)
             }
         }
+        guard checkComposerAttachments(mergedContexts) else { return }
         let hasText = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasAttachments = !mergedContexts.isEmpty || !draftQuotes.isEmpty || draftDirective != nil
         guard hasText || hasAttachments else { return }
 
         guard let core else {
-            showToast("Orbit core is not ready", isWarning: true)
+            showToast(OrbitL10n.tr("Orbit core is not ready"), isWarning: true)
             return
         }
 

@@ -261,11 +261,12 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
 
     private struct PendingJob {
         let hashKey: String
+        let render: FfiRenderDiagramView
         let svg: String
         let width: CGFloat
         let height: CGFloat
         let isDark: Bool
-        let continuations: [CheckedContinuation<UIImage?, Never>]
+        var continuations: [UUID: CheckedContinuation<UIImage?, Never>]
     }
 
     private var hostContainerView: UIView?
@@ -281,7 +282,7 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
 
     func rasterize(
         hashKey: String,
-        svg: String,
+        render: FfiRenderDiagramView,
         width: CGFloat,
         height: CGFloat,
         isDark: Bool
@@ -289,40 +290,45 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
         if let cached = OrbitDiagramDiskCache.shared.cachedImageInMemory(hashKey: hashKey) {
             return cached
         }
-
-        return await withCheckedContinuation { continuation in
-            if let existingIdx = queue.firstIndex(where: { $0.hashKey == hashKey }) {
-                var job = queue[existingIdx]
-                job = PendingJob(
-                    hashKey: job.hashKey,
-                    svg: job.svg,
-                    width: job.width,
-                    height: job.height,
-                    isDark: job.isDark,
-                    continuations: job.continuations + [continuation]
-                )
-                queue[existingIdx] = job
-            } else if let current = activeJob, current.hashKey == hashKey {
-                activeJob = PendingJob(
-                    hashKey: current.hashKey,
-                    svg: current.svg,
-                    width: current.width,
-                    height: current.height,
-                    isDark: current.isDark,
-                    continuations: current.continuations + [continuation]
-                )
-            } else {
-                let job = PendingJob(
-                    hashKey: hashKey,
-                    svg: svg,
-                    width: width,
-                    height: height,
-                    isDark: isDark,
-                    continuations: [continuation]
-                )
-                queue.append(job)
-                pumpNextIfIdle()
+        guard let svg = render.svg, !svg.isEmpty else { return nil }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                if activeJob?.hashKey == hashKey {
+                    activeJob?.continuations[id] = continuation
+                } else if let index = queue.firstIndex(where: { $0.hashKey == hashKey }) {
+                    queue[index].continuations[id] = continuation
+                } else {
+                    queue.append(PendingJob(
+                        hashKey: hashKey,
+                        render: render,
+                        svg: svg,
+                        width: width,
+                        height: height,
+                        isDark: isDark,
+                        continuations: [id: continuation]
+                    ))
+                    pumpNextIfIdle()
+                }
             }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(id, hashKey: hashKey) }
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID, hashKey: String) {
+        if activeJob?.hashKey == hashKey {
+            activeJob?.continuations.removeValue(forKey: id)?.resume(returning: nil)
+            if activeJob?.continuations.isEmpty == true {
+                finishActiveJob(image: nil)
+            }
+        } else if let index = queue.firstIndex(where: { $0.hashKey == hashKey }) {
+            queue[index].continuations.removeValue(forKey: id)?.resume(returning: nil)
+            if queue[index].continuations.isEmpty { queue.remove(at: index) }
         }
     }
 
@@ -332,14 +338,14 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
         activeNavigation = nil
         if let current = activeJob {
             activeJob = nil
-            for cont in current.continuations {
+            for cont in current.continuations.values {
                 cont.resume(returning: nil)
             }
         }
         let dropped = queue
         queue.removeAll()
         for job in dropped {
-            for cont in job.continuations {
+            for cont in job.continuations.values {
                 cont.resume(returning: nil)
             }
         }
@@ -504,8 +510,17 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
             return
         }
         activeJob = nil
-        for cont in job.continuations {
-            cont.resume(returning: image)
+        if let image {
+            OrbitDiagramDiskCache.shared.storeRasterizedImage(
+                image,
+                hashKey: job.hashKey,
+                width: job.render.width,
+                height: job.render.height,
+                label: job.render.diagramTypeLabel
+            )
+        }
+        for continuation in job.continuations.values {
+            continuation.resume(returning: image)
         }
         pumpNextIfIdle()
     }
@@ -858,6 +873,62 @@ struct DiagramBlockView: View {
         return rendered.error == nil && rendered.svg != nil
     }
 
+    private static let svgOpeningTag = try? NSRegularExpression(pattern: #"<svg\b[^>]*>"#, options: .caseInsensitive)
+    private static let svgDimensions = try? NSRegularExpression(
+        pattern: #"\s(viewBox|width|height)\s*=\s*["']([^"']+)["']"#,
+        options: .caseInsensitive
+    )
+
+    private static func svgSize(_ source: String) -> CGSize? {
+        let header = String(source.prefix(4096))
+        guard let tag = svgOpeningTag?.firstMatch(in: header, range: NSRange(header.startIndex..., in: header)),
+              let attributes = svgDimensions?.matches(in: header, range: tag.range) else { return nil }
+
+        var viewBox: CGSize?
+        var width: CGFloat?
+        var height: CGFloat?
+        for attribute in attributes {
+            guard let name = Range(attribute.range(at: 1), in: header),
+                  let value = Range(attribute.range(at: 2), in: header) else { continue }
+            let field = header[name].lowercased()
+            let raw = header[value].trimmingCharacters(in: .whitespacesAndNewlines)
+            if field == "viewbox" {
+                let parts = raw.split { $0.isWhitespace || $0 == "," }
+                if parts.count == 4, let w = Double(parts[2]), let h = Double(parts[3]),
+                   w.isFinite, h.isFinite, w > 0, h > 0 {
+                    viewBox = CGSize(width: w, height: h)
+                }
+            } else {
+                let number = raw.hasSuffix("px") ? String(raw.dropLast(2)) : raw
+                guard let size = Double(number), size.isFinite, size > 0 else { continue }
+                if field == "width" { width = CGFloat(size) }
+                else { height = CGFloat(size) }
+            }
+        }
+        if let viewBox { return viewBox }
+        guard let width, let height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    private var previewSize: CGSize? {
+        let source = kind == .svg ? rawCode : rendered?.svg
+        if let source, let size = Self.svgSize(source) { return size }
+        guard let rendered, rendered.width > 0, rendered.height > 0 else { return nil }
+        return CGSize(width: CGFloat(rendered.width), height: CGFloat(rendered.height))
+    }
+
+    private func previewSurface<Content: View>(size: CGSize, @ViewBuilder content: () -> Content) -> some View {
+        let ratio = max(0.35, min(3, size.width / size.height))
+        let heightLimit = min(max(size.height * 1.15, 140), 420)
+        return RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(palette.subtleFill.opacity(0.45))
+            .aspectRatio(ratio, contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: heightLimit)
+            .overlay { content() }
+            .clipped()
+            .padding(OrbitSpacing.xs)
+    }
+
     var body: some View {
         let hashKey = OrbitDiagramDiskCache.hashKey(kind: kind, isDark: palette.isDark, rawCode: rawCode)
         VStack(alignment: .leading, spacing: 0) {
@@ -945,19 +1016,15 @@ struct DiagramBlockView: View {
                 }
                 .padding(OrbitSpacing.sm)
             } else if !showCode, let rendered, rendered.error == nil, rendered.svg != nil {
-                let ratio = max(0.35, min(3.0, CGFloat(rendered.width) / max(1.0, CGFloat(rendered.height))))
-                let maxInlineHeight = min(max(CGFloat(rendered.height) * 1.15, 140), 420)
+                let size = previewSize ?? CGSize(width: 140, height: 140)
                 if let rasterizedImage {
-                    Image(uiImage: rasterizedImage)
-                        .resizable()
-                        .scaledToFit()
-                        .aspectRatio(ratio, contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: maxInlineHeight)
-                        .padding(OrbitSpacing.xs)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            openDiagramLightbox()
-                        }
+                    previewSurface(size: size) {
+                        Image(uiImage: rasterizedImage)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { openDiagramLightbox() }
                 } else if rasterizeFailed {
                     VStack(spacing: OrbitSpacing.sm) {
                         HStack(spacing: 6) {
@@ -1010,34 +1077,21 @@ struct DiagramBlockView: View {
                     .background(palette.subtleFill.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .padding(OrbitSpacing.xs)
                 } else {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(palette.subtleFill.opacity(0.45))
-                        .overlay {
-                            HStack(spacing: OrbitSpacing.xs) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text(OrbitL10n.fmt("%@ diagram", kindTitle))
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                            }
-                        }
-                        .aspectRatio(ratio, contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: maxInlineHeight)
-                        .padding(OrbitSpacing.xs)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            openDiagramLightbox()
-                        }
+                    previewSurface(size: size) {
+                        renderingStatus(OrbitL10n.fmt("%@ diagram", kindTitle))
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { openDiagramLightbox() }
                 }
             } else if isLoading && !showCode {
-                HStack(spacing: OrbitSpacing.sm) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(OrbitL10n.fmt("Rendering %@…", kindTitle))
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted)
+                if let size = previewSize {
+                    previewSurface(size: size) {
+                        renderingStatus(OrbitL10n.fmt("Rendering %@…", kindTitle))
+                    }
+                } else {
+                    renderingStatus(OrbitL10n.fmt("Rendering %@…", kindTitle))
+                        .frame(maxWidth: .infinity, minHeight: 96)
                 }
-                .frame(maxWidth: .infinity, minHeight: 96)
             } else {
                 VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                     if let err = rendered?.error, !err.isEmpty {
@@ -1067,12 +1121,15 @@ struct DiagramBlockView: View {
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
         .task(id: "\(hashKey)::\(isStreaming)::\(rasterizeRetryNonce)") {
+            rasterizedImage = nil
+            rendered = OrbitDiagramDiskCache.shared.cachedRenderInMemory(hashKey: hashKey)
             guard !isStreaming else {
                 isLoading = false
                 rasterizeFailed = false
                 return
             }
 
+            isLoading = true
             rasterizeFailed = false
 
             // 1. Instant in-memory hit (zero flicker on virtualized row reuse)
@@ -1117,20 +1174,13 @@ struct DiagramBlockView: View {
                 let targetH = max(140, min(420, CGFloat(resolvedRender.height) * 1.15))
                 let snapshot = await OrbitDiagramOffscreenRasterizer.shared.rasterize(
                     hashKey: hashKey,
-                    svg: svg,
+                    render: resolvedRender,
                     width: targetW,
                     height: targetH,
                     isDark: palette.isDark
                 )
                 guard !Task.isCancelled else { return }
                 if let snapshot {
-                    OrbitDiagramDiskCache.shared.storeRasterizedImage(
-                        snapshot,
-                        hashKey: hashKey,
-                        width: resolvedRender.width,
-                        height: resolvedRender.height,
-                        label: resolvedRender.diagramTypeLabel
-                    )
                     rasterizedImage = snapshot
                     rasterizeFailed = false
                 } else {
@@ -1143,6 +1193,15 @@ struct DiagramBlockView: View {
                 lightboxContent = nil
             }
             .environment(\.orbitPalette, palette)
+        }
+    }
+
+    private func renderingStatus(_ title: String) -> some View {
+        HStack(spacing: OrbitSpacing.sm) {
+            ProgressView().controlSize(.small)
+            Text(title)
+                .font(OrbitTypography.meta(.regular))
+                .foregroundStyle(palette.fgMuted)
         }
     }
 

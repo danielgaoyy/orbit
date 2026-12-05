@@ -262,19 +262,19 @@ public enum OrbitGoalShelfModel {
 /// freshly-completed `/goal` runs with step/criteria progress, semantic status pill, and quick controls.
 struct ComposerGoalShelfView: View {
     @ObservedObject var store: OrbitIosStore
+    @Binding private var isEditing: Bool
     @ObservedObject private var stageState: OrbitStageStreamState
     @ObservedObject private var composer: OrbitComposerState
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var shelfState: OrbitGoalShelfState = .empty
     @State private var lastTailTurn: OrbitGoalTailTurnSnapshot? = nil
     @State private var clockNowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
     @State private var autoDismissTask: Task<Void, Never>? = nil
 
-    // Inline Edit State
-    @State private var isEditing: Bool = false
     @State private var editHostId: String = ""
     @State private var editAgentId: String = ""
     @State private var editGoalId: String = ""
@@ -283,8 +283,9 @@ struct ComposerGoalShelfView: View {
     @State private var isSavingEdit: Bool = false
     @State private var editGeneration: UInt64 = 0
 
-    init(store: OrbitIosStore) {
+    init(store: OrbitIosStore, isEditing: Binding<Bool>) {
         self.store = store
+        self._isEditing = isEditing
         self._stageState = ObservedObject(wrappedValue: store.stageState)
         self._composer = ObservedObject(wrappedValue: store.composerState)
     }
@@ -321,6 +322,9 @@ struct ComposerGoalShelfView: View {
                 shelfCard(for: goal)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .sheet(isPresented: $isEditing, onDismiss: cancelEditing) {
+            goalEditorSheet
         }
         .onAppear {
             lastTailTurn = captureTailTurnSnapshot()
@@ -519,109 +523,80 @@ struct ComposerGoalShelfView: View {
         }
     }
 
-    @ViewBuilder
     private func expandedGoalBody(for goal: FfiGoalRunRecord) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            if isEditingCurrentGoal(goal) {
-                goalEditorSection(for: goal)
-            } else {
-                Text(goal.objective)
-                    .font(OrbitTypography.subhead(.medium))
-                    .foregroundStyle(palette.fgPrimary)
+            ViewThatFits(in: .vertical) {
+                goalDetails(for: goal)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if goal.status == .paused,
-                   let reason = goal.pauseReason?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !reason.isEmpty {
-                    Text(reason)
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.warning)
-                        .fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    goalDetails(for: goal)
                 }
+                .scrollDismissesKeyboard(.never)
+            }
+            .frame(maxHeight: verticalSizeClass == .compact ? 96 : 156)
 
-                if !goal.criteria.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(goal.criteria, id: \.id) { criterion in
-                            HStack(alignment: .top, spacing: 7) {
-                                Image(systemName: criterion.passed ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(criterion.passed ? palette.direct : palette.fgMuted)
-                                    .padding(.top, 1.5)
-
-                                Text(criterion.label)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(criterion.passed ? palette.fgMuted : palette.fgPrimary)
-                                    .strikethrough(criterion.passed)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                }
-
-                if goal.status != .succeeded {
-                    HStack(spacing: OrbitSpacing.xs + 2) {
-                        if goal.status == .paused {
-                            Button {
-                                store.controlGoal(goalId: goal.goalId, action: .resume)
-                            } label: {
-                                Text(OrbitL10n.tr("Resume"))
-                                    .font(OrbitTypography.meta(.semibold))
-                                    .foregroundStyle(palette.onPrimary)
-                                    .padding(.horizontal, OrbitSpacing.md)
-                                    .frame(height: 30)
-                                    .background(palette.primary, in: Capsule())
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            Button {
-                                store.controlGoal(goalId: goal.goalId, action: .pause)
-                            } label: {
-                                Text(OrbitL10n.tr("Pause"))
-                                    .font(OrbitTypography.meta(.medium))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .padding(.horizontal, OrbitSpacing.md)
-                                    .frame(height: 30)
-                                    .background(palette.subtleFill, in: Capsule())
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
+            if goal.status != .succeeded {
+                HStack(spacing: OrbitSpacing.xs + 2) {
+                    if goal.status == .paused {
                         Button {
-                            store.controlGoal(goalId: goal.goalId, action: .cancel)
+                            store.controlGoal(goalId: goal.goalId, action: .resume)
                         } label: {
-                            Text(OrbitL10n.tr("Stop"))
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.danger)
+                            Text(OrbitL10n.tr("Resume"))
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.onPrimary)
                                 .padding(.horizontal, OrbitSpacing.md)
                                 .frame(height: 30)
-                                .background(palette.danger.opacity(0.13), in: Capsule())
+                                .background(palette.primary, in: Capsule())
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-
+                    } else {
                         Button {
-                            beginEditing(goal)
+                            store.controlGoal(goalId: goal.goalId, action: .pause)
                         } label: {
-                            Text(OrbitL10n.tr("Edit"))
+                            Text(OrbitL10n.tr("Pause"))
                                 .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgSecondary)
+                                .foregroundStyle(palette.fgPrimary)
                                 .padding(.horizontal, OrbitSpacing.md)
                                 .frame(height: 30)
                                 .background(palette.subtleFill, in: Capsule())
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-
-                        Spacer(minLength: 4)
-
-                        Text("#\(goal.currentIteration)/\(goal.maxIterations)")
-                            .font(OrbitTypography.code(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .fixedSize()
                     }
+
+                    Button {
+                        store.controlGoal(goalId: goal.goalId, action: .cancel)
+                    } label: {
+                        Text(OrbitL10n.tr("Stop"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.danger)
+                            .padding(.horizontal, OrbitSpacing.md)
+                            .frame(height: 30)
+                            .background(palette.danger.opacity(0.13), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        beginEditing(goal)
+                    } label: {
+                        Text(OrbitL10n.tr("Edit"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .padding(.horizontal, OrbitSpacing.md)
+                            .frame(height: 30)
+                            .background(palette.subtleFill, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 4)
+
+                    Text("#\(goal.currentIteration)/\(goal.maxIterations)")
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .fixedSize()
                 }
             }
         }
@@ -629,73 +604,81 @@ struct ComposerGoalShelfView: View {
         .padding(.vertical, OrbitSpacing.sm + 2)
     }
 
-    private func goalEditorSection(for goal: FfiGoalRunRecord) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text(OrbitL10n.tr("Objective"))
-                .font(OrbitTypography.meta(.medium))
-                .foregroundStyle(palette.fgMuted)
-
-            TextField(OrbitL10n.tr("Goal objective"), text: $editObjective)
-                .font(OrbitTypography.subhead(.regular))
+    private func goalDetails(for goal: FfiGoalRunRecord) -> some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            Text(goal.objective)
+                .font(OrbitTypography.subhead(.medium))
                 .foregroundStyle(palette.fgPrimary)
-                .padding(.horizontal, OrbitSpacing.sm + 2)
-                .frame(height: 34)
-                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.75)
-                )
+                .fixedSize(horizontal: false, vertical: true)
 
-            Text(OrbitL10n.tr("Criteria (one per line)"))
-                .font(OrbitTypography.meta(.medium))
-                .foregroundStyle(palette.fgMuted)
-                .padding(.top, 2)
-
-            TextField(OrbitL10n.tr("Acceptance criteria…"), text: $editCriteriaText, axis: .vertical)
-                .font(OrbitTypography.meta(.regular))
-                .foregroundStyle(palette.fgPrimary)
-                .lineLimit(2...5)
-                .padding(.horizontal, OrbitSpacing.sm + 2)
-                .padding(.vertical, 7)
-                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.75)
-                )
-
-            HStack(spacing: OrbitSpacing.xs + 2) {
-                Spacer(minLength: 0)
-
-                Button {
-                    cancelEditing()
-                } label: {
-                    Text(OrbitL10n.tr("Cancel"))
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .padding(.horizontal, OrbitSpacing.md)
-                        .frame(height: 30)
-                        .background(palette.subtleFill, in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    saveGoalEdits(goal)
-                } label: {
-                    Text(isSavingEdit ? OrbitL10n.tr("Saving…") : OrbitL10n.tr("Save"))
-                        .font(OrbitTypography.meta(.semibold))
-                        .foregroundStyle(palette.onPrimary)
-                        .padding(.horizontal, OrbitSpacing.md)
-                        .frame(height: 30)
-                        .background(palette.primary, in: Capsule())
-                        .opacity(isSavingEdit || editObjective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSavingEdit || editObjective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if goal.status == .paused,
+               let reason = goal.pauseReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reason.isEmpty {
+                Text(reason)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.top, 2)
+
+            if !goal.criteria.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(goal.criteria, id: \.id) { criterion in
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: criterion.passed ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(criterion.passed ? palette.direct : palette.fgMuted)
+                                .padding(.top, 1.5)
+
+                            Text(criterion.label)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(criterion.passed ? palette.fgMuted : palette.fgPrimary)
+                                .strikethrough(criterion.passed)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var goalEditorSheet: some View {
+        NavigationStack {
+            Form {
+                Section(OrbitL10n.tr("Objective")) {
+                    TextField(OrbitL10n.tr("Goal objective"), text: $editObjective, axis: .vertical)
+                        .lineLimit(1...4)
+                }
+
+                Section(OrbitL10n.tr("Criteria (one per line)")) {
+                    TextField(OrbitL10n.tr("Acceptance criteria…"), text: $editCriteriaText, axis: .vertical)
+                        .lineLimit(3...8)
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(palette.groupedCanvas)
+            .navigationTitle(OrbitL10n.tr("Edit Goal"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(OrbitL10n.tr("Cancel"), action: cancelEditing)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSavingEdit ? OrbitL10n.tr("Saving…") : OrbitL10n.tr("Save")) {
+                        if let goal = activeSessionGoal {
+                            saveGoalEdits(goal)
+                        }
+                    }
+                    .disabled(isSavingEdit || editObjective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .environment(\.orbitPalette, palette)
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(isSavingEdit)
     }
 
     // MARK: - Actions & Reconciliation
@@ -719,6 +702,7 @@ struct ComposerGoalShelfView: View {
         if isEditing && (
             goal == nil
                 || goal?.goalId != editGoalId
+                || goal?.status == .succeeded
                 || store.selectedHostId != editHostId
                 || store.selectedAgentId != editAgentId
         ) {
@@ -736,6 +720,7 @@ struct ComposerGoalShelfView: View {
         )
         shelfState = result.state
         if let autoDismissId = result.autoDismissGoalId {
+            cancelEditing()
             composer.dismissGoalInShelf(autoDismissId)
         }
         scheduleAutoDismissIfNeeded(nowMs: nowMs)

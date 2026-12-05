@@ -6,6 +6,10 @@ extension OrbitIosStore {
     public func refreshGitWriteMetadata() {
         guard let core, let hid = selectedHostId else { return }
         let cwd = activeCwd
+        let canonicalCwd = OrbitPathLogic.normalizePath(cwd)
+        let hostEpoch = hostSelectionEpoch
+        gitWriteMetadataGeneration &+= 1
+        let generation = gitWriteMetadataGeneration
         Task { @MainActor [weak self] in
             let fetched: (GitPrStatus?, [GitStashEntry], [GitConflictFile], GitRebaseStatus?) =
                 await Task.detached(priority: .userInitiated) {
@@ -15,7 +19,9 @@ extension OrbitIosStore {
                     let rebase = try? core.gitRebaseStatus(hostId: hid, cwd: cwd)
                     return (pr, stashes, conflicts, rebase)
                 }.value
-            guard let self, self.selectedHostId == hid else { return }
+            guard let self, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch,
+                  OrbitPathLogic.normalizePath(self.activeCwd) == canonicalCwd,
+                  self.gitWriteMetadataGeneration == generation else { return }
             self.gitPrStatus = fetched.0
             self.gitStashes = fetched.1
             self.gitConflicts = fetched.2

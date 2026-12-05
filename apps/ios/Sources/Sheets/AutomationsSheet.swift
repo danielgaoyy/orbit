@@ -1357,7 +1357,10 @@ private struct OrbitScheduleDetailPage: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var runs: [FfiScheduleRunRecord] = []
-    @State private var isLoadingRuns = false
+    @State private var isLoadingRuns = true
+    @State private var runsVerified = false
+    @State private var runsError: String?
+    @State private var runsGeneration: UInt64 = 0
     @State private var confirmDelete = false
     @State private var pendingActive: Bool? = nil
 
@@ -1489,15 +1492,23 @@ private struct OrbitScheduleDetailPage: View {
                     // Run History Card
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                         OrbitSettingsSectionHeader(title: OrbitL10n.tr("Run History"))
-                        if isLoadingRuns && runs.isEmpty {
+                        if isLoadingRuns {
                             OrbitSettingsLoadingCard(message: OrbitL10n.tr("Loading run history…"))
-                        } else if runs.isEmpty {
+                        } else if let error = runsError {
+                            OrbitSettingsErrorCard(message: error)
+                            Button(OrbitL10n.tr("Retry")) {
+                                Task { await reloadRuns() }
+                            }
+                            .font(OrbitTypography.subhead(.semibold))
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                        } else if runsVerified && runs.isEmpty {
                             OrbitSettingsEmptyCard(
                                 icon: "clock",
                                 title: OrbitL10n.tr("No runs recorded yet"),
                                 subtitle: OrbitL10n.tr("Trigger Run Now or wait for the next scheduled execution.")
                             )
-                        } else {
+                        }
+                        if !runs.isEmpty {
                             VStack(spacing: 0) {
                                 ForEach(Array(runs.enumerated()), id: \.element.runId) { idx, run in
                                     if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
@@ -1542,18 +1553,20 @@ private struct OrbitScheduleDetailPage: View {
         .refreshable {
             await OrbitSettingsRefreshHelper.settle {
                 store.reloadHostDetail(hostId)
-                await reloadRuns(showSpinner: false)
+                await reloadRuns()
             }
         }
-        .task(id: "\(hostId)-\(scheduleId)") {
+        .task(id: "\(hostId)-\(scheduleId)-\(store.hostSelectionEpoch)") {
             runs = []
             pendingActive = nil
-            await reloadRuns(showSpinner: true)
+            await reloadRuns()
         }
-        .onChange(of: store.hostDetailsByHostId[hostId]?.revision) { _ in
-            Task {
-                await syncCachedRuns()
-            }
+        .onChange(of: schedule?.runCount) { _ in
+            guard !isLoadingRuns else { return }
+            Task { await reloadRuns() }
+        }
+        .onDisappear {
+            runsGeneration &+= 1
         }
         .confirmationDialog(
             OrbitL10n.tr("Delete schedule?"),
@@ -1620,68 +1633,37 @@ private struct OrbitScheduleDetailPage: View {
         .padding(.vertical, 11)
     }
 
-    private func syncCachedRuns() async {
-        let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid -> [FfiScheduleRunRecord] in
-            core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
+    private func reloadRuns() async {
+        runsGeneration &+= 1
+        let generation = runsGeneration
+        let targetSchedule = scheduleId
+        guard let scope = store.captureHostScope(hostId: hostId) else {
+            isLoadingRuns = false
+            runsError = OrbitL10n.tr("No host connected")
+            return
         }
-        guard !Task.isCancelled else { return }
-        if case .success(let list) = outcome {
-            if list != runs {
-                runs = list
-            }
-            if !list.isEmpty {
+        isLoadingRuns = true
+        runsError = nil
+        runsVerified = false
+        defer {
+            if runsGeneration == generation {
                 isLoadingRuns = false
             }
         }
-    }
 
-    private func reloadRuns(
-        showSpinner: Bool,
-        expectChangeFrom baseline: [FfiScheduleRunRecord]? = nil
-    ) async {
-        let baselineRev = store.hostDetailsByHostId[hostId]?.revision ?? 0
-        if showSpinner && runs.isEmpty { isLoadingRuns = true }
-        let dispatchOutcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid -> [FfiScheduleRunRecord] in
-            core.fetchScheduleRuns(hostId: hid, scheduleId: scheduleId, limit: 20)
-            return core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
-        }
-        guard !Task.isCancelled else { return }
-        let initialCached: [FfiScheduleRunRecord]
-        switch dispatchOutcome {
-        case .success(let cached):
-            initialCached = cached
-            if !cached.isEmpty {
-                runs = cached
-            }
-        case .stale, .failure:
-            isLoadingRuns = false
+        let outcome = await store.fetchScheduleRunsConfirmed(hostId: scope.hostId, scheduleId: targetSchedule, limit: 20)
+        guard !Task.isCancelled, generation == runsGeneration, store.isScopeCurrent(scope) else { return }
+
+        switch outcome {
+        case let .success(confirmedRuns):
+            runs = confirmedRuns
+            runsVerified = true
+            runsError = nil
+        case let .failure(error):
+            runsError = error
+        case .stale:
             return
         }
-
-        let compareAgainst = baseline ?? initialCached
-        // `fetchScheduleRuns` dispatches asynchronously over the wire; observe the
-        // incoming `ScheduleRunsSnapshot` revision bump / cache update instead of
-        // settling immediately on the empty pre-reply cache.
-        for _ in 0..<12 {
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled else { return }
-            let currentRev = store.hostDetailsByHostId[hostId]?.revision ?? 0
-            let pollOutcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid -> [FfiScheduleRunRecord] in
-                core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
-            }
-            guard !Task.isCancelled else { return }
-            if case .success(let polled) = pollOutcome {
-                if polled != runs {
-                    runs = polled
-                }
-                if currentRev != baselineRev || polled != compareAgainst {
-                    break
-                }
-            } else {
-                break
-            }
-        }
-        isLoadingRuns = false
     }
 
     private func toggleActive(_ sched: FfiScheduleSpec, active: Bool) {
@@ -1714,17 +1696,15 @@ private struct OrbitScheduleDetailPage: View {
 
     private func runNow(_ sched: FfiScheduleSpec) {
         OrbitHaptics.trigger(.action)
+        let targetSchedule = sched.scheduleId
         Task {
             let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
-                core.runScheduleOnce(hostId: hid, scheduleId: sched.scheduleId)
+                core.runScheduleOnce(hostId: hid, scheduleId: targetSchedule)
             }
             switch outcome {
             case .success:
-                store.showToast(OrbitL10n.tr("Triggered automation run"))
-                let priorRuns = runs
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard !Task.isCancelled else { return }
-                await reloadRuns(showSpinner: false, expectChangeFrom: priorRuns)
+                store.showToast(OrbitL10n.tr("Automation run queued"))
+                await reloadRuns()
             case .stale:
                 break
             case .failure(let msg):
@@ -1794,7 +1774,7 @@ private struct OrbitEditSchedulePage: View {
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         fieldRow(label: OrbitL10n.tr("Cron Expression")) {
-                            TextField("0 9 * * 1-5", text: $cronExpr)
+                            TextField(OrbitL10n.tr("0 9 * * 1-5"), text: $cronExpr)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -2499,7 +2479,7 @@ private struct OrbitWorkflowDetailPage: View {
             }
 
             if step.diffFiles > 0 || step.diffAdditions > 0 || step.diffDeletions > 0 {
-                Text("+\(step.diffAdditions) -\(step.diffDeletions) · \(step.diffFiles) files")
+                Text(OrbitL10n.fmt("+%d -%d · %d files", step.diffAdditions, step.diffDeletions, step.diffFiles))
                     .font(OrbitTypography.code())
                     .foregroundStyle(palette.fgMuted)
             }
@@ -2518,8 +2498,8 @@ private struct OrbitWorkflowDetailPage: View {
     private func workflowKindLabel(_ kind: FfiWorkflowKind) -> String {
         switch kind {
         case .dag: return "DAG"
-        case .batchCsv: return "Batch CSV"
-        case .bestOfN: return "Best of N"
+        case .batchCsv: return OrbitL10n.tr("Batch CSV")
+        case .bestOfN: return OrbitL10n.tr("Best of N")
         }
     }
 
@@ -2828,7 +2808,7 @@ private struct OrbitCreateAutomationPage: View {
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
                     formField(OrbitL10n.tr("Cron Expression")) {
                         VStack(alignment: .leading, spacing: 8) {
-                            TextField("0 9 * * 1-5", text: $schedCron)
+                            TextField(OrbitL10n.tr("0 9 * * 1-5"), text: $schedCron)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -2850,7 +2830,7 @@ private struct OrbitCreateAutomationPage: View {
                     }
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
                     formField(OrbitL10n.tr("Directory")) {
-                        TextField("~", text: $schedCwd)
+                        TextField(OrbitL10n.tr("~"), text: $schedCwd)
                             .font(OrbitTypography.code())
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -2934,7 +2914,7 @@ private struct OrbitCreateAutomationPage: View {
                     }
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
                     formField(OrbitL10n.tr("Verification Command (optional)")) {
-                        TextField("cargo test --workspace", text: $goalVerifyCmd)
+                        TextField(OrbitL10n.tr("cargo test --workspace"), text: $goalVerifyCmd)
                             .font(OrbitTypography.code())
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -3043,7 +3023,7 @@ private struct OrbitCreateAutomationPage: View {
                     if timerCondition == .fileChanged {
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         formField(OrbitL10n.tr("File Path")) {
-                            TextField("/path/to/watched/file", text: $timerFilePath)
+                            TextField(OrbitL10n.tr("/path/to/watched/file"), text: $timerFilePath)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -3113,55 +3093,55 @@ private struct OrbitCreateAutomationPage: View {
                     switch monKind {
                     case .logFile:
                         formField(OrbitL10n.tr("Log File Path")) {
-                            TextField("/var/log/app.log", text: $monLogPath)
+                            TextField(OrbitL10n.tr("/var/log/app.log"), text: $monLogPath)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         formField(OrbitL10n.tr("Match Pattern (Regex)")) {
-                            TextField("ERROR|FATAL", text: $monPattern)
+                            TextField(OrbitL10n.tr("ERROR|FATAL"), text: $monPattern)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
                     case .command:
                         formField(OrbitL10n.tr("Command")) {
-                            TextField("kubectl", text: $monCommand)
+                            TextField(OrbitL10n.tr("kubectl"), text: $monCommand)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         formField(OrbitL10n.tr("Arguments (space-separated)")) {
-                            TextField("logs -f deploy/api", text: $monArgs)
+                            TextField(OrbitL10n.tr("logs -f deploy/api"), text: $monArgs)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         formField(OrbitL10n.tr("Pattern (optional)")) {
-                            TextField("panic|timeout", text: $monPattern)
+                            TextField(OrbitL10n.tr("panic|timeout"), text: $monPattern)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
                     case .http:
                         formField(OrbitL10n.tr("URL")) {
-                            TextField("https://example.com/health", text: $monUrl)
+                            TextField(OrbitL10n.tr("https://example.com/health"), text: $monUrl)
                                 .font(OrbitTypography.code())
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         formField(OrbitL10n.tr("Expected HTTP Status")) {
-                            TextField("200", text: $monExpectStatus)
+                            TextField(OrbitL10n.tr("200"), text: $monExpectStatus)
                                 .font(OrbitTypography.code())
                                 .keyboardType(.numberPad)
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         formField(OrbitL10n.tr("Poll Interval (seconds)")) {
-                            TextField("30", text: $monIntervalSecs)
+                            TextField(OrbitL10n.tr("30"), text: $monIntervalSecs)
                                 .font(OrbitTypography.code())
                                 .keyboardType(.numberPad)
                         }
@@ -3212,7 +3192,7 @@ private struct OrbitCreateAutomationPage: View {
                     }
                     OrbitHairline().padding(.leading, OrbitSpacing.lg)
                     formField(OrbitL10n.tr("Workspace Directory")) {
-                        TextField("~", text: $wfCwd)
+                        TextField(OrbitL10n.tr("~"), text: $wfCwd)
                             .font(OrbitTypography.code())
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -3282,7 +3262,7 @@ private struct OrbitCreateAutomationPage: View {
                             .padding(.top, 10)
 
                             formField(OrbitL10n.tr("Step Name")) {
-                                TextField("Step name", text: $step.name)
+                                TextField(OrbitL10n.tr("Step name"), text: $step.name)
                                     .font(OrbitTypography.subhead(.regular))
                             }
                             OrbitHairline().padding(.leading, OrbitSpacing.lg)

@@ -15,7 +15,7 @@ struct SubagentApprovalBanner: View {
             VStack(spacing: 6) {
                 ForEach(pendingChildren, id: \.agentId) { child in
                     HStack(spacing: OrbitSpacing.sm) {
-                        OrbitSubagentAvatarView(
+                        CachedSubagentAvatarView(
                             seed: child.agentId,
                             size: 26,
                             assetOverride: childAvatars[child.agentId],
@@ -98,7 +98,9 @@ struct SubagentInspectorSheet: View {
 
     private var nativeEvents: [FfiProviderSubagentEvent] {
         guard let subId = target.providerSubagentId else { return [] }
-        return store.providerSubagentEvents(parentAgentId: target.parentAgentId, subagentId: subId)
+        return store.providerSubagentEvents(
+            parentAgentId: target.parentAgentId, subagentId: subId, hostId: target.hostId
+        )
     }
 
     var body: some View {
@@ -110,7 +112,7 @@ struct SubagentInspectorSheet: View {
                             ? palette.warning
                             : (child.isSessionInFlight ? palette.direct : nil)
                         HStack(spacing: OrbitSpacing.sm) {
-                            OrbitSubagentAvatarView(
+                            CachedSubagentAvatarView(
                                 seed: child.agentId,
                                 size: 28,
                                 statusDotColor: childDot
@@ -170,9 +172,11 @@ struct SubagentInspectorSheet: View {
                         .foregroundStyle(palette.primary)
                 }
             }
-            .onAppear {
+            .task(id: target.id) {
                 if let subId = target.providerSubagentId {
-                    store.openProviderSubagentTimeline(parentAgentId: target.parentAgentId, subagentId: subId)
+                    store.openProviderSubagentTimeline(
+                        parentAgentId: target.parentAgentId, subagentId: subId, hostId: target.hostId
+                    )
                 }
             }
         }
@@ -209,9 +213,6 @@ struct SubagentsTrackPill: View {
             HStack {
                 Button {
                     store.hapticLight()
-                    if let aid = store.selectedAgentId, let hid = store.selectedHostId {
-                        store.openProviderSubagentTimelineIfNeeded(parentId: aid, hostId: hid)
-                    }
                     isSheetPresented = true
                 } label: {
                     HStack(spacing: 6) {
@@ -267,14 +268,6 @@ struct SubagentsTrackPill: View {
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
-        }
-    }
-}
-
-private extension OrbitIosStore {
-    func openProviderSubagentTimelineIfNeeded(parentId: String, hostId: String) {
-        if let first = visibleProviderSubagents.first {
-            openProviderSubagentTimeline(parentAgentId: parentId, subagentId: first.subagentId)
         }
     }
 }
@@ -405,7 +398,7 @@ struct SubagentsListSheet: View {
         }()
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
-                OrbitSubagentAvatarView(
+                CachedSubagentAvatarView(
                     seed: child.agentId,
                     size: 28,
                     assetOverride: avatarAssignments[child.agentId],
@@ -507,10 +500,7 @@ struct SubagentsListSheet: View {
 
     private func nativeSubagentCard(_ sub: FfiProviderSubagentDescriptor) -> some View {
         let isExpanded = expandedNativeIds.contains(sub.subagentId)
-        let events = store.providerSubagentEvents(
-            parentAgentId: sub.parentAgentId,
-            subagentId: sub.subagentId
-        )
+        let hostId = store.selectedHostId
 
         let nativeDotColor: Color? = {
             switch sub.status {
@@ -523,7 +513,7 @@ struct SubagentsListSheet: View {
 
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
-                OrbitSubagentAvatarView(
+                CachedSubagentAvatarView(
                     seed: sub.subagentId,
                     size: 26,
                     assetOverride: avatarAssignments[sub.subagentId],
@@ -553,10 +543,6 @@ struct SubagentsListSheet: View {
                             expandedNativeIds.remove(sub.subagentId)
                         } else {
                             expandedNativeIds.insert(sub.subagentId)
-                            store.openProviderSubagentTimeline(
-                                parentAgentId: sub.parentAgentId,
-                                subagentId: sub.subagentId
-                            )
                         }
                     }
                 } label: {
@@ -596,6 +582,11 @@ struct SubagentsListSheet: View {
             }
 
             if isExpanded {
+                let events = store.providerSubagentEvents(
+                    parentAgentId: sub.parentAgentId,
+                    subagentId: sub.subagentId,
+                    hostId: hostId
+                )
                 OrbitHairline()
                 if events.isEmpty {
                     Text("No live events captured yet.")
@@ -623,6 +614,14 @@ struct SubagentsListSheet: View {
                 }
             }
         }
+        .task(id: NativeTimelineScope(
+            hostId: hostId, parentAgentId: sub.parentAgentId, subagentId: sub.subagentId, isExpanded: isExpanded
+        )) {
+            guard isExpanded, let hostId else { return }
+            store.openProviderSubagentTimeline(
+                parentAgentId: sub.parentAgentId, subagentId: sub.subagentId, hostId: hostId
+            )
+        }
         .padding(OrbitSpacing.md)
         .background(palette.elevated)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -630,6 +629,13 @@ struct SubagentsListSheet: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
+    }
+
+    private struct NativeTimelineScope: Equatable {
+        let hostId: String?
+        let parentAgentId: String
+        let subagentId: String
+        let isExpanded: Bool
     }
 
     private func deduplicatedNativeEvents(_ raw: [FfiProviderSubagentEvent]) -> [FfiProviderSubagentEvent] {
@@ -765,7 +771,7 @@ struct SubagentLineageStripView: View {
                                     }
                                 } label: {
                                     HStack(spacing: 5) {
-                                        OrbitSubagentAvatarView(
+                                        CachedSubagentAvatarView(
                                             seed: child.agentId,
                                             size: 18,
                                             assetOverride: childAvatars[child.agentId],

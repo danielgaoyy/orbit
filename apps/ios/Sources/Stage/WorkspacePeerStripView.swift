@@ -21,7 +21,8 @@ struct WorkspacePeerStripView: View {
     }
 
     private var conflictCount: Int {
-        store.activeWorkspaceConflictEvents.count
+        guard let workspace = activeWorkspace else { return 0 }
+        return store.cachedWorkspaceConflictCount(for: workspace.workspaceId, hostId: store.selectedHostId)
     }
 
     private var isCuratedWorkspace: Bool {
@@ -44,7 +45,13 @@ struct WorkspacePeerStripView: View {
         )
     }
 
+    private struct WorkspaceScope: Equatable {
+        let hostId: String?
+        let workspaceId: String?
+    }
+
     var body: some View {
+        let scope = WorkspaceScope(hostId: store.selectedHostId, workspaceId: activeWorkspace?.workspaceId)
         if shouldRenderStrip, let agent = activeAgent {
             VStack(spacing: 0) {
                 if let parentId = agent.parentAgentId, !parentId.isEmpty {
@@ -59,6 +66,10 @@ struct WorkspacePeerStripView: View {
                 OrbitHairline()
             }
             .background(palette.canvas)
+            .task(id: scope) {
+                guard let hostId = scope.hostId, let workspaceId = scope.workspaceId else { return }
+                store.scheduleWorkspaceEventsRefresh(for: workspaceId, hostId: hostId)
+            }
         }
     }
 
@@ -126,7 +137,8 @@ struct WorkspacePeerStripView: View {
     // MARK: - Workspace Switcher + Peer Tabs + Board & +Peer
 
     private func workspaceStripRow(agent: FfiAgentCard) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let conflictCount = conflictCount
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 // 1. Workspace Switcher Pill (Curated title or `待归类`)
                 Button {
@@ -221,7 +233,7 @@ struct WorkspacePeerStripView: View {
                 if let ws = activeWorkspace, isCuratedWorkspace || peers.count > 1 {
                     Button {
                         store.hapticLight()
-                        store.activeSheet = .spawnPeer(workspaceId: ws.workspaceId, hostId: store.selectedHostId)
+                        store.presentSheetSafely(.spawnPeer(workspaceId: ws.workspaceId, hostId: store.selectedHostId))
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "plus")
@@ -243,7 +255,7 @@ struct WorkspacePeerStripView: View {
                    (ws.isWorktree || activeAgent?.worktreeBranch != nil || peers.contains(where: { $0.worktreeBranch != nil })) {
                     Button {
                         store.hapticLight()
-                        store.activeSheet = .worktreeHandoff(workspaceId: ws.workspaceId)
+                        store.presentSheetSafely(.worktreeHandoff(workspaceId: ws.workspaceId))
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.triangle.swap")
@@ -541,13 +553,13 @@ struct WorkspacePeerStripView: View {
                     systemImage: "plus.rectangle.on.folder"
                 ) {
                     isWorkspaceSwitcherPresented = false
-                    store.activeSheet = .createWorkspace(
+                    store.presentSheetSafely(.createWorkspace(
                         hostId: store.selectedHostId,
                         projectRoot: projectRoot,
                         projectName: projectName,
                         isGitRepo: isGitRepo,
                         moveAgentId: agent.agentId
-                    )
+                    ))
                 }
 
                 if isCuratedWorkspace {

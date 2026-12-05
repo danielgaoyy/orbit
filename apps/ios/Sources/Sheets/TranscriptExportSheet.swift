@@ -12,8 +12,41 @@ struct TranscriptExportSheet: View {
     @State private var includeToolCalls: Bool = true
     @State private var includeTimestamps: Bool = true
     @State private var isExporting: Bool = false
-    @State private var exportedURL: URL? = nil
-    @State private var exportedInfo: FfiExportedTranscript? = nil
+    @State private var exportGeneration: UInt64 = 0
+    @State private var export: ExportResult?
+
+    private struct ExportScope: Equatable {
+        let hostId: String?
+        let agentId: String?
+        let options: FfiExportOptions
+    }
+
+    private struct ExportResult {
+        let scope: ExportScope
+        let generation: UInt64
+        let info: FfiExportedTranscript
+        let url: URL
+    }
+
+    private var exportScope: ExportScope {
+        ExportScope(
+            hostId: store.selectedHostId,
+            agentId: store.selectedAgentId,
+            options: FfiExportOptions(
+                format: format,
+                includeThinking: includeThinking,
+                includeToolCalls: includeToolCalls,
+                includeTimestamps: includeTimestamps
+            )
+        )
+    }
+
+    private var currentExport: ExportResult? {
+        guard !isExporting, let export, export.generation == exportGeneration,
+              export.scope == exportScope else { return nil }
+        return export
+    }
+
     @State private var exportError: String? = nil
     @State private var showCopiedBanner: Bool = false
 
@@ -65,7 +98,9 @@ struct TranscriptExportSheet: View {
                             .strokeBorder(palette.hairline, lineWidth: 0.5)
                     )
 
-                    if let info = exportedInfo, let url = exportedURL {
+                    if let result = currentExport {
+                        let info = result.info
+                        let url = result.url
                         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
                             HStack {
                                 Image(systemName: "doc.text.fill")
@@ -75,7 +110,11 @@ struct TranscriptExportSheet: View {
                                         .font(OrbitTypography.code(.semibold))
                                         .foregroundStyle(palette.fgPrimary)
                                         .lineLimit(1)
-                                    Text("\(info.turnCount) \(info.turnCount == 1 ? "turn" : "turns") · \(ByteCountFormatter.string(fromByteCount: Int64(info.byteLen), countStyle: .file))")
+                                    let turns = info.turnCount == 1
+                                        ? OrbitL10n.fmt("%llu turn", info.turnCount)
+                                        : OrbitL10n.fmt("%llu turns", info.turnCount)
+                                    let size = ByteCountFormatter.string(fromByteCount: Int64(info.byteLen), countStyle: .file)
+                                    Text("\(turns) · \(size)")
                                         .font(OrbitTypography.meta(.regular))
                                         .foregroundStyle(palette.fgMuted)
                                 }
@@ -96,6 +135,7 @@ struct TranscriptExportSheet: View {
                             .contentShape(Rectangle())
 
                             Button {
+                                guard currentExport?.generation == result.generation else { return }
                                 UIPasteboard.general.string = info.content
                                 store.hapticSuccess()
                                 store.showToast(OrbitL10n.tr("Copied transcript to clipboard"))
@@ -104,6 +144,7 @@ struct TranscriptExportSheet: View {
                                 }
                                 Task { @MainActor in
                                     try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                    guard exportGeneration == result.generation else { return }
                                     withAnimation(.easeIn(duration: 0.2)) {
                                         showCopiedBanner = false
                                     }
@@ -160,7 +201,7 @@ struct TranscriptExportSheet: View {
                             if isExporting {
                                 ProgressView().tint(palette.onPrimary)
                             }
-                            Text(exportedInfo == nil ? OrbitL10n.tr("Export Transcript") : OrbitL10n.tr("Refresh"))
+                            Text(currentExport == nil ? OrbitL10n.tr("Export Transcript") : OrbitL10n.tr("Refresh"))
                                 .font(OrbitTypography.subhead(.semibold))
                         }
                         .foregroundStyle(palette.onPrimary)
@@ -184,12 +225,17 @@ struct TranscriptExportSheet: View {
                 }
             }
             .onAppear {
+                let activeDirectory = export?.url.deletingLastPathComponent()
+                Task.detached(priority: .utility) {
+                    Self.cleanStaleExports(excluding: activeDirectory)
+                }
                 runExport()
             }
-            .onChange(of: format) { _ in runExport() }
-            .onChange(of: includeThinking) { _ in runExport() }
-            .onChange(of: includeToolCalls) { _ in runExport() }
-            .onChange(of: includeTimestamps) { _ in runExport() }
+            .onChange(of: exportScope) { _ in runExport() }
+            .onDisappear {
+                exportGeneration &+= 1
+                isExporting = false
+            }
         }
     }
 
@@ -208,45 +254,105 @@ struct TranscriptExportSheet: View {
         .buttonStyle(.plain)
     }
 
-    private func runExport() {
-        if store.selectedAgentId == nil && (store.hasDemoStageOverlay || store.isDemoChatMode) {
-            isExporting = true
-            exportError = nil
-            let demoText = buildDemoTranscriptExport()
-            let ext = format == .json ? "json" : (format == .html ? "html" : "md")
-            let filename = "orbit-demo-transcript.\(ext)"
-            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-exports", isDirectory: true)
-            try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            let url = tempDir.appendingPathComponent(filename)
-            try? Data(demoText.utf8).write(to: url, options: [.atomic])
-            exportedInfo = FfiExportedTranscript(
-                suggestedFilename: filename,
-                mimeType: format == .json ? "application/json" : (format == .html ? "text/html" : "text/markdown"),
-                content: demoText,
-                turnCount: UInt64(max(1, store.stageState.agentStage?.turns.count ?? 1)),
-                byteLen: UInt64(demoText.utf8.count)
-            )
-            exportedURL = url
-            isExporting = false
-            return
+    nonisolated private static var exportsDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("orbit-exports", isDirectory: true)
+    }
+
+    nonisolated private static func cleanStaleExports(excluding activeDirectory: URL?) {
+        let manager = FileManager.default
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .contentModificationDateKey]
+        guard let entries = try? manager.contentsOfDirectory(
+            at: exportsDirectory, includingPropertiesForKeys: Array(resourceKeys), options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-300)
+        for directory in entries where directory != activeDirectory {
+            guard let values = try? directory.resourceValues(forKeys: resourceKeys),
+                  values.isDirectory == true,
+                  let modified = values.contentModificationDate, modified < cutoff else { continue }
+            try? manager.removeItem(at: directory)
         }
-        guard store.selectedAgentId != nil else { return }
-        isExporting = true
+    }
+
+    private func runExport() {
+        if let directory = export?.url.deletingLastPathComponent() {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        exportGeneration &+= 1
+        let generation = exportGeneration
+        let scope = exportScope
+        let canExportDemo = scope.agentId == nil && (store.hasDemoStageOverlay || store.isDemoChatMode)
+        export = nil
         exportError = nil
-        Task {
+        showCopiedBanner = false
+        isExporting = scope.agentId != nil || canExportDemo
+        guard isExporting else { return }
+
+        let demoTranscript: FfiExportedTranscript?
+        if canExportDemo {
+            let content = buildDemoTranscriptExport()
+            let ext = format == .json ? "json" : (format == .html ? "html" : "md")
+            demoTranscript = FfiExportedTranscript(
+                suggestedFilename: "orbit-demo-transcript.\(ext)",
+                mimeType: format == .json ? "application/json" : (format == .html ? "text/html" : "text/markdown"),
+                content: content,
+                turnCount: UInt64(max(1, store.stageState.agentStage?.turns.count ?? 1)),
+                byteLen: UInt64(content.utf8.count)
+            )
+        } else {
+            demoTranscript = nil
+        }
+
+        Task { @MainActor in
+            defer {
+                if generation == exportGeneration { isExporting = false }
+            }
+
+            let info: FfiExportedTranscript
+            if let demoTranscript {
+                info = demoTranscript
+            } else if let hostId = scope.hostId, let agentId = scope.agentId {
+                let options = scope.options
+                let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
+                    try core.exportAgentTranscript(hostId: hid, agentId: agentId, options: options)
+                }
+                guard generation == exportGeneration, scope == exportScope else { return }
+                switch outcome {
+                case let .success(transcript): info = transcript
+                case let .failure(error):
+                    exportError = error
+                    return
+                case .stale: return
+                }
+            } else {
+                exportError = OrbitL10n.tr("No host connected")
+                return
+            }
+
             do {
-                let result = try await store.exportActiveTranscript(
-                    format: format,
-                    includeThinking: includeThinking,
-                    includeToolCalls: includeToolCalls,
-                    includeTimestamps: includeTimestamps
-                )
-                exportedInfo = result.exported
-                exportedURL = result.fileURL
-                isExporting = false
+                let url = try await Task.detached(priority: .userInitiated) {
+                    // Keep the suggested filename while isolating each share from later exports.
+                    let dir = Self.exportsDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    let name = (info.suggestedFilename as NSString).lastPathComponent
+                    let safeName = name.isEmpty || name == "." || name == ".." || name == "/"
+                        ? "orbit-transcript.md" : name
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let url = dir.appendingPathComponent(safeName)
+                    do {
+                        try Data(info.content.utf8).write(to: url, options: [.atomic])
+                        return url
+                    } catch {
+                        try? FileManager.default.removeItem(at: dir)
+                        throw error
+                    }
+                }.value
+                guard generation == exportGeneration, scope == exportScope else {
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    return
+                }
+                export = ExportResult(scope: scope, generation: generation, info: info, url: url)
             } catch {
+                guard generation == exportGeneration, scope == exportScope else { return }
                 exportError = OrbitErrorFormatter.humanize(error)
-                isExporting = false
             }
         }
     }

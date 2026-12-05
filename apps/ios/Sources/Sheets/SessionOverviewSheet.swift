@@ -14,11 +14,11 @@ struct SessionOverviewSheet: View {
                 store: store,
                 onNavigateAction: { dismiss() }
             )
-            .navigationTitle("Session Overview")
+            .navigationTitle(OrbitL10n.tr("Session Overview"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                    Button(OrbitL10n.tr("Done")) { dismiss() }
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.primary)
                 }
@@ -34,6 +34,30 @@ struct SessionOverviewPanel: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var expandedTaskIds: Set<String> = []
+    @State private var renameTarget: RenameTarget?
+    @State private var isRenamePresented = false
+    @State private var renameTitle = ""
+    @State private var renameHandle = ""
+    @State private var pendingOutlineJump: OutlineItem?
+    @State private var outlineError: String?
+
+    private struct RenameTarget {
+        let hostId: String
+        let agentId: String
+    }
+
+    private struct OutlineItem: Identifiable, Equatable {
+        let turnKey: String?
+        let seq: UInt64?
+        let index: Int
+        let preview: String
+
+        var id: String {
+            if let seq, seq > 0 { return "seq-\(seq)" }
+            return turnKey ?? "prompt-\(index)"
+        }
+    }
+
 
     init(store: OrbitIosStore, onNavigateAction: (() -> Void)? = nil) {
         self.store = store
@@ -45,23 +69,31 @@ struct SessionOverviewPanel: View {
         stageState.agentStage?.insights
     }
 
-    private var turnOutlineItems: [(turnKey: String, index: Int, preview: String)] {
-        let turns = stageState.agentStage?.turns ?? []
-        return turns.enumerated().compactMap { idx, turn in
-            if case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt {
-                let source = OrbitAgentLogic.resolvedUserPromptText(
-                    displayText: displayText,
-                    slashDirective: slashDirective,
-                    rawText: text
-                )
-                let clean = source
-                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty {
-                    return (turn.key, idx + 1, clean)
-                }
+    private var isOutlinePartial: Bool {
+        stageState.effectiveHasOlderHistory
+            || (stageState.agentStage?.insights.outlinePrompts.isEmpty == true && stageState.windowStartTurnIndex > 0)
+    }
+
+    private var turnOutlineItems: [OutlineItem] {
+        guard let stage = stageState.agentStage else { return [] }
+        if !stage.insights.outlinePrompts.isEmpty {
+            return stage.insights.outlinePrompts.enumerated().map { index, prompt in
+                OutlineItem(turnKey: nil, seq: prompt.seq, index: index + 1, preview: prompt.preview)
             }
-            return nil
+        }
+        return stage.turns.enumerated().compactMap { index, turn in
+            guard case let .userPrompt(seq, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt else {
+                return nil
+            }
+            let source = OrbitAgentLogic.resolvedUserPromptText(
+                displayText: displayText, slashDirective: slashDirective, rawText: text
+            )
+            let preview = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !preview.isEmpty else { return nil }
+            return OutlineItem(
+                turnKey: turn.key, seq: seq,
+                index: Int(stageState.windowStartTurnIndex) + index + 1, preview: preview
+            )
         }
     }
 
@@ -74,6 +106,7 @@ struct SessionOverviewPanel: View {
     }
 
     var body: some View {
+        let outline = turnOutlineItems
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
                 if let agent = store.activeAgent {
@@ -86,8 +119,8 @@ struct SessionOverviewPanel: View {
 
                 quickActionsSection
 
-                if !turnOutlineItems.isEmpty {
-                    turnOutlineSection
+                if !outline.isEmpty {
+                    turnOutlineSection(outline)
                 }
 
                 if !backgroundTasks.isEmpty {
@@ -105,6 +138,97 @@ struct SessionOverviewPanel: View {
         .onAppear {
             store.refreshActiveSessionUsage()
         }
+        .alert(OrbitL10n.tr("Rename Session"), isPresented: $isRenamePresented, presenting: renameTarget) { target in
+            TextField(OrbitL10n.tr("Title"), text: $renameTitle)
+            TextField(OrbitL10n.tr("Handle"), text: $renameHandle)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(OrbitL10n.tr("Save")) { saveRename(target) }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(OrbitL10n.tr("Enter a new display name or handle."))
+        }
+        .task(id: pendingOutlineJump) {
+            guard let item = pendingOutlineJump else { return }
+            await jumpToOutlineItem(item)
+        }
+        .onChange(of: store.hostSelectionEpoch) { _ in resetSessionActions() }
+        .onChange(of: store.selectedAgentId) { _ in resetSessionActions() }
+    }
+
+    private func resetSessionActions() {
+        pendingOutlineJump = nil
+        outlineError = nil
+        isRenamePresented = false
+        renameTarget = nil
+    }
+
+    private func saveRename(_ target: RenameTarget) {
+        guard target.hostId == store.selectedHostId, target.agentId == store.selectedAgentId else { return }
+        let title = renameTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handle = renameHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+        guard !title.isEmpty || !handle.isEmpty else { return }
+        store.updateAgentIdentity(
+            hostId: target.hostId,
+            agentId: target.agentId,
+            handle: handle.isEmpty ? nil : handle,
+            title: title.isEmpty ? nil : title,
+            lockHandle: !handle.isEmpty,
+            lockTitle: !title.isEmpty
+        )
+    }
+
+    private func jumpToOutlineItem(_ item: OutlineItem) async {
+        guard let hostId = store.selectedHostId, let agentId = store.selectedAgentId else {
+            outlineError = OrbitL10n.tr("No session selected")
+            pendingOutlineJump = nil
+            return
+        }
+        let generation = store.stageSelectionGeneration
+        func isCurrent() -> Bool {
+            !Task.isCancelled && pendingOutlineJump == item && store.stageSelectionGeneration == generation
+                && store.selectedHostId == hostId && store.selectedAgentId == agentId
+        }
+
+        while isCurrent() {
+            if let stage = stageState.agentStage, stage.hostId == hostId, stage.agent?.agentId == agentId,
+               let turn = stage.turns.first(where: { turn in
+                   if let key = item.turnKey { return turn.key == key }
+                   guard let seq = item.seq, seq > 0 else { return false }
+                   if case let .userPrompt(promptSeq, _, _, _, _, _, _, _, _)? = turn.userPrompt {
+                       return promptSeq == seq
+                   }
+                   return turn.anchorSeq == seq
+               }) {
+                store.keepStageScrolledToTop = false
+                store.jumpToTurnKey = turn.key
+                pendingOutlineJump = nil
+                onNavigateAction?()
+                return
+            }
+
+            guard let seq = item.seq, seq > 0,
+                  seq < stageState.effectiveOldestLoadedSeq,
+                  stageState.effectiveHasOlderHistory else { break }
+            let oldest = stageState.effectiveOldestLoadedSeq
+            let result = await store.loadOlderStagePrependParity(localPageSize: 40, remoteEventStep: 200)
+            guard isCurrent() else { return }
+            if stageState.effectiveOldestLoadedSeq < oldest { continue }
+            if result == .fallbackDispatched || (result == .skipped && stageState.isLoadingOlderTurns) {
+                for _ in 0..<20 {
+                    do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                    guard isCurrent() else { return }
+                    if stageState.effectiveOldestLoadedSeq < oldest { break }
+                }
+                if stageState.effectiveOldestLoadedSeq < oldest { continue }
+            }
+            break
+        }
+
+        guard isCurrent() else { return }
+        pendingOutlineJump = nil
+        outlineError = OrbitL10n.tr("Could not load this turn. Tap it to retry.")
     }
 
     private func sessionUsageCard(_ usage: SessionUsage) -> some View {
@@ -116,11 +240,11 @@ struct SessionOverviewPanel: View {
 
             let totalInputTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
             HStack(spacing: OrbitSpacing.md) {
-                usageMetric(label: "Turns", value: "\(usage.turns)")
+                usageMetric(label: OrbitL10n.tr("Turns"), value: "\(usage.turns)")
                 OrbitHairline(axis: .vertical).frame(height: 26)
-                usageMetric(label: "In / Out", value: "\(formatTokenCount(totalInputTokens)) / \(formatTokenCount(usage.outputTokens))")
+                usageMetric(label: OrbitL10n.tr("In / Out"), value: "\(formatTokenCount(totalInputTokens)) / \(formatTokenCount(usage.outputTokens))")
                 OrbitHairline(axis: .vertical).frame(height: 26)
-                usageMetric(label: "Est. Cost", value: String(format: "$%.3f", usage.estimatedCostUsd))
+                usageMetric(label: OrbitL10n.tr("Est. Cost"), value: String(format: "$%.3f", usage.estimatedCostUsd))
             }
             .padding(OrbitSpacing.md)
             .frame(maxWidth: .infinity)
@@ -160,7 +284,7 @@ struct SessionOverviewPanel: View {
             HStack(spacing: 8) {
                 OrbitProviderIcon(provider: agent.provider, size: 15)
 
-                Text(agent.title.isEmpty ? "Untitled Session" : agent.title)
+                Text(agent.title.isEmpty ? OrbitL10n.tr("Untitled Session") : agent.title)
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(2)
@@ -168,34 +292,36 @@ struct SessionOverviewPanel: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    store.summarizeAgent(agent.agentId)
+                    store.summarizeAgent(agent.agentId, hostId: store.selectedHostId)
                 } label: {
                     Image(systemName: "sparkles")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.accentViolet)
                         .frame(width: 30, height: 30)
                         .background(palette.accentViolet.opacity(0.12), in: Circle())
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("AI Summarize Session")
+                .accessibilityLabel(OrbitL10n.tr("AI Summarize Session"))
 
                 if let hid = store.selectedHostId {
                     Button {
-                        store.renameTarget = .agent(
-                            hostId: hid,
-                            agentId: agent.agentId,
-                            currentTitle: agent.title,
-                            currentHandle: agent.handle
-                        )
+                        renameTarget = RenameTarget(hostId: hid, agentId: agent.agentId)
+                        renameTitle = agent.title
+                        renameHandle = agent.handle ?? ""
+                        isRenamePresented = true
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
                             .frame(width: 30, height: 30)
                             .background(palette.subtleFill, in: Circle())
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Rename Session")
+                    .accessibilityLabel(OrbitL10n.tr("Rename Session"))
                 }
             }
 
@@ -241,23 +367,37 @@ struct SessionOverviewPanel: View {
         }
     }
 
-    private var turnOutlineSection: some View {
+    private func turnOutlineSection(_ items: [OutlineItem]) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
             Text(OrbitL10n.tr("Turn Outline"))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
 
-            VStack(spacing: 0) {
-                ForEach(Array(turnOutlineItems.enumerated()), id: \.element.turnKey) { idx, item in
+            if isOutlinePartial {
+                Text(OrbitL10n.tr("Showing loaded history"))
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 4)
+                    .accessibilityHint(OrbitL10n.tr("Load older messages in the stage to view earlier prompts."))
+            }
+
+            if let outlineError {
+                Text(outlineError)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.warning)
+                    .padding(.horizontal, 4)
+            }
+
+            LazyVStack(spacing: 0) {
+                ForEach(items) { item in
                     Button {
                         store.hapticLight()
-                        store.keepStageScrolledToTop = false
-                        store.jumpToTurnKey = item.turnKey
-                        onNavigateAction?()
+                        outlineError = nil
+                        pendingOutlineJump = item
                     } label: {
                         HStack(spacing: OrbitSpacing.sm) {
-                            Text("#\(item.index)")
+                            Text(isOutlinePartial ? "…" : "#\(item.index)")
                                 .font(OrbitTypography.code(.semibold))
                                 .foregroundStyle(palette.primary)
                                 .frame(minWidth: 26, alignment: .leading)
@@ -269,9 +409,13 @@ struct SessionOverviewPanel: View {
 
                             Spacer(minLength: OrbitSpacing.xs)
 
-                            Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
+                            if pendingOutlineJump == item {
+                                OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
+                            } else {
+                                Image(systemName: "arrow.up.forward")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
                         }
                         .padding(.horizontal, OrbitSpacing.md)
                         .frame(minHeight: OrbitSpacing.hitTarget)
@@ -279,7 +423,7 @@ struct SessionOverviewPanel: View {
                     }
                     .buttonStyle(.plain)
 
-                    if idx < turnOutlineItems.count - 1 {
+                    if item.id != items.last?.id {
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
                     }
                 }
@@ -315,16 +459,16 @@ struct SessionOverviewPanel: View {
         let btwCount = store.activeSideQuestions.count
 
         return VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text("Workspace Tools")
+            Text(OrbitL10n.tr("Workspace Tools"))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
                 actionRow(
-                    title: "Diff Review",
+                    title: OrbitL10n.tr("Diff Review"),
                     icon: "arrow.left.arrow.right",
-                    badge: diff.fileCount > 0 ? "\(diff.fileCount) files (+\(diff.additions) -\(diff.deletions))" : nil
+                    badge: diff.fileCount > 0 ? OrbitL10n.fmt("%d files (+%d -%d)", diff.fileCount, diff.additions, diff.deletions) : nil
                 ) {
                     onNavigateAction?()
                     store.openGitDiff()
@@ -333,7 +477,7 @@ struct SessionOverviewPanel: View {
                 OrbitHairline().padding(.leading, 44)
 
                 actionRow(
-                    title: "Files Explorer",
+                    title: OrbitL10n.tr("Files Explorer"),
                     icon: "folder",
                     badge: fileCount > 0 ? "\(fileCount)" : nil
                 ) {
@@ -344,9 +488,9 @@ struct SessionOverviewPanel: View {
                 OrbitHairline().padding(.leading, 44)
 
                 actionRow(
-                    title: "Terminal",
+                    title: OrbitL10n.tr("Terminal"),
                     icon: "terminal",
-                    badge: terminalCount > 0 ? "\(terminalCount) active" : nil
+                    badge: terminalCount > 0 ? OrbitL10n.fmt("%d active", terminalCount) : nil
                 ) {
                     onNavigateAction?()
                     store.openTerminal()
@@ -391,12 +535,12 @@ struct SessionOverviewPanel: View {
                     OrbitHairline().padding(.leading, 44)
 
                     actionRow(
-                        title: "Mission Board",
+                        title: OrbitL10n.tr("Mission Board"),
                         icon: "doc.richtext",
                         badge: ws.boardRevision > 0 ? "v\(ws.boardRevision)" : nil
                     ) {
                         onNavigateAction?()
-                        store.openWorkspaceBoard(workspaceId: ws.workspaceId)
+                        store.openWorkspaceBoard(workspaceId: ws.workspaceId, hostId: store.selectedHostId)
                     }
                 }
             }
@@ -453,7 +597,7 @@ struct SessionOverviewPanel: View {
 
     private var backgroundTasksSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text("Background Tasks (\(backgroundTasks.count))")
+            Text(OrbitL10n.fmt("Background Tasks (%d)", backgroundTasks.count))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
@@ -546,7 +690,7 @@ struct SessionOverviewPanel: View {
                         onNavigateAction?()
                         store.openWorkspaceFiles(initialPath: logPath)
                     } label: {
-                        Label("Open Log", systemImage: "doc.text")
+                        Label(OrbitL10n.tr("Open Log"), systemImage: "doc.text")
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.primary)
                     }
@@ -559,7 +703,7 @@ struct SessionOverviewPanel: View {
                     Button {
                         store.stopBackgroundTask(task)
                     } label: {
-                        Label("Stop Task", systemImage: "stop.circle")
+                        Label(OrbitL10n.tr("Stop Task"), systemImage: "stop.circle")
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.danger)
                     }
@@ -580,7 +724,7 @@ struct SessionOverviewPanel: View {
 
     private var touchedFilesSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text("Touched Files (\(touchedFiles.count))")
+            Text(OrbitL10n.fmt("Touched Files (%d)", touchedFiles.count))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
@@ -648,9 +792,9 @@ struct SessionOverviewPanel: View {
 
     private func actionLabel(_ action: FfiSessionTouchedFileAction) -> String {
         switch action {
-        case .created: return "New"
-        case .edited: return "Edited"
-        case .read: return "Read"
+        case .created: return OrbitL10n.tr("New")
+        case .edited: return OrbitL10n.tr("Edited")
+        case .read: return OrbitL10n.tr("Read")
         }
     }
 }

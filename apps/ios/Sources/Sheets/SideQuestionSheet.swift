@@ -1,70 +1,67 @@
+import Combine
 import SwiftUI
 import UIKit
 
 /// Desktop `/btw` Side Question experience — non-blocking read-only side Q&A
 /// with quick prompts, streaming Markdown rendering, Copy, and "Send to main chat".
 struct SideQuestionSheet: View {
-    @ObservedObject var store: OrbitIosStore
+    let store: OrbitIosStore
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.orbitPalette) private var palette
 
     var body: some View {
         NavigationStack {
             SideQuestionPanel(
                 store: store,
                 onPromoteToComposer: { entry in
+                    let scope = store.activeSideQuestionScopeKey
                     dismiss()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        guard store.activeSideQuestionScopeKey == scope else { return }
                         store.promoteSideQuestionToComposer(entry)
                     }
-                }
+                },
+                onDismiss: { dismiss() }
             )
             .navigationTitle("Side Question (/btw)")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if !store.activeSideQuestions.isEmpty {
-                    ToolbarItem(placement: .topBarLeading) {
-                        HStack(spacing: 12) {
-                            Button("Clear") {
-                                store.clearSideQuestions()
-                            }
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgSecondary)
-
-                            Menu {
-                                Button("Same Directory") {
-                                    dismiss()
-                                    store.promoteSideQuestionToSession(worktree: false)
-                                }
-                                Button("New Git Worktree") {
-                                    dismiss()
-                                    store.promoteSideQuestionToSession(worktree: true)
-                                }
-                            } label: {
-                                Label("Promote", systemImage: "arrow.up.right.square")
-                                    .font(OrbitTypography.meta(.medium))
-                                    .foregroundStyle(palette.primary)
-                            }
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.primary)
-                }
-            }
         }
     }
 }
 
 struct SideQuestionPanel: View {
-    @ObservedObject var store: OrbitIosStore
-    var onPromoteToComposer: ((SideQuestionEntry) -> Void)? = nil
+    let store: OrbitIosStore
+    @ObservedObject private var sideQuestionState: OrbitSideQuestionState
+    private let onPromoteToComposer: ((SideQuestionEntry) -> Void)?
+    private let onDismiss: (() -> Void)?
 
     @Environment(\.orbitPalette) private var palette
-    @State private var draftInput: String = ""
+    @State private var scopeKey: String
+    @State private var draftInput: String
+    @State private var scrollMetrics = SideQuestionScrollMetrics()
+    @State private var isPinnedToBottom = true
+    @Namespace private var scrollSpace
+
+    init(
+        store: OrbitIosStore,
+        onPromoteToComposer: ((SideQuestionEntry) -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.store = store
+        self.onPromoteToComposer = onPromoteToComposer
+        self.onDismiss = onDismiss
+        self._sideQuestionState = ObservedObject(wrappedValue: store.sideQuestionState)
+        let key = store.activeSideQuestionScopeKey
+        self._scopeKey = State(initialValue: key)
+        self._draftInput = State(initialValue: store.sideQuestionDraft(for: key))
+    }
+
+    private var scopeChanges: some Publisher<String, Never> {
+        store.$selectedHostId.combineLatest(store.$selectedAgentId, store.$activeCwd)
+            .map { host, agent, cwd in "\(host ?? "none")::\(agent ?? "draft::" + cwd)" }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+    }
 
     private let quickPrompts: [String] = [
         "Summarize the current task state and next steps",
@@ -74,7 +71,7 @@ struct SideQuestionPanel: View {
     ]
 
     private var entries: [SideQuestionEntry] {
-        store.activeSideQuestions
+        sideQuestionState.entries(for: scopeKey)
     }
 
     var body: some View {
@@ -93,14 +90,42 @@ struct SideQuestionPanel: View {
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, OrbitSpacing.md)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: entries.count) { _ in
-                    if let last = entries.last {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: SideQuestionScrollKey.self,
+                                value: SideQuestionScrollMetrics(
+                                    content: geo.frame(in: .named(scrollSpace))
+                                )
+                            )
                         }
                     }
+                    .id(scopeKey)
+                }
+                .coordinateSpace(name: scrollSpace)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: SideQuestionScrollKey.self,
+                            value: SideQuestionScrollMetrics(viewportHeight: geo.size.height)
+                        )
+                    }
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onPreferenceChange(SideQuestionScrollKey.self) { metrics in
+                    guard let content = metrics.content, let height = metrics.viewportHeight else { return }
+                    let grew = content.height > (scrollMetrics.content?.height ?? 0)
+                    let shrank = height < (scrollMetrics.viewportHeight ?? height)
+                    scrollMetrics = metrics
+
+                    if isPinnedToBottom && (grew || shrank) && !entries.isEmpty {
+                        proxy.scrollTo(scopeKey, anchor: .bottom)
+                    } else if !grew && !shrank {
+                        isPinnedToBottom = content.maxY <= height + 24
+                    }
+                }
+                .onChange(of: scopeKey) { key in
+                    proxy.scrollTo(key, anchor: .bottom)
                 }
             }
 
@@ -109,16 +134,74 @@ struct SideQuestionPanel: View {
         }
         .background(palette.canvas.ignoresSafeArea())
         .onAppear {
-            draftInput = store.sideQuestionDraft(for: store.activeSideQuestionScopeKey)
+            rebindDraft(to: store.activeSideQuestionScopeKey)
+        }
+        .onReceive(scopeChanges) { key in
+            guard scopeKey != key, store.activeSideQuestionScopeKey == key else { return }
+            scopeKey = key
+            draftInput = store.sideQuestionDraft(for: key)
+            scrollMetrics = SideQuestionScrollMetrics()
+            isPinnedToBottom = true
+        }
+        .onChange(of: scopeKey) { key in
+            guard store.activeSideQuestionScopeKey == key else { return }
             store.hydrateAndWarmSideQuestion()
         }
-        .onChange(of: draftInput) { val in
-            store.setSideQuestionDraft(val, for: store.activeSideQuestionScopeKey)
+        .toolbar {
+            if let onDismiss {
+                if !entries.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HStack(spacing: 12) {
+                            Button("Clear") {
+                                guard store.activeSideQuestionScopeKey == scopeKey else { return }
+                                store.clearSideQuestions()
+                            }
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+
+                            Menu {
+                                Button("Same Directory") { promoteToSession(worktree: false) }
+                                Button("New Git Worktree") { promoteToSession(worktree: true) }
+                            } label: {
+                                Label("Promote", systemImage: "arrow.up.right.square")
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.primary)
+                            }
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done", action: onDismiss)
+                        .font(OrbitTypography.subhead(.semibold))
+                        .foregroundStyle(palette.primary)
+                }
+            }
         }
     }
 
+    private func rebindDraft(to key: String) {
+        scopeKey = key
+        draftInput = store.sideQuestionDraft(for: key)
+        store.hydrateAndWarmSideQuestion()
+    }
+
+    private func promoteToSession(worktree: Bool) {
+        guard store.activeSideQuestionScopeKey == scopeKey else { return }
+        onDismiss?()
+        store.promoteSideQuestionToSession(worktree: worktree)
+    }
+
+    private func sendQuestion(_ text: String, scope: String) {
+        guard store.activeSideQuestionScopeKey == scope else { return }
+        let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        store.submitSideQuestion(question)
+        draftInput = store.sideQuestionDraft(for: scope)
+    }
+
     private var emptyStateView: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.md) {
+        let scope = scopeKey
+        return VStack(alignment: .leading, spacing: OrbitSpacing.md) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: "bubble.left.and.bubble.right")
@@ -142,7 +225,7 @@ struct SideQuestionPanel: View {
 
                 ForEach(quickPrompts, id: \.self) { prompt in
                     Button {
-                        store.submitSideQuestion(prompt)
+                        sendQuestion(prompt, scope: scope)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "sparkles")
@@ -214,13 +297,19 @@ struct SideQuestionPanel: View {
             }
 
             if !entry.answer.isEmpty {
-                let blocks = parseMarkdownPreview(markdown: entry.answer, streaming: entry.isStreaming)
-                RichMarkdownView(
-                    blocks: blocks,
-                    fallbackText: entry.answer,
-                    isStreaming: entry.isStreaming,
-                    workspaceCwd: store.activeCwd
-                )
+                if let blocks = entry.blocks {
+                    RichMarkdownView(
+                        blocks: blocks,
+                        fallbackText: entry.answer,
+                        isStreaming: entry.isStreaming,
+                        workspaceCwd: store.activeCwd
+                    )
+                } else {
+                    Text(entry.answer)
+                        .font(OrbitTypography.body(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                        .textSelection(.enabled)
+                }
 
                 if entry.isStreaming {
                     HStack(spacing: 6) {
@@ -251,6 +340,7 @@ struct SideQuestionPanel: View {
                             .foregroundStyle(palette.fgSecondary)
                     }
                     Button {
+                        guard store.activeSideQuestionScopeKey == scopeKey else { return }
                         store.promoteSideQuestionToSession(worktree: false)
                     } label: {
                         Label("Promote to Session to Edit", systemImage: "arrow.up.right")
@@ -293,6 +383,7 @@ struct SideQuestionPanel: View {
                     .buttonStyle(.plain)
 
                     Button {
+                        guard store.activeSideQuestionScopeKey == scopeKey else { return }
                         if let onPromoteToComposer {
                             onPromoteToComposer(entry)
                         } else {
@@ -320,10 +411,17 @@ struct SideQuestionPanel: View {
     }
 
     private var inputBar: some View {
+        let scope = scopeKey
         let isStreaming = entries.contains(where: { $0.isStreaming })
         let canSend = !draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isStreaming
         return HStack(spacing: OrbitSpacing.sm) {
-            TextField("Ask a read-only side question…", text: $draftInput, axis: .vertical)
+            TextField("Ask a read-only side question…", text: Binding(
+                get: { draftInput },
+                set: { text in
+                    store.setSideQuestionDraft(text, for: scope)
+                    if scopeKey == scope { draftInput = text }
+                }
+            ), axis: .vertical)
                 .lineLimit(1...4)
                 .font(OrbitTypography.body(.regular))
                 .foregroundStyle(palette.fgPrimary)
@@ -334,6 +432,7 @@ struct SideQuestionPanel: View {
 
             if isStreaming {
                 Button {
+                    guard store.activeSideQuestionScopeKey == scope else { return }
                     store.cancelSideQuestion()
                 } label: {
                     ZStack {
@@ -348,10 +447,7 @@ struct SideQuestionPanel: View {
                 .buttonStyle(.plain)
             } else {
                 Button {
-                    let q = draftInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !q.isEmpty else { return }
-                    draftInput = ""
-                    store.submitSideQuestion(q)
+                    sendQuestion(draftInput, scope: scope)
                 } label: {
                     ZStack {
                         Circle()
@@ -369,5 +465,21 @@ struct SideQuestionPanel: View {
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, OrbitSpacing.sm)
         .background(palette.canvas)
+    }
+}
+
+
+private struct SideQuestionScrollMetrics: Equatable {
+    var content: CGRect?
+    var viewportHeight: CGFloat?
+}
+
+private struct SideQuestionScrollKey: PreferenceKey {
+    static let defaultValue = SideQuestionScrollMetrics()
+
+    static func reduce(value: inout SideQuestionScrollMetrics, nextValue: () -> SideQuestionScrollMetrics) {
+        let next = nextValue()
+        value.content = next.content ?? value.content
+        value.viewportHeight = next.viewportHeight ?? value.viewportHeight
     }
 }

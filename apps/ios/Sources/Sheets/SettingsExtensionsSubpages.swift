@@ -67,7 +67,19 @@ struct OrbitSettingsMcpPage: View {
     @State private var selectedProjectCwd: String = ""
     @State private var togglingIds: Set<String> = []
     @State private var loadNonce: UInt64 = 0
-    @State private var loadedHostScopeKey: String = ""
+    @State private var requestGeneration: UInt64 = 0
+    @State private var loadedScope: ServerScope?
+
+    private struct ServerScope: Equatable {
+        let hostId: String
+        let rootEpoch: UInt64
+        let hostEpoch: UInt64
+        let cwd: String?
+    }
+
+    private var serverScope: ServerScope {
+        ServerScope(hostId: hostId, rootEpoch: rootEpoch, hostEpoch: store.hostSelectionEpoch, cwd: effectiveCwd)
+    }
 
     private var projectCwds: [String] {
         orbitCollectHostProjectCwds(store: store, hostId: hostId)
@@ -128,17 +140,22 @@ struct OrbitSettingsMcpPage: View {
                 await reloadServers(showSpinnerIfEmpty: false)
             }
         }
-        .task(id: "\(hostId)::\(rootEpoch)::\(includeProjectScope)::\(effectiveCwd ?? "")") {
-            let hostKey = "\(hostId)::\(rootEpoch)"
-            let switchedHost = loadedHostScopeKey != hostKey
-            if switchedHost {
-                loadedHostScopeKey = hostKey
+        .task(id: serverScope) {
+            let scope = serverScope
+            if loadedScope != scope {
+                requestGeneration &+= 1
+                loadedScope = scope
                 servers = []
                 togglingIds = []
                 errorMessage = nil
-                syncDefaultProjectCwd()
             }
-            await reloadServers(showSpinnerIfEmpty: switchedHost || servers.isEmpty)
+            await reloadServers(showSpinnerIfEmpty: servers.isEmpty)
+        }
+        .onDisappear {
+            requestGeneration &+= 1
+            loadNonce &+= 1
+            togglingIds = []
+            isLoading = false
         }
     }
 
@@ -258,28 +275,23 @@ struct OrbitSettingsMcpPage: View {
                 ))
                 .labelsHidden()
                 .tint(palette.direct)
+                .disabled(!togglingIds.isEmpty)
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 12)
     }
 
-    private func syncDefaultProjectCwd() {
-        let cwds = projectCwds
-        if !cwds.contains(selectedProjectCwd) {
-            selectedProjectCwd = cwds.first ?? ""
-        }
-    }
-
     private func reloadServers(showSpinnerIfEmpty: Bool) async {
         loadNonce &+= 1
         let nonce = loadNonce
+        let scope = serverScope
         if showSpinnerIfEmpty && servers.isEmpty {
             isLoading = true
         }
         errorMessage = nil
-        let outcome = await store.fetchExternalMcpServers(hostId: hostId, cwd: effectiveCwd)
-        guard loadNonce == nonce else { return }
+        let outcome = await store.fetchExternalMcpServers(hostId: scope.hostId, cwd: scope.cwd)
+        guard !Task.isCancelled, loadNonce == nonce, loadedScope == scope, serverScope == scope else { return }
         isLoading = false
         switch outcome {
         case .success(let items):
@@ -292,18 +304,23 @@ struct OrbitSettingsMcpPage: View {
     }
 
     private func toggleServer(_ server: FfiExternalMcpServerRecord, enabled: Bool) async {
-        guard !togglingIds.contains(server.id) else { return }
+        let scope = serverScope
+        let generation = requestGeneration
+        guard loadedScope == scope, togglingIds.isEmpty else { return }
         togglingIds.insert(server.id)
         OrbitHaptics.trigger(.selection)
         let outcome = await store.toggleExternalMcpServer(
-            hostId: hostId,
+            hostId: scope.hostId,
             serverId: server.id,
             enabled: enabled,
-            cwd: effectiveCwd
+            cwd: scope.cwd
         )
+        guard requestGeneration == generation, loadedScope == scope, serverScope == scope else { return }
         togglingIds.remove(server.id)
         switch outcome {
         case .success(let updated):
+            loadNonce &+= 1
+            isLoading = false
             servers = updated
             store.showToast(
                 enabled

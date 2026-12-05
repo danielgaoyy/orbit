@@ -9,10 +9,10 @@ struct DirectoryBrowserSheet: View {
     @State private var isEditingPath = false
     @State private var filterQuery = ""
     @State private var showHiddenDirectories = false
-    @State private var didRequestInitialListing = false
-    @State private var pendingRequestedPath: String? = nil
-    @State private var manualPathError: String? = nil
-    @State private var activeRequestScope: OrbitHostRequestScope? = nil
+    @State private var confirmedListing: FfiDirectoryListing?
+    @State private var listingGeneration: UInt64 = 0
+    @State private var isSubmittingManualPath = false
+    @State private var manualPathError: String?
     @FocusState private var isPathFieldFocused: Bool
 
     private var targetHostId: String? {
@@ -34,7 +34,7 @@ struct DirectoryBrowserSheet: View {
     }
 
     private var listing: FfiDirectoryListing? {
-        targetHostDetail?.directoryListing
+        confirmedListing ?? targetHostDetail?.directoryListing
     }
 
     private var initialTargetCwd: String {
@@ -90,7 +90,7 @@ struct DirectoryBrowserSheet: View {
         guard let hostId = targetHostId else { return nil }
         return store.projects.first { proj in
             proj.hostId == hostId
-                && proj.directories.contains { OrbitFormatters.arePathsEquivalent($0, currentPath) }
+                && proj.directories.contains { OrbitPathLogic.areCanonicalPathsEqual($0, currentPath) }
         }
     }
 
@@ -170,12 +170,7 @@ struct DirectoryBrowserSheet: View {
                         Button {
                             manualPathError = nil
                             store.clearError()
-                            let trimmed = manualPathInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let retryTarget: String? = (!trimmed.isEmpty && trimmed != "~")
-                                ? trimmed
-                                : (currentPath == "~" ? nil : currentPath)
-                            pendingRequestedPath = retryTarget
-                            browseDirectoryScoped(retryTarget)
+                            submitManualPath()
                         } label: {
                             Text(OrbitL10n.tr("Retry"))
                                 .font(OrbitTypography.meta(.semibold))
@@ -234,43 +229,31 @@ struct DirectoryBrowserSheet: View {
             }
         }
         .onAppear {
-            activeRequestScope = store.captureHostScope(hostId: targetHostId)
-            manualPathInput = initialTargetCwd
-            if !didRequestInitialListing {
-                didRequestInitialListing = true
-                if listing == nil {
-                    browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
-                }
+            manualPathInput = currentPath
+            if listing == nil {
+                browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
             }
         }
-        .onChange(of: store.directoryBrowserHostId) { _ in
-            activeRequestScope = store.captureHostScope(hostId: targetHostId)
-            pendingRequestedPath = nil
+        .onChange(of: targetHostId) { _ in
+            listingGeneration &+= 1
+            confirmedListing = nil
+            isSubmittingManualPath = false
             manualPathError = nil
             filterQuery = ""
             isEditingPath = false
             manualPathInput = initialTargetCwd
             browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
         }
-        .onChange(of: listing?.currentPath) { newPath in
-            if let scope = activeRequestScope, !store.isScopeCurrent(scope) {
-                return
-            }
-            if let path = newPath, !path.isEmpty {
-                if let requested = pendingRequestedPath {
-                    pendingRequestedPath = nil
-                    if !Self.isRequestedPathSatisfied(requested: requested, resolved: path) {
-                        manualPathError = OrbitL10n.fmt("Directory not found: %@", requested)
-                        manualPathInput = requested
-                        isEditingPath = true
-                        return
-                    }
-                }
-                manualPathError = nil
-                manualPathInput = path
-                isEditingPath = false
-            }
+        .onDisappear {
+            listingGeneration &+= 1
+            isSubmittingManualPath = false
         }
+    }
+
+    private func finishManualPath(_ path: String) {
+        manualPathError = nil
+        manualPathInput = path
+        isEditingPath = false
     }
 
     private static func isRequestedPathSatisfied(requested: String, resolved: String) -> Bool {
@@ -280,7 +263,7 @@ struct DirectoryBrowserSheet: View {
         if normReq.isEmpty || normReq == "~" || normReq == "~/" {
             return true
         }
-        if OrbitFormatters.arePathsEquivalent(normReq, normResp) {
+        if OrbitPathLogic.areCanonicalPathsEqual(normReq, normResp) {
             return true
         }
         let cleanReq = normReq.hasSuffix("/") && normReq.count > 1 ? String(normReq.dropLast()) : normReq
@@ -296,7 +279,7 @@ struct DirectoryBrowserSheet: View {
         }
         if cleanReq.hasPrefix("/") {
             let standardizedReq = (cleanReq as NSString).standardizingPath
-            if standardizedReq == cleanResp || OrbitFormatters.arePathsEquivalent(standardizedReq, cleanResp) {
+            if standardizedReq == cleanResp || OrbitPathLogic.areCanonicalPathsEqual(standardizedReq, cleanResp) {
                 return true
             }
         }
@@ -308,9 +291,43 @@ struct DirectoryBrowserSheet: View {
         return !respLooksLikeHome
     }
 
-    private func browseDirectoryScoped(_ path: String?) {
-        activeRequestScope = store.captureHostScope(hostId: targetHostId)
-        store.listRemoteDirectory(path, hostId: targetHostId)
+    private func browseDirectoryScoped(_ path: String?, manualPath: String? = nil) {
+        listingGeneration &+= 1
+        let generation = listingGeneration
+        manualPathError = nil
+        isSubmittingManualPath = manualPath != nil
+        guard let scope = store.captureHostScope(hostId: targetHostId) else {
+            manualPathError = OrbitL10n.tr("No host connected")
+            isSubmittingManualPath = false
+            return
+        }
+
+        Task {
+            let outcome = await store.listRemoteDirectoryConfirmed(path, hostId: scope.hostId)
+            guard generation == listingGeneration else { return }
+            isSubmittingManualPath = false
+            guard !Task.isCancelled, store.isScopeCurrent(scope), targetHostId == scope.hostId else { return }
+
+            switch outcome {
+            case let .success(snapshot):
+                confirmedListing = snapshot
+                if let manualPath, !Self.isRequestedPathSatisfied(requested: manualPath, resolved: snapshot.currentPath) {
+                    manualPathError = OrbitL10n.fmt("Directory not found: %@", manualPath)
+                    isEditingPath = true
+                } else if manualPath != nil || !isEditingPath {
+                    finishManualPath(snapshot.currentPath)
+                }
+            case let .failure(error):
+                manualPathError = error
+                if manualPath != nil {
+                    isEditingPath = true
+                } else if !isEditingPath {
+                    manualPathInput = path ?? "~"
+                }
+            case .stale:
+                return
+            }
+        }
     }
 
     // MARK: - Top Inline Breadcrumb Trail / Manual Path + Filter Controls (H-40)
@@ -323,7 +340,7 @@ struct DirectoryBrowserSheet: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
 
-                    TextField("/path/to/workspace", text: $manualPathInput)
+                    TextField(OrbitL10n.tr("/path/to/workspace"), text: $manualPathInput)
                         .font(OrbitTypography.code(.regular))
                         .foregroundStyle(palette.fgPrimary)
                         .textInputAutocapitalization(.never)
@@ -337,7 +354,7 @@ struct DirectoryBrowserSheet: View {
                     Button {
                         submitManualPath()
                     } label: {
-                        Text(OrbitL10n.tr("Go"))
+                        Text(isSubmittingManualPath ? OrbitL10n.tr("Waiting…") : OrbitL10n.tr("Go"))
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.onPrimary)
                             .padding(.horizontal, OrbitSpacing.md)
@@ -345,8 +362,14 @@ struct DirectoryBrowserSheet: View {
                             .background(palette.primary, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isSubmittingManualPath)
 
                     Button {
+                        if isSubmittingManualPath {
+                            listingGeneration &+= 1
+                            isSubmittingManualPath = false
+                        }
+                        manualPathError = nil
                         isEditingPath = false
                         isPathFieldFocused = false
                         manualPathInput = currentPath
@@ -522,16 +545,13 @@ struct DirectoryBrowserSheet: View {
     }
 
     private func submitManualPath() {
+        guard !isSubmittingManualPath else { return }
         let trimmed = manualPathInput.trimmingCharacters(in: .whitespacesAndNewlines)
         OrbitHaptics.trigger(.selection)
         filterQuery = ""
-        manualPathError = nil
-        pendingRequestedPath = (trimmed.isEmpty || trimmed == "~") ? nil : trimmed
-        browseDirectoryScoped(trimmed.isEmpty ? nil : trimmed)
         isPathFieldFocused = false
-        if pendingRequestedPath == nil {
-            isEditingPath = false
-        }
+        let pathToFetch = trimmed.isEmpty || trimmed == "~" ? nil : trimmed
+        browseDirectoryScoped(pathToFetch, manualPath: trimmed)
     }
 
     // MARK: - Grouped Folders Section
@@ -543,7 +563,7 @@ struct DirectoryBrowserSheet: View {
                     .font(OrbitTypography.meta(.medium))
                     .foregroundStyle(palette.fgMuted)
                 Spacer()
-                if let host = store.activeHost, store.hosts.count > 1 {
+                if let host = targetHost, store.hosts.count > 1 {
                     Text(host.displayName)
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
@@ -552,7 +572,7 @@ struct DirectoryBrowserSheet: View {
             .padding(.horizontal, OrbitSpacing.xs)
 
             VStack(spacing: 0) {
-                if listing == nil {
+                if listing == nil && manualPathError == nil {
                     HStack(spacing: OrbitSpacing.sm) {
                         OrbitSpinnerRingView(color: palette.fgSecondary, size: 14)
                         Text(OrbitL10n.tr("Loading directory…"))
@@ -595,7 +615,7 @@ struct DirectoryBrowserSheet: View {
                                     .truncationMode(.middle)
 
                                 if entry.isGitRepo {
-                                    Text("git")
+                                    Text(OrbitL10n.tr("git"))
                                         .font(.system(size: 10.5, weight: .medium))
                                         .foregroundStyle(palette.fgSecondary)
                                         .padding(.horizontal, 6)
@@ -637,7 +657,7 @@ struct DirectoryBrowserSheet: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(filteredRepos.enumerated()), id: \.element.path) { idx, repo in
-                    let isCurrent = OrbitFormatters.arePathsEquivalent(repo.path, currentPath)
+                    let isCurrent = OrbitPathLogic.areCanonicalPathsEqual(repo.path, currentPath)
                     Button {
                         OrbitHaptics.trigger(.selection)
                         store.startNewSessionDraft(cwd: repo.path, hostId: targetHostId)

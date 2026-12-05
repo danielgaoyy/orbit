@@ -146,100 +146,10 @@ public struct OrbitProviderIcon: View {
     }
 
     public var body: some View {
-        Canvas { context, canvasSize in
-            let scale = min(canvasSize.width, canvasSize.height) / 24.0
-            let dx = (canvasSize.width - 24.0 * scale) * 0.5
-            let dy = (canvasSize.height - 24.0 * scale) * 0.5
-
-            context.translateBy(x: dx, y: dy)
-            context.scaleBy(x: scale, y: scale)
-
-            switch provider {
-            case .codex:
-                let path = Path(Self.codexCGPath)
-                context.fill(
-                    path,
-                    with: .linearGradient(
-                        Gradient(stops: [
-                            .init(color: Color(hex: "#9E94FF"), location: 0.0),
-                            .init(color: Color(hex: "#6B8CFF"), location: 0.5),
-                            .init(color: Color(hex: "#3B43FF"), location: 1.0)
-                        ]),
-                        startPoint: CGPoint(x: 12, y: 0),
-                        endPoint: CGPoint(x: 12, y: 24)
-                    ),
-                    style: FillStyle(eoFill: true)
-                )
-
-            case .claudeCode:
-                let path = Path(Self.claudeCGPath)
-                context.fill(
-                    path,
-                    with: .color(Color(hex: "#D97757")),
-                    style: FillStyle(eoFill: false)
-                )
-
-            case .antigravity:
-                let clipPath = Path(Self.antigravityCGPath)
-                context.drawLayer { layer in
-                    layer.clip(to: clipPath)
-                    let fullRect = Path(CGRect(x: 0, y: 0, width: 24, height: 24))
-                    layer.fill(fullRect, with: .color(Color(hex: "#3186FF")))
-                    layer.fill(
-                        fullRect,
-                        with: .radialGradient(
-                            Gradient(stops: [
-                                .init(color: Color(hex: "#00B95C"), location: 0.0),
-                                .init(color: Color(hex: "#00B95C").opacity(0.82), location: 0.58),
-                                .init(color: Color(hex: "#00B95C").opacity(0.0), location: 1.0)
-                            ]),
-                            center: CGPoint(x: 2, y: 11),
-                            startRadius: 0,
-                            endRadius: 14
-                        )
-                    )
-                    layer.fill(
-                        fullRect,
-                        with: .radialGradient(
-                            Gradient(stops: [
-                                .init(color: Color(hex: "#FC413D"), location: 0.0),
-                                .init(color: Color(hex: "#FC413D").opacity(0.78), location: 0.55),
-                                .init(color: Color(hex: "#FC413D").opacity(0.0), location: 1.0)
-                            ]),
-                            center: CGPoint(x: 20, y: 6),
-                            startRadius: 0,
-                            endRadius: 13
-                        )
-                    )
-                    layer.fill(
-                        fullRect,
-                        with: .radialGradient(
-                            Gradient(stops: [
-                                .init(color: Color(hex: "#FFE432"), location: 0.0),
-                                .init(color: Color(hex: "#FBBC04").opacity(0.90), location: 0.55),
-                                .init(color: Color(hex: "#FBBC04").opacity(0.0), location: 1.0)
-                            ]),
-                            center: CGPoint(x: 10.5, y: 2),
-                            startRadius: 0,
-                            endRadius: 10.5
-                        )
-                    )
-                }
-
-            default:
-                let accent = OrbitPalette.light.providerAccent(provider)
-                context.fill(
-                    Path(ellipseIn: CGRect(x: 3, y: 3, width: 18, height: 18)),
-                    with: .color(accent)
-                )
-                context.fill(
-                    Path(ellipseIn: CGRect(x: 8.5, y: 8.5, width: 7, height: 7)),
-                    with: .color(Color.white.opacity(0.92))
-                )
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+        Image(uiImage: Self.uiImage(for: provider, size: size))
+            .resizable()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 
     // MARK: - Cached Static Vector Paths (24×24 ViewBox, exact Desktop SVGs)

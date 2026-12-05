@@ -7,6 +7,7 @@ struct OrbitMobileApp: App {
     @StateObject private var store = OrbitIosStore()
     @AppStorage("orbit.appearance") private var appearanceRaw: String = OrbitAppearanceMode.system.rawValue
     @State private var debugAppearanceOverride: OrbitAppearanceMode?
+    @State private var didEnterBackground = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var appearanceMode: OrbitAppearanceMode {
@@ -39,16 +40,17 @@ struct OrbitMobileApp: App {
                 store.applyLaunchArguments(CommandLine.arguments) { mode in
                     debugAppearanceOverride = mode
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) {
-                    OrbitSelectableTextView.prewarmTextSystemIfNeeded()
-                }
             }
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
             case .active:
-                store.onForeground()
+                if didEnterBackground {
+                    didEnterBackground = false
+                    store.onForeground()
+                }
             case .background:
+                didEnterBackground = true
                 store.onBackground()
             case .inactive:
                 break
@@ -70,10 +72,16 @@ private struct OrbitThemedRootContainer: View {
     }
 
     var body: some View {
-        AdaptiveWorkspaceShell(
-            store: store,
-            appearanceRaw: $appearanceRaw
-        )
+        Group {
+            if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+                ZStack {
+                    resolvedPalette.canvas.ignoresSafeArea()
+                    OrbitSpinnerRingView(color: resolvedPalette.primary, size: 22)
+                }
+            } else {
+                AnyView(AdaptiveWorkspaceShell(store: store, appearanceRaw: $appearanceRaw))
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(resolvedPalette.canvas.ignoresSafeArea())
         .environment(\.orbitPalette, resolvedPalette)

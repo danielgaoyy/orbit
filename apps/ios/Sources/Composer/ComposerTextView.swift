@@ -7,6 +7,18 @@ final class OrbitComposerUITextView: UITextView {
     var onBackspaceAtStart: (() -> Bool)?
     var onPasteImage: ((UIImage) -> Void)?
     var onLargeTextPaste: ((String) -> Void)?
+    var onWindowAttached: ((OrbitComposerUITextView) -> Void)?
+    var onLayout: ((OrbitComposerUITextView) -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onWindowAttached?(self) }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?(self)
+    }
 
     override func deleteBackward() {
         if selectedRange.location == 0,
@@ -112,8 +124,15 @@ struct ComposerTextView: UIViewRepresentable {
         view.onLargeTextPaste = onLargeTextPaste
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
-        context.coordinator.lastFocusNonce = focusNonce
-        context.coordinator.lastBlurNonce = blurNonce
+        let coordinator = context.coordinator
+        view.onWindowAttached = { [weak coordinator] view in
+            coordinator?.scheduleResponderUpdate(for: view)
+        }
+        view.onLayout = { [weak coordinator] view in
+            guard let coordinator,
+                  abs(view.bounds.width - coordinator.lastLayoutWidth) > 0.5 else { return }
+            coordinator.parent.updateScrollEnabledAndIntrinsicHeightIfNeeded(view, coordinator: coordinator)
+        }
         return view
     }
 
@@ -124,26 +143,7 @@ struct ComposerTextView: UIViewRepresentable {
         uiView.onLargeTextPaste = onLargeTextPaste
         uiView.tintColor = tintColor
 
-        if focusNonce != context.coordinator.lastFocusNonce {
-            context.coordinator.lastFocusNonce = focusNonce
-            if uiView.window != nil && !uiView.isFirstResponder {
-                DispatchQueue.main.async {
-                    if uiView.window != nil && !uiView.isFirstResponder {
-                        uiView.becomeFirstResponder()
-                    }
-                }
-            }
-        }
-        if blurNonce != context.coordinator.lastBlurNonce {
-            context.coordinator.lastBlurNonce = blurNonce
-            if uiView.isFirstResponder {
-                DispatchQueue.main.async {
-                    if uiView.isFirstResponder {
-                        uiView.resignFirstResponder()
-                    }
-                }
-            }
-        }
+        context.coordinator.scheduleResponderUpdate(for: uiView)
 
         // Never overwrite attributedText while Chinese/Japanese IME composition is active
         guard uiView.markedTextRange == nil else { return }
@@ -197,6 +197,7 @@ struct ComposerTextView: UIViewRepresentable {
     ) {
         let width = uiView.bounds.width
         guard width > 0 else { return }
+        coordinator.lastLayoutWidth = width
         let minHeight = ceil(Self.bodyFont.lineHeight) + 4
         let maxHeight = resolvedMaxHeight
         let contentHeight = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
@@ -223,17 +224,7 @@ struct ComposerTextView: UIViewRepresentable {
 
         let minHeight = ceil(Self.bodyFont.lineHeight) + 4
         let maxHeight = resolvedMaxHeight
-        let fitting: CGSize
-        if !uiView.isScrollEnabled {
-            fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        } else {
-            let measured = uiView.attributedText?.boundingRect(
-                with: CGSize(width: width, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                context: nil
-            ).size ?? CGSize(width: width, height: minHeight)
-            fitting = CGSize(width: width, height: measured.height + 4)
-        }
+        let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         let clamped = min(max(fitting.height, minHeight), maxHeight)
         return CGSize(width: width, height: clamped)
     }
@@ -262,12 +253,36 @@ struct ComposerTextView: UIViewRepresentable {
         var lastAppliedCGColor: CGColor? = nil
         var lastIntrinsicHeight: CGFloat = 0
         var lastResolvedMaxHeight: CGFloat = 0
-        var lastFocusNonce: Int = 0
-        var lastBlurNonce: Int = 0
+        var lastLayoutWidth: CGFloat = 0
+        private var lastHandledFocusNonce: Int = 0
+        private var lastHandledBlurNonce: Int
+        private var responderUpdateScheduled = false
         var isUpdatingProgrammatically: Bool = false
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
+            self.lastHandledBlurNonce = parent.blurNonce
+        }
+
+        func scheduleResponderUpdate(for view: OrbitComposerUITextView) {
+            guard view.window != nil, !responderUpdateScheduled,
+                  parent.focusNonce != lastHandledFocusNonce || parent.blurNonce != lastHandledBlurNonce else {
+                return
+            }
+            responderUpdateScheduled = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self else { return }
+                self.responderUpdateScheduled = false
+                guard let view, view.window != nil else { return }
+                if self.parent.blurNonce != self.lastHandledBlurNonce {
+                    self.lastHandledBlurNonce = self.parent.blurNonce
+                    self.lastHandledFocusNonce = self.parent.focusNonce
+                    if view.isFirstResponder { view.resignFirstResponder() }
+                } else if self.parent.focusNonce != self.lastHandledFocusNonce,
+                          view.isFirstResponder || view.becomeFirstResponder() {
+                    self.lastHandledFocusNonce = self.parent.focusNonce
+                }
+            }
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
@@ -297,12 +312,12 @@ struct ComposerTextView: UIViewRepresentable {
                 )
                 textView.typingAttributes = attrs
             }
-            let nextOffset = ComposerTextView.stringOffset(
-                fromUtf16Location: textView.selectedRange.location,
-                in: nextText
-            )
             DispatchQueue.main.async {
-                guard (textView.text ?? "") == nextText else { return }
+                guard textView.markedTextRange == nil, (textView.text ?? "") == nextText else { return }
+                let nextOffset = ComposerTextView.stringOffset(
+                    fromUtf16Location: textView.selectedRange.location,
+                    in: nextText
+                )
                 if self.parent.cursorOffset != nextOffset {
                     self.parent.cursorOffset = nextOffset
                 }
@@ -318,12 +333,13 @@ struct ComposerTextView: UIViewRepresentable {
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isUpdatingProgrammatically, textView.markedTextRange == nil else { return }
             let currentText = textView.text ?? ""
-            let nextOffset = ComposerTextView.stringOffset(
-                fromUtf16Location: textView.selectedRange.location,
-                in: currentText
-            )
             DispatchQueue.main.async {
-                guard textView.isFirstResponder, (textView.text ?? "") == currentText else { return }
+                guard textView.isFirstResponder, textView.markedTextRange == nil,
+                      (textView.text ?? "") == currentText else { return }
+                let nextOffset = ComposerTextView.stringOffset(
+                    fromUtf16Location: textView.selectedRange.location,
+                    in: currentText
+                )
                 if self.parent.cursorOffset != nextOffset {
                     self.parent.cursorOffset = nextOffset
                 }

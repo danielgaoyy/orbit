@@ -334,15 +334,16 @@ impl HostSessionHandle {
         F: FnMut(&WireMessage) -> bool,
     {
         let mut rx = self.subscribe();
-        self.send_wire(msg).await?;
-
         let deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, self.send_wire(msg))
+            .await
+            .map_err(|_| ClientCoreError::Handshake("rpc request timed out".into()))??;
+
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(ClientCoreError::Handshake("rpc request timed out".into()));
             }
-            match tokio::time::timeout(remaining, rx.recv()).await {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Ok(ClientInboundEvent::Wire(w))) => {
                     if matcher(&w) {
                         return Ok(w);
@@ -2110,6 +2111,34 @@ mod direct_auth_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn request_by_id_times_out_while_outbound_channel_is_full() {
+        let (handle, out) = HostSessionHandle::new_test_channel();
+        for _ in 0..out.max_capacity() {
+            handle
+                .send_wire(WireMessage::Ping { ts_ms: 0 })
+                .await
+                .expect("fill outbound channel");
+        }
+
+        let request_id = Uuid::new_v4();
+        let request = handle.request_by_id(
+            request_id,
+            WireMessage::GetFimConfig { request_id },
+            Duration::from_millis(20),
+            |msg| matches!(msg, WireMessage::FimConfigState { request_id: id, .. } if *id == request_id),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("RPC deadline should expire while the outbound channel is full");
+
+        assert!(matches!(
+            result,
+            Err(ClientCoreError::Handshake(message)) if message == "rpc request timed out"
+        ));
+        assert_eq!(out.len(), out.max_capacity());
+    }
 
     #[tokio::test]
     async fn concurrent_fim_reads_ignore_sibling_rpc_errors() {

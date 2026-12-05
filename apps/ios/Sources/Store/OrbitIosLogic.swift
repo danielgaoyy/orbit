@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 // MARK: - Path & File Target Logic
 
@@ -17,6 +20,16 @@ public enum OrbitPathLogic {
             result.removeLast()
         }
         return result
+    }
+
+    static func workspaceScopeKey(hostId: String, cwd: String) -> String {
+        "\(hostId)::\(normalizePath(cwd))"
+    }
+
+    public static func areCanonicalPathsEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = normalizePath(lhs)
+        let b = normalizePath(rhs)
+        return !a.isEmpty && a == b
     }
 
     /// Abbreviates `/Users/<name>`, `/home/<name>`, or `<Drive>:/Users/<name>` prefixes to `~`.
@@ -900,6 +913,11 @@ public enum OrbitComposerLogic {
                         || prev == 0x7B /* '{' */
                 }
                 if !validBoundary {
+                    // A path separator may belong to a mention such as @Sources/App.swift.
+                    if kind == .slash {
+                        idx -= 1
+                        continue
+                    }
                     return nil
                 }
 
@@ -1756,7 +1774,7 @@ public enum OrbitVoiceCommandLogic {
 
 // MARK: - Humanized Error Formatting
 
-public enum OrbitErrorFormatter {
+public enum OrbitErrorFormattingLogic {
     public static func humanize(_ error: Error) -> String {
         let reflected = String(reflecting: error)
         if let extracted = extractCoreDetail(from: reflected) {
@@ -2575,3 +2593,227 @@ public enum OrbitExternalLinkLogic {
     }
 }
 
+
+public enum OrbitModalQueueLogic {
+    public static func enqueue<T: Equatable>(
+        _ next: T, into queue: [T], currentlyPresented: T?, isDismissing: Bool
+    ) -> [T] {
+        if !isDismissing && currentlyPresented == next && queue.isEmpty { return queue }
+        if queue.last == next { return queue }
+        return queue + [next]
+    }
+
+    public static func dequeue<T>(from queue: [T]) -> (next: T?, remaining: [T]) {
+        (queue.first, Array(queue.dropFirst()))
+    }
+}
+
+public enum OrbitDateLogic {
+    public static func parseRfc3339EpochSeconds(_ raw: String) -> TimeInterval? {
+        var bytes = raw.utf8.makeIterator()
+        func digits(_ count: Int) -> Int? {
+            var value = 0
+            for _ in 0..<count {
+                guard let byte = bytes.next(), (48...57).contains(byte) else { return nil }
+                value = value * 10 + Int(byte - 48)
+            }
+            return value
+        }
+
+        guard let year = digits(4), bytes.next() == 45,
+              let month = digits(2), (1...12).contains(month), bytes.next() == 45,
+              let day = digits(2), let separator = bytes.next(), separator == 84 || separator == 116,
+              let hour = digits(2), hour < 24, bytes.next() == 58,
+              let minute = digits(2), minute < 60, bytes.next() == 58,
+              let second = digits(2), second < 60 else { return nil }
+        let leapYear = year.isMultiple(of: 4) && (!year.isMultiple(of: 100) || year.isMultiple(of: 400))
+        let monthLength: Int
+        switch month {
+        case 2: monthLength = leapYear ? 29 : 28
+        case 4, 6, 9, 11: monthLength = 30
+        default: monthLength = 31
+        }
+        guard (1...monthLength).contains(day) else { return nil }
+
+        var zone = bytes.next()
+        var fraction = 0.0
+        if zone == 46 {
+            var place = 0.1
+            zone = bytes.next()
+            guard let first = zone, (48...57).contains(first) else { return nil }
+            while let byte = zone, (48...57).contains(byte) {
+                fraction += Double(byte - 48) * place
+                place *= 0.1
+                zone = bytes.next()
+            }
+        }
+
+        let offset: Int
+        switch zone {
+        case 90, 122:
+            offset = 0
+        case 43, 45:
+            guard let hours = digits(2), hours < 24, bytes.next() == 58,
+                  let minutes = digits(2), minutes < 60 else { return nil }
+            offset = (hours * 3600 + minutes * 60) * (zone == 43 ? 1 : -1)
+        default:
+            return nil
+        }
+        guard bytes.next() == nil else { return nil }
+
+        // Hinnant's civil calendar conversion starts each year in March.
+        let adjustedYear = year - (month <= 2 ? 1 : 0)
+        let era = (adjustedYear >= 0 ? adjustedYear : adjustedYear - 399) / 400
+        let yearOfEra = adjustedYear - era * 400
+        let marchMonth = month + (month > 2 ? -3 : 9)
+        let dayOfYear = (153 * marchMonth + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        let days = era * 146_097 + dayOfEra - 719_468
+        return TimeInterval(days * 86_400 + hour * 3600 + minute * 60 + second - offset) + fraction
+    }
+}
+
+public struct OrbitDockBudgetAllocation: Equatable, Sendable {
+    public let decisionBudget: CGFloat
+    public let planShelfBudget: CGFloat
+    public let autocompleteBudget: CGFloat
+
+    public init(decisionBudget: CGFloat, planShelfBudget: CGFloat, autocompleteBudget: CGFloat) {
+        self.decisionBudget = decisionBudget
+        self.planShelfBudget = planShelfBudget
+        self.autocompleteBudget = autocompleteBudget
+    }
+}
+
+public enum OrbitDockLayoutLogic {
+    public static func allocateDockBudgets(
+        viewportHeight: CGFloat, composerHeight: CGFloat, veilHeight: CGFloat,
+        hasDecisions: Bool, hasPlanShelf: Bool, isAutocompleteActive: Bool = false
+    ) -> OrbitDockBudgetAllocation {
+        let height = max(0, viewportHeight)
+        let reservedStage = min(80, height * 0.25)
+        let rawAvailable = max(0, height - max(0, composerHeight) - max(0, veilHeight))
+        let availableWithStage = max(0, rawAvailable - reservedStage)
+        let decision: CGFloat
+        let shelf: CGFloat
+        let autocomplete: CGFloat
+        if isAutocompleteActive {
+            let decisionFloor = hasDecisions ? min(rawAvailable * 0.5, 72) : 0
+            let maxForAutocomplete = max(0, rawAvailable - decisionFloor)
+            autocomplete = min(maxForAutocomplete, min(176, max(min(96, maxForAutocomplete), height * 0.28)))
+            let remainingRaw = max(0, rawAvailable - autocomplete)
+            let remainingWithStage = max(0, availableWithStage - autocomplete)
+            if hasDecisions {
+                decision = min(remainingRaw, max(decisionFloor, min(height * 0.36, remainingWithStage)))
+                shelf = hasPlanShelf ? max(0, min(height * 0.18, remainingWithStage - decision)) : 0
+            } else {
+                decision = 0
+                shelf = hasPlanShelf ? max(0, min(height * 0.20, remainingWithStage)) : 0
+            }
+        } else {
+            autocomplete = 0
+            switch (hasDecisions, hasPlanShelf) {
+            case (true, true):
+                let decisionFloor = min(rawAvailable, 72)
+                let shelfThreshold: CGFloat = 44
+                let minComfortableDecision: CGFloat = 200
+                if availableWithStage >= minComfortableDecision + shelfThreshold {
+                    let preferredDecision = max(minComfortableDecision, availableWithStage * 0.72)
+                    let maxDecisionForShelf = availableWithStage - shelfThreshold
+                    decision = min(rawAvailable, min(maxDecisionForShelf, max(decisionFloor, preferredDecision)))
+                } else {
+                    let preferredDecision = max(min(224, rawAvailable), availableWithStage * 0.72)
+                    let decisionCap = max(availableWithStage, min(224, rawAvailable))
+                    decision = min(rawAvailable, max(decisionFloor, min(decisionCap, preferredDecision)))
+                }
+                shelf = max(0, min(height * 0.20, availableWithStage - decision))
+            case (true, false):
+                let decisionFloor = min(rawAvailable, 72)
+                let preferredDecision = max(min(224, rawAvailable), min(height * 0.46, availableWithStage))
+                let decisionCap = max(availableWithStage, min(224, rawAvailable))
+                decision = min(rawAvailable, max(decisionFloor, min(decisionCap, preferredDecision)))
+                shelf = 0
+            case (false, true):
+                decision = 0
+                shelf = min(height * 0.22, availableWithStage)
+            case (false, false):
+                decision = 0
+                shelf = 0
+            }
+        }
+        return .init(decisionBudget: decision, planShelfBudget: shelf, autocompleteBudget: autocomplete)
+    }
+
+    public static func computeTrailingDockClearance(dockHeight: CGFloat, veilHeight: CGFloat) -> CGFloat {
+        max(0, dockHeight) + max(0, veilHeight)
+    }
+
+    public static func shouldRestoreBottomAnchorAfterDockGrowth(
+        wasPinnedToBottom: Bool, oldDockHeight: CGFloat, newDockHeight: CGFloat
+    ) -> Bool {
+        wasPinnedToBottom && newDockHeight > oldDockHeight
+    }
+
+    public static func computeUnobscuredStageViewportHeight(totalHeight: CGFloat, dockHeight: CGFloat) -> CGFloat {
+        max(0, totalHeight - max(0, dockHeight))
+    }
+
+    public static func computeScrollToBottomPillVisibility(
+        hasRows: Bool, isBottomAnchorMounted: Bool,
+        unobscuredViewportHeight: CGFloat, minimumViewportHeight: CGFloat
+    ) -> Bool {
+        hasRows && !isBottomAnchorMounted && unobscuredViewportHeight >= minimumViewportHeight
+    }
+
+    public static func computeAutocompleteListHeight(
+        rowCount: Int, rowHeight: CGFloat, padding: CGFloat, maxHeight: CGFloat
+    ) -> (height: CGFloat, scrollEnabled: Bool) {
+        guard rowCount > 0 else { return (0, false) }
+        let contentHeight = CGFloat(rowCount) * max(0, rowHeight) + max(0, padding)
+        let cap = max(0, maxHeight)
+        return (min(contentHeight, cap), contentHeight > cap)
+    }
+}
+
+public enum OrbitAttachmentReadinessLogic {
+    public enum Attachment: Equatable {
+        case uploading, failed, ready
+    }
+
+    public struct Readiness: Equatable {
+        public let hasUploading: Bool
+        public let hasFailed: Bool
+        public var canSubmit: Bool { !hasUploading && !hasFailed }
+    }
+
+    public static func evaluateReadiness(attachments: [Attachment]) -> Readiness {
+        Readiness(hasUploading: attachments.contains(.uploading), hasFailed: attachments.contains(.failed))
+    }
+}
+
+public enum OrbitDraftMutationOrderLogic {
+    public static func isCurrent(generation: UInt64, latestGeneration: UInt64?) -> Bool {
+        generation == latestGeneration
+    }
+}
+
+public enum OrbitTokenReplacementLogic {
+    /// A UIKit-compatible UTF-16 range covering the complete mention around the caret.
+    public static func mentionRange(in text: String, caretUTF16Offset: Int) -> NSRange? {
+        guard caretUTF16Offset >= 0, caretUTF16Offset <= text.utf16.count,
+              let trigger = OrbitComposerLogic.findActiveTrigger(in: text, cursorUtf16Offset: caretUTF16Offset),
+              trigger.kind == .mention else { return nil }
+        let utf16 = text.utf16
+        let offset = utf16.index(utf16.startIndex, offsetBy: caretUTF16Offset)
+        guard let caret = String.Index(offset, within: text) else { return nil }
+        let delimiters = "[]{}()<>\"'`,;!?"
+        guard !trigger.query.contains(where: { delimiters.contains($0) }) else { return nil }
+
+        var end = caret
+        while end < text.endIndex, !text[end].isWhitespace, !delimiters.contains(text[end]) {
+            end = text.index(after: end)
+        }
+        let endOffset = end.utf16Offset(in: text)
+        return NSRange(location: trigger.rangeLocationUtf16, length: endOffset - trigger.rangeLocationUtf16)
+    }
+}

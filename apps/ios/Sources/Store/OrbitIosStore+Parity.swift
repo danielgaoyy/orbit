@@ -95,7 +95,7 @@ extension FfiPushPreferences {
 
 // MARK: - Global Overview Pending Decision Item
 
-public struct OrbitGlobalPendingDecision: Identifiable, Equatable {
+public struct OrbitGlobalPendingDecision: Identifiable, Equatable, Sendable {
     public let id: String
     public let hostId: String
     public let hostName: String
@@ -114,6 +114,38 @@ public struct OrbitGlobalPendingDecision: Identifiable, Equatable {
     public var isSafeForBatchAllow: Bool {
         !isQuestion && !isPlanApproval && (riskLevel == .low || riskLevel == .medium)
             && OrbitBatchApprovalLogic.permitsSingleAllowDecision(allowedDecisions)
+    }
+}
+
+struct OrbitDecisionSessionKey: Hashable, Sendable {
+    let hostId: String
+    let agentId: String
+}
+
+struct OrbitDecisionTarget: Equatable, Sendable {
+    struct Version: Equatable, Sendable {
+        let updatedAtRfc3339: String
+        let isAwaitingPermission: Bool
+    }
+    let version: Version
+    let hostName: String
+    let title: String
+}
+
+struct OrbitBackgroundDecisionEntry: Sendable {
+    let target: OrbitDecisionTarget
+    let items: [OrbitGlobalPendingDecision]
+
+    func withUpdatedLabels(_ next: OrbitDecisionTarget) -> Self {
+        guard next != target else { return self }
+        return Self(target: next, items: items.map { item in
+            OrbitGlobalPendingDecision(
+                id: item.id, hostId: item.hostId, hostName: next.hostName, agentId: item.agentId,
+                agentTitle: next.title, requestId: item.requestId, title: item.title, commandOrPath: item.commandOrPath,
+                toolName: item.toolName, argumentsJson: item.argumentsJson, allowedDecisions: item.allowedDecisions,
+                isPlanApproval: item.isPlanApproval, isQuestion: item.isQuestion, riskLevel: item.riskLevel
+            )
+        })
     }
 }
 
@@ -157,117 +189,170 @@ extension OrbitIosStore {
         cachedGlobalPendingDecisions
     }
 
-    /// Recomputes `cachedGlobalPendingDecisions` off the main thread when any background session awaits a decision.
-    public func refreshGlobalPendingDecisions() {
-        globalPendingDecisionsEpoch &+= 1
-        let epoch = globalPendingDecisionsEpoch
-        let hostsSnap = hosts
-        let selectedHost = selectedHostId
-        let selectedAgent = selectedAgentId
-        let activeTitle = activeAgent?.title ?? agentStage?.agent?.title ?? "Agent"
-        let activeStage = agentStage
-        let cachedDetails = hostDetailsByHostId
-        let coreRef = core
+    nonisolated private static func buildDecisionItems(
+        hostId: String, hostName: String, agentId: String, agentTitle: String,
+        pendingPermissions: [FfiTimelineItem], pendingQuestions: [FfiTimelineItem],
+        pendingPlanApproval: FfiPendingPlanApproval?
+    ) -> [OrbitGlobalPendingDecision] {
+        var out: [OrbitGlobalPendingDecision] = []
+        var seenKeys: Set<String> = []
+        for item in pendingPermissions {
+            guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _, planApproval, _, _) = item else { continue }
+            let key = "\(hostId)::\(agentId)::\(rid)"
+            guard seenKeys.insert(key).inserted else { continue }
+            let (toolName, argsJson): (String?, String?) = {
+                if case let .generic(tn, args) = detail { return (tn, args) }
+                return (nil, nil)
+            }()
+            let isPlan = planApproval != nil || pendingPlanApproval?.requestId == rid || OrbitPlanApprovalLogic.isPlanApprovalPermission(
+                title: title,
+                commandOrPath: cmdOrPath,
+                toolName: toolName,
+                argumentsJson: argsJson
+            )
+            let risk = OrbitBatchApprovalLogic.assessRisk(title: title, commandOrPath: cmdOrPath, toolName: toolName)
+            out.append(OrbitGlobalPendingDecision(
+                id: key,
+                hostId: hostId,
+                hostName: hostName,
+                agentId: agentId,
+                agentTitle: agentTitle,
+                requestId: rid,
+                title: title,
+                commandOrPath: cmdOrPath,
+                toolName: toolName,
+                argumentsJson: argsJson,
+                allowedDecisions: allowed,
+                isPlanApproval: isPlan,
+                isQuestion: false,
+                riskLevel: risk
+            ))
+        }
+        if let plan = pendingPlanApproval {
+            let key = "\(hostId)::\(agentId)::\(plan.requestId)"
+            if seenKeys.insert(key).inserted {
+                out.append(OrbitGlobalPendingDecision(
+                    id: key, hostId: hostId, hostName: hostName, agentId: agentId, agentTitle: agentTitle,
+                    requestId: plan.requestId, title: plan.planTitle ?? plan.title,
+                    commandOrPath: plan.planFilePath ?? "", toolName: nil, argumentsJson: nil,
+                    allowedDecisions: [], isPlanApproval: true, isQuestion: false, riskLevel: .high
+                ))
+            }
+        }
+        for item in pendingQuestions {
+            guard case let .questionRequest(_, rid, questions, _, _) = item else { continue }
+            let key = "\(hostId)::\(agentId)::q::\(rid)"
+            guard seenKeys.insert(key).inserted else { continue }
+            out.append(OrbitGlobalPendingDecision(
+                id: key,
+                hostId: hostId,
+                hostName: hostName,
+                agentId: agentId,
+                agentTitle: agentTitle,
+                requestId: rid,
+                title: questions.first?.header ?? OrbitL10n.tr("Input Requested"),
+                commandOrPath: questions.first?.question ?? "",
+                toolName: nil,
+                argumentsJson: nil,
+                allowedDecisions: [],
+                isPlanApproval: false,
+                isQuestion: true,
+                riskLevel: .high
+            ))
+        }
+        return out
+    }
 
-        let buildDecisionItems: @Sendable (
-            String,
-            String,
-            String,
-            String,
-            FfiAgentStage,
-            inout Set<String>,
-            inout [OrbitGlobalPendingDecision]
-        ) -> Void = { hostId, hostName, agentId, agentTitle, stage, seenKeys, out in
-            for item in stage.pendingPermissions {
-                guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _, planApproval, _, _) = item else { continue }
-                let key = "\(hostId)::\(agentId)::\(rid)"
-                guard seenKeys.insert(key).inserted else { continue }
-                let (toolName, argsJson): (String?, String?) = {
-                    if case let .generic(tn, args) = detail { return (tn, args) }
-                    return (nil, nil)
-                }()
-                let isPlan = planApproval != nil || OrbitPlanApprovalLogic.isPlanApprovalPermission(
-                    title: title,
-                    commandOrPath: cmdOrPath,
-                    toolName: toolName,
-                    argumentsJson: argsJson
+    func updateActivePendingDecisions(publishEvenIfUnchanged: Bool = false) {
+        let next: [OrbitGlobalPendingDecision]
+        if let hostId = selectedHostId, let agentId = selectedAgentId, let stage = agentStage,
+           agentStageHostId == hostId, stage.agent.map({ $0.agentId == agentId }) ?? true {
+            let hostName = hosts.first(where: { $0.hostId == hostId })?.displayName ?? hostId
+            next = Self.buildDecisionItems(
+                hostId: hostId, hostName: hostName, agentId: agentId,
+                agentTitle: activeAgent?.title ?? stage.agent?.title ?? "Agent",
+                pendingPermissions: stage.pendingPermissions, pendingQuestions: stage.pendingQuestions,
+                pendingPlanApproval: stage.pendingPlanApproval
+            )
+        } else {
+            next = []
+        }
+        guard publishEvenIfUnchanged || activePendingDecisionItems != next else { return }
+        activePendingDecisionItems = next
+        publishPendingDecisions()
+    }
+
+    private func publishPendingDecisions() {
+        let selected = OrbitDecisionSessionKey(hostId: selectedHostId ?? "", agentId: selectedAgentId ?? "")
+        let ordered = backgroundDecisionCache.keys.filter { $0 != selected }.sorted {
+            ($0.hostId, $0.agentId) < ($1.hostId, $1.agentId)
+        }
+        let next = activePendingDecisionItems + ordered.flatMap { backgroundDecisionCache[$0]?.items ?? [] }
+        if cachedGlobalPendingDecisions != next { cachedGlobalPendingDecisions = next }
+    }
+
+    private func backgroundDecisionTargets() -> [OrbitDecisionSessionKey: OrbitDecisionTarget] {
+        var targets: [OrbitDecisionSessionKey: OrbitDecisionTarget] = [:]
+        for host in hosts {
+            for agent in hostDetailsByHostId[host.hostId]?.agents ?? []
+                where agent.isAwaitingPermission && agent.archivedAtRfc3339 == nil {
+                if host.hostId == selectedHostId && agent.agentId == selectedAgentId { continue }
+                let key = OrbitDecisionSessionKey(hostId: host.hostId, agentId: agent.agentId)
+                targets[key] = OrbitDecisionTarget(
+                    version: .init(updatedAtRfc3339: agent.updatedAtRfc3339, isAwaitingPermission: agent.isAwaitingPermission),
+                    hostName: host.displayName, title: agent.title
                 )
-                let risk = OrbitBatchApprovalLogic.assessRisk(title: title, commandOrPath: cmdOrPath, toolName: toolName)
-                out.append(OrbitGlobalPendingDecision(
-                    id: key,
-                    hostId: hostId,
-                    hostName: hostName,
-                    agentId: agentId,
-                    agentTitle: agentTitle,
-                    requestId: rid,
-                    title: title,
-                    commandOrPath: cmdOrPath,
-                    toolName: toolName,
-                    argumentsJson: argsJson,
-                    allowedDecisions: allowed,
-                    isPlanApproval: isPlan,
-                    isQuestion: false,
-                    riskLevel: risk
-                ))
-            }
-            for item in stage.pendingQuestions {
-                guard case let .questionRequest(_, rid, questions, _, _) = item else { continue }
-                let key = "\(hostId)::\(agentId)::q::\(rid)"
-                guard seenKeys.insert(key).inserted else { continue }
-                out.append(OrbitGlobalPendingDecision(
-                    id: key,
-                    hostId: hostId,
-                    hostName: hostName,
-                    agentId: agentId,
-                    agentTitle: agentTitle,
-                    requestId: rid,
-                    title: questions.first?.header ?? OrbitL10n.tr("Input Requested"),
-                    commandOrPath: questions.first?.question ?? "",
-                    toolName: nil,
-                    argumentsJson: nil,
-                    allowedDecisions: [],
-                    isPlanApproval: false,
-                    isQuestion: true,
-                    riskLevel: .high
-                ))
             }
         }
+        return targets
+    }
 
-        var bgTargets: [(hostId: String, hostName: String, agentId: String, agentTitle: String)] = []
-        for host in hostsSnap {
-            let agents = cachedDetails[host.hostId]?.agents ?? []
-            for agent in agents where agent.isAwaitingPermission && agent.archivedAtRfc3339 == nil {
-                if host.hostId == selectedHost && agent.agentId == selectedAgent { continue }
-                bgTargets.append((host.hostId, host.displayName, agent.agentId, agent.title))
+    public func refreshGlobalPendingDecisions() {
+        let targets = backgroundDecisionTargets()
+        backgroundDecisionCache = backgroundDecisionCache.filter { targets[$0.key] != nil }
+        for (key, target) in targets {
+            if let previous = backgroundDecisionCache[key], previous.target.version == target.version,
+               previous.target != target {
+                backgroundDecisionCache[key] = previous.withUpdatedLabels(target)
             }
         }
-
-        var initialOut: [OrbitGlobalPendingDecision] = []
-        var initialSeen: Set<String> = []
-        if let hid = selectedHost, let aid = selectedAgent, let stage = activeStage {
-            let hostName = hostsSnap.first(where: { $0.hostId == hid })?.displayName ?? hid
-            buildDecisionItems(hid, hostName, aid, activeTitle, stage, &initialSeen, &initialOut)
-        }
-
-        guard !bgTargets.isEmpty, let coreRef else {
-            if cachedGlobalPendingDecisions != initialOut {
-                cachedGlobalPendingDecisions = initialOut
-            }
+        updateActivePendingDecisions(publishEvenIfUnchanged: true)
+        guard let core else { return }
+        if backgroundDecisionRefreshInFlight {
+            backgroundDecisionRefreshPending = true
             return
         }
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var fullOut = initialOut
-            var seen = initialSeen
-            for target in bgTargets {
-                let stage = coreRef.agentStage(hostId: target.hostId, agentId: target.agentId)
-                buildDecisionItems(target.hostId, target.hostName, target.agentId, target.agentTitle, stage, &seen, &fullOut)
-            }
-            Task { @MainActor [weak self] in
-                guard let self, self.globalPendingDecisionsEpoch == epoch else { return }
-                if self.cachedGlobalPendingDecisions != fullOut {
-                    self.cachedGlobalPendingDecisions = fullOut
+        let missing = targets.filter { backgroundDecisionCache[$0.key]?.target.version != $0.value.version }
+        guard !missing.isEmpty else { return }
+        backgroundDecisionRefreshInFlight = true
+        Task { [weak self] in
+            let fetched = await Task.detached(priority: .utility) {
+                return missing.map { key, target in
+                    let delta = core.agentStageDeltaRequest(req: FfiAgentStageDeltaRequest(
+                        hostId: key.hostId, agentId: key.agentId, sinceRevision: 0, sinceAuxRevision: nil,
+                        turnLimit: 1, sinceWindowStartTurnIndex: nil
+                    ))
+                    let items = Self.buildDecisionItems(
+                        hostId: key.hostId, hostName: target.hostName, agentId: key.agentId,
+                        agentTitle: target.title, pendingPermissions: delta.pendingPermissions,
+                        pendingQuestions: delta.pendingQuestions, pendingPlanApproval: delta.pendingPlanApproval
+                    )
+                    return (key, OrbitBackgroundDecisionEntry(target: target, items: items))
                 }
+            }.value
+            guard let self else { return }
+            self.backgroundDecisionRefreshInFlight = false
+            let current = self.backgroundDecisionTargets()
+            if self.core === core {
+                for (key, entry) in fetched {
+                    guard let target = current[key], target.version == entry.target.version else { continue }
+                    self.backgroundDecisionCache[key] = entry.withUpdatedLabels(target)
+                }
+            }
+            self.publishPendingDecisions()
+            if self.backgroundDecisionRefreshPending {
+                self.backgroundDecisionRefreshPending = false
+                self.refreshGlobalPendingDecisions()
             }
         }
     }
@@ -409,11 +494,7 @@ extension OrbitIosStore {
     public func setLiveActivitiesEnabled(_ enabled: Bool) {
         liveActivitiesEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "orbit.ios.liveActivitiesEnabled")
-        if !enabled {
-            OrbitLiveActivityManager.shared.endAllActivities()
-        } else {
-            syncLiveActivityFromFleetState()
-        }
+        syncLiveActivityFromFleetState()
     }
 
     public func requestPushPermissionsAndRegister() {
@@ -435,7 +516,7 @@ extension OrbitIosStore {
     public func handleApnsDeviceToken(_ tokenHex: String) {
         apnsDeviceTokenHex = tokenHex
         if let core {
-            _ = try? core.registerPushToken(platform: "apns", token: tokenHex)
+            coreWriteQueue.async { _ = try? core.registerPushToken(platform: "apns", token: tokenHex) }
         }
         registerPushDeviceAcrossOnlineHosts(deviceToken: tokenHex, liveActivityToken: liveActivityTokenHex)
     }
@@ -446,12 +527,20 @@ extension OrbitIosStore {
         #endif
     }
 
+    private func resolvePushDeviceId() async -> String {
+        if let pushDeviceIdTask { return await pushDeviceIdTask.value }
+        let task = Task.detached(priority: .utility) { OrbitKeychain.shared.stablePushDeviceId() }
+        pushDeviceIdTask = task
+        return await task.value
+    }
+
     public func handleLiveActivityPushToken(_ tokenHex: String) {
         liveActivityTokenHex = tokenHex
         guard let core else { return }
-        let deviceId = OrbitKeychain.shared.stablePushDeviceId()
         let onlineHosts = hosts.filter { OrbitFormatters.isHostOnline($0.connectionState) }
         Task { @MainActor [weak self] in
+            guard let self else { return }
+            let deviceId = await self.resolvePushDeviceId()
             let latestSnap: FfiPushDevicesSnapshot? = await Task.detached(priority: .utility) {
                 var snap: FfiPushDevicesSnapshot? = nil
                 for host in onlineHosts {
@@ -465,8 +554,8 @@ extension OrbitIosStore {
                 }
                 return snap
             }.value
-            if let latestSnap {
-                self?.pushDevicesSnapshot = latestSnap
+            if let latestSnap, self.core === core {
+                self.pushDevicesSnapshot = latestSnap
             }
         }
     }
@@ -485,23 +574,24 @@ extension OrbitIosStore {
 
     public func registerPushDeviceAcrossOnlineHosts(deviceToken: String, liveActivityToken: String?) {
         guard let core else { return }
-        let deviceId = OrbitKeychain.shared.stablePushDeviceId()
         let deviceName = UIDevice.current.name
         #if DEBUG
         let isSandbox = true
         #else
         let isSandbox = false
         #endif
-        let req = FfiRegisterPushDeviceRequest(
-            deviceId: deviceId,
-            platform: .apns,
-            deviceName: deviceName,
-            deviceToken: deviceToken,
-            sandbox: isSandbox,
-            liveActivityToken: liveActivityToken
-        )
         let onlineHosts = hosts.filter { OrbitFormatters.isHostOnline($0.connectionState) }
         Task { @MainActor [weak self] in
+            guard let self else { return }
+            let deviceId = await self.resolvePushDeviceId()
+            let req = FfiRegisterPushDeviceRequest(
+                deviceId: deviceId,
+                platform: .apns,
+                deviceName: deviceName,
+                deviceToken: deviceToken,
+                sandbox: isSandbox,
+                liveActivityToken: liveActivityToken
+            )
             let latestSnap: FfiPushDevicesSnapshot? = await Task.detached(priority: .utility) {
                 var snap: FfiPushDevicesSnapshot? = nil
                 for host in onlineHosts {
@@ -511,8 +601,8 @@ extension OrbitIosStore {
                 }
                 return snap
             }.value
-            if let latestSnap {
-                self?.pushDevicesSnapshot = latestSnap
+            if let latestSnap, self.core === core {
+                self.pushDevicesSnapshot = latestSnap
             }
         }
     }
@@ -559,97 +649,68 @@ extension OrbitIosStore {
     public func sendTestPushNotification() {
         guard let core, let hid = selectedHostId else { return }
         pushBusy = true
-        let deviceId = OrbitKeychain.shared.stablePushDeviceId()
         Task { @MainActor [weak self] in
+            guard let self else { return }
+            let deviceId = await self.resolvePushDeviceId()
             do {
                 let res: PushTestResultView = try await Task.detached(priority: .userInitiated) {
                     try core.testPushNotification(hostId: hid, deviceId: deviceId)
                 }.value
-                guard let self else { return }
+                guard self.core === core else { return }
                 self.pushBusy = false
                 self.hapticSuccess()
                 self.showToast("\(res.delivered)/\(res.attempted) · \(res.detail)")
             } catch {
-                self?.pushBusy = false
-                self?.lastError = OrbitErrorFormatter.humanize(error)
+                self.pushBusy = false
+                self.lastError = OrbitErrorFormatter.humanize(error)
             }
         }
     }
 
-    private static var lastLiveActivitySyncTime: CFTimeInterval = 0
-    private static var lastLiveActivitySignature: String = ""
-
     public func syncLiveActivityFromFleetState() {
-        let now = ProcessInfo.processInfo.systemUptime
+        syncLiveActivityFromFleetState(stageAgent: nil)
+    }
+
+    func syncLiveActivityFromFleetState(stageAgent: FfiAgentCard?) {
+        let manager = OrbitLiveActivityManager.shared
         guard liveActivitiesEnabled else {
-            if Self.lastLiveActivitySignature != "off" {
-                Self.lastLiveActivitySignature = "off"
-                OrbitLiveActivityManager.shared.endAllActivities()
-            }
+            manager.submitPresentation(.disabled)
             return
         }
-        let prioritySession: (host: FfiHostCard, agent: FfiAgentCard)? = {
-            if let host = activeHost, let agent = activeAgent,
-               (agent.isForegroundRunning || agent.isAwaitingPermission) {
-                return (host, agent)
+        let activeCard = stageAgent ?? activeAgent
+        let priority: (host: FfiHostCard, agent: FfiAgentCard)?
+        if let host = activeHost, let agent = activeCard,
+           agent.isForegroundRunning || agent.isAwaitingPermission || !activePendingDecisionItems.isEmpty {
+            priority = (host, agent)
+        } else {
+            priority = liveFleetSessions.first {
+                !($0.host.hostId == selectedHostId && $0.agent.agentId == selectedAgentId)
+                    && ($0.agent.isAwaitingPermission || $0.agent.isForegroundRunning)
             }
-            return liveFleetSessions.first(where: { $0.agent.isAwaitingPermission || $0.agent.isForegroundRunning })
+        }
+        let settledPrevious: (host: FfiHostCard, agent: FfiAgentCard)? = {
+            guard let previous = manager.lastPresentedSession,
+                  let host = hosts.first(where: { $0.hostId == previous.hostId }) else { return nil }
+            if host.hostId == selectedHostId, let activeCard, activeCard.agentId == previous.agentId {
+                return (host, activeCard)
+            }
+            return hostDetailsByHostId[host.hostId]?.agents.first(where: { $0.agentId == previous.agentId })
+                .map { (host, $0) }
         }()
-
-        let signature: String = {
-            if let target = prioritySession {
-                let pending = Int(max(target.agent.isAwaitingPermission ? 1 : 0, Int(totalPendingApprovals)))
-                return "\(target.host.hostId)::\(target.agent.agentId)::\(target.agent.statusLabel)::\(target.agent.isForegroundRunning)::\(pending)"
-            }
-            if let host = activeHost, let agent = activeAgent {
-                return "idle::\(host.hostId)::\(agent.agentId)::\(agent.statusLabel)"
-            }
-            return "none"
-        }()
-
-        if signature == Self.lastLiveActivitySignature {
+        let target = priority ?? settledPrevious ?? activeHost.flatMap { host in activeCard.map { (host, $0) } }
+        guard let target else {
+            manager.submitPresentation(.noSession)
             return
         }
-        if (now - Self.lastLiveActivitySyncTime) < 1.0 && !signature.contains("::true::") {
-            return
-        }
-        Self.lastLiveActivitySyncTime = now
-        Self.lastLiveActivitySignature = signature
-
-        guard let target = prioritySession else {
-            if let host = activeHost, let agent = activeAgent {
-                OrbitLiveActivityManager.shared.syncSessionState(
-                    enabled: true,
-                    hostId: host.hostId,
-                    hostName: host.displayName,
-                    agentId: agent.agentId,
-                    agentTitle: agent.title,
-                    providerLabel: agent.providerLabel,
-                    statusLabel: agent.statusLabel,
-                    isRunning: false,
-                    pendingDecisionCount: 0
-                )
-            } else {
-                OrbitLiveActivityManager.shared.endAllActivities()
-            }
-            return
-        }
-
-        let pendingCount = Int(max(
-            target.agent.isAwaitingPermission ? 1 : 0,
-            Int(totalPendingApprovals)
-        ))
-        OrbitLiveActivityManager.shared.syncSessionState(
-            enabled: true,
-            hostId: target.host.hostId,
-            hostName: target.host.displayName,
-            agentId: target.agent.agentId,
-            agentTitle: target.agent.title,
-            providerLabel: target.agent.providerLabel,
-            statusLabel: target.agent.statusLabel,
-            isRunning: target.agent.isForegroundRunning,
-            pendingDecisionCount: pendingCount
-        )
+        let agent = target.agent
+        let isActive = target.host.hostId == selectedHostId && agent.agentId == selectedAgentId
+        let pending = max(agent.isAwaitingPermission ? 1 : 0, isActive ? activePendingDecisionItems.count : 0)
+        manager.submitPresentation(.session(.init(
+            hostId: target.host.hostId, hostName: target.host.displayName,
+            agentId: agent.agentId, agentTitle: agent.title, providerLabel: agent.providerLabel,
+            statusLabel: agent.statusLabel, isRunning: agent.isForegroundRunning,
+            pendingDecisionCount: pending
+        )))
     }
 
     // MARK: - Transcript Export & Session Usage
@@ -674,8 +735,10 @@ extension OrbitIosStore {
         }.value
 
         let safeName = (exported.suggestedFilename as NSString).lastPathComponent
-        let finalName = safeName.isEmpty ? "orbit-transcript.md" : safeName
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-exports", isDirectory: true)
+        let finalName = ["", ".", "..", "/"].contains(safeName) ? "orbit-transcript.md" : safeName
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-exports", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let fileURL = tempDir.appendingPathComponent(finalName)
         try Data(exported.content.utf8).write(to: fileURL, options: [.atomic])
@@ -906,6 +969,9 @@ extension OrbitIosStore {
     public func performGlobalSearch(query rawQuery: String, hostId: String? = nil) {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         globalSearchQuery = rawQuery
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        searchHostId = hostId
         guard !q.isEmpty, let core else {
             globalSearchHits = []
             globalSearchRemoteQueried = 0
@@ -918,10 +984,10 @@ extension OrbitIosStore {
         Task { @MainActor [weak self] in
             let result: ([ConversationSearchHit], UInt32, UInt32) = await Task.detached(priority: .userInitiated) {
                 if let res = try? core.searchMessagesRemote(req: req) {
-                    return (res.hits, res.remoteHostsQueried, res.remoteHostsFailed)
+                    return (res.hits.filter { hostId == nil || $0.hostId == hostId }, res.remoteHostsQueried, res.remoteHostsFailed)
                 }
                 let local = core.searchMessages(query: q, limit: 50)
-                let converted = local.map { hit in
+                let converted = local.filter { hostId == nil || $0.hostId == hostId }.map { hit in
                     ConversationSearchHit(
                         hostId: hit.hostId,
                         hostName: hit.hostName,
@@ -939,7 +1005,8 @@ extension OrbitIosStore {
                 }
                 return (converted, 0, 1)
             }.value
-            guard let self, self.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q else { return }
+            guard let self, self.searchGeneration == generation, self.searchHostId == hostId,
+                  self.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q else { return }
             self.globalSearchHits = result.0
             self.globalSearchRemoteQueried = result.1
             self.globalSearchRemoteFailed = result.2
@@ -1023,28 +1090,29 @@ extension OrbitIosStore {
     }
 
     public func updateFleetMeshPeer(
-        hostId: String,
-        registrationId: String,
-        label: String? = nil,
-        enabled: Bool? = nil
+        hostId: String, registrationId: String, label: String? = nil, enabled: Bool? = nil
     ) {
-        guard let core else { return }
-        Task { @MainActor [weak self] in
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try core.updateMeshPeer(
-                        hostId: hostId,
-                        registrationId: registrationId,
-                        label: label,
-                        enabled: enabled
-                    )
-                }.value
-                guard let self else { return }
-                self.hapticLight()
-                self.refreshRouterAndMesh()
-            } catch {
-                self?.lastError = OrbitErrorFormatter.humanize(error)
-            }
+        Task { [weak self] in
+            _ = await self?.updateFleetMeshPeerWithOutcome(
+                hostId: hostId, registrationId: registrationId, label: label, enabled: enabled
+            )
+        }
+    }
+
+    public func updateFleetMeshPeerWithOutcome(
+        hostId: String, registrationId: String, label: String? = nil, enabled: Bool? = nil
+    ) async -> Bool {
+        guard let core else { return false }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try core.updateMeshPeer(hostId: hostId, registrationId: registrationId, label: label, enabled: enabled)
+            }.value
+            hapticLight()
+            refreshRouterAndMesh()
+            return true
+        } catch {
+            lastError = OrbitErrorFormatter.humanize(error)
+            return false
         }
     }
 
@@ -1071,7 +1139,414 @@ extension OrbitIosStore {
             composerText = prompt
             submitComposer()
         } else {
-            activeSheet = .qrPair
+            presentSheetSafely(.qrPair)
         }
+    }
+}
+
+// UniFFI emits these conformances on Swift 6 and newer. These snapshots are
+// value-only records, including the nested fields carried between queues.
+#if compiler(<6)
+extension FfiFleetSidebar: @unchecked Sendable {}
+extension FfiFleetSidebarRequest: @unchecked Sendable {}
+extension FfiHostCard: @unchecked Sendable {}
+extension FfiHostDetail: @unchecked Sendable {}
+extension FfiSidebarConversation: @unchecked Sendable {}
+extension FfiSidebarProjectGroup: @unchecked Sendable {}
+extension FfiSidebarWorkspaceGroup: @unchecked Sendable {}
+extension FfiWorkspaceOrganizeStatus: @unchecked Sendable {}
+extension FfiWorkspaceSummary: @unchecked Sendable {}
+#endif
+
+// MARK: - Drawer presentation
+
+public struct OrbitSidebarConversationRow: Equatable, Sendable {
+    public enum StatusDot: Equatable, Sendable { case warning, danger, running, unread }
+
+    public let conversation: FfiSidebarConversation
+    public let modelLabel: String
+    public let effortLabel: String?
+    public let statusBadge: OrbitFormatters.CompactAgentStatusBadge?
+    public let rightLabel: String
+    public let isUnread: Bool
+    public let isPinned: Bool
+    public let isSelected: Bool
+    public let hostDisplayName: String?
+    public let effectiveProjectRoot: String
+    public let semanticHandle: String?
+    public let avatarStatusDot: StatusDot?
+    public let projectName: String
+    public let projectId: String?
+    public let workspaceId: String?
+}
+
+public struct OrbitSidebarDisplayRow: Identifiable, Equatable, Sendable {
+    public enum Section: String, Sendable { case attention, pinned, projects, searchConversations, searchProjects, search }
+    public enum Kind: Equatable, Sendable {
+        case attentionRow(OrbitSidebarConversationRow)
+        case sectionHeader(count: Int?)
+        case emptyProjectBanner(isFiltered: Bool)
+        case projectHeader(projectId: String, index: Int, total: Int, isCollapsed: Bool)
+        case organizingProgress(FfiWorkspaceOrganizeStatus)
+        case workspaceHeader(projectId: String, workspaceId: String, isCollapsed: Bool)
+        case emptyWorkspacePlaceholder(projectId: String, workspaceId: String)
+        case inboxHeader(projectId: String, agentIds: [String], isCollapsed: Bool)
+        case sessionRow(OrbitSidebarConversationRow)
+        case showMoreLess(projectId: String, hiddenCount: Int, isExpanded: Bool)
+        case searchGlobalButton
+        case searchEmptyState(query: String)
+        case searchProjectRow(hostId: String, name: String, cwd: String, branch: String?, hostDisplayName: String?)
+    }
+
+    public let id: String
+    public let section: Section
+    public let kind: Kind
+}
+
+public struct OrbitProjectWorkspaceSplit: Equatable, Sendable {
+    public let active: [FfiWorkspaceSummary]
+    public let archived: [FfiWorkspaceSummary]
+}
+
+public struct OrbitSidebarHeaderStatus: Equatable, Sendable {
+    public var hasAwaitingPermission = false
+    public var hasForegroundRunning = false
+    public var hasUnreadSettled = false
+}
+
+public struct OrbitSidebarProjectHeaderMeta: Equatable, Sendable {
+    public let hasCollapsedApproval: Bool
+    public let hasCollapsedRunning: Bool
+    public let hasCollapsedUnread: Bool
+    public let hostProjectSortOrderKeys: [String]
+    public let hostProjectIndex: Int
+    let normalizedDirectoryKeys: Set<String>
+}
+
+struct OrbitSidebarProjectionSnapshot: Equatable, Sendable {
+    var rows: [OrbitSidebarDisplayRow] = []
+    var projectsById: [String: FfiSidebarProjectGroup] = [:]
+    var projectWorkspacesByProjectId: [String: OrbitProjectWorkspaceSplit] = [:]
+    var curatedActiveWorkspacesByProjectId: [String: [FfiSidebarWorkspaceGroup]] = [:]
+    var projectsWithCuratedWorkspaces: Set<String> = []
+    var workspacesByKey: [String: FfiSidebarWorkspaceGroup] = [:]
+    var workspaceStatusByKey: [String: OrbitSidebarHeaderStatus] = [:]
+    var projectHeaderMetaById: [String: OrbitSidebarProjectHeaderMeta] = [:]
+}
+
+@MainActor
+public final class OrbitSidebarState: ObservableObject {
+    @Published private(set) var snapshot = OrbitSidebarProjectionSnapshot()
+    public var rows: [OrbitSidebarDisplayRow] { snapshot.rows }
+    public var projectsById: [String: FfiSidebarProjectGroup] { snapshot.projectsById }
+    public var projectWorkspacesByProjectId: [String: OrbitProjectWorkspaceSplit] { snapshot.projectWorkspacesByProjectId }
+    var curatedActiveWorkspacesByProjectId: [String: [FfiSidebarWorkspaceGroup]] {
+        snapshot.curatedActiveWorkspacesByProjectId
+    }
+    public var projectsWithCuratedWorkspaces: Set<String> { snapshot.projectsWithCuratedWorkspaces }
+    var workspacesByKey: [String: FfiSidebarWorkspaceGroup] { snapshot.workspacesByKey }
+    public var workspaceStatusByKey: [String: OrbitSidebarHeaderStatus] { snapshot.workspaceStatusByKey }
+    public var projectHeaderMetaById: [String: OrbitSidebarProjectHeaderMeta] { snapshot.projectHeaderMetaById }
+
+    public internal(set) var expandedMoreProjectIds: Set<String> = []
+    public internal(set) var collapsedProjectIds: Set<String> = []
+    public internal(set) var collapsedWorkspaceIds: Set<String> = []
+    public internal(set) var collapsedInboxProjectIds: Set<String> = []
+    @Published public internal(set) var drawerSearchQuery = ""
+
+    public init() {}
+
+    func applySnapshot(_ snapshot: OrbitSidebarProjectionSnapshot) {
+        self.snapshot = snapshot
+    }
+}
+
+struct OrbitSidebarProjectionBuilder: Sendable {
+    let expandedMoreProjectIds: Set<String>
+    let collapsedProjectIds: Set<String>
+    let collapsedWorkspaceIds: Set<String>
+    let collapsedInboxProjectIds: Set<String>
+
+    static func workspaceKey(projectId: String, workspaceId: String) -> String {
+        "\(projectId)::\(workspaceId)"
+    }
+
+    static func pathKey(_ hostId: String, _ path: String) -> String {
+        "\(hostId)::\(OrbitPathLogic.normalizePath(path))"
+    }
+
+    private static func headerStatus(_ conversations: [FfiSidebarConversation]) -> OrbitSidebarHeaderStatus {
+        var status = OrbitSidebarHeaderStatus()
+        for conversation in conversations {
+            let agent = conversation.agent
+            status.hasAwaitingPermission = status.hasAwaitingPermission || agent.isAwaitingPermission
+            status.hasForegroundRunning = status.hasForegroundRunning || agent.isForegroundRunning || agent.isAsyncWorkRunning
+            status.hasUnreadSettled = status.hasUnreadSettled || agent.attentionLabel == "manual_unread"
+                || agent.attentionLabel == "error" || (conversation.isUnread && !agent.isSessionInFlight)
+            if status.hasAwaitingPermission && status.hasForegroundRunning && status.hasUnreadSettled { break }
+        }
+        return status
+    }
+
+    private struct ProjectMembership: Equatable {
+        let projectId: String
+        let hostId: String
+        let roots: Set<String>
+        let workspaceIds: Set<String>
+    }
+    func build(
+        sidebar: FfiFleetSidebar?, hosts: [FfiHostCard], details: [String: FfiHostDetail],
+        selectedHostId: String?, selectedAgentId: String?, query: String, isFiltered: Bool
+    ) -> OrbitSidebarProjectionSnapshot {
+        let projects = (sidebar?.projects ?? []).filter { !($0.isHomeWorkspace && $0.conversations.isEmpty) }
+        var snapshot = OrbitSidebarProjectionSnapshot()
+        snapshot.projectsById = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        snapshot.projectWorkspacesByProjectId = workspaceIndex(projects: projects, details: details)
+        let orderByHost = Dictionary(grouping: projects, by: \.hostId).mapValues { $0.map(\.sortOrderKey) }
+        var nextIndexByHost: [String: Int] = [:]
+        for project in projects {
+            let curated = project.workspaces.filter { $0.isCurated || $0.isMultiAgent }
+            if !curated.isEmpty {
+                snapshot.projectsWithCuratedWorkspaces.insert(project.id)
+                snapshot.curatedActiveWorkspacesByProjectId[project.id] = curated
+            }
+            for workspace in curated {
+                let key = Self.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
+                snapshot.workspacesByKey[key] = workspace
+                snapshot.workspaceStatusByKey[key] = Self.headerStatus(workspace.conversations)
+            }
+            let collapsed = collapsedProjectIds.contains(project.id)
+            let status = collapsed ? Self.headerStatus(project.conversations) : OrbitSidebarHeaderStatus()
+            let index = nextIndexByHost[project.hostId, default: 0]
+            nextIndexByHost[project.hostId] = index + 1
+            snapshot.projectHeaderMetaById[project.id] = OrbitSidebarProjectHeaderMeta(
+                hasCollapsedApproval: status.hasAwaitingPermission,
+                hasCollapsedRunning: !status.hasAwaitingPermission && status.hasForegroundRunning,
+                hasCollapsedUnread: !status.hasAwaitingPermission && !status.hasForegroundRunning && status.hasUnreadSettled,
+                hostProjectSortOrderKeys: orderByHost[project.hostId] ?? [],
+                hostProjectIndex: index,
+                normalizedDirectoryKeys: Set(project.directories.filter { !$0.isEmpty }.map { Self.pathKey(project.hostId, $0) })
+            )
+        }
+        let names = Dictionary(hosts.map { ($0.hostId, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        let pinnedKeys = Set((sidebar?.pinnedConversations ?? []).map { sessionKey($0) })
+        let projectsByRoot = Dictionary(projects.flatMap { project in
+            ([project.primaryCwd] + project.directories).map { (Self.pathKey(project.hostId, $0), project) }
+        }, uniquingKeysWith: { first, _ in first })
+        var modelLabels: [OrbitDecisionSessionKey: String] = [:]
+        var next: [OrbitSidebarDisplayRow] = []
+
+        func append(_ section: OrbitSidebarDisplayRow.Section, _ id: String, _ kind: OrbitSidebarDisplayRow.Kind) {
+            next.append(.init(id: "\(section.rawValue)::\(id)", section: section, kind: kind))
+        }
+        func isSelected(_ conv: FfiSidebarConversation) -> Bool {
+            conv.hostId == selectedHostId && conv.agent.agentId == selectedAgentId
+        }
+        func isVisible(_ conv: FfiSidebarConversation) -> Bool {
+            conv.agent.parentAgentId == nil || conv.agent.parentHostId != nil
+        }
+        func conversationRow(
+            _ conv: FfiSidebarConversation, project: FfiSidebarProjectGroup?,
+            workspaceId: String? = nil, inInbox: Bool = false, search: Bool = false
+        ) -> OrbitSidebarConversationRow {
+            let agent = conv.agent
+            let selected = isSelected(conv)
+            let running = agent.isForegroundRunning || agent.isAsyncWorkRunning
+            let unread = !selected && !agent.isForegroundRunning && !agent.isAwaitingPermission
+                && (agent.attentionLabel == "manual_unread" || agent.attentionLabel == "error"
+                    || (conv.isUnread && !agent.isSessionInFlight))
+            let badge = OrbitFormatters.compactAgentStatusSummary(for: agent)
+            let key = sessionKey(conv)
+            let model = modelLabels[key] ?? OrbitFormatters.compactAgentModelLabel(
+                agent: agent, catalogs: details[conv.hostId]?.providerCatalogs ?? []
+            )
+            modelLabels[key] = model
+            let handle = agent.handle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let semanticHandle = (workspaceId != nil || inInbox) && !handle.isEmpty
+                && !OrbitFormatters.isGenericHarnessHandle(handle) ? (handle.hasPrefix("@") ? handle : "@\(handle)") : nil
+            let dot: OrbitSidebarConversationRow.StatusDot?
+            if agent.isAwaitingPermission { dot = .warning }
+            else if badge?.isDanger == true { dot = .danger }
+            else if running { dot = .running }
+            else { dot = unread ? .unread : nil }
+            let projectName = project?.name ?? OrbitFormatters.shortPath(agent.cwd)
+            return OrbitSidebarConversationRow(
+                conversation: conv, modelLabel: model, effortLabel: agent.effort.map(OrbitFormatters.compactEffortLabel),
+                statusBadge: badge, rightLabel: search && project != nil ? projectName :
+                    (running ? "now" : OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339)),
+                isUnread: unread, isPinned: conv.isPinned || pinnedKeys.contains(key), isSelected: selected,
+                hostDisplayName: names[conv.hostId], effectiveProjectRoot: project?.primaryCwd ?? agent.cwd,
+                semanticHandle: semanticHandle, avatarStatusDot: dot, projectName: projectName,
+                projectId: project?.id, workspaceId: workspaceId
+            )
+        }
+        func appendSession(
+            _ section: OrbitSidebarDisplayRow.Section, _ conv: FfiSidebarConversation,
+            project: FfiSidebarProjectGroup?, workspaceId: String? = nil, inInbox: Bool = false
+        ) {
+            let id = OrbitSidebarLogic.scopedRowId(
+                section: section.rawValue, hostId: conv.hostId, agentId: conv.agent.agentId,
+                containerId: workspaceId ?? project?.id
+            )
+            let row = conversationRow(conv, project: project, workspaceId: workspaceId, inInbox: inInbox,
+                                      search: section == .searchConversations)
+            append(section, id, section == .attention ? .attentionRow(row) : .sessionRow(row))
+        }
+
+        let attention = (sidebar?.needsAttention ?? []).filter { isVisible($0) || $0.agent.isAwaitingPermission }
+        var pinnedSeen = Set(attention.map(sessionKey))
+        let pinned = (sidebar?.pinnedConversations ?? []).filter { isVisible($0) && pinnedSeen.insert(sessionKey($0)).inserted }
+        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanQuery.isEmpty {
+            append(.search, "global", .searchGlobalButton)
+            var seen = Set<OrbitDecisionSessionKey>()
+            func addMatch(_ conv: FfiSidebarConversation, project: FfiSidebarProjectGroup?, workspaceTitle: String?) {
+                guard isVisible(conv), OrbitSidebarLogic.matchesSearch(query: cleanQuery, fields: [
+                    conv.agent.title, conv.agent.taskSummary, conv.agent.cwd, conv.agent.handle,
+                    project?.name ?? OrbitFormatters.shortPath(conv.agent.cwd), workspaceTitle, names[conv.hostId]
+                ]), seen.insert(sessionKey(conv)).inserted else { return }
+                if seen.count == 1 { append(.searchConversations, "header", .sectionHeader(count: nil)) }
+                appendSession(.searchConversations, conv, project: project)
+            }
+            for conv in pinned { addMatch(conv, project: projectsByRoot[Self.pathKey(conv.hostId, conv.agent.cwd)], workspaceTitle: nil) }
+            for project in projects {
+                for workspace in project.workspaces {
+                    for conv in workspace.conversations { addMatch(conv, project: project, workspaceTitle: workspace.title) }
+                }
+                for conv in project.conversations + project.unclassifiedConversations {
+                    addMatch(conv, project: project, workspaceTitle: nil)
+                }
+            }
+            var seenPaths = Set<String>()
+            func addProject(id: String, host: String, name: String, cwd: String, branch: String?) {
+                guard !cwd.isEmpty, OrbitSidebarLogic.matchesSearch(
+                    query: cleanQuery, fields: [name, cwd, branch, names[host]]
+                ), seenPaths.insert(Self.pathKey(host, cwd)).inserted else { return }
+                if seenPaths.count == 1 { append(.searchProjects, "header", .sectionHeader(count: nil)) }
+                append(.searchProjects, id, .searchProjectRow(hostId: host, name: name, cwd: cwd, branch: branch, hostDisplayName: names[host]))
+            }
+            for project in projects {
+                addProject(id: project.id, host: project.hostId, name: project.name, cwd: project.primaryCwd, branch: project.gitBranch)
+            }
+            for host in hosts {
+                for repo in details[host.hostId]?.discoveredProjects ?? [] {
+                    addProject(id: "repo::\(host.hostId)::\(repo.path)", host: host.hostId,
+                               name: repo.name.isEmpty ? OrbitFormatters.shortPath(repo.path) : repo.name,
+                               cwd: repo.path, branch: repo.gitBranch)
+                }
+            }
+            if seen.isEmpty && seenPaths.isEmpty { append(.search, "empty", .searchEmptyState(query: cleanQuery)) }
+        } else {
+            if !attention.isEmpty {
+                append(.attention, "header", .sectionHeader(count: attention.count))
+                for conv in attention { appendSession(.attention, conv, project: projectsByRoot[Self.pathKey(conv.hostId, conv.agent.cwd)]) }
+            }
+            if !pinned.isEmpty {
+                append(.pinned, "header", .sectionHeader(count: nil))
+                for conv in pinned { appendSession(.pinned, conv, project: projectsByRoot[Self.pathKey(conv.hostId, conv.agent.cwd)]) }
+            }
+            if projects.isEmpty { append(.projects, "empty", .emptyProjectBanner(isFiltered: isFiltered)) }
+
+            for (index, project) in projects.enumerated() {
+                let collapsed = collapsedProjectIds.contains(project.id)
+                append(.projects, "project::\(project.id)", .projectHeader(
+                    projectId: project.id, index: index, total: projects.count, isCollapsed: collapsed
+                ))
+                guard !collapsed else { continue }
+                let organize = details[project.hostId]?.workspaceOrganizeStatus
+                let progress = organize?[project.primaryCwd] ?? organize?.first {
+                    OrbitPathLogic.areCanonicalPathsEqual($0.key, project.primaryCwd)
+                }?.value
+                if let progress, progress.phase == .running {
+                    append(.projects, "organize::\(project.id)", .organizingProgress(progress))
+                }
+                let curated = snapshot.curatedActiveWorkspacesByProjectId[project.id] ?? []
+                for workspace in curated {
+                    let workspaceKey = Self.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
+                    let collapsed = collapsedWorkspaceIds.contains(workspace.workspaceId)
+                    append(.projects, "workspace::\(workspaceKey)", .workspaceHeader(
+                        projectId: project.id, workspaceId: workspace.workspaceId, isCollapsed: collapsed
+                    ))
+                    guard !collapsed else { continue }
+                    let conversations = workspace.conversations.filter(isVisible)
+                    if conversations.isEmpty {
+                        append(.projects, "workspace-empty::\(workspaceKey)",
+                               .emptyWorkspacePlaceholder(projectId: project.id, workspaceId: workspace.workspaceId))
+                    }
+                    for conv in conversations {
+                        appendSession(.projects, conv, project: project, workspaceId: workspace.workspaceId)
+                    }
+                }
+                let conversations = (curated.isEmpty ? project.conversations : project.unclassifiedConversations).filter(isVisible)
+                guard OrbitSidebarLogic.shouldShowLegacyInbox(itemCount: conversations.count) else { continue }
+                if !curated.isEmpty {
+                    let forceOpen = collapsedInboxProjectIds.contains("expanded::\(project.id)")
+                    let inboxCollapsed = !forceOpen && (collapsedInboxProjectIds.contains(project.id)
+                        || !conversations.contains(where: isSelected))
+                    append(.projects, "inbox::\(project.id)", .inboxHeader(
+                        projectId: project.id, agentIds: conversations.map(\.agent.agentId), isCollapsed: inboxCollapsed
+                    ))
+                    guard !inboxCollapsed else { continue }
+                }
+                let limit = 5
+                let expanded = expandedMoreProjectIds.contains(project.id)
+                    || (conversations.firstIndex(where: isSelected) ?? -1) >= limit
+                for conv in conversations.prefix(expanded ? conversations.count : limit) {
+                    appendSession(.projects, conv, project: project, inInbox: !curated.isEmpty)
+                }
+                if conversations.count > limit {
+                    append(.projects, "more::\(project.id)", .showMoreLess(
+                        projectId: project.id, hiddenCount: conversations.count - limit, isExpanded: expanded
+                    ))
+                }
+            }
+        }
+        snapshot.rows = next
+        return snapshot
+    }
+
+    private func sessionKey(_ conv: FfiSidebarConversation) -> OrbitDecisionSessionKey {
+        OrbitDecisionSessionKey(hostId: conv.hostId, agentId: conv.agent.agentId)
+    }
+
+    private func workspaceIndex(
+        projects: [FfiSidebarProjectGroup], details: [String: FfiHostDetail]
+    ) -> [String: OrbitProjectWorkspaceSplit] {
+        let membership = projects.map { project in
+            ProjectMembership(
+                projectId: project.id, hostId: project.hostId,
+                roots: Set(project.directories + [project.primaryCwd]),
+                workspaceIds: Set(project.workspaceIds + project.workspaces.map(\.workspaceId))
+            )
+        }
+        var projectIdsByWorkspace: [String: Set<String>] = [:]
+        var projectIdsByRoot: [String: Set<String>] = [:]
+        var next: [String: (active: [FfiWorkspaceSummary], archived: [FfiWorkspaceSummary])] = [:]
+        for project in membership {
+            next[project.projectId] = ([], [])
+            for workspaceId in project.workspaceIds {
+                projectIdsByWorkspace["\(project.hostId)::\(workspaceId)", default: []].insert(project.projectId)
+            }
+            for path in project.roots where !path.isEmpty {
+                projectIdsByRoot[Self.pathKey(project.hostId, path), default: []].insert(project.projectId)
+            }
+        }
+        func index(_ items: [String: [FfiWorkspaceSummary]], archived: Bool) {
+            for (hostId, workspaces) in items {
+                for workspace in workspaces {
+                    var ids = projectIdsByWorkspace["\(hostId)::\(workspace.workspaceId)"] ?? []
+                    for path in [workspace.projectRoot, workspace.sourceCwd, workspace.cwd].compactMap({ $0 }) where !path.isEmpty {
+                        ids.formUnion(projectIdsByRoot[Self.pathKey(hostId, path)] ?? [])
+                    }
+                    for id in ids {
+                        if archived { next[id]?.archived.append(workspace) }
+                        else { next[id]?.active.append(workspace) }
+                    }
+                }
+            }
+        }
+        index(details.mapValues(\.workspaces), archived: false)
+        index(details.mapValues(\.archivedWorkspaces), archived: true)
+        return next.mapValues { OrbitProjectWorkspaceSplit(active: $0.active, archived: $0.archived) }
     }
 }

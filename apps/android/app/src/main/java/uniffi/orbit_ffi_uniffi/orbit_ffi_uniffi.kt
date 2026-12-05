@@ -859,6 +859,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_schedule_runs(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_schedule_runs_confirmed(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_workspace_board(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_workspace_events(
@@ -910,6 +912,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_conditional_timers(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_directory(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_directory_confirmed(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_goal_runs(
     ): Int
@@ -1156,6 +1160,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_delete_project_memory(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_export_host_pairing_uri(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_workspace_scripts_confirmed(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft(
     ): Int
@@ -1467,6 +1473,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_schedule_runs(`ptr`: Long,`hostId`: RustBuffer.ByValue,`scheduleId`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_schedule_runs_confirmed(`ptr`: Long,`hostId`: RustBuffer.ByValue,`scheduleId`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_workspace_board(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_workspace_events(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1519,6 +1527,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_directory(`ptr`: Long,`hostId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_directory_confirmed(`ptr`: Long,`hostId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_goal_runs(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_monitor_watches(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1764,6 +1774,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_delete_project_memory(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`memoryId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_export_host_pairing_uri(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_workspace_scripts_confirmed(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_composer_draft(`ptr`: Long,`draftKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2253,6 +2265,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_schedule_runs() and 0xFFFF) != 17888) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_schedule_runs_confirmed() and 0xFFFF) != 46715) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_workspace_board() and 0xFFFF) != 35325) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2329,6 +2344,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_directory() and 0xFFFF) != 10329) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_directory_confirmed() and 0xFFFF) != 26924) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_goal_runs() and 0xFFFF) != 60281) {
@@ -2698,6 +2716,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_export_host_pairing_uri() and 0xFFFF) != 18430) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_workspace_scripts_confirmed() and 0xFFFF) != 41590) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft() and 0xFFFF) != 61117) {
@@ -3930,6 +3951,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `fetchScheduleRuns`(`hostId`: kotlin.String, `scheduleId`: kotlin.String, `limit`: kotlin.UInt?)
     
+    fun `fetchScheduleRunsConfirmed`(`hostId`: kotlin.String, `scheduleId`: kotlin.String, `limit`: kotlin.UInt?): List<FfiScheduleRunRecord>
+    
     fun `fetchWorkspaceBoard`(`hostId`: kotlin.String, `workspaceId`: kotlin.String)
     
     fun `fetchWorkspaceEvents`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `limit`: kotlin.UInt?)
@@ -3981,6 +4004,8 @@ public interface OrbitMobileCoreInterface {
     fun `listConditionalTimers`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `includeResolved`: kotlin.Boolean): List<FfiConditionalTimerRecord>
     
     fun `listDirectory`(`hostId`: kotlin.String, `path`: kotlin.String?)
+    
+    fun `listDirectoryConfirmed`(`hostId`: kotlin.String, `path`: kotlin.String?): FfiDirectoryListing
     
     fun `listGoalRuns`(`hostId`: kotlin.String, `agentId`: kotlin.String?): List<FfiGoalRunRecord>
     
@@ -4227,6 +4252,8 @@ public interface OrbitMobileCoreInterface {
     fun `deleteProjectMemory`(`hostId`: kotlin.String, `cwd`: kotlin.String, `memoryId`: kotlin.String): kotlin.Boolean
     
     fun `exportHostPairingUri`(`hostId`: kotlin.String): kotlin.String
+    
+    fun `fetchWorkspaceScriptsConfirmed`(`hostId`: kotlin.String, `workspaceId`: kotlin.String): List<FfiWorkspaceScriptInfo>
     
     fun `getComposerDraft`(`draftKey`: kotlin.String): kotlin.String?
     
@@ -5379,6 +5406,23 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
     
 
+    
+    @Throws(FfiOrbitException::class)override fun `fetchScheduleRunsConfirmed`(`hostId`: kotlin.String, `scheduleId`: kotlin.String, `limit`: kotlin.UInt?): List<FfiScheduleRunRecord> {
+            return FfiConverterSequenceTypeFfiScheduleRunRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_schedule_runs_confirmed(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`scheduleId`),
+        FfiConverterOptionalUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `fetchWorkspaceBoard`(`hostId`: kotlin.String, `workspaceId`: kotlin.String)
         = 
     callWithHandle {
@@ -5772,6 +5816,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `listDirectoryConfirmed`(`hostId`: kotlin.String, `path`: kotlin.String?): FfiDirectoryListing {
+            return FfiConverterTypeFfiDirectoryListing.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_directory_confirmed(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterOptionalString.lower(`path`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -7636,6 +7696,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         it,
         
         FfiConverterString.lower(`hostId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `fetchWorkspaceScriptsConfirmed`(`hostId`: kotlin.String, `workspaceId`: kotlin.String): List<FfiWorkspaceScriptInfo> {
+            return FfiConverterSequenceTypeFfiWorkspaceScriptInfo.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_workspace_scripts_confirmed(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),_status)
 }
     }
     )

@@ -150,6 +150,8 @@ private enum OrbitTerminalDeltaReducer {
 
 struct NativePtySheet: View {
     @ObservedObject var store: OrbitIosStore
+    let targetHostId: String?
+    let targetRootCwd: String?
     @ObservedObject private var terminalState: OrbitTerminalState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
@@ -158,6 +160,8 @@ struct NativePtySheet: View {
     private static let availableSlots: [UInt8] = [1, 2, 3, 4]
 
     private struct SlotViewState {
+        var attachedTerminalId: String? = nil
+        var bindingGeneration: UInt64 = 0
         var screen: FfiTerminalScreen? = nil
         var revision: UInt64 = 0
         var lastConsumedRevision: UInt64 = 0
@@ -166,12 +170,18 @@ struct NativePtySheet: View {
         var isAltArmed: Bool = false
     }
 
+    private struct HostTerminalAttachment: Equatable {
+        let slot: UInt8
+        let terminalId: String?
+    }
+
     @State private var activeSlot: UInt8 = 1
     @State private var slotStates: [UInt8: SlotViewState] = [:]
+    @State private var bindingSlots: Set<UInt8> = []
+    @State private var pendingSpawn: (id: UUID, slot: UInt8, existingIds: Set<String>)?
     @State private var inputMode: OrbitPtyInputMode = .raw
     @State private var isRawKeyboardFocused = false
     @State private var commandBuffer = ""
-    @State private var previousCommandBufferCount: Int = 0
     @State private var isCtrlArmed = false
     @State private var isAltArmed = false
     @State private var hasInitializedPty = false
@@ -184,10 +194,12 @@ struct NativePtySheet: View {
     @State private var isNearBottom = true
     @State private var activeScope: OrbitHostRequestScope? = nil
     @State private var renderTick: UInt64 = 0
-    @FocusState private var isInputFocused: Bool
+    @State private var isInputFocused = false
 
-    init(store: OrbitIosStore) {
+    init(store: OrbitIosStore, targetHostId: String? = nil, targetRootCwd: String? = nil) {
         self.store = store
+        self.targetHostId = targetHostId
+        self.targetRootCwd = targetRootCwd
         self._terminalState = ObservedObject(wrappedValue: store.terminalState)
     }
 
@@ -195,30 +207,94 @@ struct NativePtySheet: View {
     private let terminalDefaultFg = Color(hex: "#F1F2F7")
 
     private var currentHostId: String {
-        store.selectedHostId ?? ""
+        if let targetHostId, !targetHostId.isEmpty { return targetHostId }
+        return store.selectedHostId ?? ""
+    }
+
+    private var currentRootCwd: String {
+        if let targetRootCwd, !targetRootCwd.isEmpty { return targetRootCwd }
+        return currentHostId == store.selectedHostId ? store.activeCwd : "~"
+    }
+
+    private var matchesStoreTarget: Bool {
+        currentHostId == store.selectedHostId
+            && OrbitPathLogic.areCanonicalPathsEqual(currentRootCwd, store.activeCwd)
+    }
+
+    private func captureTargetScope() -> OrbitHostRequestScope? {
+        store.captureHostScope(hostId: currentHostId.isEmpty ? nil : currentHostId)
     }
 
     private var terminals: [FfiTerminalSummary] {
-        store.currentHostDetail?.terminals ?? []
+        store.detail(forHostId: currentHostId)?.terminals ?? []
+    }
+
+    private var hostTerminalAttachment: HostTerminalAttachment? {
+        guard let detail = store.detail(forHostId: currentHostId) else { return nil }
+        return HostTerminalAttachment(slot: detail.activeTerminalSlot, terminalId: detail.activeTerminalId)
     }
 
     private var activeTerminalId: String? {
-        store.currentHostDetail?.activeTerminalId ?? terminals.first?.terminalId
+        attachedTerminalId(for: activeSlot)
+    }
+
+    private var repoTerminals: [FfiTerminalSummary] {
+        guard targetRootCwd?.isEmpty == false else { return terminals }
+        return terminals.filter { OrbitPathLogic.areCanonicalPathsEqual($0.cwd, currentRootCwd) }
+    }
+
+    private func terminalMatchesCurrentRepo(_ terminalId: String) -> Bool {
+        targetRootCwd?.isEmpty != false || terminals.contains {
+            $0.terminalId == terminalId && OrbitPathLogic.areCanonicalPathsEqual($0.cwd, currentRootCwd)
+        }
+    }
+
+    private func attachedTerminalId(for slot: UInt8) -> String? {
+        guard !bindingSlots.contains(slot), pendingSpawn?.slot != slot else { return nil }
+        if let explicit = slotStates[slot]?.attachedTerminalId {
+            return terminalMatchesCurrentRepo(explicit) ? explicit : nil
+        }
+        if targetRootCwd?.isEmpty == false, (slotStates[slot]?.bindingGeneration ?? 0) > 0 { return nil }
+        if let attachment = hostTerminalAttachment, attachment.slot == slot,
+           let hostActive = attachment.terminalId, terminalMatchesCurrentRepo(hostActive) {
+            return hostActive
+        }
+        if targetRootCwd?.isEmpty != false && slot == 1 {
+            return store.detail(forHostId: currentHostId)?.activeTerminalId ?? terminals.first?.terminalId
+        }
+        return nil
+    }
+
+    private func canAccessSlot(_ slot: UInt8) -> Bool {
+        guard !bindingSlots.contains(slot), pendingSpawn?.slot != slot else { return false }
+        guard targetRootCwd?.isEmpty == false else { return true }
+        guard let terminalId = attachedTerminalId(for: slot) else { return false }
+        if let attachment = hostTerminalAttachment, attachment.slot == slot {
+            return attachment.terminalId == terminalId
+        }
+        return true
     }
 
     private var activeScreen: FfiTerminalScreen? {
-        if let slotScreen = slotStates[activeSlot]?.screen {
+        guard canAccessSlot(activeSlot) else { return nil }
+        let terminalId = attachedTerminalId(for: activeSlot)
+        if let state = slotStates[activeSlot], state.attachedTerminalId == terminalId,
+           let slotScreen = state.screen {
             return slotScreen
         }
-        return activeSlot == 1 ? terminalState.terminalScreen : nil
+        guard activeSlot == 1, matchesStoreTarget, let terminalId,
+              terminalState.terminalScreenHostId == currentHostId,
+              terminalState.terminalScreenTerminalId == terminalId else { return nil }
+        return terminalState.terminalScreen
     }
 
     private var activeScrollbackLines: [String] {
+        guard canAccessSlot(activeSlot) else { return [] }
         if let screen = activeScreen, !screen.scrollbackLines.isEmpty {
             return screen.scrollbackLines
         }
-        if activeSlot == 1, let activeTid = activeTerminalId {
-            let legacy = terminalState.scrollbackLines(for: activeTid)
+        if activeSlot == 1, let terminalId = attachedTerminalId(for: 1) {
+            let legacy = terminalState.scrollbackLines(for: terminalId, hostId: currentHostId)
             let screenCount = min(activeScreen?.rowsData.count ?? 0, legacy.count)
             let prefixCount = max(0, legacy.count - screenCount)
             if prefixCount > 0 {
@@ -280,7 +356,7 @@ struct NativePtySheet: View {
         }
         .background(palette.canvas.ignoresSafeArea())
         .onAppear {
-            activeScope = store.captureHostScope()
+            activeScope = captureTargetScope()
             restoreSlotLocalState(for: activeSlot)
         }
         .onDisappear {
@@ -288,9 +364,13 @@ struct NativePtySheet: View {
         }
         .onChange(of: store.hostSelectionEpoch) { _ in
             // Strict cross-host reset (H-47)
-            saveSlotLocalState(for: activeSlot)
-            activeScope = store.captureHostScope()
+            let outgoingHostId = activeScope?.hostId ?? ""
+            saveSlotLocalState(for: activeSlot, hostId: outgoingHostId)
+            activeScope = captureTargetScope()
+            killConfirmTarget = nil
             slotStates.removeAll()
+            bindingSlots.removeAll()
+            pendingSpawn = nil
             activeSlot = 1
             isScrolledUp = false
             restoreSlotLocalState(for: activeSlot)
@@ -298,8 +378,27 @@ struct NativePtySheet: View {
         .onChange(of: terminalState.terminalScreen) { _ in
             Task { await pollActiveSlotDelta(forceReset: false) }
         }
+        .onChange(of: terminals) { _ in
+            attachNewlyCreatedTerminal()
+        }
+        .onChange(of: hostTerminalAttachment) { attachment in
+            guard let attachment, !bindingSlots.contains(attachment.slot),
+                  pendingSpawn?.slot != attachment.slot,
+                  let state = slotStates[attachment.slot],
+                  state.attachedTerminalId != attachment.terminalId else { return }
+            resetSlotScreen(attachment.slot, terminalId: attachment.terminalId)
+        }
         .task(id: "\(store.hostSelectionEpoch)::\(activeSlot)") {
             await runScopedDeltaPollLoop()
+        }
+        .task(id: pendingSpawn?.id) {
+            guard let id = pendingSpawn?.id else { return }
+            do {
+                try await Task.sleep(for: .seconds(15))
+            } catch {
+                return
+            }
+            if pendingSpawn?.id == id { pendingSpawn = nil }
         }
         .confirmationDialog(
             OrbitL10n.tr("Kill this terminal session?"),
@@ -314,11 +413,7 @@ struct NativePtySheet: View {
                     let tid = target.id
                     killConfirmTarget = nil
                     OrbitHaptics.trigger(.warning)
-                    store.killTerminal(tid)
-                    slotStates[activeSlot]?.revision = 0
-                    slotStates[activeSlot]?.lastConsumedRevision = 0
-                    slotStates[activeSlot]?.screen = nil
-                    Task { await pollActiveSlotDelta(forceReset: true) }
+                    killTerminalOnTargetHost(tid)
                 }
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {
@@ -455,8 +550,8 @@ struct NativePtySheet: View {
 
                 if let tid = activeTerminalId {
                     let activeLabel: String = {
-                        if let idx = terminals.firstIndex(where: { $0.terminalId == tid }) {
-                            return formatPtyChipLabel(terminals[idx], index: idx)
+                        if let idx = repoTerminals.firstIndex(where: { $0.terminalId == tid }) {
+                            return formatPtyChipLabel(repoTerminals[idx], index: idx)
                         }
                         return "S\(activeSlot)"
                     }()
@@ -467,7 +562,7 @@ struct NativePtySheet: View {
                         Image(systemName: "trash")
                             .font(OrbitTypography.iconSmall)
                             .foregroundStyle(palette.danger)
-                            .frame(width: isCompactWidth ? 36 : OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -514,7 +609,7 @@ struct NativePtySheet: View {
                 ForEach(Self.availableSlots, id: \.self) { slot in
                     slotTabPill(slot: slot, compact: true)
                 }
-                ForEach(Array(terminals.enumerated()), id: \.element.terminalId) { idx, term in
+                ForEach(Array(repoTerminals.enumerated()), id: \.element.terminalId) { idx, term in
                     let isSelected = term.terminalId == activeTerminalId
                     let label = formatPtyChipLabel(term, index: idx)
                     Button {
@@ -552,12 +647,12 @@ struct NativePtySheet: View {
                     slotTabPill(slot: slot, compact: false)
                 }
 
-                if !terminals.isEmpty {
+                if !repoTerminals.isEmpty {
                     OrbitHairline(axis: .vertical)
                         .frame(height: 20)
                         .padding(.horizontal, 2)
 
-                    ForEach(Array(terminals.enumerated()), id: \.element.terminalId) { idx, term in
+                    ForEach(Array(repoTerminals.enumerated()), id: \.element.terminalId) { idx, term in
                         let isSelected = term.terminalId == activeTerminalId
                         let label = formatPtyChipLabel(term, index: idx)
                         HStack(spacing: 2) {
@@ -587,7 +682,7 @@ struct NativePtySheet: View {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 28, height: 34)
+                                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -695,7 +790,7 @@ struct NativePtySheet: View {
                                     Text(
                                         OrbitL10n.fmt(
                                             "No active terminal session in %@. Tap + to start one.",
-                                            OrbitFormatters.compactPath(store.activeCwd)
+                                            OrbitFormatters.compactPath(currentRootCwd)
                                         )
                                     )
                                     .font(OrbitTypography.code(.regular))
@@ -719,7 +814,7 @@ struct NativePtySheet: View {
                                     OrbitL10n.fmt(
                                         "Connecting to slot S%d in %@…",
                                         Int(activeSlot),
-                                        OrbitFormatters.compactPath(store.activeCwd)
+                                        OrbitFormatters.compactPath(currentRootCwd)
                                     )
                                 )
                                 .font(OrbitTypography.code(.regular))
@@ -787,7 +882,15 @@ struct NativePtySheet: View {
                 currentGridRows = grid.rows
                 if !hasInitializedPty {
                     hasInitializedPty = true
-                    store.ensureTerminalReady(cols: grid.cols, rows: grid.rows)
+                    if targetRootCwd?.isEmpty != false && matchesStoreTarget {
+                        store.ensureTerminalReady(cols: grid.cols, rows: grid.rows)
+                    } else {
+                        if let terminalId = attachedTerminalId(for: activeSlot) ?? repoTerminals.first?.terminalId {
+                            attachTerminalToActiveSlot(terminalId)
+                        } else {
+                            spawnNewShellInActiveSlot()
+                        }
+                    }
                 } else {
                     resizeActiveSlot(cols: grid.cols, rows: grid.rows)
                 }
@@ -837,18 +940,8 @@ struct NativePtySheet: View {
                 .accessibilityLabel(isRawKeyboardFocused ? OrbitL10n.tr("Hide Keyboard") : OrbitL10n.tr("Show Keyboard"))
             } else {
                 HStack(spacing: 4) {
-                    TextField(OrbitL10n.tr("Command…"), text: $commandBuffer)
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 150)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($isInputFocused)
-                        .onChange(of: commandBuffer) { newVal in
-                            persistLineDraftIfInLineMode(newVal)
-                            handleLiveModifierIfArmed(newVal)
-                        }
-                        .onSubmit { submitCommandLine() }
+                    commandField(placeholder: OrbitL10n.tr("Command…"))
+                        .frame(width: 150, height: 32)
 
                     Button {
                         submitCommandLine()
@@ -1001,31 +1094,17 @@ struct NativePtySheet: View {
                 .foregroundStyle(palette.primary)
                 .padding(.leading, OrbitSpacing.sm)
 
-            TextField(
-                isCtrlArmed
+            commandField(
+                placeholder: isCtrlArmed
                     ? OrbitL10n.tr("Press key for CTRL+…")
-                    : (isAltArmed ? OrbitL10n.tr("Press key for ALT+…") : OrbitL10n.tr("Send command or keys…")),
-                text: $commandBuffer
+                    : (isAltArmed ? OrbitL10n.tr("Press key for ALT+…") : OrbitL10n.tr("Send command or keys…"))
             )
-            .font(OrbitTypography.code(.regular))
-            .foregroundStyle(palette.fgPrimary)
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .focused($isInputFocused)
-            .onChange(of: commandBuffer) { newVal in
-                persistLineDraftIfInLineMode(newVal)
-                handleLiveModifierIfArmed(newVal)
-            }
-            .onSubmit {
-                submitCommandLine()
-            }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 34)
 
             Button {
                 OrbitHaptics.trigger(.selection)
                 if !commandBuffer.isEmpty {
                     let next = String(commandBuffer.dropLast())
-                    previousCommandBufferCount = next.count
                     commandBuffer = next
                     persistLineDraftIfInLineMode(next)
                 } else {
@@ -1079,7 +1158,6 @@ struct NativePtySheet: View {
         } else {
             // Restore preserved line-mode draft cleanly when returning to Line mode (H-42)
             let restored = OrbitPtyDraftStore.shared.draft(hostId: hostId, slot: activeSlot)
-            previousCommandBufferCount = restored.count
             commandBuffer = restored
             OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                 inputMode = .line
@@ -1091,18 +1169,18 @@ struct NativePtySheet: View {
     }
 
     private func persistLineDraftIfInLineMode(_ text: String) {
-        guard inputMode == .line else { return }
-        OrbitPtyDraftStore.shared.setDraft(text, hostId: currentHostId, slot: activeSlot)
+        guard inputMode == .line, let hostId = activeScope?.hostId else { return }
+        OrbitPtyDraftStore.shared.setDraft(text, hostId: hostId, slot: activeSlot)
     }
 
-    private func saveSlotLocalState(for slot: UInt8) {
+    private func saveSlotLocalState(for slot: UInt8, hostId: String? = nil) {
         var state = slotStates[slot] ?? SlotViewState()
         state.inputMode = inputMode
         state.isCtrlArmed = isCtrlArmed
         state.isAltArmed = isAltArmed
         slotStates[slot] = state
         if inputMode == .line {
-            OrbitPtyDraftStore.shared.setDraft(commandBuffer, hostId: currentHostId, slot: slot)
+            OrbitPtyDraftStore.shared.setDraft(commandBuffer, hostId: hostId ?? activeScope?.hostId ?? "", slot: slot)
         }
     }
 
@@ -1114,7 +1192,6 @@ struct NativePtySheet: View {
         let restored = (state.inputMode == .line)
             ? OrbitPtyDraftStore.shared.draft(hostId: currentHostId, slot: slot)
             : ""
-        previousCommandBufferCount = restored.count
         commandBuffer = restored
     }
 
@@ -1130,25 +1207,59 @@ struct NativePtySheet: View {
     }
 
     private func spawnNewShellInActiveSlot() {
-        guard let scope = store.captureHostScope() else { return }
+        let slot = activeSlot
+        guard !bindingSlots.contains(slot), pendingSpawn == nil, let scope = captureTargetScope() else { return }
         OrbitHaptics.trigger(.action)
-        let targetSlot = activeSlot
-        let cwd = store.activeCwd
+        let cwd = currentRootCwd
         let cols = currentGridCols
         let rows = currentGridRows
-        store.startTerminalInSlot(
-            hostId: scope.hostId,
-            cwd: cwd,
-            cols: cols,
-            rows: rows,
-            slot: targetSlot
-        )
-        slotStates[targetSlot]?.revision = 0
-        slotStates[targetSlot]?.lastConsumedRevision = 0
-        slotStates[targetSlot]?.screen = nil
+        let spawnId = UUID()
+        bindingSlots.insert(slot)
+        pendingSpawn = (spawnId, slot, [])
+        resetSlotScreen(slot, terminalId: nil)
         isScrolledUp = false
         Task {
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                let existingIds = Set(core.hostDetail(hostId: hid)?.terminals.map(\.terminalId) ?? [])
+                core.startTerminalSlot(hostId: hid, cwd: cwd, cols: cols, rows: rows, slot: slot)
+                return existingIds
+            }
+            guard store.isScopeCurrent(scope) else { return }
+            bindingSlots.remove(slot)
+            guard pendingSpawn?.id == spawnId else { return }
+            guard case let .success(existingIds) = outcome else {
+                pendingSpawn = nil
+                return
+            }
+            pendingSpawn = (spawnId, slot, existingIds)
+            store.reloadHostDetail(scope.hostId)
+            attachNewlyCreatedTerminal()
+        }
+    }
+
+    private func attachNewlyCreatedTerminal() {
+        guard let pendingSpawn, !bindingSlots.contains(pendingSpawn.slot) else { return }
+        let candidates = repoTerminals.filter { !pendingSpawn.existingIds.contains($0.terminalId) }
+        guard candidates.count == 1, let terminalId = candidates.first?.terminalId else { return }
+        // Slot creation can preserve the host's active slot. Explicitly bind the
+        // new terminal before allowing this slot to consume output.
+        attachTerminal(terminalId, to: pendingSpawn.slot)
+    }
+
+    private func killTerminalOnTargetHost(_ terminalId: String) {
+        guard let scope = captureTargetScope() else { return }
+        for slot in Self.availableSlots where attachedTerminalId(for: slot) == terminalId {
+            resetSlotScreen(slot, terminalId: nil)
+        }
+        if targetRootCwd?.isEmpty != false && scope.hostId == store.selectedHostId {
+            store.killTerminal(terminalId)
+            return
+        }
+        terminalState.clearScrollback(for: terminalId, hostId: scope.hostId)
+        Task {
+            _ = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                core.killTerminal(hostId: hid, terminalId: terminalId)
+            }
             guard store.isScopeCurrent(scope) else { return }
             store.reloadHostDetail(scope.hostId)
             await pollActiveSlotDelta(forceReset: true)
@@ -1156,9 +1267,26 @@ struct NativePtySheet: View {
     }
 
     private func attachTerminalToActiveSlot(_ terminalId: String) {
-        guard let scope = store.captureHostScope() else { return }
         OrbitHaptics.trigger(.selection)
-        let slot = activeSlot
+        attachTerminal(terminalId, to: activeSlot)
+    }
+
+    private func resetSlotScreen(_ slot: UInt8, terminalId: String?) {
+        var state = slotStates[slot] ?? SlotViewState()
+        state.attachedTerminalId = terminalId
+        state.bindingGeneration &+= 1
+        state.screen = nil
+        state.revision = 0
+        state.lastConsumedRevision = 0
+        slotStates[slot] = state
+    }
+
+    private func attachTerminal(_ terminalId: String, to slot: UInt8) {
+        guard !bindingSlots.contains(slot), terminalMatchesCurrentRepo(terminalId),
+              let scope = captureTargetScope() else { return }
+        bindingSlots.insert(slot)
+        if pendingSpawn?.slot == slot { pendingSpawn = nil }
+        resetSlotScreen(slot, terminalId: nil)
         let cols = currentGridCols
         let rows = currentGridRows
         Task {
@@ -1166,17 +1294,21 @@ struct NativePtySheet: View {
                 core.attachTerminal(hostId: hid, terminalId: terminalId, slot: slot)
                 core.resizeTerminalSlot(hostId: hid, slot: slot, cols: cols, rows: rows)
             }
-            guard !outcome.isStale, store.isScopeCurrent(scope) else { return }
+            guard store.isScopeCurrent(scope) else { return }
+            bindingSlots.remove(slot)
+            guard case .success = outcome else { return }
+            resetSlotScreen(slot, terminalId: terminalId)
             store.reloadHostDetail(scope.hostId)
-            slotStates[slot]?.revision = 0
-            slotStates[slot]?.lastConsumedRevision = 0
-            isScrolledUp = false
-            await pollActiveSlotDelta(forceReset: true)
+            if slot == activeSlot {
+                isScrolledUp = false
+                if matchesStoreTarget { store.dispatchPendingLaunchPtyCommand(in: slot) }
+                await pollActiveSlotDelta(forceReset: true)
+            }
         }
     }
 
     private func resizeActiveSlot(cols: UInt16, rows: UInt16) {
-        guard let scope = store.captureHostScope() else { return }
+        guard canAccessSlot(activeSlot), let scope = captureTargetScope() else { return }
         let slot = activeSlot
         let clampedCols = max(24, min(220, cols))
         let clampedRows = max(6, min(100, rows))
@@ -1197,13 +1329,22 @@ struct NativePtySheet: View {
     }
 
     private func pollActiveSlotDelta(forceReset: Bool) async {
-        guard let scope = store.captureHostScope() else { return }
         let slot = activeSlot
+        guard canAccessSlot(slot), let scope = captureTargetScope() else { return }
+        let terminalId = attachedTerminalId(for: slot)
         let existing = slotStates[slot] ?? SlotViewState()
-        let prevScreen = forceReset ? nil : existing.screen
-        var sinceRev: UInt64 = forceReset ? 0 : existing.revision
+        let needsReset = forceReset || existing.attachedTerminalId != terminalId
+        let prevScreen = needsReset ? nil : existing.screen
+        var sinceRev: UInt64 = needsReset ? 0 : existing.revision
         if !forceReset && sinceRev > 0 && sinceRev < existing.lastConsumedRevision {
             sinceRev = 0
+        }
+
+        func isCurrentPoll() -> Bool {
+            let state = slotStates[slot] ?? SlotViewState()
+            return !Task.isCancelled && store.isScopeCurrent(scope) && activeSlot == slot && canAccessSlot(slot)
+                && attachedTerminalId(for: slot) == terminalId
+                && state.bindingGeneration == existing.bindingGeneration && state.revision == existing.revision
         }
 
         let outcome = await store.fetchTerminalScreenDelta(
@@ -1211,7 +1352,7 @@ struct NativePtySheet: View {
             slot: slot,
             sinceRevision: sinceRev
         )
-        guard store.isScopeCurrent(scope), activeSlot == slot else { return }
+        guard isCurrentPoll() else { return }
 
         if case let .success(maybeDelta) = outcome, let delta = maybeDelta {
             let applied = OrbitTerminalDeltaReducer.apply(
@@ -1220,6 +1361,7 @@ struct NativePtySheet: View {
                 delta: delta
             )
             var nextState = slotStates[slot] ?? SlotViewState()
+            nextState.attachedTerminalId = terminalId
             nextState.screen = applied.screen
             nextState.revision = applied.revision
             nextState.lastConsumedRevision = (delta.reset || sinceRev == 0)
@@ -1234,13 +1376,14 @@ struct NativePtySheet: View {
         }
 
         // Fallback to full slot snapshot if delta returned nil
-        if existing.screen == nil {
+        if prevScreen == nil {
             let fallbackOutcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
                 core.terminalScreenSlot(hostId: hid, slot: slot)
             }
-            guard store.isScopeCurrent(scope), activeSlot == slot else { return }
+            guard isCurrentPoll() else { return }
             if case let .success(screen) = fallbackOutcome, let screen {
                 var nextState = slotStates[slot] ?? SlotViewState()
+                nextState.attachedTerminalId = terminalId
                 nextState.screen = screen
                 nextState.revision = 0
                 nextState.lastConsumedRevision = 0
@@ -1253,13 +1396,17 @@ struct NativePtySheet: View {
     // MARK: - Input Routing (Per Active Slot)
 
     private func sendBytesToActiveSlot(_ bytes: Data) {
-        guard !bytes.isEmpty else { return }
-        store.sendTerminalBytes(bytes, slot: activeSlot)
+        guard !bytes.isEmpty, canAccessSlot(activeSlot), let scope = activeScope, store.isScopeCurrent(scope),
+              let core = store.core else { return }
+        let slot = activeSlot
+        store.coreWriteQueue.async {
+            core.sendTerminalBytes(hostId: scope.hostId, slot: slot, bytes: bytes)
+        }
         isScrolledUp = false
     }
 
     private func sendKeysToActiveSlot(_ keys: String) {
-        guard !keys.isEmpty, let scope = store.captureHostScope() else { return }
+        guard !keys.isEmpty, canAccessSlot(activeSlot), let scope = activeScope, store.isScopeCurrent(scope) else { return }
         let slot = activeSlot
         isScrolledUp = false
         Task {
@@ -1270,32 +1417,30 @@ struct NativePtySheet: View {
         }
     }
 
-    private func handleLiveModifierIfArmed(_ newText: String) {
-        let prevCount = previousCommandBufferCount
-        let newCount = newText.count
-        previousCommandBufferCount = newCount
+    private func commandField(placeholder: String) -> some View {
+        OrbitPtyCommandField(
+            text: commandBuffer,
+            placeholder: placeholder,
+            textColor: UIColor(palette.fgPrimary),
+            isFocused: $isInputFocused,
+            onEdit: { text in
+                commandBuffer = text
+                persistLineDraftIfInLineMode(text)
+            },
+            onModifierEdit: handleLiveModifierIfArmed,
+            onSubmit: submitCommandLine
+        )
+    }
 
-        guard isCtrlArmed || isAltArmed else { return }
-        // Only consume newly inserted characters; Backspace/deletion shrinks the buffer
-        // and must never fire CTRL/ALT against the preceding character.
-        guard newCount > prevCount, let ch = newText.last else { return }
-        if isCtrlArmed {
-            if let ascii = ch.asciiValue {
-                let ctrlByte = ascii & 0x1F
-                sendBytesToActiveSlot(Data([ctrlByte]))
-            } else {
-                sendKeysToActiveSlot(String(ch))
-            }
-            isCtrlArmed = false
-        } else if isAltArmed {
-            sendKeysToActiveSlot("\u{001B}" + String(ch))
-            isAltArmed = false
-        }
+    /// Returns the replacement after consuming the first typed character, or nil for a normal edit.
+    private func handleLiveModifierIfArmed(_ replacement: String) -> String? {
+        guard (isCtrlArmed || isAltArmed), let character = replacement.first else { return nil }
+        let bytes = OrbitPtyInputLogic.encodeText(String(character), ctrl: isCtrlArmed, alt: isAltArmed)
+        isCtrlArmed = false
+        isAltArmed = false
+        sendBytesToActiveSlot(bytes)
         OrbitHaptics.trigger(.selection)
-        let trimmed = newCount <= 1 ? "" : String(newText.dropLast())
-        previousCommandBufferCount = trimmed.count
-        commandBuffer = trimmed
-        persistLineDraftIfInLineMode(trimmed)
+        return String(replacement.dropFirst())
     }
 
     private func sendRawKey(_ seq: String) {
@@ -1312,7 +1457,6 @@ struct NativePtySheet: View {
         OrbitHaptics.trigger(.selection)
         if inputMode == .line && isInputFocused && !isCtrlArmed && !isAltArmed {
             let next = commandBuffer + sym
-            previousCommandBufferCount = next.count
             commandBuffer = next
             persistLineDraftIfInLineMode(next)
         } else {
@@ -1323,22 +1467,19 @@ struct NativePtySheet: View {
     }
 
     private func submitCommandLine() {
+        guard canAccessSlot(activeSlot) else { return }
         OrbitHaptics.trigger(.selection)
         let line = commandBuffer
-        previousCommandBufferCount = 0
         commandBuffer = ""
-        OrbitPtyDraftStore.shared.setDraft("", hostId: currentHostId, slot: activeSlot)
+        persistLineDraftIfInLineMode("")
         sendKeysToActiveSlot(line + "\r")
     }
 
     // MARK: - Copy / Quote Active Slot Output
 
     private func extractActiveSlotPlainText() -> String? {
-        guard let screen = activeScreen else {
-            return store.captureTerminalSnapshotText()
-        }
         var lines = activeScrollbackLines
-        let visible = screen.rowsData.map { row in
+        let visible = (activeScreen?.rowsData ?? []).map { row in
             row.spans.map(\.text).joined()
                 .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
         }
@@ -1361,14 +1502,8 @@ struct NativePtySheet: View {
     }
 
     private func quoteActiveSlotOutputToComposer() {
-        if activeSlot == 1 && slotStates[1]?.screen == nil {
-            store.quoteTerminalOutputToComposer()
-            return
-        }
-        guard let text = extractActiveSlotPlainText(), !text.isEmpty else {
-            store.quoteTerminalOutputToComposer()
-            return
-        }
+        guard currentHostId == store.selectedHostId,
+              let text = extractActiveSlotPlainText(), !text.isEmpty else { return }
         let nonEmpty = text
             .components(separatedBy: .newlines)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -1565,6 +1700,102 @@ private struct PtyScrollObserverModifier: ViewModifier {
                             isUserScrollInteracting = false
                         }
                 )
+        }
+    }
+}
+
+
+// UITextField exposes the replacement and its UTF-16 range for edits at the caret or in a selection.
+private struct OrbitPtyCommandField: UIViewRepresentable {
+    let text: String
+    let placeholder: String
+    let textColor: UIColor
+    @Binding var isFocused: Bool
+    let onEdit: (String) -> Void
+    let onModifierEdit: (String) -> String?
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        field.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+            for: .monospacedSystemFont(ofSize: 13, weight: .regular)
+        )
+        field.adjustsFontForContentSizeCategory = true
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.smartQuotesType = .no
+        field.smartDashesType = .no
+        field.returnKeyType = .go
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.parent = self
+        if field.text != text { field.text = text }
+        field.placeholder = placeholder
+        field.accessibilityLabel = placeholder
+        field.textColor = textColor
+        if field.isFirstResponder != isFocused {
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak field, weak coordinator] in
+                guard let field, field.window != nil, let coordinator else { return }
+                if coordinator.parent.isFocused {
+                    field.becomeFirstResponder()
+                } else {
+                    field.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: OrbitPtyCommandField
+
+        init(parent: OrbitPtyCommandField) {
+            self.parent = parent
+        }
+
+        @objc func textChanged(_ field: UITextField) {
+            parent.onEdit(field.text ?? "")
+        }
+
+        func textField(
+            _ field: UITextField,
+            shouldChangeCharactersIn range: NSRange,
+            replacementString replacement: String
+        ) -> Bool {
+            let text = field.text ?? ""
+            guard field.markedTextRange == nil,
+                  let editRange = Range(range, in: text),
+                  let remainder = parent.onModifierEdit(replacement) else { return true }
+            if !remainder.isEmpty {
+                let updated = text.replacingCharacters(in: editRange, with: remainder)
+                field.text = updated
+                if let caret = field.position(from: field.beginningOfDocument, offset: range.location + remainder.utf16.count) {
+                    field.selectedTextRange = field.textRange(from: caret, to: caret)
+                }
+                parent.onEdit(updated)
+            }
+            return false
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            parent.isFocused = true
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            parent.isFocused = false
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            parent.onSubmit()
+            return false
         }
     }
 }

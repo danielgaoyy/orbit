@@ -7929,19 +7929,26 @@ async fn handle_wire_rpc(
                         .find(|s| !slot_to_terminal.contains_key(s))
                         .unwrap_or(1u8)
                 });
-                bind_terminal_stream_to_client(
+                match bind_terminal_stream_to_client(
                     runtime,
                     &terminal.terminal_id,
                     slot,
+                    request_id,
+                    *use_zstd,
                     slot_to_terminal,
                     out_tx,
                 )
-                .await;
-                Some(WireMessage::TerminalAttached {
-                    request_id,
-                    terminal,
-                    slot,
-                })
+                .await
+                {
+                    BindTerminalStreamOutcome::Bound | BindTerminalStreamOutcome::SessionClosed => {
+                        None
+                    }
+                    BindTerminalStreamOutcome::NotFound => Some(rpc_err(
+                        request_id,
+                        "create_terminal_failed",
+                        "terminal disappeared before stream attach",
+                    )),
+                }
             }
             Err(e) => Some(rpc_err(request_id, "create_terminal_failed", e)),
         },
@@ -7949,29 +7956,24 @@ async fn handle_wire_rpc(
             request_id,
             terminal_id,
             slot,
-        } => {
-            if let Some(terminal) = bind_terminal_stream_to_client(
-                runtime,
-                &terminal_id,
-                slot,
-                slot_to_terminal,
-                out_tx,
-            )
-            .await
-            {
-                Some(WireMessage::TerminalAttached {
-                    request_id,
-                    terminal,
-                    slot,
-                })
-            } else {
-                Some(rpc_err(
-                    request_id,
-                    "terminal_not_found",
-                    "terminal does not exist",
-                ))
-            }
-        }
+        } => match bind_terminal_stream_to_client(
+            runtime,
+            &terminal_id,
+            slot,
+            request_id,
+            *use_zstd,
+            slot_to_terminal,
+            out_tx,
+        )
+        .await
+        {
+            BindTerminalStreamOutcome::Bound | BindTerminalStreamOutcome::SessionClosed => None,
+            BindTerminalStreamOutcome::NotFound => Some(rpc_err(
+                request_id,
+                "terminal_not_found",
+                "terminal does not exist",
+            )),
+        },
         WireMessage::KillTerminal {
             request_id,
             terminal_id,
@@ -12217,16 +12219,70 @@ pub(crate) fn expand_host_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+enum BindTerminalStreamOutcome {
+    Bound,
+    NotFound,
+    SessionClosed,
+}
+
 async fn bind_terminal_stream_to_client(
     runtime: &Arc<DaemonRuntime>,
     terminal_id: &str,
     slot: u8,
+    request_id: Uuid,
+    use_zstd: bool,
     slot_to_terminal: &mut HashMap<u8, (String, tokio::task::AbortHandle)>,
     out_tx: &mpsc::Sender<SessionFrame>,
-) -> Option<orbit_protocol::TerminalSummary> {
-    let (summary, snap, mut rx) = runtime.orchestrator.attach_terminal(terminal_id).await?;
+) -> BindTerminalStreamOutcome {
+    let Some((summary, snap, rx)) = runtime.orchestrator.attach_terminal(terminal_id).await else {
+        return BindTerminalStreamOutcome::NotFound;
+    };
+    enqueue_terminal_attached_and_spawn_stream(
+        request_id,
+        summary,
+        slot,
+        use_zstd,
+        snap,
+        rx,
+        Some(Arc::clone(&runtime.orchestrator)),
+        slot_to_terminal,
+        out_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_terminal_attached_and_spawn_stream(
+    request_id: Uuid,
+    summary: orbit_protocol::TerminalSummary,
+    slot: u8,
+    use_zstd: bool,
+    snap: Vec<u8>,
+    mut rx: broadcast::Receiver<PtyBroadcast>,
+    orchestrator: Option<Arc<AgentOrchestrator>>,
+    slot_to_terminal: &mut HashMap<u8, (String, tokio::task::AbortHandle)>,
+    out_tx: &mpsc::Sender<SessionFrame>,
+) -> BindTerminalStreamOutcome {
     if let Some((_, prev_handle)) = slot_to_terminal.remove(&slot) {
         prev_handle.abort();
+    }
+
+    let tid_owned = summary.terminal_id.clone();
+    // Enqueue TerminalAttached on FIFO out_tx before spawning the stream task so client slot
+    // confirmation always precedes initial Snapshot and live Output frames on the new binding.
+    if out_tx
+        .send(SessionFrame::Wire {
+            msg: WireMessage::TerminalAttached {
+                request_id,
+                terminal: summary,
+                slot,
+            },
+            zstd: use_zstd,
+        })
+        .await
+        .is_err()
+    {
+        return BindTerminalStreamOutcome::SessionClosed;
     }
 
     let prefix_snapshot_clear = |data: Vec<u8>| -> Vec<u8> {
@@ -12241,8 +12297,7 @@ async fn bind_terminal_stream_to_client(
     };
 
     let tx_clone = out_tx.clone();
-    let orchestrator = Arc::clone(&runtime.orchestrator);
-    let tid_owned = terminal_id.to_string();
+    let tid_for_task = tid_owned.clone();
     let join_handle = tokio::spawn(async move {
         if !snap.is_empty()
             && tx_clone
@@ -12284,11 +12339,12 @@ async fn bind_terminal_stream_to_client(
                 Ok(PtyBroadcast::Closed) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(
-                        terminal_id = %tid_owned,
+                        terminal_id = %tid_for_task,
                         skipped,
                         "PTY client broadcast lagged; resyncing with latest snapshot"
                     );
-                    if let Some(fresh) = orchestrator.terminal_snapshot(&tid_owned).await
+                    if let Some(ref orch) = orchestrator
+                        && let Some(fresh) = orch.terminal_snapshot(&tid_for_task).await
                         && !fresh.is_empty()
                         && tx_clone
                             .send(SessionFrame::Terminal(TerminalBinaryFrame::Snapshot {
@@ -12305,9 +12361,9 @@ async fn bind_terminal_stream_to_client(
             }
         }
     });
-    slot_to_terminal.insert(slot, (terminal_id.to_string(), join_handle.abort_handle()));
+    slot_to_terminal.insert(slot, (tid_owned, join_handle.abort_handle()));
 
-    Some(summary)
+    BindTerminalStreamOutcome::Bound
 }
 
 fn rpc_err(request_id: uuid::Uuid, code: &str, message: impl ToString) -> WireMessage {
@@ -16237,5 +16293,95 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             *observed_skips.lock().expect("skips"),
             vec![false, false, false, true, false]
         );
+    }
+
+    #[tokio::test]
+    async fn enqueue_terminal_attached_and_spawn_stream_orders_attach_before_stream() {
+        let request_id = Uuid::new_v4();
+        let slot = 2;
+        let summary = orbit_protocol::TerminalSummary {
+            terminal_id: "term-b".into(),
+            title: "repo B".into(),
+            cwd: "/tmp/repo_b".into(),
+            cols: 80,
+            rows: 24,
+            created_at: chrono::Utc::now(),
+        };
+        let (tx, rx) = broadcast::channel(8);
+        tx.send(PtyBroadcast::Output(b"REPO_B_EARLY".to_vec()))
+            .expect("seed early output");
+        let prev_task = tokio::spawn(std::future::pending::<()>());
+        let prev_abort = prev_task.abort_handle();
+        let mut slot_to_terminal = HashMap::from([(slot, ("term-a".to_string(), prev_abort))]);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+
+        let outcome = enqueue_terminal_attached_and_spawn_stream(
+            request_id,
+            summary,
+            slot,
+            false,
+            b"REPO_B_SNAP".to_vec(),
+            rx,
+            None,
+            &mut slot_to_terminal,
+            &out_tx,
+        )
+        .await;
+        assert!(matches!(outcome, BindTerminalStreamOutcome::Bound));
+        assert!(
+            prev_task
+                .await
+                .expect_err("previous stream aborted")
+                .is_cancelled()
+        );
+        assert_eq!(
+            slot_to_terminal.get(&slot).map(|(tid, _)| tid.as_str()),
+            Some("term-b")
+        );
+
+        let first = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("first frame")
+            .expect("channel open");
+        assert!(matches!(
+            first,
+            SessionFrame::Wire {
+                msg: WireMessage::TerminalAttached {
+                    request_id: rid,
+                    slot: s,
+                    ..
+                },
+                ..
+            } if rid == request_id && s == slot
+        ));
+
+        let second = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("second frame")
+            .expect("channel open");
+        match second {
+            SessionFrame::Terminal(TerminalBinaryFrame::Snapshot { slot: s, data }) => {
+                assert_eq!(s, slot);
+                assert!(String::from_utf8_lossy(&data).contains("REPO_B_SNAP"));
+            }
+            _ => panic!("expected Snapshot after TerminalAttached"),
+        }
+
+        let third = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("third frame")
+            .expect("channel open");
+        match third {
+            SessionFrame::Terminal(TerminalBinaryFrame::Output { slot: s, data }) => {
+                assert_eq!(s, slot);
+                assert_eq!(data, b"REPO_B_EARLY");
+            }
+            _ => panic!("expected Output after Snapshot"),
+        }
+
+        drop(tx);
+        if let Some((_, handle)) = slot_to_terminal.remove(&slot) {
+            handle.abort();
+        }
     }
 }

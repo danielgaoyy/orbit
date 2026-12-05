@@ -231,6 +231,14 @@ struct StickyDecisionDock: View {
                             let currentIdx = min(max(focusedIndex, 0), queue.count - 1)
                             let currentEntry = queue[currentIdx]
                             let totalCount = queue.count
+                            let cardViewportBudget = max(
+                                0,
+                                heightBudget
+                                    - OrbitSpacing.xs
+                                    - (hasPendingApprovals ? heightBudget * 0.30 + OrbitSpacing.xs : 0)
+                                    - (hasBackgroundWaves ? 30 + OrbitSpacing.xs : 0)
+                                    - (safeBatchCandidateDecisions.count >= 2 ? 28 + OrbitSpacing.xs : 0)
+                            )
 
                             VStack(spacing: OrbitSpacing.xs) {
                                 let batchCandidates = safeBatchCandidateDecisions
@@ -274,7 +282,7 @@ struct StickyDecisionDock: View {
                                         queuePosition: currentIdx + 1,
                                         totalQueued: totalCount,
                                         isSubmitting: submittingRequestIds.contains(plan.requestId),
-                                        viewportBudget: heightBudget,
+                                        viewportBudget: cardViewportBudget,
                                         isEditorPresented: $isPlanEditorPresented,
                                         onStepQueue: { delta in
                                             stepQueue(by: delta, total: totalCount)
@@ -327,7 +335,7 @@ struct StickyDecisionDock: View {
                                                 queuePosition: currentIdx + 1,
                                                 totalQueued: totalCount,
                                                 isSubmitting: submittingRequestIds.contains(requestId),
-                                                viewportBudget: heightBudget,
+                                                viewportBudget: cardViewportBudget,
                                                 isEditorPresented: $isPlanEditorPresented,
                                                 onStepQueue: { delta in
                                                     stepQueue(by: delta, total: totalCount)
@@ -384,7 +392,7 @@ struct StickyDecisionDock: View {
                                             store: store,
                                             requestId: requestId,
                                             questions: questions,
-                                            viewportBudget: heightBudget,
+                                            viewportBudget: cardViewportBudget,
                                             queuePosition: currentIdx + 1,
                                             totalQueued: totalCount,
                                             onDidSubmit: {

@@ -1829,7 +1829,7 @@ struct HostMemoryState {
     next_workspace_scripts_ver: u64,
     workspace_scripts_snapshot_versions: HashMap<String, u64>,
     pending_workspace_scripts_requests: HashMap<Uuid, u64>,
-    applied_workspace_scripts_request_ids: VecDeque<Uuid>,
+    applied_workspace_scripts_request_ids: HashSet<Uuid>,
     workspace_script_live_versions: HashMap<(String, String), u64>,
     pending_permissions: Vec<PendingPermissionSummary>,
     provider_subagents: HashMap<String, Vec<ProviderSubagentDescriptor>>,
@@ -1864,11 +1864,8 @@ impl HostMemoryState {
     ) -> (bool, Vec<WorkspaceScriptInfo>) {
         if let Some(request_id) = request_id {
             if let Some(prev_ver) = self.pending_workspace_scripts_requests.remove(&request_id) {
-                if self.applied_workspace_scripts_request_ids.len() >= 64 {
-                    self.applied_workspace_scripts_request_ids.pop_front();
-                }
                 self.applied_workspace_scripts_request_ids
-                    .push_back(request_id);
+                    .insert(request_id);
                 let snapshot_ver = self
                     .workspace_scripts_snapshot_versions
                     .get(&workspace_id)
@@ -1913,12 +1910,10 @@ impl HostMemoryState {
                 self.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
                 return (true, scripts);
             }
-            if let Some(index) = self
+            if self
                 .applied_workspace_scripts_request_ids
-                .iter()
-                .position(|id| *id == request_id)
+                .remove(&request_id)
             {
-                self.applied_workspace_scripts_request_ids.remove(index);
                 return (
                     false,
                     self.workspace_scripts
@@ -2160,7 +2155,7 @@ impl HostMemoryState {
             next_workspace_scripts_ver: 0,
             workspace_scripts_snapshot_versions: HashMap::new(),
             pending_workspace_scripts_requests: HashMap::new(),
-            applied_workspace_scripts_request_ids: VecDeque::new(),
+            applied_workspace_scripts_request_ids: HashSet::new(),
             workspace_script_live_versions: HashMap::new(),
             pending_permissions: Vec::new(),
             provider_subagents: HashMap::new(),
@@ -7449,6 +7444,8 @@ impl OrbitAppCore {
                 h.connect_attempt_gen = h.connect_attempt_gen.wrapping_add(1);
                 h.session = None;
                 h.rebinding_drop_slots.clear();
+                h.pending_workspace_scripts_requests.clear();
+                h.applied_workspace_scripts_request_ids.clear();
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
                 reset_host_composer_draft_session_state(h);
@@ -7870,6 +7867,8 @@ impl OrbitAppCore {
             h.pending_slot_attach_by_slot.clear();
             h.pending_slot_attach_by_req.clear();
             h.rebinding_drop_slots.clear();
+            h.pending_workspace_scripts_requests.clear();
+            h.applied_workspace_scripts_request_ids.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
             if h.transient_requests.is_empty()
@@ -8713,6 +8712,8 @@ impl OrbitAppCore {
             h.pending_slot_attach_by_slot.clear();
             h.pending_slot_attach_by_req.clear();
             h.rebinding_drop_slots.clear();
+            h.pending_workspace_scripts_requests.clear();
+            h.applied_workspace_scripts_request_ids.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
             if h.transient_requests.is_empty()
@@ -12560,14 +12561,25 @@ impl OrbitAppCore {
                             if let Some(entry) = active_entry
                                 && entry.request_id == request_id
                                 && entry.attach_gen == attach_gen
-                                && slot == expected_slot
-                                && entry.terminal_id == tid
                             {
                                 state.pending_slot_attach_by_slot.remove(&expected_slot);
-                                if state.rebinding_drop_slots.get(&slot) == Some(&request_id) {
-                                    state.rebinding_drop_slots.remove(&slot);
+                                if state.rebinding_drop_slots.get(&expected_slot)
+                                    == Some(&request_id)
+                                {
+                                    state.rebinding_drop_slots.remove(&expected_slot);
                                 }
-                                (true, None, entry.silent)
+                                if slot == expected_slot && entry.terminal_id == tid {
+                                    (true, None, entry.silent)
+                                } else {
+                                    state.slot_terminal_ids.remove(&expected_slot);
+                                    state.pending_slot_frames.remove(&expected_slot);
+                                    state.blocked_terminal_slots.insert(expected_slot);
+                                    state.last_error = Some(format!(
+                                        "terminal slot attach mismatch: requested slot {expected_slot} ({}), daemon attached slot {slot} ({tid})",
+                                        entry.terminal_id
+                                    ));
+                                    (false, None, false)
+                                }
                             } else {
                                 (false, None, false)
                             }
@@ -12837,6 +12849,10 @@ impl OrbitAppCore {
                             .is_some_and(|e| e.request_id == req_id && e.attach_gen == failed_gen)
                     {
                         state.pending_slot_attach_by_slot.remove(&failed_slot);
+                        if state.rebinding_drop_slots.get(&failed_slot) == Some(&req_id) {
+                            state.rebinding_drop_slots.remove(&failed_slot);
+                        }
+                        state.slot_terminal_ids.remove(&failed_slot);
                         state.pending_slot_frames.remove(&failed_slot);
                         state.blocked_terminal_slots.insert(failed_slot);
                         state.last_error = Some(format!("[{code}] {message}"));
@@ -17961,13 +17977,9 @@ impl OrbitAppCore {
                     && let Some(state) = hosts.get_mut(host_id)
                 {
                     state.pending_workspace_scripts_requests.remove(&request_id);
-                    if let Some(index) = state
+                    state
                         .applied_workspace_scripts_request_ids
-                        .iter()
-                        .position(|id| *id == request_id)
-                    {
-                        state.applied_workspace_scripts_request_ids.remove(index);
-                    }
+                        .remove(&request_id);
                 }
                 Err(other
                     .err()
@@ -36038,6 +36050,119 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_script_snapshot_dedup_survives_more_than_64_outstanding_requests() {
+        use orbit_protocol::{WorkspaceScriptKind, WorkspaceScriptStatus};
+
+        const HOST: &str = "script-dedup-host";
+        const WORKSPACE: &str = "workspace";
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let (session, mut out) = HostSessionHandle::new_test_channel();
+        let mut state = HostMemoryState::new(SavedHostProfile {
+            host_id: HOST.into(),
+            hostname: HOST.into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: "test-key".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "paired".into(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        state.session = Some(session);
+        core.hosts
+            .write()
+            .expect("hosts")
+            .insert(HOST.into(), state);
+
+        let stale_script = WorkspaceScriptInfo {
+            workspace_id: WORKSPACE.into(),
+            name: "serve".into(),
+            command: "serve".into(),
+            kind: WorkspaceScriptKind::Service,
+            status: WorkspaceScriptStatus::Stopped,
+            terminal_id: None,
+            port: None,
+            proxy_url: None,
+            last_error: None,
+        };
+        let fresh_script = WorkspaceScriptInfo {
+            status: WorkspaceScriptStatus::Running,
+            ..stale_script.clone()
+        };
+
+        // 1. Register 70 in-flight requests and deliver every first reply while newer state lands.
+        let mut request_ids = Vec::with_capacity(70);
+        for _ in 0..70 {
+            core.list_workspace_scripts(HOST, WORKSPACE);
+            let req_id = core.runtime.block_on(async {
+                let Some(crate::OutboundPayload::Wire(WireMessage::ListWorkspaceScripts {
+                    request_id,
+                    ..
+                })) = out.recv().await
+                else {
+                    panic!("expected list workspace scripts request");
+                };
+                request_id
+            });
+            if let Ok(mut hosts) = core.hosts.write()
+                && let Some(h) = hosts.get_mut(HOST)
+            {
+                h.pending_workspace_scripts_requests
+                    .insert(req_id, h.next_workspace_scripts_ver);
+            }
+            request_ids.push(req_id);
+        }
+
+        // First deliveries for all 70 requests (oldest first).
+        for req_id in &request_ids {
+            core.handle_inbound_wire(
+                HOST,
+                WireMessage::WorkspaceScriptsSnapshot {
+                    request_id: *req_id,
+                    workspace_id: WORKSPACE.into(),
+                    scripts: vec![stale_script.clone()],
+                },
+            );
+        }
+
+        // A live update advances script status to Running before the 1st request's second delivery arrives.
+        core.handle_inbound_wire(
+            HOST,
+            WireMessage::WorkspaceScriptUpdated {
+                script: fresh_script.clone(),
+            },
+        );
+
+        // Second deliveries arrive for all 70 requests, starting with the very oldest (#0).
+        for req_id in &request_ids {
+            let (did_mutate, scripts) = core
+                .hosts
+                .write()
+                .expect("hosts")
+                .get_mut(HOST)
+                .expect("host")
+                .commit_workspace_scripts_reply(
+                    Some(*req_id),
+                    WORKSPACE.into(),
+                    vec![stale_script.clone()],
+                );
+            assert!(!did_mutate, "duplicate delivery must be deduplicated");
+            assert_eq!(scripts, vec![fresh_script.clone()]);
+        }
+
+        let hosts = core.hosts.read().expect("hosts");
+        let h = &hosts[HOST];
+        assert_eq!(h.workspace_scripts[WORKSPACE], vec![fresh_script]);
+        assert!(h.pending_workspace_scripts_requests.is_empty());
+        assert!(h.applied_workspace_scripts_request_ids.is_empty());
+    }
+
+    #[test]
     fn mobile_outbox_reopens_and_waits_for_the_transport_receipt() {
         let path = std::env::temp_dir().join(format!("orbit-mobile-replay-{}.db", Uuid::new_v4()));
         {
@@ -38634,6 +38759,60 @@ mod tests {
             core.hosts.read().expect("hosts")[HOST].terminal_raw_history["term_b"],
             b"REPO_B_OUTPUT"
         );
+
+        // Mismatched active TerminalAttached clears pending attach, drop gate, and binding, and blocks slot.
+        core.attach_terminal(HOST, "term_c", SLOT);
+        let mismatch_req = pending_request();
+        core.handle_inbound_wire(
+            HOST,
+            WireMessage::TerminalAttached {
+                request_id: mismatch_req,
+                terminal: TerminalSummary {
+                    terminal_id: "term_wrong".into(),
+                    title: "wrong".into(),
+                    cwd: "/tmp/wrong".into(),
+                    cols: 80,
+                    rows: 24,
+                    created_at: Utc::now(),
+                },
+                slot: SLOT,
+            },
+        );
+        {
+            let hosts = core.hosts.read().expect("hosts");
+            let h = &hosts[HOST];
+            assert!(!h.pending_slot_attach_by_slot.contains_key(&SLOT));
+            assert!(!h.rebinding_drop_slots.contains_key(&SLOT));
+            assert!(!h.slot_terminal_ids.contains_key(&SLOT));
+            assert!(h.blocked_terminal_slots.contains(&SLOT));
+        }
+
+        // Active RpcError clears pending attach, drop gate, and binding, and blocks slot.
+        core.hosts
+            .write()
+            .expect("hosts")
+            .get_mut(HOST)
+            .expect("host")
+            .slot_terminal_ids
+            .insert(SLOT, "term_a".into());
+        core.attach_terminal(HOST, "term_d", SLOT);
+        let err_req = pending_request();
+        core.handle_inbound_wire(
+            HOST,
+            WireMessage::RpcError {
+                request_id: Some(err_req),
+                code: "terminal_not_found".into(),
+                message: "terminal does not exist".into(),
+            },
+        );
+        {
+            let hosts = core.hosts.read().expect("hosts");
+            let h = &hosts[HOST];
+            assert!(!h.pending_slot_attach_by_slot.contains_key(&SLOT));
+            assert!(!h.rebinding_drop_slots.contains_key(&SLOT));
+            assert!(!h.slot_terminal_ids.contains_key(&SLOT));
+            assert!(h.blocked_terminal_slots.contains(&SLOT));
+        }
     }
 
     #[test]

@@ -2715,9 +2715,17 @@ public enum OrbitDockLayoutLogic {
             switch (hasDecisions, hasPlanShelf) {
             case (true, true):
                 let decisionFloor = min(rawAvailable, 72)
-                let preferredDecision = max(min(224, rawAvailable), availableWithStage * 0.72)
-                let decisionCap = max(availableWithStage, min(224, rawAvailable))
-                decision = min(rawAvailable, max(decisionFloor, min(decisionCap, preferredDecision)))
+                let shelfThreshold: CGFloat = 44
+                let minComfortableDecision: CGFloat = 200
+                if availableWithStage >= minComfortableDecision + shelfThreshold {
+                    let preferredDecision = max(minComfortableDecision, availableWithStage * 0.72)
+                    let maxDecisionForShelf = availableWithStage - shelfThreshold
+                    decision = min(rawAvailable, min(maxDecisionForShelf, max(decisionFloor, preferredDecision)))
+                } else {
+                    let preferredDecision = max(min(224, rawAvailable), availableWithStage * 0.72)
+                    let decisionCap = max(availableWithStage, min(224, rawAvailable))
+                    decision = min(rawAvailable, max(decisionFloor, min(decisionCap, preferredDecision)))
+                }
                 shelf = max(0, min(height * 0.20, availableWithStage - decision))
             case (true, false):
                 let decisionFloor = min(rawAvailable, 72)

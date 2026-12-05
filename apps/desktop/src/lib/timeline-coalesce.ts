@@ -343,6 +343,51 @@ export interface ToolStepDescriptor {
   hasExpandableDetail: boolean;
 }
 
+export function parseWaitAgentsToolCall(
+  toolName: string,
+  argumentsJson?: string,
+): { count: number } | null {
+  const lower = toolName.trim().toLowerCase();
+  const isWaitTool =
+    lower === "wait_agents" ||
+    lower === "wait_subagents" ||
+    lower.endsWith("__wait_agents") ||
+    lower.endsWith("__wait_subagents") ||
+    lower.endsWith("_wait_agents") ||
+    lower.endsWith("_wait_subagents") ||
+    lower.endsWith("/wait_agents") ||
+    lower.endsWith("/wait_subagents");
+  const isOrbitAgent =
+    lower === "orbit_agent" ||
+    lower.endsWith("__orbit_agent") ||
+    lower.endsWith("_orbit_agent") ||
+    lower.endsWith("/orbit_agent");
+
+  let parsedArgs: Record<string, unknown> | null = null;
+  if (argumentsJson) {
+    try {
+      const val = JSON.parse(argumentsJson);
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        parsedArgs = val as Record<string, unknown>;
+      }
+    } catch {
+      parsedArgs = null;
+    }
+  }
+
+  if (!isWaitTool) {
+    if (!isOrbitAgent) return null;
+    const action = typeof parsedArgs?.action === "string" ? parsedArgs.action.trim().toLowerCase() : "";
+    if (action !== "wait" && action !== "await") return null;
+  }
+
+  const rawIds = parsedArgs?.agent_ids;
+  const arrayCount = Array.isArray(rawIds)
+    ? rawIds.filter((v) => typeof v === "string" && v.trim().length > 0).length
+    : 0;
+  return { count: Math.max(1, arrayCount) };
+}
+
 export function describeToolStep(
   item: Extract<TimelineItemView, { item_type: "tool_call" }>,
   cwd?: string | null,
@@ -536,6 +581,41 @@ export function describeToolStep(
     }
 
     case "generic": {
+      const parsedWait = parseWaitAgentsToolCall(
+        item.detail.tool_name,
+        item.detail.arguments_json,
+      );
+      if (parsedWait) {
+        const verb = isDenied
+          ? t("stage.waitSubagentDeclined")
+          : isFailed
+            ? t("stage.waitSubagentFailed")
+            : isRunning
+              ? parsedWait.count <= 1
+                ? t("stage.waitingForSubagent")
+                : t("stage.waitingForSubagents", { count: parsedWait.count })
+              : parsedWait.count <= 1
+                ? t("stage.waitedForSubagent")
+                : t("stage.waitedForSubagents", { count: parsedWait.count });
+        const cleanArgs = (item.detail.arguments_json ?? "").trim();
+        const hasNonEmptyArgs =
+          cleanArgs.length > 0 && cleanArgs !== "{}" && cleanArgs !== "null";
+        return {
+          kind: "generic",
+          verb,
+          target: "",
+          secondaryMeta: null,
+          openPath: null,
+          additions,
+          deletions,
+          exitCode: null,
+          isRunning,
+          isFailed,
+          isDenied,
+          hasExpandableDetail: hasNonEmptyArgs,
+        };
+      }
+
       const parsedTimer = parseTimerToolCall(
         item.detail.tool_name,
         item.detail.arguments_json,

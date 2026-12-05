@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, ChevronRight, RotateCw } from "lucide-react";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
-import { AgentMessageCard } from "@/components/stage/subagents-track";
+import { AgentMessageCard, DelegatedDirectiveCard } from "@/components/stage/subagents-track";
 import { ContextBanner } from "@/components/ui/context-banner";
 import { useLiveSecondClock } from "@/lib/live-clock";
 import {
@@ -792,14 +792,11 @@ export const TurnStageSection = memo(function TurnStageSection({
       )}
 
       {openingDirectBubble && (
-        <UserPromptBubble
+        <DelegatedDirectiveCard
           item={openingDirectBubble}
           hostId={hostId}
           agentId={agentId}
-          cwd={cwd}
           holdViewport={holdViewport}
-          animateEntrance={animatePromptEntrance}
-          onPreviewImage={onPreviewImage}
         />
       )}
 
@@ -885,13 +882,11 @@ export const TurnStageSection = memo(function TurnStageSection({
                   if (!isPersonalAgentSession && isDirectAgentPromptBubble(seg.item)) {
                     return (
                       <div key={seg.key} className="-mx-[10px]">
-                        <UserPromptBubble
+                        <DelegatedDirectiveCard
                           item={seg.item}
                           hostId={hostId}
                           agentId={agentId}
-                          cwd={cwd}
                           holdViewport={holdViewport}
-                          onPreviewImage={onPreviewImage}
                         />
                       </div>
                     );

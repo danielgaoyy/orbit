@@ -9,7 +9,6 @@ import {
 import { OrbitIcon } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
 import { resolveAgentVisibility } from './StageFoldLogic';
-import { StagePromptBubble } from './StagePromptBubble';
 
 @ComponentV2
 export struct StageAgentMessageCard {
@@ -86,24 +85,9 @@ export struct StageAgentMessageCard {
   build() {
     if (this.resolvedVisibility === 'hidden') {
       // Hidden system/ack agent message renders nothing
-    } else if (this.resolvedVisibility === 'direct_prompt_bubble') {
-      // Direct prompt bubble shares StagePromptBubble with UserPrompt for 100% visual parity
-      StagePromptBubble({
-        displayText: this.displayBodyText,
-        hostId: this.store.selectedHostId,
-        agentId: this.store.selectedAgentId,
-        cwd: this.store.activeCwd,
-        timestampMs: this.item.startedAtMs,
-        showActions: true,
-        canRewind: false,
-        sourceLabel: this.sourceLabel,
-        canNavigateSource: this.canNavigateToSource(),
-        onTapSource: () => {
-          this.navigateToSourceAgent();
-        }
-      })
     } else {
-      // Inline agent message card: prefer cleaned text whenever protocol wrapper was stripped
+      // Both incoming delegated direct messages and inline agent cards render as left-aligned
+      // hairline recessed surfaces (never impersonating human right-aligned StagePromptBubble).
       Column({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_XS }) {
           OrbitIcon({

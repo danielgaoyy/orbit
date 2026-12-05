@@ -109,7 +109,7 @@ pub async fn run_mcp_stdio_bridge(
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(360))
         .build()?;
 
     let mut reader = BufReader::new(tokio::io::stdin());

@@ -982,6 +982,33 @@ fn classify_generic_tool(
         );
     }
 
+    // Safe read-only & non-mutating inspection/barrier actions on `orbit_agent`
+    // (`list`, `status`, `activity`, `wait`, `await`) never spawn or destroy agents and
+    // must not block autonomous multi-agent barrier coordination behind approval prompts.
+    if matches!(
+        lower_tool.as_str(),
+        "mcp__orbit__orbit_agent" | "orbit/orbit_agent"
+    ) && parsed
+        .as_ref()
+        .and_then(|v| v.get("action"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "list" | "status" | "activity" | "wait" | "await"
+            )
+        })
+        && !contains_sensitive_secret_reference(arguments_json)
+    {
+        return Tier1Result::final_decision(
+            GuardianRiskLevel::Low,
+            GuardianDecision::AutoAllow,
+            0.97,
+            format!("Orbit read-only/barrier agent action `{tool_name}`"),
+            vec!["orbit_mcp_readonly".into()],
+        );
+    }
+
     // Safe read-only & workspace coordination Orbit MCP tools are Low risk and AutoAllow cleanly.
     if matches!(
         lower_tool.as_str(),
@@ -5076,6 +5103,45 @@ mod tests {
             ),
             "orbit_goal(action=\"start_goal\") with shell verify_command must never auto-allow"
         );
+
+        for action in ["list", "status", "activity", "wait", "await"] {
+            let agent_res = classify_generic_tool(
+                "mcp__orbit__orbit_agent",
+                &format!(r#"{{"action":"{action}","agent_ids":["ag_child"]}}"#),
+                "/tmp",
+                &cfg,
+            );
+            assert!(
+                matches!(
+                    agent_res.outcome,
+                    Tier1Outcome::Final(GuardianAssessment {
+                        risk_level: GuardianRiskLevel::Low,
+                        decision: GuardianDecision::AutoAllow,
+                        ..
+                    })
+                ),
+                "orbit_agent(action=\"{action}\") should AutoAllow"
+            );
+        }
+
+        for mutating in ["kill", "archive", "fork"] {
+            let mutating_res = classify_generic_tool(
+                "mcp__orbit__orbit_agent",
+                &format!(r#"{{"action":"{mutating}","agent_id":"ag_child"}}"#),
+                "/tmp",
+                &cfg,
+            );
+            assert!(
+                !matches!(
+                    mutating_res.outcome,
+                    Tier1Outcome::Final(GuardianAssessment {
+                        decision: GuardianDecision::AutoAllow,
+                        ..
+                    })
+                ),
+                "orbit_agent(action=\"{mutating}\") must never AutoAllow as read-only"
+            );
+        }
     }
 
     #[tokio::test]

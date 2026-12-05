@@ -1,7 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
+  Bot,
+  Check,
   ChevronRight,
+  Copy,
   HeartPulse,
   MessageSquareText,
   Target,
@@ -13,12 +17,13 @@ import {
 } from "@/lib/orbit-ipc";
 import {
   extractCleanAgentMessageBody,
+  extractDirectAgentMessagePresentation,
   formatCleanAgentMessagePreview,
 } from "@/lib/agent-message-clean";
 import { useI18n } from "@/lib/i18n";
 import type { ResolvedSubagentItem } from "@/lib/subagents";
 import type { SubagentCharacterSpec } from "@/lib/subagent-avatar";
-import { MarkdownBlocksView } from "@/components/markdown-blocks";
+import { MarkdownBlocksView, useClipboardCopy } from "@/components/markdown-blocks";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   isDirectAgentPromptBubble,
@@ -26,10 +31,11 @@ import {
   peerFinishStatus,
   type CoalescedFinishStatus,
 } from "@/lib/turn-delegation-split";
-import { useOrbitSelector } from "@/state/orbit-store";
+import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { personalAgentMatchRank } from "@/state/selectors/personal-agent-selectors";
 import { openSubagent, SubagentPanelAction } from "./subagent-crew-dock";
 import { holdNearestViewport } from "@/components/conversation/conversation-viewport";
-import type { ViewportAnchorHoldFn } from "./stage-helpers";
+import type { PromptSourceMeta, ViewportAnchorHoldFn } from "./stage-helpers";
 import { cn } from "@/lib/utils";
 
 export { extractCleanAgentMessageBody };
@@ -379,5 +385,266 @@ export const AgentMessageCard = memo(function AgentMessageCard({
         {detail}
       </PeerMessageRow>
     </div>
+  );
+});
+
+const DIRECTIVE_COLLAPSE_CHAR_THRESHOLD = 240;
+const DIRECTIVE_COLLAPSE_LINE_THRESHOLD = 4;
+
+/**
+ * Non-intrusive left-aligned hairline directive surface for incoming inter-agent / Personal Agent
+ * direct messages (`kind === "direct_message"`). Never renders inside a right-aligned human
+ * `<UserPromptBubble>`, keeping user turns visually distinct from agent-to-agent coordination.
+ */
+export const DelegatedDirectiveCard = memo(function DelegatedDirectiveCard({
+  hostId,
+  agentId,
+  item,
+  holdViewport,
+  onSelectSource,
+}: {
+  hostId: string;
+  agentId: string;
+  item: Extract<TimelineItemView, { item_type: "agent_message" }>;
+  holdViewport?: ViewportAnchorHoldFn;
+  onSelectSource?: (targetHostId: string, targetAgentId: string) => void;
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const anchored = useAnchoredOpenChange(setExpanded, holdViewport);
+
+  const presentation = useMemo(() => {
+    if (item.visibility !== undefined && item.clean_text != null) {
+      const sourceAgentId = item.display_source_agent_id ?? item.source_agent_id ?? null;
+      const sourceHostId = item.display_source_host_id ?? item.source_host_id ?? null;
+      const sourceTitle = item.display_source_title ?? item.source_title ?? null;
+      const effectiveSource: PromptSourceMeta | null =
+        sourceAgentId || sourceTitle || sourceHostId
+          ? { agentId: sourceAgentId, hostId: sourceHostId, title: sourceTitle }
+          : null;
+      return {
+        cleanText: item.clean_text,
+        isSystemNoise: item.visibility === "hidden" || item.clean_text.length === 0,
+        effectiveSource,
+      };
+    }
+    const parsed = extractDirectAgentMessagePresentation(item.text, item);
+    const effectiveSource: PromptSourceMeta | null =
+      parsed.sourceAgentId || parsed.sourceTitle || parsed.sourceHostId
+        ? { agentId: parsed.sourceAgentId, hostId: parsed.sourceHostId, title: parsed.sourceTitle }
+        : null;
+    return {
+      cleanText: parsed.cleanText,
+      isSystemNoise: parsed.isSystemNoise,
+      effectiveSource,
+    };
+  }, [item]);
+
+  const { cleanText, isSystemNoise, effectiveSource } = presentation;
+  const sourceAgentId = effectiveSource?.agentId ?? null;
+  const preferredSourceHostId = effectiveSource?.hostId ?? hostId;
+
+  const resolvedSourceAgent = useOrbitSelector((s) => {
+    if (!sourceAgentId) return null;
+    const hostDetails = s.hostDetails ?? {};
+    const preferred = hostDetails[preferredSourceHostId]?.agents?.find(
+      (a) => a.agent_id === sourceAgentId,
+    );
+    if (preferred) return preferred;
+    for (const detail of Object.values(hostDetails)) {
+      const found = detail?.agents?.find((a) => a.agent_id === sourceAgentId);
+      if (found) return found;
+    }
+    return null;
+  });
+
+  const resolvedSourceHostId = useOrbitSelector((s) => {
+    if (!sourceAgentId) return null;
+    const hostDetails = s.hostDetails ?? {};
+    if (hostDetails[preferredSourceHostId]?.agents?.some((a) => a.agent_id === sourceAgentId)) {
+      return preferredSourceHostId;
+    }
+    for (const [hid, detail] of Object.entries(hostDetails)) {
+      if (detail?.agents?.some((a) => a.agent_id === sourceAgentId)) return hid;
+    }
+    return preferredSourceHostId;
+  });
+
+  const isSourceLocallyArchived = useOrbitSelector((s) =>
+    sourceAgentId && resolvedSourceHostId
+      ? Boolean(s.archivedThreads?.[`${resolvedSourceHostId}::${sourceAgentId}`])
+      : false,
+  );
+
+  const isPersonalSource = Boolean(
+    effectiveSource &&
+      (effectiveSource.isPersonalAgent ||
+        (resolvedSourceAgent && personalAgentMatchRank(resolvedSourceAgent) !== null) ||
+        effectiveSource.handle?.trim().toLowerCase() === "router" ||
+        (effectiveSource.title &&
+          /^(?:personal\s+(?:router|agent)|@?router|个人代理|パーソナルエージェント)$/i.test(
+            effectiveSource.title.trim(),
+          ))),
+  );
+
+  const sourceDisplayName = useMemo(() => {
+    if (!effectiveSource) return "";
+    if (isPersonalSource) return t("sidebar.personalRouter");
+    const liveHandle = resolvedSourceAgent?.handle?.trim();
+    if (liveHandle) return `@${liveHandle.replace(/^@+/, "")}`;
+    const metaHandle = effectiveSource.handle?.trim();
+    if (metaHandle) return `@${metaHandle.replace(/^@+/, "")}`;
+    const metaTitle = effectiveSource.title?.trim();
+    if (metaTitle) return metaTitle;
+    const liveTitle = resolvedSourceAgent?.title?.trim();
+    if (liveTitle) return liveTitle;
+    if (sourceAgentId) {
+      return sourceAgentId.length > 14 ? `${sourceAgentId.slice(0, 12)}…` : sourceAgentId;
+    }
+    return "";
+  }, [effectiveSource, isPersonalSource, resolvedSourceAgent, sourceAgentId, t]);
+
+  const sourceLabel = sourceDisplayName
+    ? t("stage.fromSource", { source: sourceDisplayName })
+    : t("stage.delegatedDirective");
+
+  const canJumpToSource = Boolean(
+    sourceAgentId &&
+      resolvedSourceHostId &&
+      sourceAgentId !== agentId &&
+      !resolvedSourceAgent?.archived_at_rfc3339 &&
+      !isSourceLocallyArchived,
+  );
+
+  const handleJumpToSource = () => {
+    if (!sourceAgentId || !resolvedSourceHostId) return;
+    if (onSelectSource) {
+      onSelectSource(resolvedSourceHostId, sourceAgentId);
+    } else {
+      orbitActions.selectAgent(resolvedSourceHostId, sourceAgentId);
+    }
+  };
+
+  const { copied, copy } = useClipboardCopy(cleanText);
+
+  const canRenderPrecomputedBlocks = useMemo(() => {
+    if (!item.blocks || item.blocks.length === 0) return false;
+    if (cleanText !== item.text.trim()) return false;
+    const firstBlock = item.blocks[0];
+    if (firstBlock?.kind === "paragraph") {
+      const firstSpanText = firstBlock.spans[0]?.text?.trimStart() ?? "";
+      if (/^<(?:orbit-|WORKSPACE_RULES|WORKFLOW_INSTRUCTION|ATTACHED_CONTEXT)/i.test(firstSpanText)) {
+        return false;
+      }
+    }
+    return true;
+  }, [cleanText, item.blocks, item.text]);
+
+  if (isSystemNoise || !cleanText) {
+    return null;
+  }
+
+  const lineCount = cleanText.split("\n").length;
+  const isLong =
+    cleanText.length > DIRECTIVE_COLLAPSE_CHAR_THRESHOLD ||
+    lineCount > DIRECTIVE_COLLAPSE_LINE_THRESHOLD;
+  const SourceIcon = isPersonalSource ? Bot : MessageSquareText;
+
+  const cardInner = (
+    <div
+      data-slot="delegated-directive-card"
+      className="flex min-w-0 w-full flex-col gap-1.5 rounded-[8px] border border-border-default bg-[var(--surface-recessed)] px-3 py-2 text-left"
+    >
+      <div className="flex min-w-0 items-center justify-between gap-2 text-[11px] leading-tight text-ink-tertiary select-none">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <SourceIcon aria-hidden="true" className="size-3.5 shrink-0 text-ink-tertiary" />
+          {canJumpToSource ? (
+            <button
+              type="button"
+              data-slot="prompt-source"
+              title={t("stage.openSourceSession", { source: sourceDisplayName })}
+              onClick={handleJumpToSource}
+              className="group/src text-ink-secondary hover:text-ink-primary inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-[6px] px-1 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              <span className="truncate">{sourceLabel}</span>
+              <ArrowUpRight className="size-2.5 shrink-0 opacity-60 transition-transform duration-150 group-hover/src:translate-x-[0.5px] group-hover/src:-translate-y-[0.5px] group-hover/src:opacity-100" />
+            </button>
+          ) : (
+            <span
+              data-slot="prompt-source"
+              className="text-ink-secondary truncate font-medium"
+            >
+              {sourceLabel}
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-label={copied ? t("common.copied") : t("common.copy")}
+            title={copied ? t("common.copied") : t("common.copy")}
+            onClick={copy}
+            className="text-ink-tertiary hover:text-ink-primary inline-flex size-6 cursor-pointer items-center justify-center rounded-[6px] transition-colors hover:bg-accent/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            {copied ? (
+              <Check className="size-3 text-signal-success" />
+            ) : (
+              <Copy className="size-3" />
+            )}
+          </button>
+          {isLong && (
+            <CollapsibleTrigger
+              ref={anchored.triggerRef}
+              aria-label={expanded ? t("stage.hideFullDirective") : t("stage.showFullDirective")}
+              title={expanded ? t("stage.hideFullDirective") : t("stage.showFullDirective")}
+              className="text-ink-tertiary hover:text-ink-primary inline-flex size-6 cursor-pointer items-center justify-center rounded-[6px] transition-colors hover:bg-accent/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              <ChevronRight
+                aria-hidden="true"
+                className={cn(
+                  "size-3 transition-transform duration-[150ms] ease-[var(--ease-panel)] motion-reduce:transition-none",
+                  expanded && "rotate-90",
+                )}
+              />
+            </CollapsibleTrigger>
+          )}
+        </div>
+      </div>
+
+      {isLong ? (
+        <>
+          {!expanded && (
+            <p className="line-clamp-2 text-[13px] leading-[18px] text-ink-secondary break-words">
+              {cleanText}
+            </p>
+          )}
+          <CollapsibleContent className={instantPanelClass}>
+            {canRenderPrecomputedBlocks ? (
+              <MarkdownBlocksView blocks={item.blocks} compact />
+            ) : (
+              <p className="selectable-text text-[13px] leading-[18px] text-ink-secondary whitespace-pre-wrap break-words">
+                {cleanText}
+              </p>
+            )}
+          </CollapsibleContent>
+        </>
+      ) : canRenderPrecomputedBlocks ? (
+        <MarkdownBlocksView blocks={item.blocks} compact />
+      ) : (
+        <p className="selectable-text text-[13px] leading-[18px] text-ink-secondary whitespace-pre-wrap break-words">
+          {cleanText}
+        </p>
+      )}
+    </div>
+  );
+
+  if (!isLong) {
+    return cardInner;
+  }
+
+  return (
+    <Collapsible open={expanded} onOpenChange={anchored.onOpenChange} className="min-w-0 w-full">
+      {cardInner}
+    </Collapsible>
   );
 });

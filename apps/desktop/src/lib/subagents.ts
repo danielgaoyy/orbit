@@ -11,7 +11,7 @@ import type {
   SubagentLineageStepView,
   TimelineItemView,
 } from "./orbit-ipc.ts";
-import { isAgentSessionInFlight } from "./agent-status.ts";
+import { isAgentForegroundRunning, isAgentSessionInFlight } from "./agent-status.ts";
 import {
   formatCatalogModelLabel,
   formatProviderDisplayName,
@@ -382,7 +382,8 @@ export function resolveSessionSubagents(params: {
   const parentAgent = hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId) ?? null;
   const parentSettled =
     parentAgent !== null &&
-    !isAgentSessionInFlight(parentAgent) &&
+    !isAgentForegroundRunning(parentAgent) &&
+    !parentAgent.has_running_subagents &&
     !parentAgent.is_awaiting_permission;
   const parentProvider = parentAgent?.provider ?? null;
   const parentAcpAgentId = parentProvider === "acp" ? (parentAgent?.acp_agent_id ?? null) : null;
@@ -543,9 +544,11 @@ export function resolveSessionSubagents(params: {
   // Core may emit both a dispatch insight and a synthetic card insight (id === child_agent_id).
   // Reserve real ID-bearing calls first. Match a missing ID only for one launch and one free card.
   const managedInsights = new Map<string, SessionSubagentEntryView>();
+  const claimedCallIds = new Set<string>();
   const launchesByTitle = new Map<string, SessionSubagentEntryView | null>();
   for (const sa of insightsSubagents) {
     if (sa.child_agent_id) {
+      if (sa.id) claimedCallIds.add(sa.id);
       if (!managedInsights.has(sa.child_agent_id) || sa.id !== sa.child_agent_id) {
         managedInsights.set(sa.child_agent_id, sa);
       }
@@ -570,6 +573,7 @@ export function resolveSessionSubagents(params: {
     if (id && launch) {
       managedInsights.set(id, launch);
       reconciled.add(launch);
+      if (launch.id) claimedCallIds.add(launch.id);
     }
   }
   const consumedProviderIds = new Set<string>();
@@ -577,8 +581,12 @@ export function resolveSessionSubagents(params: {
 
   // 3. Walk Rust-projected insights first to preserve timeline prompt previews & call IDs
   for (const sa of insightsSubagents) {
-    if (reconciled.has(sa) || (sa.child_agent_id &&
-        (archivedManagedIds.has(sa.child_agent_id) || managedById.has(sa.child_agent_id)))) {
+    if (
+      reconciled.has(sa) ||
+      (sa.child_agent_id &&
+        (archivedManagedIds.has(sa.child_agent_id) || managedById.has(sa.child_agent_id))) ||
+      (!sa.child_agent_id && !sa.provider_subagent_id && sa.id && claimedCallIds.has(sa.id))
+    ) {
       continue;
     }
 
@@ -648,9 +656,11 @@ export function resolveSessionSubagents(params: {
       title: sa.role || "Subagent",
       promptPreview: sa.prompt_preview || "",
       status:
-        !parentSettled && sa.child_agent_id?.startsWith("ag_") && sa.status === "completed"
-          ? "running"
-          : mapInsightStatus(sa.status),
+        parentSettled && !sa.provider_subagent_id && sa.status === "running"
+          ? "completed"
+          : !parentSettled && sa.child_agent_id?.startsWith("ag_") && sa.status === "completed"
+            ? "running"
+            : mapInsightStatus(sa.status),
       isManaged: false,
       childHostId: insightHostId,
       remoteHostName: insightRemoteHost,

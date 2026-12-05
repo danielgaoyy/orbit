@@ -13533,12 +13533,26 @@ fn query_coalesce_boundary_seq(
         (true, false, true) => {
             "SELECT COALESCE(MAX(seq), 0) FROM timeline_events
              WHERE agent_id = ?1 AND seq < ?2
-               AND event_type IN ('user_prompt', 'agent_message')"
+               AND (
+                 event_type = 'user_prompt'
+                 OR (
+                   event_type = 'agent_message'
+                   AND COALESCE(json_extract(payload_json, '$.delivery_status'), '') != 'queued'
+                   AND json_extract(payload_json, '$.blocking_turn_id') IS NULL
+                 )
+               )"
         }
         (true, false, false) => {
             "SELECT COALESCE(MAX(seq), 0) FROM timeline_events
              WHERE agent_id = ?1
-               AND event_type IN ('user_prompt', 'agent_message')"
+               AND (
+                 event_type = 'user_prompt'
+                 OR (
+                   event_type = 'agent_message'
+                   AND COALESCE(json_extract(payload_json, '$.delivery_status'), '') != 'queued'
+                   AND json_extract(payload_json, '$.blocking_turn_id') IS NULL
+                 )
+               )"
         }
         (false, true, true) => {
             "SELECT COALESCE(MAX(seq), 0) FROM client_replica_events
@@ -13553,12 +13567,26 @@ fn query_coalesce_boundary_seq(
         (false, false, true) => {
             "SELECT COALESCE(MAX(seq), 0) FROM client_replica_events
              WHERE agent_id = ?1 AND seq < ?2
-               AND event_type IN ('user_prompt', 'agent_message')"
+               AND (
+                 event_type = 'user_prompt'
+                 OR (
+                   event_type = 'agent_message'
+                   AND COALESCE(json_extract(payload_json, '$.delivery_status'), '') != 'queued'
+                   AND json_extract(payload_json, '$.blocking_turn_id') IS NULL
+                 )
+               )"
         }
         (false, false, false) => {
             "SELECT COALESCE(MAX(seq), 0) FROM client_replica_events
              WHERE agent_id = ?1
-               AND event_type IN ('user_prompt', 'agent_message')"
+               AND (
+                 event_type = 'user_prompt'
+                 OR (
+                   event_type = 'agent_message'
+                   AND COALESCE(json_extract(payload_json, '$.delivery_status'), '') != 'queued'
+                   AND json_extract(payload_json, '$.blocking_turn_id') IS NULL
+                 )
+               )"
         }
     };
 

@@ -527,15 +527,29 @@ impl SessionInsightsView {
             .iter()
             .map(|n| (n.agent.agent_id.as_str(), n))
             .collect();
-        let root_settled = fleet_nodes
+        let root_node_opt = fleet_nodes
             .iter()
-            .find(|n| n.host_id == root_host_id && n.agent.agent_id == root_agent_id)
-            .is_some_and(|n| !n.agent.is_session_in_flight() && !n.agent.is_awaiting_permission);
+            .find(|n| n.host_id == root_host_id && n.agent.agent_id == root_agent_id);
+        let root_foreground_settled = root_node_opt.is_some_and(|n| {
+            !n.agent.is_foreground_running
+                && !(n.agent.is_running
+                    && !n.agent.is_background_waiting
+                    && !n.agent.has_background_tasks)
+                && !n.agent.is_awaiting_permission
+        });
+        let root_no_running_subagents = root_foreground_settled
+            && root_node_opt.is_some_and(|n| !n.agent.has_running_subagents);
         let reconcile_unclaimed = |entry: &mut SessionSubagentEntryView| {
             if entry.depth == 0 {
                 entry.depth = 1;
             }
             let Some(cid) = entry.child_agent_id.as_deref() else {
+                if entry.provider_subagent_id.is_none()
+                    && entry.status == ToolCallStatus::Running
+                    && root_foreground_settled
+                {
+                    entry.status = ToolCallStatus::Completed;
+                }
                 return;
             };
             if let Some(node) = fleet_by_id.get(cid) {
@@ -557,7 +571,7 @@ impl SessionInsightsView {
                         entry.host_name = Some(node.host_name.clone());
                     }
                 }
-            } else if root_settled
+            } else if root_no_running_subagents
                 && cid.starts_with("ag_")
                 && entry.status == ToolCallStatus::Running
             {
@@ -1419,6 +1433,41 @@ pub fn describe_tool_detail(
             tool_name,
             arguments_json,
         } => {
+            if let Some(wait_count) = parse_wait_agents_target_count(tool_name, arguments_json) {
+                let verb = if is_denied {
+                    "Cancelled subagent wait".to_string()
+                } else if is_failed {
+                    "Subagent wait failed".to_string()
+                } else if is_running {
+                    if wait_count <= 1 {
+                        "Waiting for subagent".to_string()
+                    } else {
+                        format!("Waiting for {wait_count} subagents")
+                    }
+                } else if wait_count <= 1 {
+                    "Waited for subagent".to_string()
+                } else {
+                    format!("Waited for {wait_count} subagents")
+                };
+                let clean_args = arguments_json.trim();
+                let has_non_empty_args =
+                    !clean_args.is_empty() && clean_args != "{}" && clean_args != "null";
+                return ToolStepDescriptorView {
+                    kind: ToolStepKind::Generic,
+                    icon_kind: ToolIconKind::Subagent,
+                    verb,
+                    target: String::new(),
+                    secondary_meta: None,
+                    open_path: None,
+                    additions,
+                    deletions,
+                    exit_code: None,
+                    is_running,
+                    is_failed,
+                    is_denied,
+                    has_expandable_detail: has_non_empty_args,
+                };
+            }
             let parsed = parse_generic_tool_name(tool_name);
             let raw_title = summary_title.trim();
             let is_plan = PlanTool::named(tool_name).is_some();
@@ -1494,6 +1543,49 @@ pub fn describe_tool_detail(
             }
         }
     }
+}
+
+fn parse_wait_agents_target_count(tool_name: &str, arguments_json: &str) -> Option<usize> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let is_wait_tool = lower == "wait_agents"
+        || lower == "wait_subagents"
+        || lower.ends_with("__wait_agents")
+        || lower.ends_with("__wait_subagents")
+        || lower.ends_with("_wait_agents")
+        || lower.ends_with("_wait_subagents")
+        || lower.ends_with("/wait_agents")
+        || lower.ends_with("/wait_subagents");
+    let is_orbit_agent = lower == "orbit_agent"
+        || lower.ends_with("__orbit_agent")
+        || lower.ends_with("_orbit_agent")
+        || lower.ends_with("/orbit_agent");
+
+    let parsed_args = serde_json::from_str::<serde_json::Value>(arguments_json).ok();
+    if !is_wait_tool {
+        if !is_orbit_agent {
+            return None;
+        }
+        let is_wait_action = parsed_args
+            .as_ref()
+            .and_then(|v| v.get("action"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "wait" | "await"));
+        if !is_wait_action {
+            return None;
+        }
+    }
+
+    let array_count = parsed_args
+        .as_ref()
+        .and_then(|v| v.get("agent_ids"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                .count()
+        })
+        .unwrap_or(0);
+    Some(array_count.max(1))
 }
 
 pub fn describe_tool_step(
@@ -3899,6 +3991,16 @@ pub fn classify_agent_message(
 ) -> (AgentMessageVisibility, Option<String>) {
     let clean_body = extract_clean_agent_message_body(raw_text);
     let clean_body_opt = (!clean_body.is_empty()).then_some(clean_body.clone());
+
+    if kind == AgentMessageKind::Heartbeat && !has_permission_context {
+        let is_conditional_timer = event
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case("conditional_timer"))
+            || raw_text.trim_start().starts_with("[Conditional Timer ");
+        if is_conditional_timer {
+            return (AgentMessageVisibility::Hidden, clean_body_opt);
+        }
+        return (AgentMessageVisibility::InlineCard, clean_body_opt);
+    }
 
     if kind == AgentMessageKind::Heartbeat || has_permission_context {
         return (AgentMessageVisibility::InlineCard, clean_body_opt);
@@ -6490,6 +6592,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
     let mut bg_task_order: Vec<String> = Vec::new();
     let mut bg_task_map: HashMap<String, SessionBackgroundTaskView> = HashMap::new();
     let mut subagent_map: HashMap<String, SessionSubagentEntryView> = HashMap::new();
+    let mut subagent_key_by_call_id: HashMap<String, String> = HashMap::new();
     let mut detected_local_urls: Vec<String> = Vec::new();
     let mut pr_map: HashMap<String, SessionPullRequestView> = HashMap::new();
     let mut link_map: HashMap<String, SessionLinkView> = HashMap::new();
@@ -6622,33 +6725,57 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                                 && prompt_preview.trim().is_empty()
                                 && role.trim().eq_ignore_ascii_case("subagent");
                         if !is_legacy_non_launch_placeholder {
+                            let has_child_id =
+                                child_agent_id.as_deref().is_some_and(|s| !s.is_empty());
                             let key = child_agent_id
                                 .as_deref()
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(call_id.as_str())
                                 .to_string();
-                            subagent_map.insert(
-                                key,
-                                SessionSubagentEntryView {
-                                    id: call_id.clone(),
-                                    role: resolve_subagent_display_role(
-                                        role,
-                                        Some(prompt_preview.as_str()),
-                                    ),
-                                    prompt_preview: prompt_preview.clone(),
-                                    status: *status,
-                                    child_agent_id: child_agent_id.clone(),
-                                    provider_subagent_id: None,
-                                    last_seq: *seq,
-                                    host_id: None,
-                                    host_name: None,
-                                    parent_agent_id: current_agent.map(|a| a.agent_id.clone()),
-                                    parent_host_id: None,
-                                    depth: 1,
-                                    lineage: Vec::new(),
-                                    avatar_slug: None,
-                                },
-                            );
+                            let mut skip_insert = false;
+                            if !call_id.is_empty()
+                                && let Some(prev_key) =
+                                    subagent_key_by_call_id.get(call_id.as_str()).cloned()
+                                && prev_key != key
+                            {
+                                if has_child_id {
+                                    subagent_map.remove(&prev_key);
+                                } else if subagent_map.get(&prev_key).is_some_and(|prev| {
+                                    prev.child_agent_id
+                                        .as_deref()
+                                        .is_some_and(|s| !s.is_empty())
+                                        || prev.status != ToolCallStatus::Running
+                                }) {
+                                    skip_insert = true;
+                                }
+                            }
+                            if !skip_insert {
+                                if !call_id.is_empty() {
+                                    subagent_key_by_call_id.insert(call_id.clone(), key.clone());
+                                }
+                                subagent_map.insert(
+                                    key,
+                                    SessionSubagentEntryView {
+                                        id: call_id.clone(),
+                                        role: resolve_subagent_display_role(
+                                            role,
+                                            Some(prompt_preview.as_str()),
+                                        ),
+                                        prompt_preview: prompt_preview.clone(),
+                                        status: *status,
+                                        child_agent_id: child_agent_id.clone(),
+                                        provider_subagent_id: None,
+                                        last_seq: *seq,
+                                        host_id: None,
+                                        host_name: None,
+                                        parent_agent_id: current_agent.map(|a| a.agent_id.clone()),
+                                        parent_host_id: None,
+                                        depth: 1,
+                                        lineage: Vec::new(),
+                                        avatar_slug: None,
+                                    },
+                                );
+                            }
                         }
                     }
                     ToolCallDetail::Search { .. } | ToolCallDetail::Generic { .. } => {}
@@ -7049,6 +7176,22 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
             .cmp(&a_edit)
             .then_with(|| b.last_seq.cmp(&a.last_seq))
     });
+
+    let parent_foreground_settled = current_agent.is_some_and(|a| {
+        !a.is_foreground_running
+            && !(a.is_running && !a.is_background_waiting && !a.has_background_tasks)
+            && !a.is_awaiting_permission
+    });
+    if parent_foreground_settled {
+        for entry in subagent_map.values_mut() {
+            if entry.child_agent_id.is_none()
+                && entry.provider_subagent_id.is_none()
+                && entry.status == ToolCallStatus::Running
+            {
+                entry.status = ToolCallStatus::Completed;
+            }
+        }
+    }
 
     let mut subagents: Vec<SessionSubagentEntryView> = subagent_map.into_values().collect();
     subagents.sort_by(|a, b| {
@@ -10343,6 +10486,33 @@ Log: file:///tmp/spoofed.log\n";
                 AgentMessageVisibility::Hidden,
                 None,
             ),
+            // Conditional timer heartbeats (internal wakeups) -> Hidden unless carrying permission context
+            (
+                AgentMessageKind::Heartbeat,
+                "[Conditional Timer timer_1 resolved: all_subagents]\n\nAll subagents settled.",
+                Some("conditional_timer"),
+                false,
+                AgentMessageVisibility::Hidden,
+                Some(
+                    "[Conditional Timer timer_1 resolved: all_subagents]\n\nAll subagents settled.",
+                ),
+            ),
+            (
+                AgentMessageKind::Heartbeat,
+                "[Conditional Timer timer_2 fired]",
+                None,
+                false,
+                AgentMessageVisibility::Hidden,
+                Some("[Conditional Timer timer_2 fired]"),
+            ),
+            (
+                AgentMessageKind::Heartbeat,
+                "[Conditional Timer timer_3 needs approval]",
+                Some("conditional_timer"),
+                true,
+                AgentMessageVisibility::InlineCard,
+                Some("[Conditional Timer timer_3 needs approval]"),
+            ),
             // Heartbeat & permission_context -> InlineCard
             (
                 AgentMessageKind::Heartbeat,
@@ -11758,5 +11928,218 @@ Log: file:///tmp/spoofed.log\n";
         assert_eq!(by_id.get("ag_child_grace"), Some(&ToolCallStatus::Running));
         assert_eq!(by_id.get("ag_child_err"), Some(&ToolCallStatus::Failed));
         assert_eq!(by_id.get("ag_child_done"), Some(&ToolCallStatus::Completed));
+    }
+
+    #[test]
+    fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents() {
+        let mut parent = AgentCardView {
+            agent_id: "ag_parent".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/repo".into(),
+            title: "Parent".into(),
+            provider: orbit_protocol::ProviderKind::Antigravity,
+            provider_label: "Antigravity".into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::Default,
+            status: orbit_protocol::AgentStatus::AutonomousWakeup {
+                turn_id: "bgwait_timer".into(),
+                source: "waiting:1 timer".into(),
+            },
+            status_label: "Waiting".into(),
+            is_running: true,
+            is_foreground_running: false,
+            is_background_waiting: true,
+            supports_fast_mode: false,
+            has_background_tasks: false,
+            has_armed_timers: true,
+            has_running_subagents: false,
+            has_pending_async_work: false,
+            is_awaiting_permission: false,
+            parent_agent_id: None,
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            attention: orbit_protocol::AttentionState::None,
+            archived_at_rfc3339: None,
+            labels: std::collections::HashMap::new(),
+            latest_seq: 10,
+            created_at_rfc3339: None,
+            last_human_prompt_at_rfc3339: None,
+            updated_at_rfc3339: "2026-01-01T00:00:00Z".into(),
+            is_pinned: false,
+            seen_seq: 0,
+            read_seq: 0,
+            is_unread: false,
+            queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
+            handle: None,
+            cluster_suggestion: None,
+            worktree_branch: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        let child_archived = AgentCardView {
+            agent_id: "ag_r2".into(),
+            status: orbit_protocol::AgentStatus::Idle,
+            status_label: "Idle".into(),
+            is_running: false,
+            is_background_waiting: false,
+            has_armed_timers: false,
+            parent_agent_id: Some("ag_parent".into()),
+            archived_at_rfc3339: Some("2026-01-01T00:01:00Z".into()),
+            ..parent.clone()
+        };
+        let mut t1 = make_tool(
+            1,
+            ToolCallStatus::Running,
+            "Debate R2",
+            ToolCallDetail::Subagent {
+                role: "Codex Debate R2".into(),
+                prompt_preview: "Run R2".into(),
+                child_agent_id: None,
+            },
+            Vec::new(),
+            1_000,
+        );
+        if let TimelineItemView::ToolCall {
+            ref mut call_id, ..
+        } = t1
+        {
+            *call_id = "call_r2".into();
+        }
+        let mut t2 = make_tool(
+            2,
+            ToolCallStatus::Completed,
+            "Debate R2",
+            ToolCallDetail::Subagent {
+                role: "Codex Debate R2".into(),
+                prompt_preview: "Run R2".into(),
+                child_agent_id: Some("ag_r2".into()),
+            },
+            Vec::new(),
+            2_000,
+        );
+        if let TimelineItemView::ToolCall {
+            ref mut call_id, ..
+        } = t2
+        {
+            *call_id = "call_r2".into();
+        }
+        let mut t_orphan = make_tool(
+            3,
+            ToolCallStatus::Running,
+            "Ghost call",
+            ToolCallDetail::Subagent {
+                role: "Ghost".into(),
+                prompt_preview: "Orphan".into(),
+                child_agent_id: None,
+            },
+            Vec::new(),
+            3_000,
+        );
+        if let TimelineItemView::ToolCall {
+            ref mut call_id, ..
+        } = t_orphan
+        {
+            *call_id = "call_orphan".into();
+        }
+        let norm_items = vec![t1, t2, t_orphan];
+
+        let mut insights = derive_session_insights_borrowed::<TimelineItemView>(
+            &norm_items,
+            Some("/repo"),
+            Some(&parent),
+            &[parent.clone(), child_archived.clone()],
+            &[],
+        );
+        // Duplicate call_r2 collapsed to 1 entry + orphan `call_orphan` settled to Completed
+        assert_eq!(insights.subagents.len(), 2);
+        assert!(
+            insights
+                .subagents
+                .iter()
+                .all(|s| s.status == ToolCallStatus::Completed)
+        );
+
+        parent.has_running_subagents = false;
+        let fleet_nodes = vec![
+            FleetAgentNodeRef {
+                host_id: "h1".into(),
+                host_name: "Host".into(),
+                agent: parent.clone(),
+            },
+            FleetAgentNodeRef {
+                host_id: "h1".into(),
+                host_name: "Host".into(),
+                agent: child_archived,
+            },
+        ];
+        insights.apply_fleet_subagent_lineage("h1", "ag_parent", "Parent", &fleet_nodes);
+        assert!(
+            insights
+                .subagents
+                .iter()
+                .all(|s| s.status != ToolCallStatus::Running)
+        );
+    }
+
+    #[test]
+    fn barrier_wait_step_descriptor_and_turn_fold_hint() {
+        let single = make_tool(
+            1,
+            ToolCallStatus::Running,
+            "Orbit agent",
+            ToolCallDetail::Generic {
+                tool_name: "mcp__orbit__orbit_agent".into(),
+                arguments_json: r#"{"action":"wait","agent_ids":["ag_1"]}"#.into(),
+            },
+            Vec::new(),
+            1_000,
+        );
+        let desc_single = describe_tool_step(&single, None).expect("descriptor");
+        assert_eq!(desc_single.verb, "Waiting for subagent");
+        assert_eq!(desc_single.icon_kind, ToolIconKind::Subagent);
+
+        let multi = make_tool(
+            2,
+            ToolCallStatus::Completed,
+            "Orbit agent",
+            ToolCallDetail::Generic {
+                tool_name: "mcp__orbit__orbit_agent".into(),
+                arguments_json: r#"{"action":"wait","agent_ids":["ag_1","ag_2","ag_3"]}"#.into(),
+            },
+            Vec::new(),
+            2_000,
+        );
+        let desc_multi = describe_tool_step(&multi, None).expect("descriptor");
+        assert_eq!(desc_multi.verb, "Waited for 3 subagents");
+        assert_eq!(desc_multi.icon_kind, ToolIconKind::Subagent);
+
+        let turn = vec![
+            make_simple_prompt(1, "Analyze in parallel"),
+            multi,
+            TimelineItemView::AssistantMessage {
+                seq: 3,
+                turn_id: None,
+                item_id: "am_3".into(),
+                text: "All 3 workers agreed on the plan.".into(),
+                blocks: Vec::new(),
+                streaming: false,
+                timestamp_ms: Some(3_000),
+            },
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&turn, Some("/repo"));
+        assert!(
+            turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("fold hint")
+                .is_worked_only_foldable
+        );
     }
 }

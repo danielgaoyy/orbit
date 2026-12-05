@@ -99,7 +99,7 @@ def mcp_call(tool_name, arguments):
         "params": {"name": tool_name, "arguments": arguments}
     }).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=120) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw)
 
@@ -258,6 +258,139 @@ while True:
             })
         time.sleep(0.15)
         reply_parts.append("FINAL_CHILD_SUMMARY: all done")
+
+    if "[MOCK:DELAY_ECHO]" in text:
+        delay_ms = float(kv.get("DELAY_MS", "150"))
+        time.sleep(delay_ms / 1000.0)
+        label = kv.get("TEXT", "done")
+        reply_parts.append(f"DELAYED_ECHO={label} TURN={turn_counter}")
+
+    if "[MOCK:FAIL_TURN]" in text:
+        time.sleep(0.05)
+        emit({
+            "type": "assistant",
+            "message": {
+                "id": f"msg_{turn_counter}",
+                "content": [{"type": "text", "text": "FAIL_MARKER: intentional failure"}]
+            }
+        })
+        emit({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "result": "intentional_chaos_failure"
+        })
+        continue
+
+    if "[MOCK:BARRIER_COORDINATOR]" in text:
+        n_workers = int(kv.get("WORKERS", "2"))
+        delay_ms = kv.get("DELAY_MS", "100")
+        tag = kv.get("TAG", "coord")
+        leaf_ids = []
+        for idx in range(n_workers):
+            c_res = mcp_call("create_agent", {
+                "provider": "claude_code",
+                "cwd": os.getcwd(),
+                "mode": "accept_edits",
+                "title": f"Leaf {tag}-{idx}",
+                "initial_prompt": f"[MOCK:DELAY_ECHO] DELAY_MS={delay_ms} TEXT={tag}_leaf_{idx}",
+                "notify_on_finish": False
+            })
+            c_sc = c_res["result"]["structuredContent"]
+            leaf_ids.append(c_sc["agent_id"])
+        w_res = mcp_call("orbit_agent", {
+            "action": "wait",
+            "agent_ids": leaf_ids,
+            "wait_mode": "all",
+            "timeout_seconds": 60
+        })
+        w_sc = w_res["result"]["structuredContent"]
+        reply_parts.append(f"COORD_DONE={tag} LEAVES={len(leaf_ids)} SETTLED={w_sc.get('settled_count', 0)}")
+
+    if "[MOCK:BARRIER_BENCH_PARENT]" in text:
+        delay_ms = kv.get("DELAY_MS", "150")
+        cids = []
+        for idx in range(4):
+            c_res = mcp_call("create_agent", {
+                "provider": "claude_code",
+                "cwd": os.getcwd(),
+                "mode": "accept_edits",
+                "title": f"Barrier Worker {idx}",
+                "initial_prompt": f"[MOCK:DELAY_ECHO] DELAY_MS={delay_ms} TEXT=bw_{idx}",
+                "notify_on_finish": False
+            })
+            cids.append(c_res["result"]["structuredContent"]["agent_id"])
+        w_res = mcp_call("orbit_agent", {
+            "action": "wait",
+            "agent_ids": cids,
+            "wait_mode": "all",
+            "timeout_seconds": 60
+        })
+        w_sc = w_res["result"]["structuredContent"]
+        fu_res = mcp_call("send_agent_prompt", {
+            "agent_id": cids[0],
+            "prompt": f"[MOCK:DELAY_ECHO] DELAY_MS={delay_ms} TEXT=followup",
+            "wait": True,
+            "timeout_seconds": 60
+        })
+        fu_sc = fu_res["result"]["structuredContent"]
+        reply_parts.append(
+            f"BARRIER_BENCH_SYNTHESIS_DONE settled={w_sc.get('settled_count', 0)} followup={fu_sc.get('outcome', '')}"
+        )
+
+    async_state_path = os.path.join(os.getcwd(), ".async_bench_state.json")
+    if "[MOCK:ASYNC_BENCH_PARENT]" in text:
+        delay_ms = kv.get("DELAY_MS", "150")
+        cids = []
+        for idx in range(4):
+            c_res = mcp_call("create_agent", {
+                "provider": "claude_code",
+                "cwd": os.getcwd(),
+                "mode": "accept_edits",
+                "title": f"Legacy Worker {idx}",
+                "initial_prompt": f"[MOCK:DELAY_ECHO] DELAY_MS={delay_ms} TEXT=lw_{idx}",
+                "notify_on_finish": True
+            })
+            cids.append(c_res["result"]["structuredContent"]["agent_id"])
+        with open(async_state_path, "w", encoding="utf-8") as sfh:
+            json.dump({
+                "parent_pid": os.getpid(),
+                "cids": cids,
+                "delay_ms": delay_ms,
+                "seen": [],
+                "followup_sent": False
+            }, sfh)
+        reply_parts.append(f"ASYNC_LAUNCHED={len(cids)}")
+    elif os.path.isfile(async_state_path) and ("finished." in text or "<agent-response>" in text):
+        try:
+            with open(async_state_path, "r", encoding="utf-8") as sfh:
+                st = json.load(sfh)
+        except Exception:
+            st = {}
+        if st.get("parent_pid") == os.getpid():
+            seen = set(st.get("seen", []))
+            for cid in st.get("cids", []):
+                if cid in text:
+                    seen.add(cid)
+            st["seen"] = sorted(seen)
+            if st.get("followup_sent") and "DELAYED_ECHO=followup" in text:
+                with open(async_state_path, "w", encoding="utf-8") as sfh:
+                    json.dump(st, sfh)
+                reply_parts.append("LEGACY_BENCH_SYNTHESIS_DONE")
+            elif len(seen) >= len(st.get("cids", [])) and not st.get("followup_sent"):
+                st["followup_sent"] = True
+                with open(async_state_path, "w", encoding="utf-8") as sfh:
+                    json.dump(st, sfh)
+                mcp_call("send_agent_prompt", {
+                    "agent_id": st["cids"][0],
+                    "prompt": f"[MOCK:DELAY_ECHO] DELAY_MS={st['delay_ms']} TEXT=followup",
+                    "notify_on_finish": True
+                })
+                reply_parts.append("ASYNC_FOLLOWUP_SENT")
+            else:
+                with open(async_state_path, "w", encoding="utf-8") as sfh:
+                    json.dump(st, sfh)
+                reply_parts.append(f"ASYNC_PROGRESS={len(seen)}/{len(st.get('cids', []))}")
 
     if "[MOCK:NEED_PERMISSION]" in text:
         perm_req_id = "perm_ctrl_1"
@@ -2714,6 +2847,925 @@ async fn scenario_13_scoped_mesh_cross_host_delegation_on_shared_devbox() {
     );
 
     drop(master);
+}
+
+// ============================================================================
+// Scenario 14: Quantitative Barrier-First vs Legacy Async Benchmark Scorecard
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_14_multi_agent_barrier_vs_async_quantitative_benchmark() {
+    ensure_mock_claude_installed();
+    let home = new_temp_dir("orbit_e2e_s14");
+    let repo_legacy = new_temp_dir("orbit_e2e_s14_legacy");
+    let repo_barrier = new_temp_dir("orbit_e2e_s14_barrier");
+    init_temp_git_repo(&repo_legacy);
+    init_temp_git_repo(&repo_barrier);
+
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("daemon");
+    let client = connect_direct(&format!("ws://{addr}/ws"), &rt.pairing_secret, None)
+        .await
+        .expect("connect");
+
+    // 1. Run Legacy Async Wakeup Pattern (4 workers @ 150ms + 1 follow-up @ 150ms)
+    let legacy_start = std::time::Instant::now();
+    let legacy_parent = create_agent_rpc(
+        &client,
+        &repo_legacy.to_string_lossy(),
+        "[MOCK:ASYNC_BENCH_PARENT] DELAY_MS=150",
+        SessionMode::AcceptEdits,
+        None,
+        None,
+        false,
+    )
+    .await;
+    let legacy_done = wait_until(Duration::from_secs(30), || async {
+        let Ok((evs, _)) = rt
+            .store
+            .fetch_timeline_since(&legacy_parent.agent_id, 0, 500)
+        else {
+            return false;
+        };
+        let has_final = evs.iter().any(|ev| {
+            matches!(
+                &ev.payload,
+                TimelinePayload::AssistantMessage { streaming: false, text, .. }
+                    if text.contains("LEGACY_BENCH_SYNTHESIS_DONE")
+            )
+        });
+        let settled = rt
+            .store
+            .get_agent(&legacy_parent.agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|a| matches!(a.status, AgentStatus::Idle));
+        has_final && settled
+    })
+    .await;
+    assert!(
+        legacy_done,
+        "legacy async benchmark must reach LEGACY_BENCH_SYNTHESIS_DONE"
+    );
+    let legacy_wall_ms = legacy_start.elapsed().as_millis() as u64;
+
+    // 2. Run Barrier-First Pattern (same 4 workers @ 150ms + 1 follow-up @ 150ms)
+    let barrier_start = std::time::Instant::now();
+    let barrier_parent = create_agent_rpc(
+        &client,
+        &repo_barrier.to_string_lossy(),
+        "[MOCK:BARRIER_BENCH_PARENT] DELAY_MS=150",
+        SessionMode::AcceptEdits,
+        None,
+        None,
+        false,
+    )
+    .await;
+    let barrier_done = wait_until(Duration::from_secs(30), || async {
+        let Ok((evs, _)) = rt
+            .store
+            .fetch_timeline_since(&barrier_parent.agent_id, 0, 500)
+        else {
+            return false;
+        };
+        let has_final = evs.iter().any(|ev| {
+            matches!(
+                &ev.payload,
+                TimelinePayload::AssistantMessage { streaming: false, text, .. }
+                    if text.contains("BARRIER_BENCH_SYNTHESIS_DONE")
+            )
+        });
+        let settled = rt
+            .store
+            .get_agent(&barrier_parent.agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|a| matches!(a.status, AgentStatus::Idle));
+        has_final && settled
+    })
+    .await;
+    assert!(
+        barrier_done,
+        "barrier benchmark must reach BARRIER_BENCH_SYNTHESIS_DONE"
+    );
+    let barrier_wall_ms = barrier_start.elapsed().as_millis() as u64;
+
+    // Wait briefly so any stray async notifications would surface before audit
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let collect_metrics = |parent_id: &str| -> (usize, usize, usize, usize, usize, bool) {
+        let (evs, _) = rt
+            .store
+            .fetch_timeline_since(parent_id, 0, 500)
+            .expect("timeline");
+        let agent = rt.store.get_agent(parent_id).expect("get").expect("some");
+        let items = orbit_client_core::viewmodel::project_timeline_items(&evs, Some(&agent.cwd));
+        let (turns, _, _, _) =
+            orbit_client_core::stage::process_timeline_for_stage(&items, Some(&agent.cwd));
+        let llm_turns = evs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.payload,
+                    TimelinePayload::AssistantMessage {
+                        streaming: false,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let interruptions = evs
+            .iter()
+            .filter(|e| matches!(e.payload, TimelinePayload::AgentMessage { .. }))
+            .count();
+        let visible_clutter = evs
+            .iter()
+            .filter(|e| match &e.payload {
+                TimelinePayload::AgentMessage {
+                    kind,
+                    event,
+                    text,
+                    permission_context,
+                    ..
+                } => {
+                    let (vis, _) = orbit_client_core::stage::classify_agent_message(
+                        *kind,
+                        text,
+                        event.as_deref(),
+                        permission_context.is_some(),
+                    );
+                    vis != orbit_client_core::stage::AgentMessageVisibility::Hidden
+                }
+                _ => false,
+            })
+            .count();
+        let host_agents = rt
+            .store
+            .list_agents_filtered(None, true, true, None)
+            .expect("list agents");
+        let cards: Vec<_> = host_agents
+            .iter()
+            .map(|a| {
+                orbit_client_core::viewmodel::project_agent_card(a, 0, false, false, false, false)
+            })
+            .collect();
+        let parent_card = cards.iter().find(|c| c.agent_id == parent_id).cloned();
+        let mut insights = orbit_client_core::stage::derive_session_insights(
+            &items,
+            Some(&agent.cwd),
+            parent_card.as_ref(),
+            &cards,
+            &[],
+        );
+        let fleet_nodes: Vec<_> = cards
+            .iter()
+            .cloned()
+            .map(|card| orbit_client_core::stage::FleetAgentNodeRef {
+                host_id: rt.host_info.host_id.clone(),
+                host_name: rt.host_info.hostname.clone(),
+                agent: card,
+            })
+            .collect();
+        insights.apply_fleet_subagent_lineage(
+            &rt.host_info.host_id,
+            parent_id,
+            &agent.title,
+            &fleet_nodes,
+        );
+        let ghost_running = insights
+            .subagents
+            .iter()
+            .filter(|s| s.status == orbit_protocol::ToolCallStatus::Running)
+            .count();
+        let dangling = rt
+            .store
+            .has_finish_subscriptions_for_caller(parent_id)
+            .expect("subs");
+        (
+            llm_turns,
+            turns.len(),
+            interruptions,
+            visible_clutter,
+            ghost_running,
+            dangling,
+        )
+    };
+
+    let (leg_llm_turns, leg_ui_turns, leg_intr, leg_clutter, leg_ghost, leg_subs) =
+        collect_metrics(&legacy_parent.agent_id);
+    let (bar_llm_turns, bar_ui_turns, bar_intr, bar_clutter, bar_ghost, bar_subs) =
+        collect_metrics(&barrier_parent.agent_id);
+
+    println!(
+        "\n=== MULTI-AGENT ARCHITECTURE SCORECARD (Scenario 14: 4 Parallel Workers + Follow-up) ==="
+    );
+    println!("| Metric | Legacy Async | Barrier-First | Improvement |");
+    println!(
+        "| parent_llm_turns_executed | {leg_llm_turns} | {bar_llm_turns} | -{} turns |",
+        leg_llm_turns.saturating_sub(bar_llm_turns)
+    );
+    println!("| parent_stage_ui_turns | {leg_ui_turns} | {bar_ui_turns} | folded clean |");
+    println!(
+        "| main_chat_agent_message_interruptions | {leg_intr} | {bar_intr} | -{} interrupts |",
+        leg_intr.saturating_sub(bar_intr)
+    );
+    println!("| visible_main_chat_clutter_cards | {leg_clutter} | {bar_clutter} | clean stage |");
+    println!(
+        "| wall_clock_ms | {legacy_wall_ms}ms | {barrier_wall_ms}ms | {:.2}x faster |",
+        legacy_wall_ms as f64 / (barrier_wall_ms.max(1) as f64)
+    );
+    println!(
+        "| ghost_running_subagents_after_completion | {leg_ghost} | {bar_ghost} | zero ghosts |"
+    );
+    println!("| dangling_finish_subscriptions | {leg_subs} | {bar_subs} | zero leaks |");
+
+    assert!(
+        bar_llm_turns < leg_llm_turns,
+        "barrier workflow must use fewer LLM wakeup turns than async wakeups (barrier={bar_llm_turns}, legacy={leg_llm_turns})"
+    );
+    assert_eq!(
+        bar_llm_turns, 1,
+        "barrier synthesis + follow-up runs in 1 continuous parent LLM turn"
+    );
+    assert_eq!(
+        bar_intr, 0,
+        "barrier mode must inject zero AgentMessage interruptions into parent chat"
+    );
+    assert!(
+        leg_intr >= 2,
+        "legacy async baseline should show multi-wakeup interruptions (got {leg_intr})"
+    );
+    assert_eq!(bar_clutter, 0);
+    assert!(
+        barrier_wall_ms < legacy_wall_ms,
+        "barrier pattern must complete faster without 2s coalesce windows (barrier={barrier_wall_ms}ms, legacy={legacy_wall_ms}ms)"
+    );
+    assert_eq!(leg_ghost, 0);
+    assert_eq!(bar_ghost, 0);
+    assert!(!bar_subs);
+
+    drop(client);
+}
+
+// ============================================================================
+// Scenario 15: Heavy Multi-Agent Chaos & Concurrency Stress Test
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_15_multi_agent_violence_stress_test() {
+    ensure_mock_claude_installed();
+    let home_a = new_temp_dir("orbit_e2e_s15_a");
+    let home_b = new_temp_dir("orbit_e2e_s15_b");
+    let repo_a = new_temp_dir("orbit_e2e_s15_ra");
+    let repo_b = new_temp_dir("orbit_e2e_s15_rb");
+    init_temp_git_repo(&repo_a);
+    init_temp_git_repo(&repo_b);
+
+    let (addr_a, rt_a) = spawn_embedded_daemon(home_a.to_path_buf(), None)
+        .await
+        .expect("daemon A");
+    let (addr_b, rt_b) = spawn_embedded_daemon(home_b.to_path_buf(), None)
+        .await
+        .expect("daemon B");
+
+    let offer_b = rt_b
+        .build_pairing_offer(vec![format!("ws://{addr_b}/ws")], None)
+        .expect("offer B");
+    rt_a.connected_hosts
+        .add_from_pairing_uri(
+            Some("Stress-B".into()),
+            &offer_b.to_qr_uri().expect("uri b"),
+        )
+        .await
+        .expect("add peer B");
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            rt_a.connected_hosts.list_summaries().await.iter().any(|h| {
+                h.host_id.as_deref() == Some(rt_b.host_info.host_id.as_str())
+                    && h.status == ConnectedHostStatus::Online
+            })
+        })
+        .await,
+        "Host A <-> Host B link must come online"
+    );
+
+    let client_a = connect_direct(&format!("ws://{addr_a}/ws"), &rt_a.pairing_secret, None)
+        .await
+        .expect("ws A");
+    let root_parent = create_agent_rpc(
+        &client_a,
+        &repo_a.to_string_lossy(),
+        "[MOCK:ECHO] s15-root-ready",
+        SessionMode::AcceptEdits,
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        wait_until(Duration::from_secs(12), || async {
+            rt_a.store
+                .get_agent(&root_parent.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.latest_seq > 0)
+        })
+        .await,
+        "root parent must be ready"
+    );
+
+    // Phase A: 12+ Concurrent 2-Level Nested Subagents (4 coordinators x 2 leaf workers + 4 direct leaves)
+    let phase_a_start = std::time::Instant::now();
+    let mut coord_ids = Vec::new();
+    let mut direct_leaf_ids = Vec::new();
+    for idx in 0..4 {
+        let c = orbit_daemon::tools::execute_tool(
+            &rt_a,
+            Some(&root_parent.agent_id),
+            "create_agent",
+            json!({
+                "provider": "claude_code",
+                "cwd": repo_a.to_string_lossy(),
+                "title": format!("Coordinator {idx}"),
+                "initial_prompt": format!("[MOCK:BARRIER_COORDINATOR] WORKERS=2 DELAY_MS=80 TAG=c{idx}"),
+                "notify_on_finish": false
+            }),
+        )
+        .await;
+        assert!(!c.is_error, "coord spawn failed: {}", c.text);
+        coord_ids.push(
+            c.structured["agent_id"]
+                .as_str()
+                .expect("coord agent_id")
+                .to_string(),
+        );
+
+        let d = orbit_daemon::tools::execute_tool(
+            &rt_a,
+            Some(&root_parent.agent_id),
+            "create_agent",
+            json!({
+                "provider": "claude_code",
+                "cwd": repo_a.to_string_lossy(),
+                "title": format!("Direct Leaf {idx}"),
+                "initial_prompt": format!("[MOCK:DELAY_ECHO] DELAY_MS=80 TEXT=dl_{idx}"),
+                "notify_on_finish": false
+            }),
+        )
+        .await;
+        assert!(!d.is_error, "direct leaf spawn failed: {}", d.text);
+        direct_leaf_ids.push(
+            d.structured["agent_id"]
+                .as_str()
+                .expect("direct leaf agent_id")
+                .to_string(),
+        );
+    }
+    let mut all_top_ids = coord_ids.clone();
+    all_top_ids.extend(direct_leaf_ids.clone());
+    let wait_a = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": all_top_ids,
+            "wait_mode": "all",
+            "timeout_seconds": 60
+        }),
+    )
+    .await;
+    assert!(
+        !wait_a.is_error,
+        "Phase A barrier wait failed: {}",
+        wait_a.text
+    );
+    assert_eq!(wait_a.structured["completed"], true);
+    assert_eq!(wait_a.structured["settled_count"], 8);
+    let wait_a_results = wait_a.structured["results"]
+        .as_array()
+        .expect("phase a wait results");
+    for (idx, cid) in coord_ids.iter().enumerate() {
+        let entry = wait_a_results
+            .iter()
+            .find(|r| r["agent_id"] == *cid)
+            .expect("coord result");
+        assert_eq!(entry["outcome"], "completed");
+        let msg = entry["last_assistant_message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(&format!("COORD_DONE=c{idx} LEAVES=2 SETTLED=2")),
+            "coordinator {idx} must synthesize 2 leaves: {msg}"
+        );
+    }
+    println!(
+        "[S15 Phase A] 16 nested/concurrent agents settled in {}ms",
+        phase_a_start.elapsed().as_millis()
+    );
+
+    // Phase B: Mixed Outcomes (fast + slow + explicit error + mid-flight archive with 0 close echoes)
+    let w_fast = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "Chaos Fast",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=20 TEXT=fast",
+            "notify_on_finish": false
+        }),
+    )
+    .await
+    .structured["agent_id"]
+        .as_str()
+        .expect("chaos worker agent_id")
+        .to_string();
+    let w_slow = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "Chaos Slow",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=250 TEXT=slow",
+            "notify_on_finish": false
+        }),
+    )
+    .await
+    .structured["agent_id"]
+        .as_str()
+        .expect("chaos worker agent_id")
+        .to_string();
+    let w_err = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "Chaos Error",
+            "initial_prompt": "[MOCK:FAIL_TURN]",
+            "notify_on_finish": false
+        }),
+    )
+    .await
+    .structured["agent_id"]
+        .as_str()
+        .expect("chaos worker agent_id")
+        .to_string();
+    let w_arch = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "Chaos Mid Archive",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=2500 TEXT=arch",
+            "notify_on_finish": true
+        }),
+    )
+    .await
+    .structured["agent_id"]
+        .as_str()
+        .expect("chaos worker agent_id")
+        .to_string();
+
+    let rt_arch = std::sync::Arc::clone(&rt_a);
+    let pid_arch = root_parent.agent_id.clone();
+    let aid_arch = w_arch.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = orbit_daemon::tools::execute_tool(
+            &rt_arch,
+            Some(&pid_arch),
+            "orbit_agent",
+            json!({ "action": "archive", "agent_id": aid_arch }),
+        )
+        .await;
+    });
+
+    let wait_b = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": [w_fast, w_slow, w_err, w_arch],
+            "wait_mode": "all",
+            "timeout_seconds": 30
+        }),
+    )
+    .await;
+    assert!(!wait_b.is_error, "Phase B wait failed: {}", wait_b.text);
+    assert_eq!(wait_b.structured["settled_count"], 4);
+    let b_map: std::collections::HashMap<String, String> = wait_b.structured["results"]
+        .as_array()
+        .expect("phase b wait results")
+        .iter()
+        .map(|r| {
+            (
+                r["agent_id"].as_str().expect("result agent_id").to_string(),
+                r["outcome"].as_str().expect("result outcome").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(b_map.get(&w_fast).map(String::as_str), Some("completed"));
+    assert_eq!(b_map.get(&w_slow).map(String::as_str), Some("completed"));
+    assert_eq!(b_map.get(&w_err).map(String::as_str), Some("error"));
+    assert_eq!(b_map.get(&w_arch).map(String::as_str), Some("archived"));
+
+    // Phase C: Permission checkpoint break_on_permission + approve + re-wait
+    let w_perm = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "mode": "default",
+            "title": "Chaos Perm",
+            "initial_prompt": "[MOCK:NEED_PERMISSION]",
+            "notify_on_finish": false
+        }),
+    )
+    .await
+    .structured["agent_id"]
+        .as_str()
+        .expect("chaos worker agent_id")
+        .to_string();
+
+    let wait_perm = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": [w_perm],
+            "break_on_permission": true,
+            "timeout_seconds": 20
+        }),
+    )
+    .await;
+    assert!(
+        !wait_perm.is_error,
+        "Phase C wait_perm failed: {}",
+        wait_perm.text
+    );
+    assert_eq!(wait_perm.structured["broken_on_permission"], true);
+    let perm_entry = &wait_perm.structured["results"][0];
+    assert_eq!(perm_entry["outcome"], "awaiting_permission");
+    let req_id = perm_entry["pending_permissions"][0]["request_id"]
+        .as_str()
+        .expect("pending permission request_id")
+        .to_string();
+
+    let approve = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "respond_to_permission",
+        json!({
+            "agent_id": w_perm,
+            "request_id": req_id,
+            "decision": "allow"
+        }),
+    )
+    .await;
+    assert!(
+        !approve.is_error,
+        "respond_to_permission failed: {}",
+        approve.text
+    );
+
+    let wait_perm_done = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": [w_perm],
+            "timeout_seconds": 20
+        }),
+    )
+    .await;
+    assert!(!wait_perm_done.is_error);
+    assert_eq!(
+        wait_perm_done.structured["results"][0]["outcome"],
+        "completed"
+    );
+    assert!(
+        wait_perm_done.structured["results"][0]["last_assistant_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("PERM_DECISION=allow"))
+    );
+
+    // Phase D: Short timeout -> timed_out, then wait_mode="any" race, then wait_mode="all" drain
+    let r_fast = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "Race Fast",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=2100 TEXT=race_fast",
+            "notify_on_finish": false
+        }),
+    )
+    .await
+    .structured["agent_id"]
+        .as_str()
+        .expect("chaos worker agent_id")
+        .to_string();
+    let r_slow = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "Race Slow",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=2900 TEXT=race_slow",
+            "notify_on_finish": false
+        }),
+    )
+    .await
+    .structured["agent_id"]
+        .as_str()
+        .expect("chaos worker agent_id")
+        .to_string();
+
+    let wait_to = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": [r_fast, r_slow],
+            "wait_mode": "all",
+            "timeout_seconds": 1
+        }),
+    )
+    .await;
+    assert_eq!(wait_to.structured["timed_out"], true);
+    assert_eq!(wait_to.structured["completed"], false);
+
+    let wait_any = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": [r_fast, r_slow],
+            "wait_mode": "any",
+            "timeout_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(wait_any.structured["completed"], true);
+    assert!(wait_any.structured["settled_count"].as_u64().unwrap_or(0) >= 1);
+
+    let wait_drain = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": [r_fast, r_slow],
+            "wait_mode": "all",
+            "timeout_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(wait_drain.structured["completed"], true);
+    assert_eq!(wait_drain.structured["settled_count"], 2);
+
+    // Phase E: 5-Round Rapid Back-and-Forth send_agent_prompt(..., wait=true)
+    let rapid_start = std::time::Instant::now();
+    for round in 1..=5u32 {
+        let rep = orbit_daemon::tools::execute_tool(
+            &rt_a,
+            Some(&root_parent.agent_id),
+            "send_agent_prompt",
+            json!({
+                "agent_id": w_fast,
+                "prompt": format!("[MOCK:DELAY_ECHO] DELAY_MS=10 TEXT=RAPID_ROUND_{round}"),
+                "wait": true,
+                "timeout_seconds": 15
+            }),
+        )
+        .await;
+        assert!(!rep.is_error, "rapid round {round} failed: {}", rep.text);
+        assert_eq!(rep.structured["waited"], true);
+        assert_eq!(rep.structured["outcome"], "completed");
+        let msg = rep.structured["last_assistant_message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            msg.contains(&format!("DELAYED_ECHO=RAPID_ROUND_{round}")),
+            "round {round} must return exact round reply (never stale), got: {msg}"
+        );
+    }
+    println!(
+        "[S15 Phase E] 5 rapid wait=true turns completed in {}ms",
+        rapid_start.elapsed().as_millis()
+    );
+
+    // Phase F: Cross-Host Fleet Mesh create_agent(host_id=B, wait=true) + send_agent_prompt(wait=true)
+    let rem_spawn = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "create_agent",
+        json!({
+            "host_id": rt_b.host_info.host_id,
+            "cwd": repo_b.to_string_lossy(),
+            "provider": "claude_code",
+            "mode": "accept_edits",
+            "title": "Remote Barrier Worker",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=10 TEXT=REMOTE_TURN_1",
+            "wait": true,
+            "timeout_seconds": 30
+        }),
+    )
+    .await;
+    assert!(
+        !rem_spawn.is_error,
+        "remote wait create failed: {}",
+        rem_spawn.text
+    );
+    assert_eq!(rem_spawn.structured["outcome"], "completed");
+    assert!(
+        rem_spawn.structured["last_assistant_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("DELAYED_ECHO=REMOTE_TURN_1"))
+    );
+    let rem_id = rem_spawn.structured["agent_id"]
+        .as_str()
+        .expect("remote worker agent_id")
+        .to_string();
+
+    let rem_followup = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root_parent.agent_id),
+        "send_agent_prompt",
+        json!({
+            "host_id": rt_b.host_info.host_id,
+            "agent_id": rem_id,
+            "prompt": "[MOCK:DELAY_ECHO] DELAY_MS=10 TEXT=REMOTE_TURN_2",
+            "wait": true,
+            "timeout_seconds": 30
+        }),
+    )
+    .await;
+    assert!(
+        !rem_followup.is_error,
+        "remote wait followup failed: {}",
+        rem_followup.text
+    );
+    assert_eq!(rem_followup.structured["outcome"], "completed");
+    assert!(
+        rem_followup.structured["last_assistant_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("DELAYED_ECHO=REMOTE_TURN_2")),
+        "remote baseline_latest_seq must prevent premature stale REMOTE_TURN_1 return: {}",
+        rem_followup.structured
+    );
+
+    // Phase G: Post-Chaos SQLite & Client-Core Stage/Lineage Audit
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for check_id in std::iter::once(&root_parent.agent_id).chain(coord_ids.iter()) {
+        assert!(
+            !rt_a
+                .store
+                .has_finish_subscriptions_for_caller(check_id)
+                .expect("check finish_subs"),
+            "zero dangling finish subscriptions allowed for {check_id}"
+        );
+    }
+    let (root_evs, _) = rt_a
+        .store
+        .fetch_timeline_since(&root_parent.agent_id, 0, 500)
+        .expect("root timeline");
+    assert!(
+        !root_evs.iter().any(|e| match &e.payload {
+            TimelinePayload::AgentMessage { text, event, .. } => {
+                text.contains("was closed")
+                    || text.contains("was archived")
+                    || event.as_deref() == Some("was closed")
+            }
+            _ => false,
+        }),
+        "post-chaos root timeline must contain zero 'was closed' echoes"
+    );
+
+    let root_ag = rt_a
+        .store
+        .get_agent(&root_parent.agent_id)
+        .expect("get root")
+        .expect("some");
+    let root_items =
+        orbit_client_core::viewmodel::project_timeline_items(&root_evs, Some(&root_ag.cwd));
+    let host_agents_a = rt_a
+        .store
+        .list_agents_filtered(None, true, true, None)
+        .expect("list a");
+    let cards_a: Vec<_> = host_agents_a
+        .iter()
+        .map(|a| orbit_client_core::viewmodel::project_agent_card(a, 0, false, false, false, false))
+        .collect();
+    let root_card = cards_a
+        .iter()
+        .find(|c| c.agent_id == root_parent.agent_id)
+        .cloned();
+    let mut insights_a = orbit_client_core::stage::derive_session_insights(
+        &root_items,
+        Some(&root_ag.cwd),
+        root_card.as_ref(),
+        &cards_a,
+        &[],
+    );
+    let fleet_a: Vec<_> = cards_a
+        .iter()
+        .cloned()
+        .map(|card| orbit_client_core::stage::FleetAgentNodeRef {
+            host_id: rt_a.host_info.host_id.clone(),
+            host_name: rt_a.host_info.hostname.clone(),
+            agent: card,
+        })
+        .collect();
+    insights_a.apply_fleet_subagent_lineage(
+        &rt_a.host_info.host_id,
+        &root_parent.agent_id,
+        &root_ag.title,
+        &fleet_a,
+    );
+    let ghost_running: Vec<_> = insights_a
+        .subagents
+        .iter()
+        .filter(|s| s.status == orbit_protocol::ToolCallStatus::Running)
+        .collect();
+    assert!(
+        ghost_running.is_empty(),
+        "post-chaos lineage must have zero running/ghost subagents: {ghost_running:?}"
+    );
+
+    // Also verify pure barrier wait tool call stays inside folded StepGroup (`is_worked_only_foldable == true`)
+    let now_ts = Utc::now();
+    let sample_evs = vec![
+        orbit_protocol::TimelineEvent {
+            seq: 1,
+            epoch: 0,
+            agent_id: root_parent.agent_id.clone(),
+            turn_id: Some("t_barrier".into()),
+            timestamp: now_ts,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_b".into(),
+                text: "Synthesize".into(),
+                badges: Vec::new(),
+            },
+        },
+        orbit_protocol::TimelineEvent {
+            seq: 2,
+            epoch: 0,
+            agent_id: root_parent.agent_id.clone(),
+            turn_id: Some("t_barrier".into()),
+            timestamp: now_ts,
+            payload: TimelinePayload::ToolCall {
+                call_id: "c_wait".into(),
+                status: orbit_protocol::ToolCallStatus::Completed,
+                detail: orbit_protocol::ToolCallDetail::Generic {
+                    tool_name: "mcp__orbit__orbit_agent".into(),
+                    arguments_json: r#"{"action":"wait","agent_ids":["ag_1","ag_2"]}"#.into(),
+                },
+                background_task: None,
+            },
+        },
+        orbit_protocol::TimelineEvent {
+            seq: 3,
+            epoch: 0,
+            agent_id: root_parent.agent_id.clone(),
+            turn_id: Some("t_barrier".into()),
+            timestamp: now_ts,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "a_b".into(),
+                text: "Done.".into(),
+                streaming: false,
+            },
+        },
+    ];
+    let sample_barrier =
+        orbit_client_core::viewmodel::project_timeline_items(&sample_evs, Some("/repo"));
+    let (fold_turns, _, _, _) =
+        orbit_client_core::stage::process_timeline_for_stage(&sample_barrier, Some("/repo"));
+    assert!(
+        fold_turns[0]
+            .fold_hint
+            .as_ref()
+            .is_some_and(|h| h.is_worked_only_foldable),
+        "pure barrier turn must remain worked-only foldable"
+    );
+
+    drop(client_a);
 }
 
 #[path = "plugins/lifecycle.rs"]

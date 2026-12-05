@@ -2776,6 +2776,8 @@ impl Drop for OrganizerLockGuard {
     }
 }
 
+type StoreTask<T> = Box<dyn FnOnce(&OrbitStore) -> T + Send + 'static>;
+
 /// Offload a synchronous `OrbitStore` operation onto Tokio's blocking pool so SQLite WAL
 /// locking and fsync never starve async WebSocket, PTY, or streaming provider tasks.
 pub(crate) async fn with_store<T, F>(store: &Arc<OrbitStore>, f: F) -> anyhow::Result<T>
@@ -2784,6 +2786,9 @@ where
     F: FnOnce(&OrbitStore) -> T + Send + 'static,
 {
     let store = Arc::clone(store);
+    // Heap-box the closure so debug builds do not copy large captures across
+    // nested `tokio::task::spawn_blocking` raw-task construction frames.
+    let f: StoreTask<T> = Box::new(f);
     tokio::task::spawn_blocking(move || f(&store))
         .await
         .map_err(|e| anyhow::anyhow!("OrbitStore blocking task failed: {e}"))
@@ -2798,10 +2803,10 @@ where
     F: FnOnce(&OrbitStore) -> Result<T, E> + Send + 'static,
 {
     let store = Arc::clone(store);
+    let f: StoreTask<anyhow::Result<T>> = Box::new(move |s| f(s).map_err(Into::into));
     tokio::task::spawn_blocking(move || f(&store))
         .await
         .map_err(|e| anyhow::anyhow!("OrbitStore blocking task failed: {e}"))?
-        .map_err(Into::into)
 }
 
 impl AgentOrchestrator {
@@ -8717,7 +8722,7 @@ impl AgentOrchestrator {
             .await?;
         let _ = self.get_or_resume_driver(agent_id).await?;
         self.wait_for_driver_ready(agent_id).await?;
-        self.dispatch_user_prompt_with_handoff(
+        Box::pin(self.dispatch_user_prompt_with_handoff(
             agent_id,
             prompt,
             display_prompt,
@@ -8727,7 +8732,7 @@ impl AgentOrchestrator {
             message_id,
             record_human_prompt,
             false,
-        )
+        ))
         .await
     }
 
@@ -10986,19 +10991,18 @@ impl AgentOrchestrator {
         };
         // Do not re-advance `last_human_prompt_at` when flushing an already-enqueued prompt.
         let restore_item = item.clone();
-        let res = self
-            .send_prompt_with_options_after_hook(
-                agent_id,
-                checked_prompt,
-                Some(item.display_prompt),
-                item.badges,
-                behavior,
-                Some(format!("u_q_{}", item.queue_id)),
-                existing_agent,
-                false,
-                true,
-            )
-            .await;
+        let res = Box::pin(self.send_prompt_with_options_after_hook(
+            agent_id,
+            checked_prompt,
+            Some(item.display_prompt),
+            item.badges,
+            behavior,
+            Some(format!("u_q_{}", item.queue_id)),
+            existing_agent,
+            false,
+            true,
+        ))
+        .await;
         if res.is_err() {
             if should_interrupt {
                 self.suppress_auto_drain.write().await.remove(agent_id);
@@ -11979,6 +11983,7 @@ impl AgentOrchestrator {
             let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
         }
 
+        if blocking_turn_id.is_none() || batch.active_turn_behavior == ActiveTurnBehavior::Interrupt
         {
             let mut tracker = self.unfinalized_prompts.write().await;
             tracker.note_turn_started(&batch.recipient_id, &turn_id);

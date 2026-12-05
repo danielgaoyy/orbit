@@ -87,8 +87,8 @@ export function isDirectAgentPromptBubble(item: AgentMessage): boolean {
  * silent across both main stage and subagent/peer conversation streams.
  *
  * Preserves:
- * - visible `direct_message` dispatch prompts (rendered via shared `UserPromptBubble`)
- * - `heartbeat` wakeup dividers (rendered via `AgentMessageCard`)
+ * - visible `direct_message` dispatch prompts (rendered via left-aligned `DelegatedDirectiveCard`)
+ * - regular `heartbeat` wakeup dividers (rendered via `AgentMessageCard`, except internal `conditional_timer`)
  * - `permission_context` approval checkpoints (rendered via `AgentMessageCard` while pending)
  * - failed `finish_notification` alerts (rendered via `AgentMessageCard`)
  */
@@ -96,7 +96,17 @@ export function isTimelineAgentMessageHidden(item: AgentMessage): boolean {
   if (item.visibility !== undefined) {
     return item.visibility === "hidden";
   }
-  if (item.kind === "heartbeat") return false;
+  if (item.kind === "heartbeat") {
+    if (item.permission_context) return false;
+    const normEvent = item.event?.trim().toLowerCase() ?? "";
+    if (
+      normEvent === "conditional_timer" ||
+      item.text.trimStart().startsWith("[Conditional Timer ")
+    ) {
+      return true;
+    }
+    return false;
+  }
   if (item.permission_context) return false;
   if (item.kind === "finish_notification") {
     return peerFinishStatus(item) !== "failed";

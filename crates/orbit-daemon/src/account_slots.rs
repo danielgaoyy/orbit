@@ -118,6 +118,7 @@ impl AccountSlotsManager {
                 supported: true,
                 max_slots: MAX_ACCOUNT_SLOTS_PER_PROVIDER as u8,
                 isolation_kind: AccountIsolationKind::EnvDir,
+                supported_isolation_kinds: vec![AccountIsolationKind::EnvDir],
                 reason: None,
                 alternatives: Vec::new(),
             },
@@ -134,6 +135,11 @@ impl AccountSlotsManager {
                 } else {
                     AccountIsolationKind::SingleHostUnsupported
                 },
+                supported_isolation_kinds: if claude_supported {
+                    vec![AccountIsolationKind::EnvDir]
+                } else {
+                    Vec::new()
+                },
                 reason: (!claude_supported).then(|| {
                     "macOS Claude Code Keychain shares a single service item; same-host multi-account switching requires isolated Linux env or multi-host Fleet."
                         .to_string()
@@ -147,10 +153,14 @@ impl AccountSlotsManager {
             ProviderMultiAccountCapability {
                 provider: ProviderKind::Antigravity,
                 supported: false,
-                max_slots: MAX_ACCOUNT_SLOTS_PER_PROVIDER as u8,
+                max_slots: 1,
                 isolation_kind: AccountIsolationKind::SingleHostUnsupported,
+                supported_isolation_kinds: vec![
+                    AccountIsolationKind::GcpAdc,
+                    AccountIsolationKind::ApiKey,
+                ],
                 reason: Some(
-                    "Personal OAuth Antigravity binds OS Keyring and `agy usage` rejects ACP directory flags; single-host personal multi-account switching is disabled."
+                    "Personal OAuth Antigravity binds OS Keyring and `agy usage` rejects ACP directory flags; personal OAuth is limited to 1 slot per host, while GCP ADC and GEMINI_API_KEY slots support up to 3 isolated accounts."
                         .to_string(),
                 ),
                 alternatives: vec![
@@ -171,6 +181,11 @@ impl AccountSlotsManager {
                     AccountIsolationKind::EnvDir
                 } else {
                     AccountIsolationKind::WrapperPinnedUnsupported
+                },
+                supported_isolation_kinds: if pi_supported {
+                    vec![AccountIsolationKind::EnvDir]
+                } else {
+                    Vec::new()
                 },
                 reason: pi_wrapper.map(|pinned| {
                     format!(
@@ -1058,6 +1073,22 @@ mod tests {
             .await
             .expect("adc");
         assert_eq!(agy_adc.isolation_kind, AccountIsolationKind::GcpAdc);
+
+        let caps = mgr.capabilities();
+        let agy_cap = caps
+            .iter()
+            .find(|c| c.provider == ProviderKind::Antigravity)
+            .expect("agy capability");
+        assert!(!agy_cap.supported);
+        assert_eq!(agy_cap.max_slots, 1);
+        assert_eq!(
+            agy_cap.isolation_kind,
+            AccountIsolationKind::SingleHostUnsupported
+        );
+        assert_eq!(
+            agy_cap.supported_isolation_kinds,
+            vec![AccountIsolationKind::GcpAdc, AccountIsolationKind::ApiKey]
+        );
 
         #[cfg(unix)]
         {

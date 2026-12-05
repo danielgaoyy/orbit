@@ -1917,6 +1917,7 @@ export interface ProviderMultiAccountCapability {
   supported: boolean;
   max_slots: number;
   isolation_kind: AccountIsolationKind;
+  supported_isolation_kinds?: AccountIsolationKind[];
   reason: string | null;
   alternatives: string[];
 }

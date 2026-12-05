@@ -41,11 +41,65 @@ fn resolve_default_codex_home() -> PathBuf {
         })
 }
 
+/// Canonicalize existing ancestors of `path` and replay remaining normal components so
+/// `CODEX_HOME` locks map to the exact same mutex before and after first directory creation.
+fn canonicalize_codex_home_key(path: &Path) -> PathBuf {
+    use std::path::Component;
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = Vec::<std::ffi::OsString>::new();
+    let mut root_prefix = Vec::<Component<'_>>::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => root_prefix.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(s) => normalized.push(s.to_os_string()),
+        }
+    }
+    let mut clean = PathBuf::new();
+    for c in root_prefix {
+        clean.push(c.as_os_str());
+    }
+    for s in &normalized {
+        clean.push(s);
+    }
+
+    let mut cur = clean.as_path();
+    let mut tail = Vec::new();
+    while !cur.as_os_str().is_empty() {
+        if let Ok(mut real_ancestor) = std::fs::canonicalize(cur) {
+            for seg in tail.into_iter().rev() {
+                real_ancestor.push(seg);
+            }
+            return real_ancestor;
+        }
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        cur = match cur.parent() {
+            Some(p) if p != cur => p,
+            _ => break,
+        };
+    }
+    clean
+}
+
 /// Bucket `codex app-server` startup locks by canonical `CODEX_HOME` directory so
 /// separate account slots (`slot_1`, `slot_2`, `slot_3`) never block each other.
 fn codex_startup_mutex_for(codex_home: &Path) -> Arc<AsyncMutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
-    let key = std::fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
+    let key = canonicalize_codex_home_key(codex_home);
     let registry = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
     Arc::clone(
@@ -9121,6 +9175,15 @@ mod tests {
             "orbit_codex_transfer_unit_{}",
             uuid::Uuid::new_v4().simple()
         ));
+        let pre_create = root.join("slot_precreate").join("nested");
+        let lock_pre = codex_startup_mutex_for(&pre_create);
+        std::fs::create_dir_all(&pre_create).expect("mkdir pre_create");
+        let lock_post = codex_startup_mutex_for(&pre_create);
+        assert!(
+            Arc::ptr_eq(&lock_pre, &lock_post),
+            "mutex lookup before vs after first mkdir must return identical mutex"
+        );
+
         let home_a = root.join("slot_1");
         let home_b = root.join("slot_2");
         let sess_dir = home_a.join("sessions").join("2026").join("12").join("05");

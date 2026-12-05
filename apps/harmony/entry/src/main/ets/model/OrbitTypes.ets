@@ -4696,6 +4696,7 @@ export interface ProviderMultiAccountCapabilityDto {
   supported: boolean;
   max_slots: number;
   isolation_kind: string;
+  supported_isolation_kinds?: string[];
   reason?: string | null;
   alternatives: string[];
 }

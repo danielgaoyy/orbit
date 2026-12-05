@@ -41,6 +41,8 @@ pub struct ProviderMultiAccountCapability {
     pub supported: bool,
     pub max_slots: u8,
     pub isolation_kind: AccountIsolationKind,
+    #[serde(default)]
+    pub supported_isolation_kinds: Vec<AccountIsolationKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default)]

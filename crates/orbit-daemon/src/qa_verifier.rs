@@ -717,11 +717,11 @@ async fn run_sandboxed_check_command(
         bridge_socket: None,
         bridge_exe: None,
     };
-    let prepared = orbit_shim::sandbox::SideSandboxCommand::prepare(
-        OsStr::new("sh"),
-        vec!["-lc".into(), command.into()],
-        &spec,
-    )?;
+    #[cfg(windows)]
+    let (shell_prog, shell_args) = (OsStr::new("cmd"), vec!["/C".into(), command.into()]);
+    #[cfg(not(windows))]
+    let (shell_prog, shell_args) = (OsStr::new("sh"), vec!["-lc".into(), command.into()]);
+    let prepared = orbit_shim::sandbox::SideSandboxCommand::prepare(shell_prog, shell_args, &spec)?;
     let _profile_guard = prepared.profile;
     let _scratch_guard = prepared.scratch_dir;
 
@@ -1444,6 +1444,11 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("lib.rs"), "pub fn ok() -> bool { true }\n").expect("write");
 
+        let check_cmd = if cfg!(windows) {
+            "echo qa-ok && dir /b lib.rs"
+        } else {
+            "echo qa-ok && ls lib.rs"
+        };
         let (tx, _rx) = broadcast::channel(16);
         let mgr = QaVerifierManager::new(tx);
         let verdict = mgr
@@ -1453,7 +1458,7 @@ mod tests {
                 Some(vec![QaCheckCriterion {
                     id: "crit_echo".into(),
                     title: "Echo check".into(),
-                    command_hint: Some("echo qa-ok && ls lib.rs".into()),
+                    command_hint: Some(check_cmd.into()),
                     required: true,
                 }]),
                 QaBudget::default(),
@@ -1553,6 +1558,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn qa_sandbox_kills_timed_out_child_and_bounds_large_output() {
         let dir = std::env::temp_dir().join(format!("orbit_qa_proc_{}", Uuid::new_v4().simple()));

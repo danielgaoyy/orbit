@@ -31633,6 +31633,7 @@ finally:
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn probe_antigravity_quota_marks_missing_remaining_fraction_as_unknown() {
         let root = std::env::temp_dir().join(format!(

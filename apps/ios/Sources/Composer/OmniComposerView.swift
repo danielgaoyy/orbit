@@ -9,6 +9,7 @@ struct OmniComposerView: View {
     private static let rightActionHitSize: CGFloat = 48
 
     @ObservedObject var store: OrbitIosStore
+    let autocompleteHeightLimit: CGFloat
     @ObservedObject private var composer: OrbitComposerState
 
     @Environment(\.orbitPalette) private var palette
@@ -36,8 +37,9 @@ struct OmniComposerView: View {
     @State private var fileImporterScope: DraftScope?
     @StateObject private var voiceController = OrbitVoiceDictationController()
 
-    init(store: OrbitIosStore) {
+    init(store: OrbitIosStore, autocompleteHeightLimit: CGFloat) {
         self.store = store
+        self.autocompleteHeightLimit = autocompleteHeightLimit
         self._composer = ObservedObject(wrappedValue: store.composerState)
     }
 
@@ -150,12 +152,12 @@ struct OmniComposerView: View {
 
     private var autocompleteMaxHeight: CGFloat {
         if verticalSizeClass == .compact {
-            return 88
+            return min(88, autocompleteHeightLimit)
         }
         if composer.text.contains("\n") || composer.text.count > 85 {
-            return 116
+            return min(116, autocompleteHeightLimit)
         }
-        return 176
+        return min(176, autocompleteHeightLimit)
     }
 
     private var isAutocompleteVisible: Bool {

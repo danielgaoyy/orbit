@@ -12,7 +12,9 @@ struct QrPairSheet: View {
     @State private var inlineErrorMessage: String?
     @State private var cameraState: QrCameraState = .checking
     @State private var scanGeneration: Int = 0
-    @State private var isImportingLink = false
+    @State private var submissionMessage: String?
+
+    private var isSubmitting: Bool { submissionMessage != nil }
     @State private var rejectedScan: String?
     @FocusState private var isUriFieldFocused: Bool
 
@@ -59,8 +61,8 @@ struct QrPairSheet: View {
                 .background(palette.danger.opacity(0.12))
             }
 
-            if isImportingLink {
-                ProgressView("Importing device link…")
+            if let submissionMessage {
+                ProgressView(submissionMessage)
                     .font(OrbitTypography.meta(.medium))
                     .padding(.vertical, OrbitSpacing.sm)
             }
@@ -89,7 +91,7 @@ struct QrPairSheet: View {
                     }
                     .padding(OrbitSpacing.lg)
                 }
-                .disabled(isImportingLink)
+                .disabled(isSubmitting)
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: isUriFieldFocused) { focused in
                     if focused {
@@ -103,7 +105,7 @@ struct QrPairSheet: View {
             }
         }
         .background(palette.canvas.ignoresSafeArea())
-        .interactiveDismissDisabled(isImportingLink)
+        .interactiveDismissDisabled(isSubmitting)
         .onAppear {
             inlineErrorMessage = nil
             evaluateCameraAvailability()
@@ -131,7 +133,7 @@ struct QrPairSheet: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(trimmedManualUri.isEmpty || isImportingLink)
+        .disabled(trimmedManualUri.isEmpty || isSubmitting)
         .padding(.top, OrbitSpacing.xs)
     }
 
@@ -176,30 +178,34 @@ struct QrPairSheet: View {
     }
 
     private func submitUri(_ uri: String, fromCamera: Bool = false) {
-        guard !isImportingLink else { return }
+        guard !isSubmitting else { return }
         store.clearError()
         inlineErrorMessage = nil
         if !fromCamera { manualUri = uri }
-        if uri.lowercased().hasPrefix("orbit://sync-login") {
-            isImportingLink = true
-            isUriFieldFocused = false
+        let isDeviceLink = uri.lowercased().hasPrefix("orbit://sync-login")
+        submissionMessage = isDeviceLink ? "Importing device link…" : OrbitL10n.tr("Pair Host")
+        isUriFieldFocused = false
+
+        if isDeviceLink {
             Task { @MainActor in
                 let result = await store.importCloudSyncDeviceLinkAsync(uri: uri)
-                isImportingLink = false
-                if result.ok {
-                    finishPairing()
-                } else {
-                    showPairingFailure(result.error ?? "Could not import the device link.", uri: uri, fromCamera: fromCamera)
-                }
+                completePairing(ok: result.ok, error: result.error ?? "Could not import the device link.",
+                                uri: uri, fromCamera: fromCamera)
             }
-        } else if store.pairHost(uri: uri) {
+        } else {
+            store.pairHostAsync(uri: uri) { ok in
+                completePairing(ok: ok, error: store.lastError ?? "Could not pair with this URI. Check host reachability and secret.",
+                                uri: uri, fromCamera: fromCamera)
+            }
+        }
+    }
+
+    private func completePairing(ok: Bool, error: String, uri: String, fromCamera: Bool) {
+        submissionMessage = nil
+        if ok {
             finishPairing()
         } else {
-            showPairingFailure(
-                store.lastError ?? "Could not pair with this URI. Check host reachability and secret.",
-                uri: uri,
-                fromCamera: fromCamera
-            )
+            showPairingFailure(error, uri: uri, fromCamera: fromCamera)
         }
     }
 
@@ -238,7 +244,7 @@ struct QrPairSheet: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(isImportingLink)
+            .disabled(isSubmitting)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .frame(height: 52)
@@ -354,8 +360,8 @@ struct QrPairSheet: View {
             }
 
             Button {
-                if store.connectLocalSimulatorHost() {
-                    dismiss()
+                if let uri = store.localDaemonUri {
+                    submitUri(uri)
                 }
             } label: {
                 Text("Connect Local Simulator Host")

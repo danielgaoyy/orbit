@@ -35,7 +35,7 @@ struct ArchivedThreadsSheet: View {
     }
 
     private var avatarAssignments: [String: OrbitSubagentAvatarAsset] {
-        OrbitSubagentAvatarRoster.assign(seeds: archivedItems.map(\.agent.agentId))
+        OrbitSubagentAvatarRoster.assign(seeds: archivedItems.map(\.id))
     }
 
     var body: some View {
@@ -138,7 +138,7 @@ struct ArchivedThreadsSheet: View {
                                 archivedCard(
                                     host: item.host,
                                     agent: item.agent,
-                                    avatar: avatars[item.agent.agentId]
+                                    avatar: avatars[item.id]
                                 )
                             }
                         }
@@ -155,11 +155,13 @@ struct ArchivedThreadsSheet: View {
             .toolbar {
                 if !allArchived.isEmpty {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(OrbitL10n.tr("Empty Archive"), role: .destructive) {
+                        Button(role: .destructive) {
                             OrbitHaptics.trigger(.warning)
                             confirmEmptyArchive = true
+                        } label: {
+                            Image(systemName: "trash")
                         }
-                        .font(OrbitTypography.meta(.semibold))
+                        .accessibilityLabel(OrbitL10n.tr("Empty Archive"))
                         .foregroundStyle(palette.danger)
                     }
                 }

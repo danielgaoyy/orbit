@@ -37,6 +37,13 @@ struct PlanReviewCardView: View {
     @State private var didSelectTargetMode: Bool = false
     @State private var isExpanded: Bool = false
     @State private var preview: (text: String, blocks: [FfiRichBlock])?
+    @State private var headerHeight: CGFloat = 0
+    @State private var controlsHeight: CGFloat = 0
+
+    private var previewHeight: CGFloat {
+        let chromeHeight = headerHeight + controlsHeight + 2 * (OrbitSpacing.sm + OrbitSpacing.md)
+        return min(isExpanded ? 172 : 104, max(0, viewportBudget - chromeHeight))
+    }
 
     private var isModified: Bool {
         let orig = plan.planMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -120,9 +127,11 @@ struct PlanReviewCardView: View {
                 }
             }
 
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
+
             let bodyText = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
             OrbitBoundedDockScroll(
-                maxHeight: min(isExpanded ? 172 : 104, viewportBudget * (isExpanded ? 0.65 : 0.40))
+                maxHeight: previewHeight
             ) {
                 RichMarkdownView(
                     blocks: preview?.text == bodyText ? preview?.blocks ?? [] : [],
@@ -145,94 +154,97 @@ struct PlanReviewCardView: View {
                     .strokeBorder(palette.hairline, lineWidth: 0.5)
             )
 
-            // Requested Allowed Prompts
-            if !plan.allowedPrompts.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(OrbitL10n.tr("Requested Permissions"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(plan.allowedPrompts, id: \.self) { perm in
-                                Text(perm)
-                                    .font(OrbitTypography.code(.regular))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(palette.subtleFill, in: Capsule())
+            VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                // Requested Allowed Prompts
+                if !plan.allowedPrompts.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(OrbitL10n.tr("Requested Permissions"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.fgMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(plan.allowedPrompts, id: \.self) { perm in
+                                    Text(perm)
+                                        .font(OrbitTypography.code(.regular))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(palette.subtleFill, in: Capsule())
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: OrbitSpacing.xs) {
-                    Text(OrbitL10n.tr("Execution Mode"))
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgMuted)
-                    modePill(.acceptEdits, label: OrbitL10n.tr("Accept Edits"))
-                    modePill(.default, label: OrbitL10n.tr("Always Ask"))
-                    modePill(.auto, label: OrbitL10n.tr("Auto (Guardian)"))
-                    Button {
-                        didSelectTargetMode = false
-                    } label: {
-                        Text(OrbitL10n.tr("Restore previous"))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: OrbitSpacing.xs) {
+                        Text(OrbitL10n.tr("Execution Mode"))
                             .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                        modePill(.acceptEdits, label: OrbitL10n.tr("Accept Edits"))
+                        modePill(.default, label: OrbitL10n.tr("Always Ask"))
+                        modePill(.auto, label: OrbitL10n.tr("Auto (Guardian)"))
+                        Button {
+                            didSelectTargetMode = false
+                        } label: {
+                            Text(OrbitL10n.tr("Restore previous"))
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgSecondary)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 24)
+                                .background(didSelectTargetMode ? palette.subtleFill : palette.activeRowFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(didSelectTargetMode ? [] : .isSelected)
+                    }
+                }
+
+                HStack(spacing: OrbitSpacing.sm) {
+                    Button {
+                        onResolvePlan(.dismiss, nil, nil, nil)
+                    } label: {
+                        Text(OrbitL10n.tr("Dismiss"))
+                            .font(OrbitTypography.subhead(.medium))
                             .foregroundStyle(palette.fgSecondary)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 24)
-                            .background(didSelectTargetMode ? palette.subtleFill : palette.activeRowFill, in: Capsule())
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(didSelectTargetMode ? [] : .isSelected)
+
+                    Button {
+                        draft = ""
+                        openEditor(.feedback)
+                    } label: {
+                        Text(OrbitL10n.tr("Request Revisions"))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onResolvePlan(
+                            .approveAndBuild,
+                            isModified ? editedMarkdown : nil,
+                            nil,
+                            didSelectTargetMode ? targetMode : nil
+                        )
+                    } label: {
+                        Text(OrbitL10n.tr("Approve & Build"))
+                            .font(OrbitTypography.subhead(.semibold))
+                            .foregroundStyle(palette.onPrimary)
+                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                            .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
+                .multilineTextAlignment(.center)
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.6 : 1.0)
             }
-
-            HStack(spacing: OrbitSpacing.sm) {
-                Button {
-                    onResolvePlan(.dismiss, nil, nil, nil)
-                } label: {
-                    Text(OrbitL10n.tr("Dismiss"))
-                        .font(OrbitTypography.subhead(.medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: OrbitSpacing.hitTarget)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    draft = ""
-                    openEditor(.feedback)
-                } label: {
-                    Text(OrbitL10n.tr("Request Revisions"))
-                        .font(OrbitTypography.subhead(.medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    onResolvePlan(
-                        .approveAndBuild,
-                        isModified ? editedMarkdown : nil,
-                        nil,
-                        didSelectTargetMode ? targetMode : nil
-                    )
-                } label: {
-                    Text(OrbitL10n.tr("Approve & Build"))
-                        .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.onPrimary)
-                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                        .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-            .multilineTextAlignment(.center)
-            .disabled(isSubmitting)
-            .opacity(isSubmitting ? 0.6 : 1.0)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { controlsHeight = $0 }
         }
         .padding(OrbitSpacing.md)
         .background(palette.elevated)

@@ -3768,16 +3768,19 @@ public final class OrbitIosStore: ObservableObject {
         let requestedWindowStart = sameStage ? stageState.windowStartTurnIndex : nil
         let requestedAuxRev = sameStage ? stageState.auxRevision : nil
         let requestedPrependVersion = stageState.prependCommitVersion
+        // An empty hydration response has no loaded window to preserve, even with a revision.
+        let isInitialTail = !sameStage || (isStageHydrating && agentStage?.turns.isEmpty == true)
+        let needsReset = forceFull || isInitialTail
         let limit = max(stageTurnLimit, sameStage ? UInt32(clamping: agentStage?.turns.count ?? 0) : 0)
         let epoch = stageFetchEpoch
         let hostEpoch = hostSelectionEpoch
         let agentEpoch = stageSelectionGeneration
         let request = FfiAgentStageDeltaRequest(
             hostId: hostId, agentId: agentId,
-            sinceRevision: forceFull ? 0 : requestedSinceRev ?? 0,
-            sinceAuxRevision: forceFull ? nil : requestedAuxRev,
-            turnLimit: (requestedSinceRev ?? 0) > 0 && requestedWindowStart == 0 ? nil : limit,
-            sinceWindowStartTurnIndex: forceFull ? nil : requestedWindowStart
+            sinceRevision: needsReset ? 0 : requestedSinceRev ?? 0,
+            sinceAuxRevision: needsReset ? nil : requestedAuxRev,
+            turnLimit: !isInitialTail && (requestedSinceRev ?? 0) > 0 && requestedWindowStart == 0 ? nil : limit,
+            sinceWindowStartTurnIndex: needsReset ? nil : requestedWindowStart
         )
         isStageFetchInFlight = true
 
@@ -3813,7 +3816,7 @@ public final class OrbitIosStore: ObservableObject {
                     self.reloadAgentStage(hostId: hostId, agentId: agentId, forceFull: true)
                     return
                 }
-                if let requestedWindowStart, delta.windowStartTurnIndex > requestedWindowStart,
+                if !isInitialTail, let requestedWindowStart, delta.windowStartTurnIndex > requestedWindowStart,
                    requestedWindowStart < delta.totalTurnCount {
                     let minimumLimit = delta.totalTurnCount - requestedWindowStart
                     self.stageTurnLimit = max(self.stageTurnLimit, minimumLimit)

@@ -548,84 +548,67 @@ struct StreamStageView: View {
     }
 
     var body: some View {
-        GeometryReader { stageGeo in
-            VStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    if !store.hosts.isEmpty {
-                        ConnectionStatusBannerView(store: store)
-                        if !store.isShowingGlobalOverview {
-                            SubagentLineageStripView(store: store)
-                            WorkspacePeerStripView(store: store)
-                        }
-                    }
-
-                    if store.isStageFindBarVisible {
-                        findInChatBar
-                    }
-
-                    Group {
-                        if store.isShowingGlobalOverview && !store.hosts.isEmpty {
-                            GlobalOverviewView(store: store)
-                        } else if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
-                            VStack {
-                                Spacer()
-                                OrbitSpinnerRingView(color: palette.primary, size: 22)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if store.hosts.isEmpty && !store.hasDemoStageOverlay && !store.isDemoChatMode {
-                            unpairedZeroState
-                        } else if store.isDraftNewSession && turns.isEmpty {
-                            newSessionZeroState
-                        } else if turns.isEmpty {
-                            activeEmptyOrHydratingState
-                        } else {
-                            turnStreamScrollView
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            if !store.hosts.isEmpty {
+                ConnectionStatusBannerView(store: store)
+                if !store.isShowingGlobalOverview {
+                    SubagentLineageStripView(store: store)
+                    WorkspacePeerStripView(store: store)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
-                // Floating Composer Dock with canvas-matching RGB feather veil (H-19)
-                if showFloatingComposerDock {
-                    LinearGradient(
-                        colors: [featherVeilBaseColor.opacity(0.0), featherVeilBaseColor],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 36)
-                    .allowsHitTesting(false)
+            if store.isStageFindBarVisible {
+                findInChatBar
+            }
 
-                    let viewportHeight = stageGeo.size.height
-                    let reservedStageHeight = min(96, viewportHeight * 0.30)
-                    let dockBudget = max(0, viewportHeight - reservedStageHeight - composerHeight - 36)
-                    VStack(spacing: 0) {
-                        StickyDecisionDock(
-                            store: store,
-                            viewportHeight: viewportHeight,
-                            availableHeight: dockBudget,
-                            isPlanEditorPresented: $isPlanEditorPresented
+            GeometryReader { stageGeo in
+                VStack(spacing: 0) {
+                    stageContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // Floating Composer Dock with canvas-matching RGB feather veil (H-19)
+                    if showFloatingComposerDock {
+                        LinearGradient(
+                            colors: [featherVeilBaseColor.opacity(0.0), featherVeilBaseColor],
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
-                        .id(sessionKey)
-                        SessionPlanShelfView(
-                            store: store,
-                            viewportCap: min(viewportHeight * 0.20, max(0, dockBudget - 44))
-                        )
-                        OmniComposerView(store: store)
-                            .background {
-                                GeometryReader { geo in
-                                    Color.clear.preference(key: StageComposerHeightKey.self, value: geo.size.height)
+                        .frame(height: 36)
+                        .allowsHitTesting(false)
+
+                        let viewportHeight = stageGeo.size.height
+                        let reservedStageHeight = min(96, viewportHeight * 0.30)
+                        let dockBudget = max(0, viewportHeight - reservedStageHeight - composerHeight - 36)
+                        VStack(spacing: 0) {
+                            StickyDecisionDock(
+                                store: store,
+                                viewportHeight: viewportHeight,
+                                availableHeight: dockBudget,
+                                isPlanEditorPresented: $isPlanEditorPresented
+                            )
+                            .id(sessionKey)
+                            SessionPlanShelfView(
+                                store: store,
+                                viewportCap: min(viewportHeight * 0.20, max(0, dockBudget - 44))
+                            )
+                            OmniComposerView(
+                                store: store,
+                                autocompleteHeightLimit: viewportHeight / 3
+                            )
+                                .background {
+                                    GeometryReader { geo in
+                                        Color.clear.preference(key: StageComposerHeightKey.self, value: geo.size.height)
+                                    }
                                 }
-                            }
-                    }
-                    .background(
-                        GeometryReader { dockGeo in
-                            Color.clear
-                                .preference(key: StageBottomDockHeightKey.self, value: dockGeo.size.height)
                         }
-                    )
-                    .background(featherVeilBaseColor.ignoresSafeArea(edges: .bottom))
+                        .background(
+                            GeometryReader { dockGeo in
+                                Color.clear
+                                    .preference(key: StageBottomDockHeightKey.self, value: dockGeo.size.height)
+                            }
+                        )
+                        .background(featherVeilBaseColor.ignoresSafeArea(edges: .bottom))
+                    }
                 }
             }
         }
@@ -882,6 +865,28 @@ struct StreamStageView: View {
                 scrollController.needsFreshUpwardScrollToPrefetch = true
                 break
             }
+        }
+    }
+
+    @ViewBuilder
+    private var stageContent: some View {
+        if store.isShowingGlobalOverview && !store.hosts.isEmpty {
+            GlobalOverviewView(store: store)
+        } else if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+            VStack {
+                Spacer()
+                OrbitSpinnerRingView(color: palette.primary, size: 22)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if store.hosts.isEmpty && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+            unpairedZeroState
+        } else if store.isDraftNewSession && turns.isEmpty {
+            newSessionZeroState
+        } else if turns.isEmpty {
+            activeEmptyOrHydratingState
+        } else {
+            turnStreamScrollView
         }
     }
 

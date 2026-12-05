@@ -160,18 +160,20 @@ public struct OrbitPersistedSqliteDraftEnvelope: Codable, Equatable, Sendable {
 
     public static func truncateUtf8(_ string: String, maxBytes: Int) -> String {
         guard maxBytes > 0, !string.isEmpty else { return "" }
-        if string.utf8.count <= maxBytes {
+        let utf8 = string.utf8
+        if utf8.count <= maxBytes {
             return string
         }
         var byteCount = 0
         var endIdx = string.startIndex
-        for idx in string.indices {
-            let charBytes = String(string[idx]).utf8.count
+        while endIdx < string.endIndex {
+            let nextIdx = string.index(after: endIdx)
+            let charBytes = utf8.distance(from: endIdx, to: nextIdx)
             if byteCount + charBytes > maxBytes {
                 break
             }
             byteCount += charBytes
-            endIdx = string.index(after: idx)
+            endIdx = nextIdx
         }
         return String(string[..<endIdx])
     }
@@ -219,27 +221,13 @@ public final class OrbitComposerState: ObservableObject {
     }
     @Published public var focusNonce: Int = 0
     @Published public var blurNonce: Int = 0
-    @Published public var busySubmitMode: OrbitBusySubmitMode = .queue {
-        didSet {
-            guard !isSyncingDeliveryMode else { return }
-            isSyncingDeliveryMode = true
-            defer { isSyncingDeliveryMode = false }
-            let mapped: OrbitComposerDeliveryBehavior = (busySubmitMode == .steer) ? .steer : .queue
+    @Published public var deliveryBehavior: OrbitComposerDeliveryBehavior = .queue
+    public var busySubmitMode: OrbitBusySubmitMode {
+        get { deliveryBehavior == .steer ? .steer : .queue }
+        set {
+            let mapped: OrbitComposerDeliveryBehavior = (newValue == .steer) ? .steer : .queue
             if deliveryBehavior != mapped {
                 deliveryBehavior = mapped
-            }
-        }
-    }
-    @Published public var deliveryBehavior: OrbitComposerDeliveryBehavior = .queue {
-        didSet {
-            guard !isSyncingDeliveryMode else { return }
-            isSyncingDeliveryMode = true
-            defer { isSyncingDeliveryMode = false }
-            switch deliveryBehavior {
-            case .queue:
-                if busySubmitMode != .queue { busySubmitMode = .queue }
-            case .steer:
-                if busySubmitMode != .steer { busySubmitMode = .steer }
             }
         }
     }
@@ -253,9 +241,16 @@ public final class OrbitComposerState: ObservableObject {
 
     public static let defaultSendBehaviorDefaultsKey = "orbit.ios.defaultSendBehavior"
 
+    private struct DraftSignature: Equatable {
+        let text: String
+        let directiveRaw: String?
+    }
+
+    private static let draftEncoder = JSONEncoder()
+    private static let draftDecoder = JSONDecoder()
+
     var onDraftMutated: (() -> Void)?
 
-    private var isSyncingDeliveryMode: Bool = false
     private var lastObservedDefaultSendBehaviorRaw: String? = nil
     private var defaultsObserver: NSObjectProtocol? = nil
     private weak var sqliteStore: OrbitIosStore?
@@ -298,9 +293,10 @@ public final class OrbitComposerState: ObservableObject {
 
     private var isHydratingSqliteDraft: Bool = false
     private var sqliteHydrationEpoch: UInt64 = 0
+    private var sqliteHydrationTask: Task<Void, Never>? = nil
     private var sqliteDebounceTask: Task<Void, Never>? = nil
     private var pendingSqliteSnapshot: (scopeKey: String, text: String, directiveRaw: String?)? = nil
-    private var lastPersistedSignatureByScope: [String: String] = [:]
+    private var lastPersistedSignatureByScope: [String: DraftSignature] = [:]
 
     public init() {
         hydrateDefaultDeliveryBehaviorFromDefaults()
@@ -309,13 +305,14 @@ public final class OrbitComposerState: ObservableObject {
             object: UserDefaults.standard,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.syncDefaultDeliveryBehaviorFromDefaults()
             }
         }
     }
 
     deinit {
+        sqliteHydrationTask?.cancel()
         sqliteDebounceTask?.cancel()
         if let defaultsObserver {
             NotificationCenter.default.removeObserver(defaultsObserver)
@@ -333,14 +330,8 @@ public final class OrbitComposerState: ObservableObject {
             UserDefaults.standard.set(saved.rawValue, forKey: Self.defaultSendBehaviorDefaultsKey)
             lastObservedDefaultSendBehaviorRaw = saved.rawValue
         }
-        isSyncingDeliveryMode = true
-        defer { isSyncingDeliveryMode = false }
-        deliveryBehavior = saved
-        switch saved {
-        case .queue:
-            busySubmitMode = .queue
-        case .steer:
-            busySubmitMode = .steer
+        if deliveryBehavior != saved {
+            deliveryBehavior = saved
         }
     }
 
@@ -370,7 +361,9 @@ public final class OrbitComposerState: ObservableObject {
         if updated.count > 64 {
             updated = Array(updated.suffix(64))
         }
-        dismissedGoalIds = updated
+        if dismissedGoalIds != updated {
+            dismissedGoalIds = updated
+        }
         sqliteStore?.updateUiPreferencesPatch(
             FfiClientUiPreferencesPatch(dismissedGoalIdsAdd: [clean])
         )
@@ -396,6 +389,9 @@ public final class OrbitComposerState: ObservableObject {
 
         if scopeChanged {
             if isAutocompleteActive { isAutocompleteActive = false }
+            sqliteHydrationEpoch &+= 1
+            sqliteHydrationTask?.cancel()
+            sqliteHydrationTask = nil
             sqliteDebounceTask?.cancel()
             sqliteDebounceTask = nil
             if let pending = pendingSqliteSnapshot, store.isCoreReady {
@@ -420,14 +416,20 @@ public final class OrbitComposerState: ObservableObject {
         }
 
         sqliteHydrationEpoch &+= 1
+        sqliteHydrationTask?.cancel()
         let capturedEpoch = sqliteHydrationEpoch
         let capturedHostId = hostId
         let capturedAgentId = agentId
 
-        Task { @MainActor [weak self, weak store] in
-            guard let self, let store else { return }
+        sqliteHydrationTask = Task { @MainActor [weak self, weak store] in
+            defer {
+                if let self, self.sqliteHydrationEpoch == capturedEpoch {
+                    self.sqliteHydrationTask = nil
+                }
+            }
+            guard let self, let store, !Task.isCancelled else { return }
             await self.sqliteMutations[targetKey]?.task.value
-            guard self.sqliteHydrationEpoch == capturedEpoch else { return }
+            guard !Task.isCancelled, self.sqliteHydrationEpoch == capturedEpoch else { return }
             let rawJson: String?
             do {
                 rawJson = try await store.loadLocalComposerDraft(draftKey: targetKey)
@@ -435,7 +437,8 @@ public final class OrbitComposerState: ObservableObject {
                 return
             }
 
-            guard self.sqliteHydrationEpoch == capturedEpoch,
+            guard !Task.isCancelled,
+                  self.sqliteHydrationEpoch == capturedEpoch,
                   self.activeSqliteScopeKey == targetKey,
                   store.selectedHostId == capturedHostId,
                   store.selectedAgentId == capturedAgentId else {
@@ -448,7 +451,7 @@ public final class OrbitComposerState: ObservableObject {
             }
 
             guard let data = rawJson.data(using: .utf8),
-                  let envelope = try? JSONDecoder().decode(OrbitPersistedSqliteDraftEnvelope.self, from: data),
+                  let envelope = try? Self.draftDecoder.decode(OrbitPersistedSqliteDraftEnvelope.self, from: data),
                   envelope.version == OrbitPersistedSqliteDraftEnvelope.currentVersion,
                   !envelope.isExpired(),
                   !envelope.isEmpty else {
@@ -462,7 +465,7 @@ public final class OrbitComposerState: ObservableObject {
             guard self.text.isEmpty && self.slashDirective == nil else { return }
 
             let hydratedDirective = envelope.slashDirectiveRaw.flatMap { OrbitSlashDirective(rawValue: $0) }
-            self.lastPersistedSignatureByScope[targetKey] = Self.draftSignature(
+            self.lastPersistedSignatureByScope[targetKey] = DraftSignature(
                 text: envelope.text,
                 directiveRaw: hydratedDirective?.rawValue
             )
@@ -521,6 +524,8 @@ public final class OrbitComposerState: ObservableObject {
         if targetKey == activeSqliteScopeKey {
             if isAutocompleteActive { isAutocompleteActive = false }
             sqliteHydrationEpoch &+= 1
+            sqliteHydrationTask?.cancel()
+            sqliteHydrationTask = nil
         }
         if pendingSqliteSnapshot?.scopeKey == targetKey {
             sqliteDebounceTask?.cancel()
@@ -548,6 +553,8 @@ public final class OrbitComposerState: ObservableObject {
         }
 
         sqliteHydrationEpoch &+= 1
+        sqliteHydrationTask?.cancel()
+        sqliteHydrationTask = nil
         let textSnapshot = text
         let directiveRaw = slashDirective?.rawValue
         let isCleared = textSnapshot.isEmpty && directiveRaw == nil
@@ -564,7 +571,7 @@ public final class OrbitComposerState: ObservableObject {
             return
         }
 
-        let signature = Self.draftSignature(text: textSnapshot, directiveRaw: directiveRaw)
+        let signature = DraftSignature(text: textSnapshot, directiveRaw: directiveRaw)
         if lastPersistedSignatureByScope[currentKey] == signature {
             pendingSqliteSnapshot = nil
             return
@@ -601,7 +608,7 @@ public final class OrbitComposerState: ObservableObject {
             enqueueSqliteMutation(store: store, key: scopeKey, json: nil)
             return
         }
-        let signature = Self.draftSignature(text: textSnapshot, directiveRaw: directiveRaw)
+        let signature = DraftSignature(text: textSnapshot, directiveRaw: directiveRaw)
         if lastPersistedSignatureByScope[scopeKey] == signature {
             return
         }
@@ -609,16 +616,12 @@ public final class OrbitComposerState: ObservableObject {
             text: textSnapshot,
             slashDirectiveRaw: directiveRaw
         )
-        guard let data = try? JSONEncoder().encode(envelope),
+        guard let data = try? Self.draftEncoder.encode(envelope),
               let json = String(data: data, encoding: .utf8) else {
             return
         }
         lastPersistedSignatureByScope[scopeKey] = signature
         enqueueSqliteMutation(store: store, key: scopeKey, json: json)
-    }
-
-    private static func draftSignature(text: String, directiveRaw: String?) -> String {
-        "\(directiveRaw ?? "")\u{001F}\(text)"
     }
 }
 
@@ -699,6 +702,8 @@ extension OrbitIosStore {
             showToast(OrbitL10n.tr("Orbit core is not ready"), isWarning: true)
             return
         }
+        guard let requestScope = captureHostScope(hostId: hid) else { return }
+        let selectionGeneration = stageSelectionGeneration
 
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
@@ -712,11 +717,11 @@ extension OrbitIosStore {
         )
 
         // Clear draft immediately for responsive UI; retain full snapshot for lossless rollback on error.
-        composerText = ""
-        slashDirective = nil
-        attachedContexts.removeAll()
-        registeredInlineMentions.removeAll()
-        quotedDiffSnippets.removeAll()
+        if !composerText.isEmpty { composerText = "" }
+        if slashDirective != nil { slashDirective = nil }
+        if !attachedContexts.isEmpty { attachedContexts.removeAll() }
+        if !registeredInlineMentions.isEmpty { registeredInlineMentions.removeAll() }
+        if !quotedDiffSnippets.isEmpty { quotedDiffSnippets.removeAll() }
         composerState.clearSqliteDraftNow(store: self, hostId: hid, agentId: aid)
         hapticLight()
 
@@ -724,8 +729,18 @@ extension OrbitIosStore {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let composed: FfiComposedPrompt = await Task.detached(priority: .userInitiated) {
-                core.composePrompt(
+            @MainActor func isSameActiveSession() -> Bool {
+                !Task.isCancelled
+                    && self.core === core
+                    && self.isScopeCurrent(requestScope)
+                    && self.selectedHostId == hid
+                    && self.selectedAgentId == aid
+                    && self.stageSelectionGeneration == selectionGeneration
+            }
+
+            let composeTask = Task.detached(priority: .userInitiated) { () -> FfiComposedPrompt? in
+                guard !Task.isCancelled else { return nil }
+                return core.composePrompt(
                     req: FfiComposePromptRequest(
                         provider: providerSnap,
                         rawText: draftText,
@@ -737,8 +752,16 @@ extension OrbitIosStore {
                         pastes: ffiInputs.pastes
                     )
                 )
-            }.value
+            }
+            guard let composed = await withTaskCancellationHandler(operation: {
+                await composeTask.value
+            }, onCancel: {
+                composeTask.cancel()
+            }) else {
+                return
+            }
 
+            guard isSameActiveSession() else { return }
             guard !composed.isEmpty else { return }
 
             if composed.isBtw {
@@ -755,14 +778,14 @@ extension OrbitIosStore {
                 let compactOutcome = await self.compactAgentContextScoped(hostId: hid, agentId: aid)
                 switch compactOutcome {
                 case .success:
+                    guard isSameActiveSession() else { return }
                     self.hapticSuccess()
                     self.showToast(OrbitL10n.tr("Compacting context…"))
-                    if self.selectedHostId == hid && self.selectedAgentId == aid {
-                        self.reloadAgentStage(hostId: hid, agentId: aid)
-                    }
+                    self.reloadAgentStage(hostId: hid, agentId: aid)
                 case .stale:
                     break
                 case let .failure(msg):
+                    guard isSameActiveSession() else { return }
                     self.restoreFailedBusyDraft(
                         hostId: hid,
                         agentId: aid,
@@ -790,13 +813,13 @@ extension OrbitIosStore {
 
             switch outcome {
             case .success:
-                if self.selectedHostId == hid && self.selectedAgentId == aid {
-                    self.reloadAgentStage(hostId: hid, agentId: aid)
-                }
+                guard isSameActiveSession() else { return }
+                self.reloadAgentStage(hostId: hid, agentId: aid)
                 self.showToast(OrbitL10n.tr("Steered active turn"))
             case .stale:
                 break
             case let .failure(msg):
+                guard isSameActiveSession() else { return }
                 self.restoreFailedBusyDraft(
                     hostId: hid,
                     agentId: aid,
@@ -825,9 +848,14 @@ extension OrbitIosStore {
             return
         }
 
+        // Validate core & request scope BEFORE removing the local queued item so nothing is dropped.
+        guard let core, let requestScope = captureHostScope(hostId: hid) else { return }
+        let selectionGeneration = stageSelectionGeneration
+        let queueKey = "\(hid)::\(aid)"
+        let originalIndex = queuedPromptsByAgent[queueKey]?.firstIndex(where: { $0.id == item.id })
+
         // Local-only queue while foreground running: remove from local tray and steer via `sendPromptWithBehavior`.
         removeQueuedPrompt(item)
-        guard let core else { return }
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
         let ffiInputs = Self.buildParityComposerInputs(
@@ -840,8 +868,29 @@ extension OrbitIosStore {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let composed: FfiComposedPrompt = await Task.detached(priority: .userInitiated) {
-                core.composePrompt(
+            @MainActor func isSameActiveSession() -> Bool {
+                !Task.isCancelled
+                    && self.core === core
+                    && self.isScopeCurrent(requestScope)
+                    && self.selectedHostId == hid
+                    && self.selectedAgentId == aid
+                    && self.stageSelectionGeneration == selectionGeneration
+            }
+            @MainActor func restoreQueuedItem() {
+                guard self.core === core else { return }
+                var queue = self.queuedPromptsByAgent[queueKey] ?? []
+                guard !queue.contains(where: { $0.id == item.id }) else { return }
+                if let originalIndex, originalIndex <= queue.count {
+                    queue.insert(item, at: originalIndex)
+                } else {
+                    queue.append(item)
+                }
+                self.queuedPromptsByAgent[queueKey] = queue
+            }
+
+            let composeTask = Task.detached(priority: .userInitiated) { () -> FfiComposedPrompt? in
+                guard !Task.isCancelled else { return nil }
+                return core.composePrompt(
                     req: FfiComposePromptRequest(
                         provider: providerSnap,
                         rawText: item.text,
@@ -853,8 +902,16 @@ extension OrbitIosStore {
                         pastes: ffiInputs.pastes
                     )
                 )
-            }.value
-            guard !composed.isEmpty else { return }
+            }
+            guard let composed = await withTaskCancellationHandler(operation: {
+                await composeTask.value
+            }, onCancel: {
+                composeTask.cancel()
+            }), isSameActiveSession(), !composed.isEmpty else {
+                restoreQueuedItem()
+                return
+            }
+
             let outcome = await self.sendPromptWithBehavior(
                 hostId: hid,
                 agentId: aid,
@@ -866,14 +923,17 @@ extension OrbitIosStore {
             )
             switch outcome {
             case .success:
-                if self.selectedHostId == hid && self.selectedAgentId == aid {
+                if isSameActiveSession() {
                     self.reloadAgentStage(hostId: hid, agentId: aid)
                 }
             case .stale:
-                break
+                restoreQueuedItem()
             case let .failure(msg):
-                self.hapticWarning()
-                self.showToast(msg, isWarning: true)
+                restoreQueuedItem()
+                if isSameActiveSession() {
+                    self.hapticWarning()
+                    self.showToast(msg, isWarning: true)
+                }
             }
         }
     }

@@ -23,13 +23,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,19 +44,30 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.ButtonColors
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchColors
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,15 +82,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -86,6 +106,7 @@ import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitUiState
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
 import dev.orbit.android.ui.theme.OrbitAppearanceMode
 import dev.orbit.android.ui.theme.OrbitColors
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
@@ -106,9 +127,11 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncState
@@ -437,40 +460,69 @@ internal val ORBIT_SETTINGS_SEARCH_CATALOG: List<SettingsSearchEntry> = listOf(
     ),
 )
 
-internal fun searchOrbitSettings(query: String): List<SettingsSearchHit> {
-    val clean = query.trim().lowercase(Locale.ROOT)
-    if (clean.isEmpty()) return emptyList()
-    val tokens = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
-    if (tokens.isEmpty()) return emptyList()
+private val SettingsWhitespaceRegex = Regex("\\s+")
 
-    val hits = mutableListOf<SettingsSearchHit>()
-    for (entry in ORBIT_SETTINGS_SEARCH_CATALOG) {
+private data class IndexedSettingsSearchEntry(
+    val entry: SettingsSearchEntry,
+    val titleEnLower: String,
+    val titleZhLower: String,
+    val titleJaLower: String,
+    val titlesLower: String,
+    val groupsLower: String,
+    val haystackLower: String,
+)
+
+private val INDEXED_SETTINGS_SEARCH_CATALOG: List<IndexedSettingsSearchEntry> by lazy {
+    ORBIT_SETTINGS_SEARCH_CATALOG.map { entry ->
         val tEn = entry.titleEn.lowercase(Locale.ROOT)
         val tZh = entry.titleZh.lowercase(Locale.ROOT)
         val tJa = entry.titleJa.lowercase(Locale.ROOT)
         val titles = "$tEn $tZh $tJa"
         val groups = "${entry.groupEn} ${entry.groupZh} ${entry.groupJa}".lowercase(Locale.ROOT)
         val haystack = "$titles $groups ${entry.keywords.lowercase(Locale.ROOT)} ${entry.destination.name.lowercase(Locale.ROOT)}"
+        IndexedSettingsSearchEntry(
+            entry = entry,
+            titleEnLower = tEn,
+            titleZhLower = tZh,
+            titleJaLower = tJa,
+            titlesLower = titles,
+            groupsLower = groups,
+            haystackLower = haystack,
+        )
+    }
+}
+
+internal fun searchOrbitSettings(query: String): List<SettingsSearchHit> {
+    val clean = query.trim().lowercase(Locale.ROOT)
+    if (clean.isEmpty()) return emptyList()
+    val tokens = clean.split(SettingsWhitespaceRegex).filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return emptyList()
+
+    val hits = mutableListOf<SettingsSearchHit>()
+    for (indexed in INDEXED_SETTINGS_SEARCH_CATALOG) {
         var matchedAll = true
         var score = 0
         for (tok in tokens) {
-            if (!haystack.contains(tok)) {
+            if (!indexed.haystackLower.contains(tok)) {
                 matchedAll = false
                 break
             }
             score += when {
-                titles.contains(tok) -> 30
-                groups.contains(tok) -> 15
+                indexed.titlesLower.contains(tok) -> 30
+                indexed.groupsLower.contains(tok) -> 15
                 else -> 8
             }
         }
         if (matchedAll) {
+            val tEn = indexed.titleEnLower
+            val tZh = indexed.titleZhLower
+            val tJa = indexed.titleJaLower
             if (tEn == clean || tZh == clean || tJa == clean) {
                 score += 50
             } else if (tEn.startsWith(clean) || tZh.startsWith(clean) || tJa.startsWith(clean)) {
                 score += 20
             }
-            hits.add(SettingsSearchHit(entry = entry, score = score))
+            hits.add(SettingsSearchHit(entry = indexed.entry, score = score))
         }
     }
     return hits.sortedByDescending { it.score }
@@ -503,6 +555,30 @@ internal fun rememberOrbitSettingsStore(): OrbitAndroidStore? {
         }
     }
 }
+
+private fun snapshotSettingsUiState(store: OrbitAndroidStore): OrbitUiState = store.state.value
+
+private fun settingsUiStateFlow(store: OrbitAndroidStore): Flow<OrbitUiState> =
+    store.state.distinctUntilChanged { old, new ->
+        old.hosts == new.hosts &&
+            old.selectedHostId == new.selectedHostId &&
+            old.activeCwd == new.activeCwd &&
+            old.projects == new.projects &&
+            old.hostDetail == new.hostDetail &&
+            old.composer.mode == new.composer.mode &&
+            old.composer.provider == new.composer.provider &&
+            old.composer.model == new.composer.model &&
+            old.composer.effort == new.composer.effort &&
+            old.pushDevicesSnapshot == new.pushDevicesSnapshot &&
+            old.cloudSyncStatus == new.cloudSyncStatus &&
+            old.cloudSyncDeviceFlow == new.cloudSyncDeviceFlow &&
+            old.cloudSyncBusy == new.cloudSyncBusy &&
+            old.cloudSyncError == new.cloudSyncError &&
+            old.guardianSnapshot == new.guardianSnapshot &&
+            old.permissionRules == new.permissionRules &&
+            old.localDaemonUri == new.localDaemonUri &&
+            old.lastError == new.lastError
+    }
 
 // ---------------------------------------------------------------------------
 // Bounded Non-Looping Pull-to-Refresh Guard (H-50, H-57)
@@ -667,8 +743,14 @@ fun SettingsSheet(
     val reducedMotion = rememberReducedMotionEnabled()
     val focusManager = LocalFocusManager.current
     val store = rememberOrbitSettingsStore()
-    val storeUiState = store?.state?.collectAsStateWithLifecycle()
-    val liveUi: OrbitUiState? = storeUiState?.value
+    val liveUi: OrbitUiState? = if (store != null) {
+        val initialUi = remember(store) { snapshotSettingsUiState(store) }
+        remember(store) { settingsUiStateFlow(store) }
+            .collectAsStateWithLifecycle(initialValue = initialUi)
+            .value
+    } else {
+        null
+    }
 
     val effectiveHosts = liveUi?.hosts ?: hosts
     val effectiveSelectedHostId = liveUi?.selectedHostId ?: selectedHostId
@@ -771,7 +853,7 @@ fun SettingsSheet(
 
     val currentRoute = navStack.lastOrNull() ?: SettingsRoute(
         destination = SettingsDestination.ROOT,
-        hostId = resolvedHostId,
+        hostId = "",
         routeId = 0L,
     )
 
@@ -783,6 +865,7 @@ fun SettingsSheet(
         AnimatedContent(
             targetState = currentRoute,
             modifier = Modifier.fillMaxSize(),
+            contentKey = { it.routeId },
             transitionSpec = {
                 if (reducedMotion) {
                     EnterTransition.None togetherWith ExitTransition.None
@@ -826,6 +909,14 @@ fun SettingsSheet(
                                 }
                             } else {
                                 pushDestination(dest, resolvedHostId, focusKey)
+                            }
+                        },
+                        onRefresh = {
+                            store?.reloadFleet()
+                            store?.refreshCloudSyncStatus()
+                            val pushHost = resolvedHostId.ifBlank { effectiveSelectedHostId }
+                            if (!pushHost.isNullOrBlank()) {
+                                store?.refreshPushDevices(pushHost)
                             }
                         },
                         onClose = {
@@ -886,6 +977,7 @@ fun SettingsSheet(
                         store = store,
                         host = hostCard,
                         isActiveHost = hostCard != null && hostCard.hostId == effectiveSelectedHostId,
+                        allHosts = effectiveHosts,
                         onReconnect = {
                             if (hostCard != null) onReconnectHost(hostCard.hostId)
                         },
@@ -1052,6 +1144,7 @@ private fun SettingsRootScreen(
     onSearchQueryChange: (String) -> Unit,
     onSelectTargetHost: (String) -> Unit,
     onNavigate: (SettingsDestination, String) -> Unit,
+    onRefresh: suspend () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
@@ -1063,6 +1156,9 @@ private fun SettingsRootScreen(
         configuration.locales[0] ?: Locale.getDefault()
     }
 
+    val compactHostLabels = remember(hosts) {
+        hosts.associate { host -> host.hostId to formatCompactHostCardLabel(host, hosts) }
+    }
     val searchHits = remember(searchQuery) { searchOrbitSettings(searchQuery) }
 
     val appearanceSummary = when (appearanceMode) {
@@ -1072,25 +1168,30 @@ private fun SettingsRootScreen(
     }
 
     val savedDefaultModeOverride by OrbitDefaultPermissionModeFlow.collectAsStateWithLifecycle()
-    val generalSummary = remember(savedDefaultModeOverride, liveUi?.composer?.mode, context) {
+    val normalizedDefaultMode = remember(savedDefaultModeOverride, liveUi?.composer?.mode, context) {
         val mode = savedDefaultModeOverride
             ?: if (hasSavedDefaultPermissionMode(context)) {
                 loadSavedDefaultPermissionMode(context)
             } else {
                 liveUi?.composer?.mode ?: loadSavedDefaultPermissionMode(context)
             }
-        OrbitFormatters.sessionModeLabel(OrbitFormatters.normalizeSessionMode(mode))
+        OrbitFormatters.normalizeSessionMode(mode)
+    }
+    val generalSummary = when (normalizedDefaultMode) {
+        FfiSessionMode.Default, FfiSessionMode.Plan -> stringResource(R.string.w2_settings_mode_default)
+        FfiSessionMode.Auto -> stringResource(R.string.w2_settings_mode_auto)
+        FfiSessionMode.AcceptEdits -> stringResource(R.string.w2_settings_mode_accept_edits)
+        FfiSessionMode.FullAccess -> stringResource(R.string.w2_settings_mode_full_access)
+        is FfiSessionMode.Custom -> normalizedDefaultMode.name
     }
 
-    val notificationsSummary = remember(liveUi?.pushDevicesSnapshot?.preferences?.enabled, context) {
-        val enabled = liveUi?.pushDevicesSnapshot?.preferences?.enabled
-            ?: dev.orbit.android.notifications.OrbitNotificationHelper.hasNotificationPermission(context)
-        if (enabled) {
-            context.getString(R.string.w2_settings_state_enabled)
-        } else {
-            context.getString(R.string.w2_settings_state_off)
+    val notificationsEnabled = liveUi?.pushDevicesSnapshot?.preferences?.enabled
+        ?: remember(context) {
+            dev.orbit.android.notifications.OrbitNotificationHelper.hasNotificationPermission(context)
         }
-    }
+    val notificationsSummary = stringResource(
+        if (notificationsEnabled) R.string.w2_settings_state_enabled else R.string.w2_settings_state_off,
+    )
 
     val cloudSyncSummary = when (cloudSyncStatus?.state) {
         FfiCloudSyncState.READY -> stringResource(R.string.w2_settings_sync_connected)
@@ -1113,328 +1214,333 @@ private fun SettingsRootScreen(
             backContentDescription = stringResource(R.string.w2_settings_close),
         )
 
-        Box(
+        OrbitSettingsPullRefreshContainer(
+            scopeKey = "settings_root::$resolvedHostId",
+            onRefresh = onRefresh,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentAlignment = Alignment.TopCenter,
         ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 740.dp),
-                contentPadding = PaddingValues(
-                    start = OrbitSpacing.lg,
-                    end = OrbitSpacing.lg,
-                    top = OrbitSpacing.xs,
-                    bottom = OrbitSpacing.xl,
-                ),
-                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.TopCenter,
             ) {
-                // Trilingual Search Bar (H-52: concise placeholder + unclipped full-height caret)
-                item(key = "settings_search_bar") {
-                    SettingsSearchBar(
-                        query = searchQuery,
-                        onQueryChange = onSearchQueryChange,
-                        onClear = {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onSearchQueryChange("")
-                        },
-                    )
-                }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 740.dp),
+                    contentPadding = PaddingValues(
+                        start = OrbitSpacing.lg,
+                        end = OrbitSpacing.lg,
+                        top = OrbitSpacing.xs,
+                        bottom = OrbitSpacing.xl,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                ) {
+                    // Trilingual Search Bar (H-52: concise placeholder + unclipped full-height caret)
+                    item(key = "settings_search_bar") {
+                        SettingsSearchBar(
+                            query = searchQuery,
+                            onQueryChange = onSearchQueryChange,
+                            onClear = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                onSearchQueryChange("")
+                            },
+                        )
+                    }
 
-                if (searchQuery.trim().isNotEmpty()) {
-                    if (searchHits.isEmpty()) {
-                        item(key = "settings_search_empty") {
-                            OrbitGroupedInsetCard(
-                                modifier = Modifier.padding(top = OrbitSpacing.sm),
-                                contentPadding = PaddingValues(OrbitSpacing.xl),
-                            ) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    if (searchQuery.trim().isNotEmpty()) {
+                        if (searchHits.isEmpty()) {
+                            item(key = "settings_search_empty") {
+                                OrbitGroupedInsetCard(
+                                    modifier = Modifier.padding(top = OrbitSpacing.sm),
+                                    contentPadding = PaddingValues(OrbitSpacing.xl),
                                 ) {
-                                    Text(
-                                        text = stringResource(R.string.w2_settings_search_empty),
-                                        style = typography.subhead,
-                                        color = colors.fgMuted,
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(colors.subtleFill, CircleShape)
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.SELECTION)
-                                                onSearchQueryChange("")
-                                            }
-                                            .padding(horizontal = OrbitSpacing.md, vertical = 7.dp),
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                     ) {
                                         Text(
-                                            text = stringResource(R.string.w2_settings_search_clear),
-                                            style = typography.metaSemiBold,
-                                            color = colors.primary,
+                                            text = stringResource(R.string.w2_settings_search_empty),
+                                            style = typography.subhead,
+                                            color = colors.fgTertiary,
                                         )
+                                        OrbitCompactActionPill(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                onSearchQueryChange("")
+                                            },
+                                            containerColor = colors.subtleFill,
+                                            horizontalPadding = OrbitSpacing.md,
+                                            verticalPadding = 7.dp,
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.w2_settings_search_clear),
+                                                style = typography.metaSemiBold,
+                                                color = colors.primary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            item(key = "settings_search_results") {
+                                OrbitGroupedInsetCard(
+                                    modifier = Modifier.padding(top = OrbitSpacing.xs),
+                                ) {
+                                    searchHits.forEachIndexed { idx, hit ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 54.dp)
+                                                .clickable(role = Role.Button) {
+                                                    onNavigate(hit.entry.destination, hit.entry.focusKey)
+                                                }
+                                                .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    text = localizeSearchTitle(hit.entry, locale),
+                                                    style = typography.subheadMedium,
+                                                    color = colors.fgPrimary,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    text = localizeSearchGroup(hit.entry, locale),
+                                                    style = typography.meta,
+                                                    color = colors.fgTertiary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            OrbitLucideIcon(
+                                                iconRes = OrbitLucideIcons.ChevronRight,
+                                                contentDescription = null,
+                                                tint = colors.fgTertiary,
+                                                size = 14.dp,
+                                            )
+                                        }
+                                        if (idx < searchHits.lastIndex) {
+                                            OrbitSettingsCardDivider()
+                                        }
                                     }
                                 }
                             }
                         }
                     } else {
-                        item(key = "settings_search_results") {
-                            OrbitGroupedInsetCard(
-                                modifier = Modifier.padding(top = OrbitSpacing.xs),
-                            ) {
-                                searchHits.forEachIndexed { idx, hit ->
+                        // Multi-Host Scope Selector (shown when fleet has 2+ hosts)
+                        if (hosts.size > 1) {
+                            item(key = "settings_host_scope") {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = OrbitSpacing.xs),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.w2_settings_target_host),
+                                        style = typography.metaMedium,
+                                        color = colors.fgTertiary,
+                                        modifier = Modifier
+                                            .padding(horizontal = OrbitSpacing.xs)
+                                            .semantics { heading() },
+                                    )
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 54.dp)
-                                            .clickable {
-                                                onNavigate(hit.entry.destination, hit.entry.focusKey)
-                                            }
-                                            .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.sm),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                            .selectableGroup()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                     ) {
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                                        ) {
-                                            Text(
-                                                text = localizeSearchTitle(hit.entry, locale),
-                                                style = typography.subheadMedium,
-                                                color = colors.fgPrimary,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = localizeSearchGroup(hit.entry, locale),
-                                                style = typography.meta,
-                                                color = colors.fgMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                        hosts.forEach { host ->
+                                            val selected = host.hostId == resolvedHostId
+                                            val label = compactHostLabels[host.hostId]
+                                                ?: formatCompactHostCardLabel(host, hosts)
+                                            OrbitCompactActionPill(
+                                                onClick = { onSelectTargetHost(host.hostId) },
+                                                selected = selected,
+                                                role = Role.RadioButton,
+                                                containerColor = if (selected) colors.primary else colors.elevated,
+                                                borderColor = if (selected) colors.primary else colors.hairline,
+                                                minVisualHeight = 34.dp,
+                                                horizontalPadding = OrbitSpacing.md,
+                                                verticalPadding = 6.dp,
+                                                contentSpacing = 6.dp,
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(hostConnectionDotColor(host.connectionState, colors)),
+                                                )
+                                                Text(
+                                                    text = label,
+                                                    style = if (selected) typography.metaSemiBold else typography.metaMedium,
+                                                    color = if (selected) colors.onPrimary else colors.fgSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.MiddleEllipsis,
+                                                    modifier = Modifier.widthIn(max = 180.dp),
+                                                )
+                                            }
                                         }
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.ChevronRight,
-                                            contentDescription = null,
-                                            tint = colors.fgMuted,
-                                            size = 14.dp,
-                                        )
-                                    }
-                                    if (idx < searchHits.lastIndex) {
-                                        HorizontalDivider(
-                                            thickness = OrbitSpacing.hairline,
-                                            color = colors.hairline,
-                                            modifier = Modifier.padding(horizontal = OrbitSpacing.lg),
-                                        )
                                     }
                                 }
                             }
                         }
-                    }
-                } else {
-                    // Multi-Host Scope Selector (shown when fleet has 2+ hosts)
-                    if (hosts.size > 1) {
-                        item(key = "settings_host_scope") {
+
+                        // Group 1: Preferences
+                        item(key = "group_preferences") {
                             Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = OrbitSpacing.xs),
+                                modifier = Modifier.padding(top = OrbitSpacing.sm),
                                 verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                             ) {
-                                Text(
-                                    text = stringResource(R.string.w2_settings_target_host),
-                                    style = typography.metaMedium,
-                                    color = colors.fgMuted,
-                                    modifier = Modifier.padding(horizontal = OrbitSpacing.xs),
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_settings_group_preferences),
+                                    modifier = Modifier.semantics { heading() },
                                 )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                                ) {
-                                    hosts.forEach { host ->
-                                        val selected = host.hostId == resolvedHostId
-                                        Row(
-                                            modifier = Modifier
-                                                .heightIn(min = 34.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (selected) colors.primary else colors.elevated,
-                                                    CircleShape,
-                                                )
-                                                .border(
-                                                    width = OrbitSpacing.hairline,
-                                                    color = if (selected) colors.primary else colors.hairline,
-                                                    shape = CircleShape,
-                                                )
-                                                .clickable { onSelectTargetHost(host.hostId) }
-                                                .padding(horizontal = OrbitSpacing.md, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(6.dp)
-                                                    .clip(CircleShape)
-                                                    .background(hostConnectionDotColor(host.connectionState, colors)),
-                                            )
-                                            Text(
-                                                text = host.displayName,
-                                                style = if (selected) typography.metaSemiBold else typography.metaMedium,
-                                                color = if (selected) colors.onPrimary else colors.fgSecondary,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    }
+                                OrbitGroupedInsetCard {
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Settings2,
+                                        title = stringResource(R.string.w2_settings_item_general),
+                                        subtitle = generalSummary,
+                                        onClick = { onNavigate(SettingsDestination.GENERAL, "general") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Palette,
+                                        title = stringResource(R.string.w2_settings_item_appearance),
+                                        subtitle = appearanceSummary,
+                                        onClick = { onNavigate(SettingsDestination.APPEARANCE, "appearance") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Bell,
+                                        title = stringResource(R.string.w2_settings_item_notifications),
+                                        subtitle = notificationsSummary,
+                                        onClick = { onNavigate(SettingsDestination.NOTIFICATIONS, "notifications") },
+                                    )
                                 }
                             }
                         }
-                    }
 
-                    // Group 1: Preferences
-                    item(key = "group_preferences") {
-                        Column(
-                            modifier = Modifier.padding(top = OrbitSpacing.sm),
-                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                        ) {
-                            OrbitGroupedSectionHeader(
-                                title = stringResource(R.string.w2_settings_group_preferences),
-                            )
-                            OrbitGroupedInsetCard {
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Settings2,
-                                    title = stringResource(R.string.w2_settings_item_general),
-                                    subtitle = generalSummary,
-                                    onClick = { onNavigate(SettingsDestination.GENERAL, "general") },
+                        // Group 2: Fleet & Sync
+                        item(key = "group_fleet_sync") {
+                            Column(
+                                modifier = Modifier.padding(top = OrbitSpacing.md),
+                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                            ) {
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_settings_group_fleet_sync),
+                                    modifier = Modifier.semantics { heading() },
                                 )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Palette,
-                                    title = stringResource(R.string.w2_settings_item_appearance),
-                                    subtitle = appearanceSummary,
-                                    onClick = { onNavigate(SettingsDestination.APPEARANCE, "appearance") },
-                                )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Bell,
-                                    title = stringResource(R.string.w2_settings_item_notifications),
-                                    subtitle = notificationsSummary,
-                                    onClick = { onNavigate(SettingsDestination.NOTIFICATIONS, "notifications") },
-                                )
+                                OrbitGroupedInsetCard {
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Server,
+                                        title = stringResource(R.string.w2_settings_item_hosts),
+                                        subtitle = stringResource(R.string.w2_settings_hosts_count_summary, hosts.size),
+                                        onClick = { onNavigate(SettingsDestination.HOSTS, "hosts") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Cloud,
+                                        title = stringResource(R.string.w2_settings_item_cloud_sync),
+                                        subtitle = cloudSyncSummary,
+                                        onClick = { onNavigate(SettingsDestination.CLOUD_SYNC, "cloud_sync") },
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    // Group 2: Fleet & Sync
-                    item(key = "group_fleet_sync") {
-                        Column(
-                            modifier = Modifier.padding(top = OrbitSpacing.md),
-                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                        ) {
-                            OrbitGroupedSectionHeader(
-                                title = stringResource(R.string.w2_settings_group_fleet_sync),
-                            )
-                            OrbitGroupedInsetCard {
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Server,
-                                    title = stringResource(R.string.w2_settings_item_hosts),
-                                    subtitle = stringResource(R.string.w2_settings_hosts_count_summary, hosts.size),
-                                    onClick = { onNavigate(SettingsDestination.HOSTS, "hosts") },
+                        // Group 3: Agents & Safety (Personal Agent & Mesh pruned per H-54)
+                        item(key = "group_agents_safety") {
+                            Column(
+                                modifier = Modifier.padding(top = OrbitSpacing.md),
+                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                            ) {
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_settings_group_agents_safety),
+                                    modifier = Modifier.semantics { heading() },
                                 )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Cloud,
-                                    title = stringResource(R.string.w2_settings_item_cloud_sync),
-                                    subtitle = cloudSyncSummary,
-                                    onClick = { onNavigate(SettingsDestination.CLOUD_SYNC, "cloud_sync") },
-                                )
+                                OrbitGroupedInsetCard {
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Cpu,
+                                        title = stringResource(R.string.w2_settings_item_agents_models),
+                                        subtitle = stringResource(R.string.w2_settings_agents_models_subtitle),
+                                        onClick = { onNavigate(SettingsDestination.AGENTS_MODELS, "agents_models") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.ShieldCheck,
+                                        title = stringResource(R.string.w2_settings_item_permissions_guardian),
+                                        subtitle = stringResource(R.string.w2_settings_permissions_subtitle),
+                                        onClick = {
+                                            onNavigate(SettingsDestination.PERMISSIONS_GUARDIAN, "permissions_guardian")
+                                        },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.BarChart3,
+                                        title = stringResource(R.string.w2_settings_item_usage_quotas),
+                                        subtitle = stringResource(R.string.w2_settings_usage_subtitle),
+                                        onClick = { onNavigate(SettingsDestination.USAGE_QUOTAS, "usage_quotas") },
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    // Group 3: Agents & Safety (Personal Agent & Mesh pruned per H-54)
-                    item(key = "group_agents_safety") {
-                        Column(
-                            modifier = Modifier.padding(top = OrbitSpacing.md),
-                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                        ) {
-                            OrbitGroupedSectionHeader(
-                                title = stringResource(R.string.w2_settings_group_agents_safety),
-                            )
-                            OrbitGroupedInsetCard {
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Cpu,
-                                    title = stringResource(R.string.w2_settings_item_agents_models),
-                                    subtitle = stringResource(R.string.w2_settings_agents_models_subtitle),
-                                    onClick = { onNavigate(SettingsDestination.AGENTS_MODELS, "agents_models") },
+                        // Group 4: Context & Extensions
+                        item(key = "group_context_extensions") {
+                            Column(
+                                modifier = Modifier.padding(top = OrbitSpacing.md),
+                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                            ) {
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_settings_group_context_extensions),
+                                    modifier = Modifier.semantics { heading() },
                                 )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.ShieldCheck,
-                                    title = stringResource(R.string.w2_settings_item_permissions_guardian),
-                                    subtitle = stringResource(R.string.w2_settings_permissions_subtitle),
-                                    onClick = {
-                                        onNavigate(SettingsDestination.PERMISSIONS_GUARDIAN, "permissions_guardian")
-                                    },
-                                )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.BarChart3,
-                                    title = stringResource(R.string.w2_settings_item_usage_quotas),
-                                    subtitle = stringResource(R.string.w2_settings_usage_subtitle),
-                                    onClick = { onNavigate(SettingsDestination.USAGE_QUOTAS, "usage_quotas") },
-                                )
-                            }
-                        }
-                    }
-
-                    // Group 4: Context & Extensions
-                    item(key = "group_context_extensions") {
-                        Column(
-                            modifier = Modifier.padding(top = OrbitSpacing.md),
-                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                        ) {
-                            OrbitGroupedSectionHeader(
-                                title = stringResource(R.string.w2_settings_group_context_extensions),
-                            )
-                            OrbitGroupedInsetCard {
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Plug,
-                                    title = stringResource(R.string.w2_settings_item_mcp),
-                                    subtitle = stringResource(R.string.w2_settings_mcp_subtitle),
-                                    onClick = { onNavigate(SettingsDestination.MCP, "mcp") },
-                                )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.BookOpen,
-                                    title = stringResource(R.string.w2_settings_item_skills),
-                                    subtitle = stringResource(R.string.w2_settings_skills_subtitle),
-                                    onClick = { onNavigate(SettingsDestination.SKILLS, "skills") },
-                                )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Brain,
-                                    title = stringResource(R.string.w2_settings_item_memory),
-                                    subtitle = stringResource(R.string.w2_settings_memory_subtitle),
-                                    onClick = { onNavigate(SettingsDestination.MEMORY, "memory") },
-                                )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Puzzle,
-                                    title = stringResource(R.string.w2_settings_item_plugins),
-                                    subtitle = stringResource(R.string.w2_settings_plugins_subtitle),
-                                    onClick = { onNavigate(SettingsDestination.PLUGINS, "plugins") },
-                                )
-                                OrbitSettingsInsetDivider()
-                                OrbitSettingsNavRow(
-                                    iconRes = OrbitLucideIcons.Lock,
-                                    title = stringResource(R.string.w2_settings_item_sandbox),
-                                    subtitle = stringResource(R.string.w2_settings_sandbox_subtitle),
-                                    onClick = { onNavigate(SettingsDestination.SANDBOX, "sandbox") },
-                                )
+                                OrbitGroupedInsetCard {
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Plug,
+                                        title = stringResource(R.string.w2_settings_item_mcp),
+                                        subtitle = stringResource(R.string.w2_settings_mcp_subtitle),
+                                        onClick = { onNavigate(SettingsDestination.MCP, "mcp") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.BookOpen,
+                                        title = stringResource(R.string.w2_settings_item_skills),
+                                        subtitle = stringResource(R.string.w2_settings_skills_subtitle),
+                                        onClick = { onNavigate(SettingsDestination.SKILLS, "skills") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Brain,
+                                        title = stringResource(R.string.w2_settings_item_memory),
+                                        subtitle = stringResource(R.string.w2_settings_memory_subtitle),
+                                        onClick = { onNavigate(SettingsDestination.MEMORY, "memory") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Puzzle,
+                                        title = stringResource(R.string.w2_settings_item_plugins),
+                                        subtitle = stringResource(R.string.w2_settings_plugins_subtitle),
+                                        onClick = { onNavigate(SettingsDestination.PLUGINS, "plugins") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Lock,
+                                        title = stringResource(R.string.w2_settings_item_sandbox),
+                                        subtitle = stringResource(R.string.w2_settings_sandbox_subtitle),
+                                        onClick = { onNavigate(SettingsDestination.SANDBOX, "sandbox") },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1453,35 +1559,40 @@ private fun SettingsSearchBar(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val shape = RoundedCornerShape(14.dp)
+    val placeholderText = stringResource(R.string.w2_settings_search_placeholder)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 46.dp)
+            .heightIn(min = OrbitSpacing.touchTarget)
             .clip(shape)
             .background(colors.elevated, shape)
             .border(OrbitSpacing.hairline, colors.hairline, shape)
-            .padding(horizontal = OrbitSpacing.md, vertical = 6.dp),
+            .padding(
+                start = OrbitSpacing.md,
+                end = if (query.isNotEmpty()) 0.dp else OrbitSpacing.md,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
     ) {
         OrbitLucideIcon(
             iconRes = OrbitLucideIcons.Search,
             contentDescription = null,
-            tint = colors.fgMuted,
+            tint = colors.fgTertiary,
             size = 16.dp,
         )
         Box(
             modifier = Modifier
                 .weight(1f)
+                .padding(vertical = 8.dp)
                 .heightIn(min = 32.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (query.isEmpty()) {
                 Text(
-                    text = stringResource(R.string.w2_settings_search_placeholder),
+                    text = placeholderText,
                     style = typography.subhead,
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1492,24 +1603,27 @@ private fun SettingsSearchBar(
                 singleLine = true,
                 textStyle = typography.subhead.copy(color = colors.fgPrimary),
                 cursorBrush = SolidColor(colors.primary),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = placeholderText },
             )
         }
         if (query.isNotEmpty()) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(colors.subtleFill, CircleShape)
-                    .clickable(onClick = onClear),
-                contentAlignment = Alignment.Center,
-            ) {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.X,
-                    contentDescription = stringResource(R.string.w2_settings_search_clear),
-                    tint = colors.fgSecondary,
-                    size = 13.dp,
-                )
+            IconButton(onClick = onClear) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(colors.subtleFill, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.X,
+                        contentDescription = stringResource(R.string.w2_settings_search_clear),
+                        tint = colors.fgSecondary,
+                        size = 13.dp,
+                    )
+                }
             }
         }
     }
@@ -1519,12 +1633,110 @@ private fun SettingsSearchBar(
 // Shared Settings & Automations Full-Screen Primitives
 // ---------------------------------------------------------------------------
 
+private val OrbitCompactPillRipple = ripple(bounded = true)
+
+@Composable
+internal fun orbitSettingsSwitchColors(colors: OrbitColors = OrbitTheme.colors): SwitchColors =
+    SwitchDefaults.colors(
+        checkedTrackColor = colors.primary,
+        checkedThumbColor = colors.onPrimary,
+        checkedBorderColor = colors.primary,
+        uncheckedTrackColor = colors.subtleFill,
+        uncheckedThumbColor = colors.fgSecondary,
+        uncheckedBorderColor = colors.borderDefault,
+        disabledCheckedTrackColor = colors.primary.copy(alpha = 0.38f),
+        disabledCheckedThumbColor = colors.onPrimary.copy(alpha = 0.72f),
+        disabledCheckedBorderColor = Color.Transparent,
+        disabledUncheckedTrackColor = colors.subtleFill.copy(alpha = 0.55f),
+        disabledUncheckedThumbColor = colors.fgTertiary.copy(alpha = 0.65f),
+        disabledUncheckedBorderColor = colors.hairline,
+    )
+
+@Composable
+internal fun orbitSettingsPrimaryButtonColors(colors: OrbitColors = OrbitTheme.colors): ButtonColors =
+    ButtonDefaults.buttonColors(
+        containerColor = colors.primary,
+        contentColor = colors.onPrimary,
+        disabledContainerColor = colors.subtleFill,
+        disabledContentColor = colors.fgTertiary,
+    )
+
+/**
+ * Compact monochrome capsule control backed by a guaranteed `48.dp` Material 3 touch target
+ * and bounded circular ripple on the visual pill.
+ */
+@Composable
+internal fun OrbitCompactActionPill(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    selected: Boolean? = null,
+    role: Role = Role.Button,
+    containerColor: Color = OrbitTheme.colors.subtleFill,
+    borderColor: Color? = null,
+    fillMaxWidth: Boolean = false,
+    minVisualHeight: Dp = 32.dp,
+    horizontalPadding: Dp = 12.dp,
+    verticalPadding: Dp = 6.dp,
+    contentSpacing: Dp = 4.dp,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val interactiveModifier = if (selected != null) {
+        Modifier.selectable(
+            selected = selected,
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            role = role,
+            onClick = onClick,
+        )
+    } else {
+        Modifier.clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            role = role,
+            onClick = onClick,
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .heightIn(min = OrbitSpacing.touchTarget)
+            .widthIn(min = OrbitSpacing.touchTarget)
+            .then(interactiveModifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .then(if (fillMaxWidth) Modifier.fillMaxWidth() else Modifier)
+                .heightIn(min = minVisualHeight)
+                .clip(CircleShape)
+                .background(containerColor, CircleShape)
+                .then(
+                    if (borderColor != null) {
+                        Modifier.border(OrbitSpacing.hairline, borderColor, CircleShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .indication(interactionSource, OrbitCompactPillRipple)
+                .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(contentSpacing, Alignment.CenterHorizontally),
+            content = content,
+        )
+    }
+}
+
 @Composable
 internal fun OrbitSettingsTopBar(
     title: String,
     onBack: () -> Unit,
     backContentDescription: String = stringResource(R.string.w2_settings_back),
     trailing: (@Composable () -> Unit)? = null,
+    titleOverflow: TextOverflow = TextOverflow.Ellipsis,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -1539,31 +1751,20 @@ internal fun OrbitSettingsTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
     ) {
-        Box(
-            modifier = Modifier
-                .size(OrbitSpacing.touchTarget)
-                .semantics {
-                    role = Role.Button
-                    contentDescription = backContentDescription
-                }
-                .clickable(onClick = onBack),
-            contentAlignment = Alignment.Center,
+        FilledTonalIconButton(
+            onClick = onBack,
+            shape = CircleShape,
+            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = colors.elevated,
+                contentColor = colors.fgPrimary,
+            ),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(colors.elevated, CircleShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.ChevronLeft,
-                    contentDescription = null,
-                    tint = colors.fgPrimary,
-                    size = 18.dp,
-                )
-            }
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.ChevronLeft,
+                contentDescription = backContentDescription,
+                tint = colors.fgPrimary,
+                size = 18.dp,
+            )
         }
 
         Text(
@@ -1571,8 +1772,10 @@ internal fun OrbitSettingsTopBar(
             style = typography.title,
             color = colors.fgPrimary,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            overflow = titleOverflow,
+            modifier = Modifier
+                .weight(1f)
+                .semantics { heading() },
         )
 
         if (trailing != null) {
@@ -1596,7 +1799,7 @@ internal fun OrbitSettingsNavRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = if (subtitle.isNullOrBlank()) OrbitSpacing.touchTarget else 56.dp)
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
@@ -1620,15 +1823,15 @@ internal fun OrbitSettingsNavRow(
                 text = title,
                 style = typography.subheadMedium,
                 color = colors.fgPrimary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     text = subtitle,
                     style = typography.meta,
-                    color = colors.fgMuted,
-                    maxLines = 1,
+                    color = colors.fgTertiary,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1639,7 +1842,7 @@ internal fun OrbitSettingsNavRow(
         OrbitLucideIcon(
             iconRes = OrbitLucideIcons.ChevronRight,
             contentDescription = null,
-            tint = colors.fgMuted,
+            tint = colors.fgTertiary,
             size = 14.dp,
         )
     }
@@ -1679,7 +1882,16 @@ internal fun OrbitSettingsToggleRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = if (subtitle.isNullOrBlank()) OrbitSpacing.touchTarget else 56.dp)
-            .padding(horizontal = OrbitSpacing.lg, vertical = 8.dp),
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = { next ->
+                    haptics.perform(OrbitHapticTier.SELECTION)
+                    onCheckedChange(next)
+                },
+            )
+            .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
     ) {
@@ -1690,7 +1902,7 @@ internal fun OrbitSettingsToggleRow(
             Text(
                 text = title,
                 style = typography.subheadMedium,
-                color = if (enabled) colors.fgPrimary else colors.fgMuted,
+                color = if (enabled) colors.fgPrimary else colors.fgTertiary,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1698,7 +1910,7 @@ internal fun OrbitSettingsToggleRow(
                 Text(
                     text = subtitle,
                     style = typography.meta,
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1707,14 +1919,8 @@ internal fun OrbitSettingsToggleRow(
         Switch(
             checked = checked,
             enabled = enabled,
-            onCheckedChange = { next ->
-                haptics.perform(OrbitHapticTier.SELECTION)
-                onCheckedChange(next)
-            },
-            colors = SwitchDefaults.colors(
-                checkedTrackColor = colors.primary,
-                checkedThumbColor = colors.onPrimary,
-            ),
+            onCheckedChange = null,
+            colors = orbitSettingsSwitchColors(colors),
         )
     }
 }
@@ -1733,7 +1939,11 @@ internal fun OrbitSettingsChoiceRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = if (subtitle.isNullOrBlank()) OrbitSpacing.touchTarget else 56.dp)
-            .clickable(onClick = onClick)
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
             .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
@@ -1746,14 +1956,14 @@ internal fun OrbitSettingsChoiceRow(
                 text = title,
                 style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
                 color = colors.fgPrimary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     text = subtitle,
                     style = typography.meta,
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1774,35 +1984,131 @@ internal fun OrbitSettingsChoiceRow(
 internal fun OrbitSettingsKeyValueRow(
     label: String,
     value: String,
-    valueColor: Color = OrbitTheme.colors.fgMuted,
+    valueColor: Color = OrbitTheme.colors.fgTertiary,
     onClick: (() -> Unit)? = null,
+    labelStyle: TextStyle = OrbitTheme.typography.subhead,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = OrbitSpacing.touchTarget)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
-    ) {
-        Text(
-            text = label,
-            style = typography.subhead,
-            color = colors.fgPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Text(
-            text = value,
-            style = typography.code,
-            color = valueColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    val rowModifier = Modifier
+        .fillMaxWidth()
+        .heightIn(min = OrbitSpacing.touchTarget)
+        .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp)
+
+    Layout(
+        modifier = rowModifier,
+        content = {
+            Text(
+                text = label,
+                style = labelStyle,
+                color = colors.fgPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = value,
+                style = typography.code,
+                color = valueColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+            )
+        },
+    ) { measurables, constraints ->
+        val gapPx = OrbitSpacing.md.roundToPx()
+        val labelMeasurable = measurables.getOrNull(0)
+        val valueMeasurable = measurables.getOrNull(1)
+        if (labelMeasurable == null || valueMeasurable == null) {
+            val single = labelMeasurable?.measure(constraints.copy(minWidth = 0, minHeight = 0))
+            val width = (single?.width ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
+            val height = (single?.height ?: 0).coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(width, height) {
+                single?.placeRelative(0, (height - single.height) / 2)
+            }
+        } else if (!constraints.hasBoundedWidth) {
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val labelPlaceable = labelMeasurable.measure(loose)
+            val valuePlaceable = valueMeasurable.measure(loose)
+            val width = (labelPlaceable.width + gapPx + valuePlaceable.width)
+                .coerceAtLeast(constraints.minWidth)
+            val height = maxOf(labelPlaceable.height, valuePlaceable.height)
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(width, height) {
+                labelPlaceable.placeRelative(0, (height - labelPlaceable.height) / 2)
+                valuePlaceable.placeRelative(
+                    x = labelPlaceable.width + gapPx,
+                    y = (height - valuePlaceable.height) / 2,
+                )
+            }
+        } else {
+            val totalWidth = constraints.maxWidth
+            val available = (totalWidth - gapPx).coerceAtLeast(0)
+            val labelNatural = labelMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+            val valueNatural = valueMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+            val half = available / 2
+            val labelPlaceable: Placeable
+            val valuePlaceable: Placeable
+            if (labelNatural + valueNatural <= available) {
+                labelPlaceable = labelMeasurable.measure(
+                    constraints.copy(
+                        minWidth = 0,
+                        maxWidth = (available - valueNatural).coerceAtLeast(0),
+                        minHeight = 0,
+                    ),
+                )
+                valuePlaceable = valueMeasurable.measure(
+                    constraints.copy(
+                        minWidth = 0,
+                        maxWidth = (available - labelPlaceable.width).coerceAtLeast(0),
+                        minHeight = 0,
+                    ),
+                )
+            } else if (labelNatural <= half) {
+                labelPlaceable = labelMeasurable.measure(
+                    constraints.copy(minWidth = 0, maxWidth = half, minHeight = 0),
+                )
+                valuePlaceable = valueMeasurable.measure(
+                    constraints.copy(
+                        minWidth = 0,
+                        maxWidth = (available - labelPlaceable.width).coerceAtLeast(0),
+                        minHeight = 0,
+                    ),
+                )
+            } else if (valueNatural <= half) {
+                valuePlaceable = valueMeasurable.measure(
+                    constraints.copy(minWidth = 0, maxWidth = half, minHeight = 0),
+                )
+                labelPlaceable = labelMeasurable.measure(
+                    constraints.copy(
+                        minWidth = 0,
+                        maxWidth = (available - valuePlaceable.width).coerceAtLeast(0),
+                        minHeight = 0,
+                    ),
+                )
+            } else {
+                val valueBudget = (available * 0.48f).toInt()
+                valuePlaceable = valueMeasurable.measure(
+                    constraints.copy(minWidth = 0, maxWidth = valueBudget, minHeight = 0),
+                )
+                labelPlaceable = labelMeasurable.measure(
+                    constraints.copy(
+                        minWidth = 0,
+                        maxWidth = (available - valuePlaceable.width).coerceAtLeast(0),
+                        minHeight = 0,
+                    ),
+                )
+            }
+            val height = maxOf(labelPlaceable.height, valuePlaceable.height)
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(totalWidth, height) {
+                labelPlaceable.placeRelative(0, (height - labelPlaceable.height) / 2)
+                valuePlaceable.placeRelative(
+                    x = (totalWidth - valuePlaceable.width).coerceAtLeast(0),
+                    y = (height - valuePlaceable.height) / 2,
+                )
+            }
+        }
     }
 }
 
@@ -1839,7 +2145,7 @@ internal fun OrbitSettingsTextFieldRow(
                 Text(
                     text = placeholder,
                     style = textStyle,
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1850,7 +2156,9 @@ internal fun OrbitSettingsTextFieldRow(
                 singleLine = true,
                 textStyle = textStyle.copy(color = colors.fgPrimary),
                 cursorBrush = SolidColor(colors.primary),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = label },
             )
         }
     }
@@ -1914,7 +2222,7 @@ internal fun OrbitSettingsLoadingCard(
             Text(
                 text = text,
                 style = typography.subhead,
-                color = colors.fgMuted,
+                color = colors.fgTertiary,
             )
         }
     }
@@ -1931,7 +2239,7 @@ internal fun OrbitSettingsMessageCard(
         Text(
             text = text,
             style = if (isError) typography.meta else typography.subhead,
-            color = if (isError) colors.dangerRemoved else colors.fgMuted,
+            color = if (isError) colors.dangerRemoved else colors.fgTertiary,
         )
     }
 }
@@ -1953,6 +2261,7 @@ internal fun OrbitSettingsBadgePill(
             style = OrbitTheme.typography.metaSemiBold,
             color = color,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1973,32 +2282,39 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         ) {
-            OrbitProviderIcon(provider = quota.provider, size = 16.dp)
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            ) {
+                OrbitProviderIcon(provider = quota.provider, size = 16.dp)
 
-            Text(
-                text = quota.providerLabel,
-                style = typography.subheadSemiBold,
-                color = colors.fgPrimary,
-            )
-
-            quota.accountLabel?.takeIf { it.isNotBlank() }?.let { acct ->
                 Text(
-                    text = acct,
-                    style = typography.meta,
-                    color = colors.fgMuted,
+                    text = quota.providerLabel,
+                    style = typography.subheadSemiBold,
+                    color = colors.fgPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
                 )
-            }
 
-            Spacer(modifier = Modifier.weight(1f))
+                quota.accountLabel?.takeIf { it.isNotBlank() }?.let { acct ->
+                    Text(
+                        text = acct,
+                        style = typography.meta,
+                        color = colors.fgTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            }
 
             quota.creditsRemaining?.let { credits ->
                 Text(
-                    text = "$%.2f".format(credits),
+                    text = formatUsdAmount(credits),
                     style = typography.codeMedium,
                     color = colors.directAdded,
+                    maxLines = 1,
                 )
             }
         }
@@ -2015,7 +2331,7 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
             Text(
                 text = stringResource(R.string.w2_settings_usage_no_quotas),
                 style = typography.meta,
-                color = colors.fgMuted,
+                color = colors.fgTertiary,
             )
         } else {
             quota.windows.forEach { win ->
@@ -2044,30 +2360,30 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
                             Text(
                                 text = formatQuotaResetCountdown(reset),
                                 style = typography.meta,
-                                color = colors.fgMuted,
+                                color = colors.fgTertiary,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Text(
                             text = "${pct.roundToInt()}%",
                             style = typography.codeMedium,
                             color = barColor,
+                            maxLines = 1,
                         )
                     }
-                    Box(
+                    LinearProgressIndicator(
+                        progress = { (pct / 100f).coerceIn(0f, 1f) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(4.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill, CircleShape),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(fraction = (pct / 100f).coerceIn(0.02f, 1f))
-                                .height(4.dp)
-                                .background(barColor, CircleShape),
-                        )
-                    }
+                            .clip(CircleShape),
+                        color = barColor,
+                        trackColor = colors.subtleFill,
+                        strokeCap = StrokeCap.Round,
+                        gapSize = 0.dp,
+                        drawStopIndicator = {},
+                    )
                 }
             }
         }
@@ -2250,9 +2566,9 @@ internal fun collectHostScopedCwds(
 internal fun formatTokenCompact(n: ULong): String {
     val value = n.toDouble()
     return when {
-        value >= 1_000_000_000.0 -> "%.2fB".format(value / 1_000_000_000.0)
-        value >= 1_000_000.0 -> "%.2fM".format(value / 1_000_000.0)
-        value >= 1_000.0 -> "%.1fk".format(value / 1_000.0)
+        value >= 1_000_000_000.0 -> "%.2fB".format(Locale.US, value / 1_000_000_000.0)
+        value >= 1_000_000.0 -> "%.2fM".format(Locale.US, value / 1_000_000.0)
+        value >= 1_000.0 -> "%.1fk".format(Locale.US, value / 1_000.0)
         else -> n.toString()
     }
 }

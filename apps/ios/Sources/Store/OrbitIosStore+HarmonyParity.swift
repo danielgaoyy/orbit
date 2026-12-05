@@ -44,10 +44,28 @@ extension OrbitScopedOutcome: Sendable where Value: Sendable {}
 
 #if compiler(<6)
 // Match UniFFI's Swift 6 conformances for the confirmed RPC value DTOs.
+extension FfiAgentStagePrependRequest: @unchecked Sendable {}
 extension FfiDirectoryListing: @unchecked Sendable {}
 extension FfiScheduleRunRecord: @unchecked Sendable {}
 extension FfiWorkspaceScriptInfo: @unchecked Sendable {}
 #endif
+
+private final class OrbitDraftCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
 
 // MARK: - HarmonyOS 1:1 Parity Store Bridge (Wave 0 / WS-CORE / H-62)
 
@@ -127,14 +145,75 @@ extension OrbitIosStore {
             } onCancel: {
                 detached.cancel()
             }
-            guard !Task.isCancelled, isScopeCurrent(scope) else { return .stale }
+            guard !Task.isCancelled, self.core === core, isScopeCurrent(scope) else { return .stale }
             return .success(value)
         } catch is CancellationError {
             return .stale
         } catch {
-            guard !Task.isCancelled, isScopeCurrent(scope) else { return .stale }
+            guard !Task.isCancelled, self.core === core, isScopeCurrent(scope) else { return .stale }
             return .failure(OrbitErrorFormatter.humanize(error))
         }
+    }
+
+    /// Runs a non-throwing blocking UniFFI read off the main actor while propagating task cancellation.
+    private func runCancellableDetached<T>(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable (OrbitMobileCore) -> T
+    ) async -> T? {
+        guard !Task.isCancelled, let core else { return nil }
+        let detached = Task.detached(priority: priority) { () -> T? in
+            guard !Task.isCancelled else { return nil }
+            return operation(core)
+        }
+        let result = await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+        guard !Task.isCancelled, self.core === core else { return nil }
+        return result
+    }
+
+    /// Runs a host-and-agent-scoped RPC, guarding against both cross-host switches and same-host
+    /// agent switches (including `A -> B -> A` transitions) when targeting the active session.
+    private func runAgentScopedCoreRpc<T>(
+        hostId: String? = nil,
+        agentId: String,
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable (OrbitMobileCore, String, String) throws -> T
+    ) async -> (outcome: OrbitScopedOutcome<T>, matchedActiveSession: Bool, cleanAgentId: String) {
+        let cleanAgentId = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !Task.isCancelled else { return (.stale, false, cleanAgentId) }
+        guard core != nil else {
+            return (.failure(OrbitL10n.tr("Orbit core is not ready")), false, cleanAgentId)
+        }
+        guard let scope = captureHostScope(hostId: hostId) else {
+            return (.failure(OrbitL10n.tr("No host selected")), false, cleanAgentId)
+        }
+        guard !cleanAgentId.isEmpty else {
+            return (.stale, false, cleanAgentId)
+        }
+        let capturedHostId = scope.hostId
+        let initialSelectedHost = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialSelectedAgent = selectedAgentId
+        let targetsActiveSession = scope.requiresSelectedHostMatch
+            || (initialSelectedHost == capturedHostId && initialSelectedAgent == cleanAgentId)
+        let capturedSelectionGeneration = stageSelectionGeneration
+        if scope.requiresSelectedHostMatch && initialSelectedAgent != cleanAgentId {
+            return (.stale, false, cleanAgentId)
+        }
+        let outcome = await runScopedCoreRpc(hostId: hostId, priority: priority) { core, hid in
+            try operation(core, hid, cleanAgentId)
+        }
+        guard !Task.isCancelled, isScopeCurrent(scope) else { return (.stale, false, cleanAgentId) }
+        let currentSelectedHost = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchesActiveSession = currentSelectedHost == capturedHostId
+            && selectedAgentId == cleanAgentId
+            && stageSelectionGeneration == capturedSelectionGeneration
+        if targetsActiveSession && !matchesActiveSession {
+            return (.stale, false, cleanAgentId)
+        }
+        return (outcome, matchesActiveSession, cleanAgentId)
     }
 
     // MARK: - Group 1: Stage & Composer (9 + 1 Helper)
@@ -142,10 +221,9 @@ extension OrbitIosStore {
     public func fetchStagePrependDelta(
         _ req: FfiAgentStagePrependRequest
     ) async -> FfiAgentStagePrependDelta? {
-        guard let core else { return nil }
-        return await Task.detached(priority: .userInitiated) {
+        await runCancellableDetached { core in
             core.agentStagePrependDelta(req: req)
-        }.value
+        }
     }
 
     public func fetchStageTurnsSlice(
@@ -154,33 +232,52 @@ extension OrbitIosStore {
         startTurnIndex: UInt32,
         count: UInt32
     ) async -> [FfiStageTurn] {
-        guard let core else { return [] }
-        return await Task.detached(priority: .userInitiated) {
+        await runCancellableDetached { core in
             core.agentStageTurnsSlice(
                 hostId: hostId,
                 agentId: agentId,
                 startTurnIndex: startTurnIndex,
                 count: count
             )
-        }.value
+        } ?? []
     }
 
     public func fetchContextOccupancy(
         hostId: String? = nil,
         agentId: String
     ) async -> OrbitScopedOutcome<FfiContextOccupancyBreakdown> {
-        await runScopedCoreRpc(hostId: hostId) { core, hid in
-            try core.getContextOccupancy(hostId: hid, agentId: agentId)
+        let (outcome, matchedActiveSession, cleanAgentId) = await runAgentScopedCoreRpc(
+            hostId: hostId,
+            agentId: agentId
+        ) { core, hid, aid in
+            try core.getContextOccupancy(hostId: hid, agentId: aid)
         }
+        if case let .success(breakdown) = outcome {
+            if !breakdown.agentId.isEmpty && breakdown.agentId != cleanAgentId {
+                return .stale
+            }
+            if matchedActiveSession {
+                contextOccupancyFetchEpoch &+= 1
+                lastOccupancyFetchAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                if activeContextOccupancy != breakdown {
+                    activeContextOccupancy = breakdown
+                }
+            }
+        }
+        return outcome
     }
 
     public func compactAgentContextScoped(
         hostId: String? = nil,
         agentId: String
     ) async -> OrbitScopedOutcome<Void> {
-        await runScopedCoreRpc(hostId: hostId) { core, hid in
-            try core.compactAgentContext(hostId: hid, agentId: agentId)
+        let (outcome, _, _) = await runAgentScopedCoreRpc(
+            hostId: hostId,
+            agentId: agentId
+        ) { core, hid, aid in
+            try core.compactAgentContext(hostId: hid, agentId: aid)
         }
+        return outcome
     }
 
     public func sendPromptWithBehavior(
@@ -218,8 +315,19 @@ extension OrbitIosStore {
     }
 
     public func loadLocalComposerDraft(draftKey: String) async throws -> String? {
+        try Task.checkCancellation()
         guard let core else { return nil }
-        return try await runLocalDraftIO { try core.getComposerDraft(draftKey: draftKey) }
+        let flag = OrbitDraftCancellationFlag()
+        return try await withTaskCancellationHandler {
+            try await runLocalDraftIO {
+                if flag.isCancelled {
+                    throw CancellationError()
+                }
+                return try core.getComposerDraft(draftKey: draftKey)
+            }
+        } onCancel: {
+            flag.cancel()
+        }
     }
 
     public func saveLocalComposerDraft(draftKey: String, draftJson: String) async throws {
@@ -255,10 +363,9 @@ extension OrbitIosStore {
     public func fetchPersonalAgentBriefing(
         primaryRouterHostId: String? = nil
     ) async -> FfiPersonalAgentBriefing? {
-        guard let core else { return nil }
-        return await Task.detached(priority: .userInitiated) {
+        await runCancellableDetached { core in
             core.personalAgentBriefing(primaryRouterHostId: primaryRouterHostId)
-        }.value
+        }
     }
 
     public func fetchPersonalAgentActivity(
@@ -420,8 +527,7 @@ extension OrbitIosStore {
         maxLines: UInt32? = nil,
         plainLineNumbers: [UInt32] = []
     ) async -> FfiHighlightedCode? {
-        guard let core else { return nil }
-        return await Task.detached(priority: .userInitiated) {
+        await runCancellableDetached { core in
             core.highlightWorkspaceCode(
                 req: FfiHighlightWorkspaceCodeRequest(
                     language: language,
@@ -430,7 +536,7 @@ extension OrbitIosStore {
                     plainLineNumbers: plainLineNumbers
                 )
             )
-        }.value
+        }
     }
 
     public func gitPush(
@@ -758,6 +864,9 @@ extension OrbitIosStore {
         let normalizedSourceAgentId = (cleanSourceAgentId?.isEmpty == false) ? cleanSourceAgentId : nil
         let cleanBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedBranch = (cleanBranch?.isEmpty == false) ? cleanBranch : nil
+        let explicitHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetHostId = (explicitHost?.isEmpty == false ? explicitHost : nil)
+            ?? selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let outcome = await runScopedCoreRpc(hostId: hostId) { core, hid in
             try core.executeWorktreeHandoff(
                 req: FfiExecuteWorktreeHandoffRequest(
@@ -776,7 +885,10 @@ extension OrbitIosStore {
         if case let .success(res) = outcome {
             hapticSuccess()
             showToast(res.summary.isEmpty ? OrbitL10n.tr("Handoff completed") : res.summary)
-            refreshGitReview()
+            if let targetHostId,
+               selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) == targetHostId {
+                refreshGitReview()
+            }
         }
         return outcome
     }

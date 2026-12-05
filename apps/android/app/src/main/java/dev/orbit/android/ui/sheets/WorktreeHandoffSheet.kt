@@ -3,6 +3,7 @@ package dev.orbit.android.ui.sheets
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,26 +12,42 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,6 +56,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,22 +64,31 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitScopedOutcome
 import dev.orbit.android.store.runScopedCoreRpc
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
-import dev.orbit.android.ui.theme.OrbitGroupedSectionHeader
 import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import uniffi.orbit_ffi_uniffi.FfiExecuteWorktreeHandoffRequest
 import uniffi.orbit_ffi_uniffi.FfiPreviewWorktreeHandoffRequest
@@ -142,8 +169,11 @@ fun WorktreeHandoffSheet(
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    val cleanHost = hostId?.trim().orEmpty()
+    val cleanWs = workspaceId?.trim().orEmpty()
 
     var direction by remember(hostId, workspaceId) {
         mutableStateOf(FfiWorktreeHandoffDirection.WORKTREE_TO_LOCAL)
@@ -162,6 +192,53 @@ fun WorktreeHandoffSheet(
     var executeSeq by remember(hostId, workspaceId) { mutableLongStateOf(0L) }
     var refreshTrigger by remember(hostId, workspaceId) { mutableLongStateOf(0L) }
 
+    // Guard drag-down & scrim-tap dismissal while a handoff RPC is executing so Material 3
+    // never animates `sheetState` to `Hidden` behind a stuck scrim (P0 A21-01).
+    val isExecuting by rememberUpdatedState(executing)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target ->
+            !isExecuting || target != SheetValue.Hidden
+        },
+    )
+    var hasBeenVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(sheetState.isVisible) {
+        if (sheetState.isVisible) {
+            hasBeenVisible = true
+        }
+    }
+    LaunchedEffect(hasBeenVisible, executing, sheetState.currentValue) {
+        if (hasBeenVisible && executing && sheetState.currentValue == SheetValue.Hidden) {
+            runCatching { sheetState.show() }
+        }
+    }
+
+    val compactHostLabelFlow = remember(store, cleanHost) {
+        store.state
+            .map { snap ->
+                if (cleanHost.isEmpty() || snap.hosts.size <= 1) {
+                    null
+                } else {
+                    snap.hosts.firstOrNull { it.hostId == cleanHost }
+                        ?.let { formatCompactHostCardLabel(it, snap.hosts) }
+                        ?.takeIf { it.isNotBlank() }
+                }
+            }
+            .distinctUntilChanged()
+    }
+    val compactHostLabel by compactHostLabelFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    val baseSubtitle = remember(workspaceTitle, cwd) {
+        workspaceTitle.trim().ifBlank { OrbitFormatters.shortPath(cwd) }
+    }
+    val headerSubtitle = remember(compactHostLabel, baseSubtitle) {
+        when {
+            !compactHostLabel.isNullOrBlank() && baseSubtitle.isNotBlank() -> "$compactHostLabel · $baseSubtitle"
+            baseSubtitle.isNotBlank() -> baseSubtitle
+            else -> compactHostLabel
+        }
+    }
+
     val guard = remember(preview, direction, allowThreeWay, loadingPreview, executing) {
         evaluateWorktreeHandoffGuards(
             preview = preview,
@@ -172,12 +249,37 @@ fun WorktreeHandoffSheet(
         )
     }
 
+    val dirToLocalLabel = stringResource(R.string.w2_tools_handoff_dir_to_local)
+    val dirToWorktreeLabel = stringResource(R.string.w2_tools_handoff_dir_to_worktree)
+    val directionOptions = remember(dirToLocalLabel, dirToWorktreeLabel) {
+        listOf(
+            FfiWorktreeHandoffDirection.WORKTREE_TO_LOCAL to dirToLocalLabel,
+            FfiWorktreeHandoffDirection.LOCAL_TO_WORKTREE to dirToWorktreeLabel,
+        )
+    }
+    val modeApplyLabel = stringResource(R.string.w2_tools_handoff_mode_apply)
+    val modeMoveLabel = stringResource(R.string.w2_tools_handoff_mode_move)
+    val modeOptions = remember(modeApplyLabel, modeMoveLabel) {
+        listOf(
+            FfiWorktreeHandoffMode.APPLY to modeApplyLabel,
+            FfiWorktreeHandoffMode.MOVE to modeMoveLabel,
+        )
+    }
+    val previewFiles = preview?.files.orEmpty()
+    val previewFileKeys = remember(previewFiles) {
+        assignStableUniqueKeys(previewFiles) { file -> "handoff_file:${file.path}" }
+    }
     val copiedBackupToast = stringResource(R.string.w2_tools_handoff_backup_copied)
+
+    fun dismissIfIdle() {
+        if (!isExecuting) {
+            keyboardController?.hide()
+            onDismiss()
+        }
+    }
 
     // Scoped dry-run preview (`previewWorktreeHandoff`)
     LaunchedEffect(hostId, workspaceId, sourceAgentId, direction, includeCommitted, refreshTrigger) {
-        val cleanHost = hostId?.trim().orEmpty()
-        val cleanWs = workspaceId?.trim().orEmpty()
         if (cleanHost.isEmpty() || cleanWs.isEmpty()) {
             preview = null
             loadingPreview = false
@@ -225,9 +327,9 @@ fun WorktreeHandoffSheet(
     }
 
     fun executeHandoff() {
-        val cleanHost = hostId?.trim().orEmpty()
-        val cleanWs = workspaceId?.trim().orEmpty()
         if (!guard.canExecute || cleanHost.isEmpty() || cleanWs.isEmpty()) return
+
+        keyboardController?.hide()
 
         // Invalidate any in-flight preview and freeze execution parameters
         previewSeq += 1L
@@ -299,89 +401,46 @@ fun WorktreeHandoffSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = { if (!executing) onDismiss() },
+        onDismissRequest = { dismissIfIdle() },
         sheetState = sheetState,
         containerColor = colors.groupedCanvas,
         contentColor = colors.fgPrimary,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        properties = ModalBottomSheetProperties(
+            securePolicy = SecureFlagPolicy.Inherit,
+            shouldDismissOnBackPress = !executing,
+        ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.92f)
+                .navigationBarsPadding()
                 .imePadding()
-                .navigationBarsPadding(),
+                .fillMaxHeight(ORBIT_TOOL_SHEET_HEIGHT_FRACTION),
         ) {
-            // Single-Bar Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = OrbitSpacing.lg)
-                    .padding(bottom = OrbitSpacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.w2_tools_handoff_title),
-                        style = typography.title,
-                        color = colors.fgPrimary,
-                        maxLines = 1,
-                    )
-                    val subtitle = workspaceTitle.ifBlank { OrbitFormatters.shortPath(cwd) }
-                    if (subtitle.isNotBlank()) {
-                        Text(
-                            text = subtitle,
-                            style = typography.code,
-                            color = colors.fgMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable(enabled = !executing && !loadingPreview) {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            refreshTrigger += 1L
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
+            OrbitToolSheetHeader(
+                title = stringResource(R.string.w2_tools_handoff_title),
+                subtitle = headerSubtitle,
+                subtitleIsCode = true,
+                subtitleOverflow = TextOverflow.MiddleEllipsis,
+                closeEnabled = !executing,
+                onClose = { dismissIfIdle() },
+                actions = {
+                    OrbitToolSheetIconButton(
                         iconRes = OrbitLucideIcons.RefreshCw,
                         contentDescription = stringResource(R.string.nav_refresh),
-                        tint = colors.fgSecondary,
-                        size = 15.dp,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable(enabled = !executing) {
+                        enabled = !executing && !loadingPreview,
+                        iconSize = 15.dp,
+                        onClick = {
                             haptics.perform(OrbitHapticTier.SELECTION)
-                            onDismiss()
+                            keyboardController?.hide()
+                            refreshTrigger += 1L
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.nav_close),
-                        tint = colors.fgSecondary,
-                        size = 16.dp,
                     )
-                }
-            }
+                },
+            )
 
-            HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
-
-            if (hostId.isNullOrBlank() || workspaceId.isNullOrBlank()) {
+            if (cleanHost.isEmpty() || cleanWs.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -400,19 +459,19 @@ fun WorktreeHandoffSheet(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentPadding = PaddingValues(OrbitSpacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+                    contentPadding = PaddingValues(
+                        start = OrbitSpacing.lg,
+                        end = OrbitSpacing.lg,
+                        top = OrbitSpacing.md,
+                        bottom = OrbitSpacing.lg,
+                    ),
+                    verticalArrangement = Arrangement.Top,
                 ) {
                     // 1. Direction & Mode Controls
-                    item(key = "controls") {
+                    item(key = "controls", contentType = "controls") {
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                             HandoffSegmentedRow(
-                                options = listOf(
-                                    FfiWorktreeHandoffDirection.WORKTREE_TO_LOCAL to
-                                        stringResource(R.string.w2_tools_handoff_dir_to_local),
-                                    FfiWorktreeHandoffDirection.LOCAL_TO_WORKTREE to
-                                        stringResource(R.string.w2_tools_handoff_dir_to_worktree),
-                                ),
+                                options = directionOptions,
                                 selected = direction,
                                 enabled = !executing,
                                 onSelect = {
@@ -421,12 +480,7 @@ fun WorktreeHandoffSheet(
                                 },
                             )
                             HandoffSegmentedRow(
-                                options = listOf(
-                                    FfiWorktreeHandoffMode.APPLY to
-                                        stringResource(R.string.w2_tools_handoff_mode_apply),
-                                    FfiWorktreeHandoffMode.MOVE to
-                                        stringResource(R.string.w2_tools_handoff_mode_move),
-                                ),
+                                options = modeOptions,
                                 selected = mode,
                                 enabled = !executing,
                                 onSelect = {
@@ -438,12 +492,29 @@ fun WorktreeHandoffSheet(
                     }
 
                     // 2. Options Card (Include Committed + Optional New Branch for Local -> Worktree)
-                    item(key = "options") {
-                        OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
+                    item(key = "options", contentType = "options") {
+                        OrbitGroupedInsetCard(
+                            modifier = Modifier.padding(top = OrbitSpacing.md),
+                            contentPadding = PaddingValues(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                        ) {
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = OrbitSpacing.touchTarget)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .toggleable(
+                                            value = includeCommitted,
+                                            enabled = !executing,
+                                            role = Role.Switch,
+                                            onValueChange = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                includeCommitted = it
+                                            },
+                                        )
+                                        .padding(vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
                                     Text(
                                         text = stringResource(R.string.w2_tools_handoff_include_committed),
@@ -453,16 +524,18 @@ fun WorktreeHandoffSheet(
                                     )
                                     Switch(
                                         checked = includeCommitted,
-                                        onCheckedChange = { includeCommitted = it },
+                                        onCheckedChange = null,
                                         enabled = !executing,
                                     )
                                 }
                                 if (direction == FfiWorktreeHandoffDirection.LOCAL_TO_WORKTREE) {
                                     val fieldShape = RoundedCornerShape(10.dp)
+                                    val branchPlaceholder = stringResource(R.string.w2_tools_handoff_branch_placeholder)
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 40.dp)
+                                            .padding(bottom = OrbitSpacing.xs)
+                                            .heightIn(min = 44.dp)
                                             .clip(fieldShape)
                                             .background(colors.code, fieldShape)
                                             .border(OrbitSpacing.hairline, colors.hairline, fieldShape)
@@ -471,10 +544,11 @@ fun WorktreeHandoffSheet(
                                     ) {
                                         if (branchInput.isEmpty()) {
                                             Text(
-                                                text = stringResource(R.string.w2_tools_handoff_branch_placeholder),
+                                                text = branchPlaceholder,
                                                 style = typography.code,
                                                 color = colors.fgMuted,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         BasicTextField(
@@ -484,7 +558,15 @@ fun WorktreeHandoffSheet(
                                             enabled = !executing,
                                             textStyle = typography.code.copy(color = colors.fgPrimary),
                                             cursorBrush = SolidColor(colors.primary),
-                                            modifier = Modifier.fillMaxWidth(),
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                            keyboardActions = KeyboardActions(
+                                                onDone = { keyboardController?.hide() },
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .semantics {
+                                                    contentDescription = branchPlaceholder
+                                                },
                                         )
                                     }
                                 }
@@ -493,10 +575,14 @@ fun WorktreeHandoffSheet(
                     }
 
                     // 3. Dry-Run Preview / Loading / Error Card
-                    item(key = "preview_status") {
+                    item(key = "preview_status", contentType = "preview_status") {
                         val currentPreview = preview
+                        val topSpacerModifier = Modifier.padding(top = OrbitSpacing.md)
                         when {
-                            loadingPreview -> OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
+                            loadingPreview -> OrbitGroupedInsetCard(
+                                modifier = topSpacerModifier,
+                                contentPadding = PaddingValues(OrbitSpacing.lg),
+                            ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
@@ -516,13 +602,13 @@ fun WorktreeHandoffSheet(
                             errorMessage != null -> {
                                 val errShape = RoundedCornerShape(14.dp)
                                 Row(
-                                    modifier = Modifier
+                                    modifier = topSpacerModifier
                                         .fillMaxWidth()
                                         .clip(errShape)
-                                        .background(colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.16f else 0.10f), errShape)
+                                        .background(colors.dangerBg, errShape)
                                         .border(OrbitSpacing.hairline, colors.dangerRemoved.copy(alpha = 0.45f), errShape)
                                         .padding(OrbitSpacing.md),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    verticalAlignment = Alignment.Top,
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
                                     OrbitLucideIcon(
@@ -530,6 +616,7 @@ fun WorktreeHandoffSheet(
                                         contentDescription = null,
                                         tint = colors.dangerRemoved,
                                         size = 16.dp,
+                                        modifier = Modifier.padding(top = 2.dp),
                                     )
                                     Text(
                                         text = errorMessage.orEmpty(),
@@ -541,7 +628,10 @@ fun WorktreeHandoffSheet(
                             }
                             currentPreview != null -> {
                                 val p = currentPreview
-                                OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
+                                OrbitGroupedInsetCard(
+                                    modifier = topSpacerModifier,
+                                    contentPadding = PaddingValues(OrbitSpacing.md),
+                                ) {
                                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -558,7 +648,7 @@ fun WorktreeHandoffSheet(
                                                 style = typography.subheadSemiBold,
                                                 color = colors.fgPrimary,
                                                 maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                overflow = TextOverflow.MiddleEllipsis,
                                                 modifier = Modifier.weight(1f),
                                             )
                                         }
@@ -569,7 +659,7 @@ fun WorktreeHandoffSheet(
                                                 p.totalInsertions.toInt(),
                                                 p.totalDeletions.toInt(),
                                             ),
-                                            style = typography.code,
+                                            style = typography.code.copy(fontFeatureSettings = "tnum"),
                                             color = colors.fgMuted,
                                         )
 
@@ -578,11 +668,13 @@ fun WorktreeHandoffSheet(
                                             guard.hasHardBlocker -> HandoffStatusBanner(
                                                 text = stringResource(R.string.w2_tools_handoff_hard_blocker),
                                                 tint = colors.dangerRemoved,
+                                                containerColor = colors.dangerBg,
                                             )
                                             guard.hasUntrackedConflict -> HandoffStatusBanner(
                                                 text = stringResource(R.string.w2_tools_handoff_conflicts_warning, p.conflicts.size) +
                                                     "\n" + stringResource(R.string.w2_tools_handoff_untracked_conflict),
                                                 tint = colors.dangerRemoved,
+                                                containerColor = colors.dangerBg,
                                             )
                                             guard.hasConflicts -> {
                                                 val warnShape = RoundedCornerShape(10.dp)
@@ -590,10 +682,7 @@ fun WorktreeHandoffSheet(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .clip(warnShape)
-                                                        .background(
-                                                            colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-                                                            warnShape,
-                                                        )
+                                                        .background(colors.dangerBg, warnShape)
                                                         .padding(OrbitSpacing.sm),
                                                     verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                                 ) {
@@ -602,13 +691,27 @@ fun WorktreeHandoffSheet(
                                                             R.string.w2_tools_handoff_conflicts_warning,
                                                             p.conflicts.size,
                                                         ),
-                                                        style = typography.subheadSemiBold,
+                                                        style = typography.subheadSemiBold.copy(fontFeatureSettings = "tnum"),
                                                         color = colors.dangerRemoved,
                                                     )
                                                     if (guard.canOfferThreeWay) {
                                                         Row(
-                                                            modifier = Modifier.fillMaxWidth(),
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .heightIn(min = OrbitSpacing.touchTarget)
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .toggleable(
+                                                                    value = allowThreeWay,
+                                                                    enabled = !executing,
+                                                                    role = Role.Switch,
+                                                                    onValueChange = {
+                                                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                                                        allowThreeWay = it
+                                                                    },
+                                                                )
+                                                                .padding(vertical = 4.dp),
                                                             verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                                         ) {
                                                             Text(
                                                                 text = stringResource(R.string.w2_tools_handoff_allow_three_way),
@@ -618,10 +721,11 @@ fun WorktreeHandoffSheet(
                                                             )
                                                             Switch(
                                                                 checked = allowThreeWay,
-                                                                onCheckedChange = { allowThreeWay = it },
+                                                                onCheckedChange = null,
                                                                 enabled = !executing,
                                                                 colors = SwitchDefaults.colors(
                                                                     checkedTrackColor = colors.dangerRemoved,
+                                                                    checkedThumbColor = MaterialTheme.colorScheme.onError,
                                                                 ),
                                                             )
                                                         }
@@ -632,6 +736,7 @@ fun WorktreeHandoffSheet(
                                                 HandoffStatusBanner(
                                                     text = stringResource(R.string.w2_tools_handoff_clean_preview, p.files.size),
                                                     tint = colors.directAdded,
+                                                    containerColor = colors.successBg,
                                                 )
                                             }
                                             else -> {
@@ -664,59 +769,62 @@ fun WorktreeHandoffSheet(
                         }
                     }
 
-                    // 4. Changed Files List
-                    val previewFiles = preview?.files.orEmpty()
+                    // 4. Virtualized Changed Files List
                     if (!loadingPreview && previewFiles.isNotEmpty()) {
-                        item(key = "changed_files_section") {
-                            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
-                                OrbitGroupedSectionHeader(
-                                    title = stringResource(R.string.w2_tools_handoff_files_section, previewFiles.size),
-                                )
-                                OrbitGroupedInsetCard {
-                                    previewFiles.forEachIndexed { idx, file ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = OrbitSpacing.md, vertical = 9.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                                        ) {
-                                            Text(
-                                                text = file.status,
-                                                style = typography.codeMedium,
-                                                color = if (file.hasConflict) colors.dangerRemoved else colors.primary,
-                                                modifier = Modifier.width(22.dp),
-                                            )
-                                            Text(
-                                                text = file.path,
-                                                style = typography.code,
-                                                color = colors.fgPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            if (file.insertions > 0u) {
-                                                Text(
-                                                    text = "+${file.insertions}",
-                                                    style = typography.metaMedium,
-                                                    color = colors.directAdded,
-                                                )
-                                            }
-                                            if (file.deletions > 0u) {
-                                                Text(
-                                                    text = "-${file.deletions}",
-                                                    style = typography.metaMedium,
-                                                    color = colors.dangerRemoved,
-                                                )
-                                            }
-                                        }
-                                        if (idx < previewFiles.lastIndex) {
-                                            HorizontalDivider(
-                                                thickness = OrbitSpacing.hairline,
-                                                color = colors.hairline,
-                                                modifier = Modifier.padding(horizontal = OrbitSpacing.md),
-                                            )
-                                        }
+                        item(key = "changed_files_header", contentType = "section_header") {
+                            OrbitToolSheetSectionHeader(
+                                title = stringResource(R.string.w2_tools_handoff_files_section, previewFiles.size),
+                                modifier = Modifier.padding(top = OrbitSpacing.md, bottom = 6.dp),
+                            )
+                        }
+                        itemsIndexed(
+                            items = previewFiles,
+                            key = { idx, _ -> previewFileKeys[idx] },
+                            contentType = { _, _ -> "handoff_file_row" },
+                        ) { idx, file ->
+                            OrbitToolSheetGroupedSlice(
+                                index = idx,
+                                count = previewFiles.size,
+                                dividerStartInset = OrbitSpacing.md,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 40.dp)
+                                        .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                ) {
+                                    Text(
+                                        text = file.status,
+                                        style = typography.codeMedium,
+                                        color = if (file.hasConflict) colors.dangerRemoved else colors.primary,
+                                        maxLines = 1,
+                                        modifier = Modifier.widthIn(min = 24.dp),
+                                    )
+                                    Text(
+                                        text = file.path,
+                                        style = typography.code,
+                                        color = colors.fgPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (file.insertions > 0u) {
+                                        Text(
+                                            text = "+${file.insertions}",
+                                            style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
+                                            color = colors.directAdded,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    if (file.deletions > 0u) {
+                                        Text(
+                                            text = "-${file.deletions}",
+                                            style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
+                                            color = colors.dangerRemoved,
+                                            maxLines = 1,
+                                        )
                                     }
                                 }
                             }
@@ -725,19 +833,20 @@ fun WorktreeHandoffSheet(
 
                     // 5. Execution Result + Backup Ref Card
                     outcome?.let { done ->
-                        item(key = "handoff_outcome") {
+                        item(key = "handoff_outcome", contentType = "outcome") {
                             val okShape = RoundedCornerShape(14.dp)
                             Column(
                                 modifier = Modifier
+                                    .padding(top = OrbitSpacing.md)
                                     .fillMaxWidth()
                                     .clip(okShape)
-                                    .background(colors.directAdded.copy(alpha = if (colors.isDark) 0.16f else 0.10f), okShape)
+                                    .background(colors.successBg, okShape)
                                     .border(OrbitSpacing.hairline, colors.directAdded.copy(alpha = 0.4f), okShape)
                                     .padding(OrbitSpacing.md),
                                 verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                             ) {
                                 Row(
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    verticalAlignment = Alignment.Top,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     OrbitLucideIcon(
@@ -745,6 +854,7 @@ fun WorktreeHandoffSheet(
                                         contentDescription = null,
                                         tint = colors.directAdded,
                                         size = 16.dp,
+                                        modifier = Modifier.padding(top = 2.dp),
                                     )
                                     Text(
                                         text = done.summary.ifBlank {
@@ -757,22 +867,24 @@ fun WorktreeHandoffSheet(
                                                 done.appliedFiles.toInt(),
                                             )
                                         },
-                                        style = typography.subheadSemiBold,
+                                        style = typography.subheadSemiBold.copy(fontFeatureSettings = "tnum"),
                                         color = colors.directAdded,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
                                 done.backupRef?.takeIf { it.isNotBlank() }?.let { backupRef ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .minimumInteractiveComponentSize()
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                                 cm?.setPrimaryClip(ClipData.newPlainText("backup_ref", backupRef))
                                                 haptics.perform(OrbitHapticTier.SELECTION)
                                                 store.showToast(copiedBackupToast)
                                             }
-                                            .padding(vertical = 2.dp),
+                                            .padding(horizontal = 6.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
@@ -781,7 +893,7 @@ fun WorktreeHandoffSheet(
                                             style = typography.code,
                                             color = colors.fgSecondary,
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                            overflow = TextOverflow.MiddleEllipsis,
                                             modifier = Modifier.weight(1f),
                                         )
                                         OrbitLucideIcon(
@@ -805,42 +917,61 @@ fun WorktreeHandoffSheet(
                         .background(colors.groupedCanvas)
                         .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.md),
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
+                    OutlinedButton(
+                        onClick = {
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            dismissIfIdle()
+                        },
+                        enabled = !executing,
+                        shape = CircleShape,
+                        border = BorderStroke(OrbitSpacing.hairline, colors.borderDefault),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.elevated,
+                            contentColor = colors.fgSecondary,
+                            disabledContainerColor = colors.elevated.copy(alpha = 0.6f),
+                            disabledContentColor = colors.fgMuted.copy(alpha = 0.5f),
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(OrbitSpacing.touchTarget)
-                            .clip(CircleShape)
-                            .background(colors.elevated, CircleShape)
-                            .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                            .clickable(enabled = !executing) {
-                                haptics.perform(OrbitHapticTier.SELECTION)
-                                onDismiss()
-                            },
-                        contentAlignment = Alignment.Center,
+                            .heightIn(min = OrbitSpacing.touchTarget),
                     ) {
                         Text(
                             text = stringResource(R.string.nav_cancel),
                             style = typography.subheadMedium,
-                            color = colors.fgSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
 
-                    Box(
+                    Button(
+                        onClick = {
+                            haptics.perform(OrbitHapticTier.ACTION)
+                            executeHandoff()
+                        },
+                        enabled = guard.canExecute,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
+                            disabledContainerColor = colors.subtleFill,
+                            disabledContentColor = colors.fgMuted,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         modifier = Modifier
-                            .weight(2f)
-                            .height(OrbitSpacing.touchTarget)
-                            .clip(CircleShape)
-                            .background(
-                                if (guard.canExecute) colors.primary else colors.subtleFill,
-                                CircleShape,
-                            )
-                            .clickable(enabled = guard.canExecute) {
-                                haptics.perform(OrbitHapticTier.ACTION)
-                                executeHandoff()
-                            },
-                        contentAlignment = Alignment.Center,
+                            .weight(1.65f)
+                            .heightIn(min = OrbitSpacing.touchTarget),
                     ) {
+                        if (executing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.8.dp,
+                                color = colors.fgMuted,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
                         Text(
                             text = stringResource(
                                 when {
@@ -850,7 +981,8 @@ fun WorktreeHandoffSheet(
                                 },
                             ),
                             style = typography.subheadSemiBold,
-                            color = if (guard.canExecute) colors.onPrimary else colors.fgMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -859,6 +991,7 @@ fun WorktreeHandoffSheet(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun <T> HandoffSegmentedRow(
     options: List<Pair<T, String>>,
@@ -868,37 +1001,39 @@ private fun <T> HandoffSegmentedRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val trackShape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(trackShape)
-            .background(colors.code, trackShape)
-            .border(OrbitSpacing.hairline, colors.hairline, trackShape)
-            .padding(2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    val activeContainer = if (colors.isDark) colors.tonalContainerHigh else colors.elevated
+    val segColors = SegmentedButtonDefaults.colors(
+        activeContainerColor = activeContainer,
+        activeContentColor = colors.fgPrimary,
+        activeBorderColor = colors.borderStrong,
+        inactiveContainerColor = colors.surfaceRecessed,
+        inactiveContentColor = colors.fgSecondary,
+        inactiveBorderColor = colors.hairline,
+        disabledActiveContainerColor = activeContainer.copy(alpha = 0.6f),
+        disabledActiveContentColor = colors.fgMuted,
+        disabledActiveBorderColor = colors.hairline,
+        disabledInactiveContainerColor = colors.surfaceRecessed.copy(alpha = 0.6f),
+        disabledInactiveContentColor = colors.fgMuted.copy(alpha = 0.6f),
+        disabledInactiveBorderColor = colors.hairline,
+    )
+
+    SingleChoiceSegmentedButtonRow(
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        options.forEach { (value, label) ->
+        options.forEachIndexed { index, (value, label) ->
             val active = value == selected
-            val segShape = RoundedCornerShape(8.dp)
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 36.dp)
-                    .clip(segShape)
-                    .background(if (active) colors.elevated else Color.Transparent, segShape)
-                    .then(
-                        if (active) Modifier.border(OrbitSpacing.hairline, colors.hairline, segShape)
-                        else Modifier,
-                    )
-                    .clickable(enabled = enabled) { onSelect(value) }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
+            SegmentedButton(
+                selected = active,
+                onClick = { onSelect(value) },
+                enabled = enabled,
+                shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                colors = segColors,
+                icon = {},
+                modifier = Modifier.heightIn(min = OrbitSpacing.touchTarget),
             ) {
                 Text(
                     text = label,
-                    style = typography.metaSemiBold,
-                    color = if (active) colors.fgPrimary else colors.fgSecondary,
+                    style = if (active) typography.metaSemiBold else typography.metaMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -911,19 +1046,19 @@ private fun <T> HandoffSegmentedRow(
 private fun HandoffStatusBanner(
     text: String,
     tint: Color,
+    containerColor: Color,
 ) {
-    val colors = OrbitTheme.colors
     val shape = RoundedCornerShape(10.dp)
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(tint.copy(alpha = if (colors.isDark) 0.16f else 0.10f), shape)
+            .background(containerColor, shape)
             .padding(OrbitSpacing.sm),
     ) {
         Text(
             text = text,
-            style = OrbitTheme.typography.metaMedium,
+            style = OrbitTheme.typography.metaMedium.copy(fontFeatureSettings = "tnum"),
             color = tint,
         )
     }

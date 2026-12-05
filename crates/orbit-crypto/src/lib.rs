@@ -291,6 +291,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct PairingOffer {
     pub host_id: String,
     pub hostname: String,
+    /// Optional human-friendly alias (e.g. `devbox`) distinct from OS `hostname`, preserved as
+    /// `custom_name` when imported so subsequent `WireMessage::Welcome` updates do not wipe it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub daemon_pubkey_b64: String,
     /// Direct endpoints (e.g. LAN IP, Tailscale IP, or public Devbox WS/QUIC endpoint).
     pub direct_endpoints: Vec<String>,
@@ -409,6 +413,15 @@ pub fn direct_endpoint_priority_tier(endpoint: &str) -> u8 {
 }
 
 impl PairingOffer {
+    /// Return a trimmed, non-empty friendly label distinct from `hostname`, if present.
+    pub fn normalized_label(&self) -> Option<String> {
+        let label = self.label.as_deref()?.trim();
+        if label.is_empty() || label.eq_ignore_ascii_case(self.hostname.trim()) {
+            return None;
+        }
+        Some(label.to_string())
+    }
+
     pub fn to_qr_uri(&self) -> Result<String, CryptoError> {
         let json = serde_json::to_vec(self)?;
         Ok(format!("orbit://pair/{}", URL_SAFE_NO_PAD.encode(json)))
@@ -938,6 +951,7 @@ mod tests {
         let offer = PairingOffer {
             host_id: kp.host_id().expect("id"),
             hostname: "mac-mini.local".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: vec!["ws://192.168.1.50:6868/ws".into()],
             relay_url: Some("wss://aws-relay.example.com:7878".into()),
@@ -947,7 +961,40 @@ mod tests {
         assert!(uri.starts_with("orbit://pair/"));
         let parsed = PairingOffer::from_qr_uri(&uri).expect("decode uri");
         assert_eq!(parsed.hostname, "mac-mini.local");
+        assert_eq!(parsed.label, None);
+        assert_eq!(parsed.normalized_label(), None);
         assert_eq!(parsed.relay_url, offer.relay_url);
+
+        // Label roundtrip + backward compatibility when `label` is omitted in legacy JSON
+        let labeled = PairingOffer {
+            label: Some("  devbox  ".into()),
+            ..offer.clone()
+        };
+        let labeled_uri = labeled.to_qr_uri().expect("encode labeled uri");
+        let parsed_labeled = PairingOffer::from_qr_uri(&labeled_uri).expect("decode labeled uri");
+        assert_eq!(parsed_labeled.normalized_label().as_deref(), Some("devbox"));
+
+        let redundant = PairingOffer {
+            label: Some("MAC-MINI.LOCAL".into()),
+            ..offer
+        };
+        assert_eq!(redundant.normalized_label(), None);
+
+        let legacy_json = serde_json::json!({
+            "host_id": parsed.host_id,
+            "hostname": "ip-172-31-10-220.ap-southeast-1.compute.internal",
+            "daemon_pubkey_b64": parsed.daemon_pubkey_b64,
+            "direct_endpoints": ["ws://10.0.0.2:6868/ws"],
+            "relay_url": null,
+            "pairing_secret": "sec_legacy"
+        });
+        let legacy_uri = format!(
+            "orbit://pair/{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&legacy_json).expect("legacy json"))
+        );
+        let parsed_legacy = PairingOffer::from_qr_uri(&legacy_uri).expect("decode legacy uri");
+        assert_eq!(parsed_legacy.label, None);
+        assert_eq!(parsed_legacy.normalized_label(), None);
     }
 
     #[test]

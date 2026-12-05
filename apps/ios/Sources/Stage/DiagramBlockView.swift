@@ -31,11 +31,36 @@ final class OrbitDiagramDiskCache {
 
     static let maxEntries: Int = 48
     static let memoryWarningRetainEntries: Int = 8
+    /// Version prefix bumped to `v2` so legacy letterboxed PNGs are automatically invalidated.
+    private nonisolated static let cacheKeyVersion = "v2"
 
     private final class RenderedBox: NSObject {
         let value: FfiRenderDiagramView
         init(_ value: FfiRenderDiagramView) { self.value = value }
     }
+
+    private final class HashKeyBox: NSObject {
+        let digest: String
+        let source: String
+        init(digest: String, source: String) {
+            self.digest = digest
+            self.source = source
+        }
+    }
+
+    private static let hashKeyCache: NSCache<NSString, HashKeyBox> = {
+        let cache = NSCache<NSString, HashKeyBox>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    private static let svgSizeCache: NSCache<NSString, NSValue> = {
+        let cache = NSCache<NSString, NSValue>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    private static let noSvgSizeSentinel = CGSize(width: -1, height: -1)
 
     private let renderedMemoryCache: NSCache<NSString, RenderedBox> = {
         let cache = NSCache<NSString, RenderedBox>()
@@ -54,16 +79,39 @@ final class OrbitDiagramDiskCache {
     private let indexUrl: URL
     private let ioQueue = DispatchQueue(label: "orbit.ios.diagram-disk-cache", qos: .utility)
     private var indexByHash: [String: OrbitCachedDiagramMetadata] = [:]
+    private var readyTask: Task<Void, Never>?
+    private var persistIndexTask: Task<Void, Never>?
+    private var indexDirty: Bool = false
     private var memoryWarningObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
 
     private init() {
         let baseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.cacheDirectory = baseDir.appendingPathComponent("orbit-diagrams", isDirectory: true)
         self.indexUrl = cacheDirectory.appendingPathComponent("index.json", isDirectory: false)
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        self.indexByHash = Self.loadIndexSync(from: indexUrl)
-        reconcileAndTrimSync(limit: Self.maxEntries)
+
+        let dir = cacheDirectory
+        let idxUrl = indexUrl
+        let queue = ioQueue
+        self.readyTask = Task { @MainActor [weak self] in
+            let loaded = await Self.prepareCacheAndLoadIndex(
+                cacheDirectory: dir,
+                indexUrl: idxUrl,
+                ioQueue: queue
+            )
+            guard let self else { return }
+            for (k, v) in loaded {
+                if let existing = self.indexByHash[k], existing.lastAccessMs >= v.lastAccessMs {
+                    continue
+                }
+                self.indexByHash[k] = v
+            }
+            let evicted = self.trimIndexInMemory(limit: Self.maxEntries)
+            if !evicted.isEmpty {
+                self.removeFilesAsync(forKeys: evicted, persistSnapshot: self.indexByHash)
+            }
+        }
 
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -74,12 +122,82 @@ final class OrbitDiagramDiskCache {
                 self?.handleMemoryWarning()
             }
         }
+
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.flushPendingIndexWrite()
+                OrbitDiagramOffscreenRasterizer.shared.teardownIfIdle()
+            }
+        }
     }
 
-    static func hashKey(kind: FfiDiagramKind, isDark: Bool, rawCode: String) -> String {
-        let material = "\(kind)::\(isDark ? "dark" : "light")::\(rawCode)"
+    private static func kindTag(_ kind: FfiDiagramKind) -> String {
+        switch kind {
+        case .mermaid: return "m"
+        case .graphviz: return "g"
+        case .svg: return "s"
+        }
+    }
+
+    static func hashKey(
+        kind: FfiDiagramKind,
+        isDark: Bool,
+        rawCode: String,
+        contentHash: String = ""
+    ) -> String {
+        let themeTag = isDark ? "dark" : "light"
+        let trimmedHash = contentHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHash.isEmpty {
+            if trimmedHash.count <= 64 && trimmedHash.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+                return "\(cacheKeyVersion)_\(kindTag(kind))_\(isDark ? "d" : "l")_\(trimmedHash.lowercased())"
+            }
+            let lookupKey = "\(cacheKeyVersion)::\(kindTag(kind))::\(themeTag)::h::\(trimmedHash)" as NSString
+            if let hit = hashKeyCache.object(forKey: lookupKey), hit.source == trimmedHash {
+                return hit.digest
+            }
+            let digest = sha256Hex("\(cacheKeyVersion)::\(kind)::\(themeTag)::h::\(trimmedHash)")
+            let prefixed = "\(cacheKeyVersion)_\(digest)"
+            hashKeyCache.setObject(HashKeyBox(digest: prefixed, source: trimmedHash), forKey: lookupKey)
+            return prefixed
+        }
+
+        let lookupKey = "\(cacheKeyVersion)::\(kindTag(kind))::\(themeTag)::\(rawCode.utf8.count)::\(rawCode.hashValue)" as NSString
+        if let hit = hashKeyCache.object(forKey: lookupKey), hit.source == rawCode {
+            return hit.digest
+        }
+        let digest = sha256Hex("\(cacheKeyVersion)::\(kind)::\(themeTag)::\(rawCode)")
+        let prefixed = "\(cacheKeyVersion)_\(digest)"
+        hashKeyCache.setObject(HashKeyBox(digest: prefixed, source: rawCode), forKey: lookupKey)
+        return prefixed
+    }
+
+    private static func sha256Hex(_ material: String) -> String {
         let digest = SHA256.hash(data: Data(material.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func cachedSvgSize(forKey key: String, compute: () -> CGSize?) -> CGSize? {
+        let nsKey = key as NSString
+        if let hit = svgSizeCache.object(forKey: nsKey) {
+            let size = hit.cgSizeValue
+            return size.width > 0 && size.height > 0 ? size : nil
+        }
+        let parsed = compute()
+        let stored = (parsed.map { $0.width > 0 && $0.height > 0 ? $0 : noSvgSizeSentinel }) ?? noSvgSizeSentinel
+        svgSizeCache.setObject(NSValue(cgSize: stored), forKey: nsKey)
+        return parsed
+    }
+
+    private static func fallbackDisplayScale() -> CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        return max(activeScene?.screen.scale ?? 2.0, 1.0)
     }
 
     func cachedRenderInMemory(hashKey: String) -> FfiRenderDiagramView? {
@@ -90,12 +208,21 @@ final class OrbitDiagramDiskCache {
         imageMemoryCache.object(forKey: hashKey as NSString)
     }
 
-    func loadCachedRender(hashKey: String, kind: FfiDiagramKind, isDark: Bool) async -> (FfiRenderDiagramView?, UIImage?) {
+    func loadCachedRender(
+        hashKey: String,
+        kind: FfiDiagramKind,
+        isDark: Bool,
+        displayScale: CGFloat = 0
+    ) async -> (FfiRenderDiagramView?, UIImage?) {
         let memRender = renderedMemoryCache.object(forKey: hashKey as NSString)?.value
         let memImg = imageMemoryCache.object(forKey: hashKey as NSString)
         if let memRender, let memImg {
             touchEntry(hashKey: hashKey, width: memRender.width, height: memRender.height, label: memRender.diagramTypeLabel)
             return (memRender, memImg)
+        }
+
+        if let readyTask {
+            await readyTask.value
         }
 
         guard let meta = indexByHash[hashKey] else {
@@ -104,7 +231,7 @@ final class OrbitDiagramDiskCache {
 
         let svgPath = svgFileUrl(for: hashKey)
         let pngPath = pngFileUrl(for: hashKey)
-        let screenScale = UIScreen.main.scale
+        let screenScale = displayScale > 0 ? displayScale : Self.fallbackDisplayScale()
         let (diskSvg, diskImage): (String?, UIImage?) = await withCheckedContinuation { continuation in
             ioQueue.async {
                 let svgStr = (try? Data(contentsOf: svgPath)).flatMap { String(data: $0, encoding: .utf8) }
@@ -136,6 +263,7 @@ final class OrbitDiagramDiskCache {
 
         if resolvedRender != nil || resolvedImg != nil {
             touchEntry(hashKey: hashKey, width: meta.width, height: meta.height, label: meta.diagramTypeLabel)
+            schedulePersistIndex()
         }
         return (resolvedRender, resolvedImg)
     }
@@ -145,36 +273,54 @@ final class OrbitDiagramDiskCache {
         guard view.error == nil, let svg = view.svg, !svg.isEmpty else { return }
 
         touchEntry(hashKey: hashKey, width: view.width, height: view.height, label: view.diagramTypeLabel)
+        let evicted = trimIndexInMemory(limit: Self.maxEntries)
+        let dir = cacheDirectory
         let svgPath = svgFileUrl(for: hashKey)
         let svgData = Data(svg.utf8)
-        let snapshotIndex = indexByHash
-        let indexFile = indexUrl
         ioQueue.async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try? svgData.write(to: svgPath, options: .atomic)
-            Self.persistIndex(snapshotIndex, to: indexFile)
+            for key in evicted {
+                try? fm.removeItem(at: dir.appendingPathComponent("\(key).svg"))
+                try? fm.removeItem(at: dir.appendingPathComponent("\(key).png"))
+            }
         }
-        trimDiskIfNeeded(limit: Self.maxEntries)
+        schedulePersistIndex()
     }
 
     func storeRasterizedImage(_ image: UIImage, hashKey: String, width: Float, height: Float, label: String?) {
         imageMemoryCache.setObject(image, forKey: hashKey as NSString, cost: Self.estimatedCost(image))
         touchEntry(hashKey: hashKey, width: width, height: height, label: label)
+        let evicted = trimIndexInMemory(limit: Self.maxEntries)
+        let dir = cacheDirectory
         let pngPath = pngFileUrl(for: hashKey)
-        let snapshotIndex = indexByHash
-        let indexFile = indexUrl
         ioQueue.async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             if let data = image.pngData() {
                 try? data.write(to: pngPath, options: .atomic)
             }
-            Self.persistIndex(snapshotIndex, to: indexFile)
+            for key in evicted {
+                try? fm.removeItem(at: dir.appendingPathComponent("\(key).svg"))
+                try? fm.removeItem(at: dir.appendingPathComponent("\(key).png"))
+            }
         }
-        trimDiskIfNeeded(limit: Self.maxEntries)
+        schedulePersistIndex()
     }
 
     func handleMemoryWarning() {
         renderedMemoryCache.removeAllObjects()
         imageMemoryCache.removeAllObjects()
-        trimDiskIfNeeded(limit: Self.memoryWarningRetainEntries)
+        Self.hashKeyCache.removeAllObjects()
+        Self.svgSizeCache.removeAllObjects()
+        let evicted = trimIndexInMemory(limit: Self.memoryWarningRetainEntries)
+        if !evicted.isEmpty || indexDirty {
+            persistIndexTask?.cancel()
+            persistIndexTask = nil
+            indexDirty = false
+            removeFilesAsync(forKeys: evicted, persistSnapshot: indexByHash)
+        }
         OrbitDiagramOffscreenRasterizer.shared.teardownOnMemoryWarning()
     }
 
@@ -186,40 +332,91 @@ final class OrbitDiagramDiskCache {
             diagramTypeLabel: label,
             lastAccessMs: nowMs
         )
+        indexDirty = true
     }
 
-    private func trimDiskIfNeeded(limit: Int) {
-        guard indexByHash.count > limit else { return }
+    private func trimIndexInMemory(limit: Int) -> [String] {
+        guard indexByHash.count > limit else { return [] }
         let sorted = indexByHash.sorted { $0.value.lastAccessMs > $1.value.lastAccessMs }
         let kept = Dictionary(uniqueKeysWithValues: sorted.prefix(limit).map { ($0.key, $0.value) })
         let evictedKeys = sorted.dropFirst(limit).map(\.key)
         indexByHash = kept
+        indexDirty = true
+        return evictedKeys
+    }
 
+    private func schedulePersistIndex() {
+        indexDirty = true
+        persistIndexTask?.cancel()
+        persistIndexTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.flushPendingIndexWrite()
+        }
+    }
+
+    private func flushPendingIndexWrite() {
+        persistIndexTask?.cancel()
+        persistIndexTask = nil
+        guard indexDirty else { return }
+        indexDirty = false
+        let snapshot = indexByHash
+        let dir = cacheDirectory
+        let indexFile = indexUrl
+        ioQueue.async {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            Self.persistIndex(snapshot, to: indexFile)
+        }
+    }
+
+    private func removeFilesAsync(forKeys keys: [String], persistSnapshot: [String: OrbitCachedDiagramMetadata]) {
         let dir = cacheDirectory
         let indexFile = indexUrl
         ioQueue.async {
             let fm = FileManager.default
-            for key in evictedKeys {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            for key in keys {
                 try? fm.removeItem(at: dir.appendingPathComponent("\(key).svg"))
                 try? fm.removeItem(at: dir.appendingPathComponent("\(key).png"))
             }
-            Self.persistIndex(kept, to: indexFile)
+            Self.persistIndex(persistSnapshot, to: indexFile)
         }
     }
 
-    private func reconcileAndTrimSync(limit: Int) {
-        let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
-        let knownHashes = Set(indexByHash.keys)
-        for url in files {
-            let name = url.lastPathComponent
-            if name == "index.json" { continue }
-            let base = url.deletingPathExtension().lastPathComponent
-            if !knownHashes.contains(base) {
-                try? fm.removeItem(at: url)
+    private nonisolated static func prepareCacheAndLoadIndex(
+        cacheDirectory: URL,
+        indexUrl: URL,
+        ioQueue: DispatchQueue
+    ) async -> [String: OrbitCachedDiagramMetadata] {
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                let fm = FileManager.default
+                try? fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+                var loaded = loadIndexSync(from: indexUrl)
+                // Drop legacy pre-v2 index entries so stale aspect-distorted PNGs are removed during orphan cleanup.
+                let prefix = "\(cacheKeyVersion)_"
+                let staleCount = loaded.count
+                loaded = loaded.filter { $0.key.hasPrefix(prefix) }
+                let knownHashes = Set(loaded.keys)
+                let files = (try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
+                for url in files {
+                    let name = url.lastPathComponent
+                    if name == "index.json" { continue }
+                    let base = url.deletingPathExtension().lastPathComponent
+                    if !knownHashes.contains(base) {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+                if loaded.count != staleCount {
+                    persistIndex(loaded, to: indexUrl)
+                }
+                continuation.resume(returning: loaded)
             }
         }
-        trimDiskIfNeeded(limit: limit)
     }
 
     private func svgFileUrl(for hashKey: String) -> URL {
@@ -259,6 +456,8 @@ final class OrbitDiagramDiskCache {
 final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
     static let shared = OrbitDiagramOffscreenRasterizer()
 
+    private static let idleTeardownDelayNs: UInt64 = 20_000_000_000
+
     private struct PendingJob {
         let hashKey: String
         let render: FfiRenderDiagramView
@@ -266,6 +465,7 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
         let width: CGFloat
         let height: CGFloat
         let isDark: Bool
+        var retriedAfterTermination: Bool = false
         var continuations: [UUID: CheckedContinuation<UIImage?, Never>]
     }
 
@@ -275,6 +475,8 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
     private var queue: [PendingJob] = []
     private var activeJob: PendingJob?
     private var activeTimeoutTask: Task<Void, Never>?
+    private var activeSnapshotTask: Task<Void, Never>?
+    private var idleTeardownTask: Task<Void, Never>?
 
     private override init() {
         super.init()
@@ -332,9 +534,20 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
         }
     }
 
+    func teardownIfIdle() {
+        guard activeJob == nil, queue.isEmpty else { return }
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        releaseWebView()
+    }
+
     func teardownOnMemoryWarning() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         activeTimeoutTask?.cancel()
         activeTimeoutTask = nil
+        activeSnapshotTask?.cancel()
+        activeSnapshotTask = nil
         activeNavigation = nil
         if let current = activeJob {
             activeJob = nil
@@ -349,6 +562,10 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
                 cont.resume(returning: nil)
             }
         }
+        releaseWebView()
+    }
+
+    private func releaseWebView() {
         if let wv = webView {
             wv.navigationDelegate = nil
             wv.stopLoading()
@@ -405,6 +622,21 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
     private func detachHostContainerIfIdle() {
         guard activeJob == nil, queue.isEmpty else { return }
         hostContainerView?.removeFromSuperview()
+        scheduleIdleTeardown()
+    }
+
+    private func scheduleIdleTeardown() {
+        guard webView != nil else { return }
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: Self.idleTeardownDelayNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.teardownIfIdle()
+        }
     }
 
     private func ensureWebView(size: CGSize) -> WKWebView {
@@ -432,11 +664,14 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
             detachHostContainerIfIdle()
             return
         }
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+
         let job = queue.removeFirst()
         activeJob = job
 
-        let safeW = max(160, min(900, job.width))
-        let safeH = max(90, min(680, job.height))
+        let safeW = max(120, min(900, job.width))
+        let safeH = max(72, min(680, job.height))
         let renderSize = CGSize(width: ceil(safeW), height: ceil(safeH))
         let wv = ensureWebView(size: renderSize)
 
@@ -459,12 +694,25 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
         }
     }
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        let url = navigationAction.request.url
+        let isLocalBlank = (url == nil || url?.absoluteString == "about:blank")
+            && navigationAction.navigationType == .other
+            && (navigationAction.targetFrame?.isMainFrame ?? true)
+        decisionHandler(isLocalBlank ? .allow : .cancel)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard navigation === activeNavigation, let job = activeJob else { return }
         let targetHash = job.hashKey
         let targetNavigation = navigation
         // Wait one layout frame so WebKit paints vector geometry before snapshotting.
-        Task { @MainActor [weak self] in
+        activeSnapshotTask?.cancel()
+        activeSnapshotTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(nanoseconds: 45_000_000)
             } catch {
@@ -498,9 +746,30 @@ final class OrbitDiagramOffscreenRasterizer: NSObject, WKNavigationDelegate {
         finishActiveJob(image: nil)
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        activeTimeoutTask?.cancel()
+        activeTimeoutTask = nil
+        activeSnapshotTask?.cancel()
+        activeSnapshotTask = nil
+        activeNavigation = nil
+        releaseWebView()
+
+        if var current = activeJob, !current.retriedAfterTermination, !current.continuations.isEmpty {
+            activeJob = nil
+            current.retriedAfterTermination = true
+            queue.insert(current, at: 0)
+            pumpNextIfIdle()
+        } else {
+            finishActiveJob(image: nil)
+        }
+    }
+
     private func finishActiveJob(image: UIImage?) {
         activeTimeoutTask?.cancel()
         activeTimeoutTask = nil
+        activeSnapshotTask?.cancel()
+        activeSnapshotTask = nil
         activeNavigation = nil
         if image == nil {
             webView?.stopLoading()
@@ -557,6 +826,30 @@ enum OrbitLightboxContent: Identifiable, Equatable {
 }
 
 enum OrbitLightboxHtml {
+    private static let strictCspMeta =
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;\">"
+
+    private static let unsafeMathMlPattern = try? NSRegularExpression(
+        pattern: #"(?:<\s*(?:script|iframe|object|embed|foreignobject|link|meta|base|form|style|svg)\b|\s+on[a-z]+\s*=|\b(?:javascript|vbscript)\s*:|\bdata\s*:\s*text/html|\b(?:xlink:)?href\s*=\s*["']\s*(?!#))"#,
+        options: .caseInsensitive
+    )
+
+    static func sanitizedMathMl(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let openRange = trimmed.range(of: "<math", options: .caseInsensitive),
+              let closeRange = trimmed.range(of: "</math>", options: [.caseInsensitive, .backwards]),
+              openRange.lowerBound < closeRange.lowerBound else {
+            return nil
+        }
+        let candidate = String(trimmed[openRange.lowerBound..<closeRange.upperBound])
+        let fullRange = NSRange(candidate.startIndex..., in: candidate)
+        if let pattern = unsafeMathMlPattern, pattern.firstMatch(in: candidate, range: fullRange) != nil {
+            return nil
+        }
+        return candidate
+    }
+
     static func buildSvgHtml(svg: String, isDark: Bool, allowZoomScroll: Bool) -> String {
         let fgHex = isDark ? "#F4F4F5" : "#18181B"
         let viewportMeta = allowZoomScroll
@@ -567,6 +860,7 @@ enum OrbitLightboxHtml {
         <html>
         <head>
         <meta charset="utf-8">
+        \(strictCspMeta)
         \(viewportMeta)
         <style>
           html, body {
@@ -612,11 +906,9 @@ enum OrbitLightboxHtml {
         let formattedUnicode = escapeHtml(OrbitMathFormatter.format(tex))
 
         let bodyFragment: String
-        if let ml = mathMl?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !ml.isEmpty,
-           ml.contains("<math") {
+        if let safeMathMl = sanitizedMathMl(mathMl) {
             bodyFragment = """
-            <div class="formula-mathml">\(ml)</div>
+            <div class="formula-mathml">\(safeMathMl)</div>
             <pre class="tex-source">\(escapedTex)</pre>
             """
         } else {
@@ -631,6 +923,7 @@ enum OrbitLightboxHtml {
         <html>
         <head>
         <meta charset="utf-8">
+        \(strictCspMeta)
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
         <style>
           html, body {
@@ -729,6 +1022,7 @@ private struct OrbitLightboxWebCanvas: UIViewRepresentable {
         web.scrollView.maximumZoomScale = 5.0
         web.scrollView.showsVerticalScrollIndicator = false
         web.scrollView.showsHorizontalScrollIndicator = true
+        web.navigationDelegate = context.coordinator
         syncHtml(web: web, coordinator: context.coordinator)
         return web
     }
@@ -738,6 +1032,7 @@ private struct OrbitLightboxWebCanvas: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
         uiView.stopLoading()
         uiView.loadHTMLString("", baseURL: nil)
     }
@@ -746,12 +1041,32 @@ private struct OrbitLightboxWebCanvas: UIViewRepresentable {
         guard coordinator.lastHtml != html || coordinator.lastIsDark != isDark else { return }
         coordinator.lastHtml = html
         coordinator.lastIsDark = isDark
+        coordinator.didReloadAfterTermination = false
         web.loadHTMLString(html, baseURL: nil)
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         var lastHtml: String?
         var lastIsDark: Bool?
+        var didReloadAfterTermination = false
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            let url = navigationAction.request.url
+            let isLocalBlank = (url == nil || url?.absoluteString == "about:blank")
+                && navigationAction.navigationType == .other
+                && (navigationAction.targetFrame?.isMainFrame ?? true)
+            decisionHandler(isLocalBlank ? .allow : .cancel)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard !didReloadAfterTermination, let html = lastHtml else { return }
+            didReloadAfterTermination = true
+            webView.loadHTMLString(html, baseURL: nil)
+        }
     }
 }
 
@@ -761,6 +1076,8 @@ struct OrbitMediaLightboxView: View {
     let onDismiss: () -> Void
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copied: Bool = false
 
     private var renderedHtml: String {
@@ -773,6 +1090,7 @@ struct OrbitMediaLightboxView: View {
     }
 
     var body: some View {
+        let strokeWidth = 1.0 / max(displayScale, 1.0)
         NavigationStack {
             ZStack(alignment: .top) {
                 OrbitLightboxWebCanvas(html: renderedHtml, isDark: palette.isDark)
@@ -783,6 +1101,7 @@ struct OrbitMediaLightboxView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(palette.direct)
+                            .accessibilityHidden(true)
                         Text(OrbitL10n.tr("Copied source"))
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.fgPrimary)
@@ -790,7 +1109,12 @@ struct OrbitMediaLightboxView: View {
                     .padding(.horizontal, OrbitSpacing.md)
                     .padding(.vertical, OrbitSpacing.xs + 2)
                     .background(palette.elevated, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                    .overlay(
+                        Capsule().strokeBorder(
+                            palette.isDark ? palette.borderDefault : palette.hairline,
+                            lineWidth: strokeWidth
+                        )
+                    )
                     .padding(.top, OrbitSpacing.md)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -811,6 +1135,7 @@ struct OrbitMediaLightboxView: View {
                             copied ? OrbitL10n.tr("Copied") : OrbitL10n.tr("Copy Source"),
                             systemImage: copied ? "checkmark" : "square.on.square"
                         )
+                        .orbitSymbolReplaceTransition()
                     }
                 }
             }
@@ -819,13 +1144,13 @@ struct OrbitMediaLightboxView: View {
 
     private func copySource() {
         UIPasteboard.general.string = content.copyableSource
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeOut(duration: 0.15)) {
+        OrbitHaptics.trigger(.light)
+        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
             copied = true
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            withAnimation(.easeIn(duration: 0.2)) {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                 copied = false
             }
         }
@@ -840,9 +1165,14 @@ struct DiagramBlockView: View {
     let rawCode: String
     let lines: [FfiHighlightedLine]
     var isStreaming: Bool = false
+    var contentHash: String = ""
+    var onExpandLightbox: ((OrbitLightboxContent) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.orbitDiagramRenderer) private var diagramRenderer
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var rendered: FfiRenderDiagramView?
     @State private var rasterizedImage: UIImage?
@@ -910,18 +1240,50 @@ struct DiagramBlockView: View {
         return CGSize(width: width, height: height)
     }
 
-    private var previewSize: CGSize? {
-        let source = kind == .svg ? rawCode : rendered?.svg
-        if let source, let size = Self.svgSize(source) { return size }
-        guard let rendered, rendered.width > 0, rendered.height > 0 else { return nil }
-        return CGSize(width: CGFloat(rendered.width), height: CGFloat(rendered.height))
+    private func resolvedPreviewSize(for render: FfiRenderDiagramView?, hashKey: String) -> CGSize? {
+        let isRawSvg = kind == .svg
+        let source = isRawSvg ? rawCode : render?.svg
+        if let source, !source.isEmpty {
+            let sizeKey = "\(hashKey)::\(isRawSvg ? "raw" : "out")::\(source.utf8.count)"
+            if let cached = OrbitDiagramDiskCache.cachedSvgSize(forKey: sizeKey, compute: { Self.svgSize(source) }) {
+                return cached
+            }
+        }
+        guard let render, render.width > 0, render.height > 0 else { return nil }
+        return CGSize(width: CGFloat(render.width), height: CGFloat(render.height))
+    }
+
+    /// Computes proportional raster snapshot dimensions preserving the diagram's natural aspect ratio
+    /// (avoiding empty transparent letterboxing on wide/tall diagrams).
+    private static func rasterTargetSize(for sourceSize: CGSize?) -> CGSize {
+        let fallback = CGSize(width: 360, height: 220)
+        guard let sourceSize,
+              sourceSize.width.isFinite, sourceSize.height.isFinite,
+              sourceSize.width > 0, sourceSize.height > 0 else {
+            return fallback
+        }
+        let maxW: CGFloat = 680
+        let maxH: CGFloat = 420
+        let preferredScale: CGFloat = 1.15
+        let minLongEdge: CGFloat = 280
+
+        let w = sourceSize.width
+        let h = sourceSize.height
+        let longEdge = max(w, h)
+        let floorScale = longEdge < minLongEdge ? (minLongEdge / longEdge) : preferredScale
+        let desiredScale = max(preferredScale, floorScale)
+        let boundedScale = min(desiredScale, maxW / w, maxH / h)
+        let targetW = max(120, min(maxW, (w * boundedScale).rounded(.up)))
+        let targetH = max(72, min(maxH, (h * boundedScale).rounded(.up)))
+        return CGSize(width: targetW, height: targetH)
     }
 
     private func previewSurface<Content: View>(size: CGSize, @ViewBuilder content: () -> Content) -> some View {
-        let ratio = max(0.35, min(3, size.width / size.height))
-        let heightLimit = min(max(size.height * 1.15, 140), 420)
+        let ratio = max(0.35, min(3.0, size.width / max(size.height, 1)))
+        let heightLimit = min(max(size.height * 1.15, 112), 420)
+        // Outer card is 12pt radius; 4pt (OrbitSpacing.xs) inset -> 8pt concentric inner radius.
         return RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(palette.subtleFill.opacity(0.45))
+            .fill(palette.subtleFill.opacity(palette.isDark ? 0.55 : 0.45))
             .aspectRatio(ratio, contentMode: .fit)
             .frame(maxWidth: .infinity, maxHeight: heightLimit)
             .overlay { content() }
@@ -930,76 +1292,117 @@ struct DiagramBlockView: View {
     }
 
     var body: some View {
-        let hashKey = OrbitDiagramDiskCache.hashKey(kind: kind, isDark: palette.isDark, rawCode: rawCode)
+        let hashKey = OrbitDiagramDiskCache.hashKey(
+            kind: kind,
+            isDark: palette.isDark,
+            rawCode: rawCode,
+            contentHash: contentHash
+        )
+        let currentPreviewSize = resolvedPreviewSize(for: rendered, hashKey: hashKey)
+        let strokeWidth = 1.0 / max(displayScale, 1.0)
+        let borderColor = palette.isDark ? palette.borderDefault : palette.hairline
+        let needsLocalLightbox = onExpandLightbox == nil && hasValidSvg
+
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: OrbitSpacing.xs) {
+            OrbitBlockHeaderBar {
                 HStack(spacing: 6) {
                     Image(systemName: iconName)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(OrbitTypography.iconSmall)
                         .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
 
                     Text(headerTitle)
                         .font(OrbitTypography.code(.medium))
                         .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     if let err = rendered?.error, !err.isEmpty {
                         Text(OrbitL10n.tr("Code view"))
                             .font(OrbitTypography.meta(.medium))
                             .foregroundStyle(palette.warning)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Capsule().fill(palette.warning.opacity(0.14)))
+                            .background(Capsule().fill(palette.warning.opacity(palette.isDark ? 0.16 : 0.12)))
                     }
                 }
-
-                Spacer()
-
-                if hasValidSvg {
-                    HStack(spacing: 2) {
-                        modeChip(title: OrbitL10n.tr("Diagram"), active: !showCode) {
-                            showCode = false
+            } trailing: {
+                HStack(spacing: 0) {
+                    if hasValidSvg {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                                    showCode.toggle()
+                                }
+                            } label: {
+                                Text(showCode ? OrbitL10n.tr("Diagram") : OrbitL10n.tr("Code"))
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 26)
+                                    .background(palette.subtleFill, in: Capsule())
+                                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(showCode ? .isSelected : [])
+                        } else {
+                            HStack(spacing: 2) {
+                                modeChip(title: OrbitL10n.tr("Diagram"), active: !showCode) {
+                                    OrbitHaptics.trigger(.selection)
+                                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                                        showCode = false
+                                    }
+                                }
+                                modeChip(title: OrbitL10n.tr("Code"), active: showCode) {
+                                    OrbitHaptics.trigger(.selection)
+                                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                                        showCode = true
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 2)
+                            .background {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(palette.subtleFill)
+                                    .frame(height: 28)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.trailing, 2)
                         }
-                        modeChip(title: OrbitL10n.tr("Code"), active: showCode) {
-                            showCode = true
+
+                        Button {
+                            openDiagramLightbox()
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(OrbitTypography.iconSmall)
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(OrbitL10n.tr("Expand Diagram"))
                     }
-                    .padding(2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(palette.subtleFill)
-                    )
 
                     Button {
-                        openDiagramLightbox()
+                        copySource()
                     } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: 30, height: 30)
+                        Image(systemName: copied ? "checkmark" : "square.on.square")
+                            .font(OrbitTypography.iconSmall)
+                            .foregroundStyle(copied ? palette.direct : palette.fgMuted)
+                            .orbitSymbolReplaceTransition()
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.tr("Expand Diagram"))
+                    .accessibilityLabel(copied ? OrbitL10n.tr("Copied Diagram Source") : OrbitL10n.tr("Copy Diagram Source"))
                 }
-
-                Button {
-                    copySource()
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "square.on.square")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(copied ? palette.direct : palette.fgMuted)
-                        .orbitSymbolReplaceTransition()
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copied ? OrbitL10n.tr("Copied Diagram Source") : OrbitL10n.tr("Copy Diagram Source"))
             }
-            .padding(.leading, OrbitSpacing.md)
-            .padding(.trailing, OrbitSpacing.xs)
-            .frame(height: 36)
-            .background(palette.isDark ? Color.white.opacity(0.025) : Color.black.opacity(0.022))
 
             OrbitHairline()
 
@@ -1016,7 +1419,7 @@ struct DiagramBlockView: View {
                 }
                 .padding(OrbitSpacing.sm)
             } else if !showCode, let rendered, rendered.error == nil, rendered.svg != nil {
-                let size = previewSize ?? CGSize(width: 140, height: 140)
+                let size = currentPreviewSize ?? CGSize(width: 320, height: 180)
                 if let rasterizedImage {
                     previewSurface(size: size) {
                         Image(uiImage: rasterizedImage)
@@ -1025,32 +1428,42 @@ struct DiagramBlockView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { openDiagramLightbox() }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(OrbitL10n.fmt("%@ diagram", headerTitle))
+                    .accessibilityHint(OrbitL10n.tr("Double tap to expand"))
+                    .accessibilityAddTraits(.isButton)
                 } else if rasterizeFailed {
-                    VStack(spacing: OrbitSpacing.sm) {
+                    VStack(spacing: OrbitSpacing.xs) {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(OrbitTypography.iconSmall)
                                 .foregroundStyle(palette.warning)
+                                .accessibilityHidden(true)
                             Text(OrbitL10n.tr("Preview unavailable"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgSecondary)
                         }
                         HStack(spacing: OrbitSpacing.xs) {
                             Button {
+                                OrbitHaptics.trigger(.light)
                                 rasterizeFailed = false
                                 rasterizeRetryNonce += 1
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(OrbitTypography.iconMicro)
+                                        .accessibilityHidden(true)
                                     Text(OrbitL10n.tr("Retry"))
                                         .font(OrbitTypography.meta(.semibold))
+                                        .lineLimit(1)
                                 }
                                 .foregroundStyle(palette.fgPrimary)
-                                .padding(.horizontal, 10)
-                                .frame(height: 28)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 30)
                                 .background(palette.elevated, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                                .overlay(Capsule().strokeBorder(borderColor, lineWidth: strokeWidth))
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
@@ -1059,22 +1472,30 @@ struct DiagramBlockView: View {
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(OrbitTypography.iconMicro)
+                                        .accessibilityHidden(true)
                                     Text(OrbitL10n.tr("Open"))
                                         .font(OrbitTypography.meta(.semibold))
+                                        .lineLimit(1)
                                 }
                                 .foregroundStyle(palette.fgSecondary)
-                                .padding(.horizontal, 10)
-                                .frame(height: 28)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 30)
                                 .background(palette.subtleFill, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                                .overlay(Capsule().strokeBorder(borderColor, lineWidth: strokeWidth))
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 112)
-                    .padding(OrbitSpacing.md)
-                    .background(palette.subtleFill.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(maxWidth: .infinity, minHeight: 108)
+                    .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.vertical, OrbitSpacing.sm)
+                    .background(
+                        palette.subtleFill.opacity(palette.isDark ? 0.55 : 0.45),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
                     .padding(OrbitSpacing.xs)
                 } else {
                     previewSurface(size: size) {
@@ -1082,9 +1503,13 @@ struct DiagramBlockView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { openDiagramLightbox() }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(OrbitL10n.fmt("Rendering %@…", kindTitle))
+                    .accessibilityHint(OrbitL10n.tr("Double tap to expand"))
+                    .accessibilityAddTraits(.isButton)
                 }
             } else if isLoading && !showCode {
-                if let size = previewSize {
+                if let size = currentPreviewSize {
                     previewSurface(size: size) {
                         renderingStatus(OrbitL10n.fmt("Rendering %@…", kindTitle))
                     }
@@ -1095,31 +1520,35 @@ struct DiagramBlockView: View {
             } else {
                 VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                     if let err = rendered?.error, !err.isEmpty {
-                        HStack(spacing: 6) {
+                        HStack(alignment: .top, spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11.5))
+                                .font(OrbitTypography.iconMicro)
                                 .foregroundStyle(palette.warning)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
                             Text(err)
                                 .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.warning)
+                                .foregroundStyle(palette.fgSecondary)
                                 .lineLimit(3)
                         }
                         .padding(.horizontal, OrbitSpacing.sm)
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(
+                            palette.warning.opacity(palette.isDark ? 0.14 : 0.10),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(palette.warning.opacity(palette.isDark ? 0.28 : 0.22), lineWidth: strokeWidth)
+                        )
                     }
                     rawDiagramSourceBody
                 }
                 .padding(OrbitSpacing.sm)
             }
         }
-        .background(palette.code)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .orbitBlockCard(cornerRadius: 12)
         .task(id: "\(hashKey)::\(isStreaming)::\(rasterizeRetryNonce)") {
             rasterizedImage = nil
             rendered = OrbitDiagramDiskCache.shared.cachedRenderInMemory(hashKey: hashKey)
@@ -1142,11 +1571,12 @@ struct DiagramBlockView: View {
                 return
             }
 
-            // 2. Bounded disk cache hit (<= 48 items LRU)
+            // 2. Bounded disk cache hit (<= 48 items LRU, async off-main-thread init)
             let (diskRender, diskImage) = await OrbitDiagramDiskCache.shared.loadCachedRender(
                 hashKey: hashKey,
                 kind: kind,
-                isDark: palette.isDark
+                isDark: palette.isDark,
+                displayScale: displayScale
             )
             guard !Task.isCancelled else { return }
 
@@ -1168,15 +1598,16 @@ struct DiagramBlockView: View {
                 return
             }
 
-            // 3. Offscreen single-WebView rasterization -> native UIImage cached to disk & RAM
+            // 3. Offscreen single-WebView rasterization -> aspect-preserving UIImage cached to disk & RAM
             if let resolvedRender, resolvedRender.error == nil, let svg = resolvedRender.svg, !svg.isEmpty {
-                let targetW = max(240, min(680, CGFloat(resolvedRender.width) * 1.15))
-                let targetH = max(140, min(420, CGFloat(resolvedRender.height) * 1.15))
+                let targetSize = Self.rasterTargetSize(
+                    for: resolvedPreviewSize(for: resolvedRender, hashKey: hashKey)
+                )
                 let snapshot = await OrbitDiagramOffscreenRasterizer.shared.rasterize(
                     hashKey: hashKey,
                     render: resolvedRender,
-                    width: targetW,
-                    height: targetH,
+                    width: targetSize.width,
+                    height: targetSize.height,
                     isDark: palette.isDark
                 )
                 guard !Task.isCancelled else { return }
@@ -1188,11 +1619,17 @@ struct DiagramBlockView: View {
                 }
             }
         }
-        .fullScreenCover(item: $lightboxContent) { content in
-            OrbitMediaLightboxView(content: content) {
-                lightboxContent = nil
+        .background {
+            if needsLocalLightbox {
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fullScreenCover(item: $lightboxContent) { content in
+                        OrbitMediaLightboxView(content: content) {
+                            lightboxContent = nil
+                        }
+                        .environment(\.orbitPalette, palette)
+                    }
             }
-            .environment(\.orbitPalette, palette)
         }
     }
 
@@ -1207,17 +1644,25 @@ struct DiagramBlockView: View {
 
     private func openDiagramLightbox() {
         guard let svg = rendered?.svg, !svg.isEmpty else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        lightboxContent = .diagram(title: headerTitle, svg: svg, rawCode: rawCode)
+        OrbitHaptics.trigger(.light)
+        let content = OrbitLightboxContent.diagram(title: headerTitle, svg: svg, rawCode: rawCode)
+        if let onExpandLightbox {
+            onExpandLightbox(content)
+        } else {
+            lightboxContent = content
+        }
     }
 
     private var rawDiagramSourceBody: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let codeSize = OrbitDynamicType.scaledValue(12, textStyle: .footnote, dynamicTypeSize: dynamicTypeSize, maximum: 20)
+        return OrbitHorizontalScrollFadeContainer(showsIndicators: true) {
             Text(rawCode)
-                .font(OrbitTypography.code(.regular))
+                .font(.system(size: codeSize, weight: .regular, design: .monospaced))
                 .foregroundStyle(palette.fgSecondary)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: true, vertical: false)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, OrbitSpacing.xs)
         }
     }
 
@@ -1235,25 +1680,30 @@ struct DiagramBlockView: View {
             Text(title)
                 .font(OrbitTypography.meta(active ? .semibold : .medium))
                 .foregroundStyle(active ? palette.fgPrimary : palette.fgMuted)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: 24, maxHeight: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(active ? palette.elevated : Color.clear)
                 )
+                .frame(minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func copySource() {
         UIPasteboard.general.string = rawCode
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeOut(duration: 0.15)) {
+        OrbitHaptics.trigger(.light)
+        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
             copied = true
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            withAnimation(.easeIn(duration: 0.2)) {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                 copied = false
             }
         }

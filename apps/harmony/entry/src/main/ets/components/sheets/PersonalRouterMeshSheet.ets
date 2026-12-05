@@ -1,4 +1,9 @@
 import {
+  CapsuleSegmentButtonV2,
+  LengthMetrics,
+  SegmentButtonV2Items
+} from '@kit.ArkUI';
+import {
   OrbitMeshPeerRow,
   PersonalRouterConfigDto,
   RouterHostCapabilitiesDto,
@@ -8,15 +13,19 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitPersonalAgentStore } from '../../model/stores/OrbitPersonalAgentStore';
 import {
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitSurfaceModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
+  orbitSegmentSelectedBg,
+  orbitSegmentSelectedFg,
+  orbitSwitchPointColor,
   orbitTextBody,
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon, OrbitSectionHeader, OrbitSheetHeader } from '../common/OrbitCommonControls';
+import { OrbitSectionHeader, OrbitSheetHeader } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct PersonalRouterMeshSheet {
@@ -27,6 +36,36 @@ export struct PersonalRouterMeshSheet {
   @Local private draftScope: string = 'global_fleet';
   @Local private draftPreReview: string = 'disabled';
   @Local private draftShareHermes: boolean = true;
+  @Local private scopeItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: $r('app.string.router_scope_global_fleet') },
+    { text: $r('app.string.router_scope_local_only') }
+  ]);
+  @Local private preReviewItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: $r('app.string.router_prereview_off') },
+    { text: $r('app.string.router_prereview_medium_risk') },
+    { text: $r('app.string.router_prereview_assist') }
+  ]);
+
+  @Computed
+  get cardSurfaceMod(): OrbitSurfaceModifier {
+    return OrbitTheme.raisedCard(this.store.palette);
+  }
+
+  @Computed
+  get scopeIndex(): number {
+    return this.draftScope === 'local_host_only' ? 1 : 0;
+  }
+
+  @Computed
+  get preReviewIndex(): number {
+    if (this.draftPreReview === 'medium_risk_only') {
+      return 1;
+    }
+    if (this.draftPreReview === 'assist_only') {
+      return 2;
+    }
+    return 0;
+  }
 
   aboutToAppear(): void {
     this.syncDraftFromStore();
@@ -90,7 +129,11 @@ export struct PersonalRouterMeshSheet {
     Column({ space: 0 }) {
       OrbitSheetHeader({
         title: $r('app.string.router_mesh_title'),
-        subtitle: `${this.store.routerHosts.length} host(s) · ${this.store.fleetMeshPeers.length} mesh link(s)`,
+        subtitle: $r(
+          'app.string.router_mesh_subtitle',
+          this.store.routerHosts.length,
+          this.store.fleetMeshPeers.length
+        ),
         onClose: () => {
           this.store.showRouterMeshSheet = false;
         }
@@ -103,25 +146,26 @@ export struct PersonalRouterMeshSheet {
 
           if (this.store.routerHosts.length === 0) {
             Column({ space: OrbitTokens.SPACE_XS }) {
-              Text('No router-capable hosts discovered yet.')
+              Text($r('app.string.router_no_hosts'))
                 .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
               Button($r('app.string.action_refresh'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-                .height(34)
-                .padding({ left: 14, right: 14 })
-                .onClick(() => {
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: 14, right: 14, top: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .onClick((): void => {
+                  this.store.triggerHapticPreset('selection');
                   this.store.refreshRouterAndMesh();
                 })
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_MD)
             .borderRadius(OrbitTokens.RADIUS_MD)
-            .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+            .attributeModifier(this.cardSurfaceMod)
           } else {
             Column({ space: OrbitTokens.SPACE_XS }) {
-              ForEach(
-                this.store.routerHosts,
-                (cand: RouterHostCapabilitiesDto) => {
+              Repeat<RouterHostCapabilitiesDto>(this.store.routerHosts)
+                .each((ri: RepeatItem<RouterHostCapabilitiesDto>): void => {
                   Button({ type: ButtonType.Normal, stateEffect: true }) {
                     Row({ space: OrbitTokens.SPACE_SM }) {
                       Row()
@@ -129,27 +173,36 @@ export struct PersonalRouterMeshSheet {
                         .height(8)
                         .borderRadius(4)
                         .backgroundColor(
-                          cand.online ? this.store.palette.statusDirect : this.store.palette.fgMuted
+                          ri.item.online ? this.store.palette.statusDirect : this.store.palette.fgMuted
                         )
 
                       Column({ space: 2 }) {
-                        Row({ space: 6 }) {
-                          Text(cand.host_name)
+                        Row({ space: OrbitTokens.SPACE_XS }) {
+                          Text(ri.item.host_name)
                             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          if (cand.hermes_installed) {
-                            Text('Hermes')
+                            .flexShrink(1)
+                          if (ri.item.hermes_installed) {
+                            Text($r('app.string.router_agent_ready_badge'))
                               .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
-                              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                               .backgroundColor(this.store.palette.accentPrimarySoft)
-                              .borderRadius(999)
+                              .borderRadius(OrbitTokens.RADIUS_MD)
+                              .maxLines(1)
+                              .flexShrink(0)
                           }
                         }
+                        .alignItems(VerticalAlign.Center)
+
                         Text(
-                          cand.recommendation_reason !== undefined && cand.recommendation_reason !== null
-                            ? cand.recommendation_reason
-                            : `Score ${cand.recommended_score} · ${cand.available_providers.join(', ')}`
+                          ri.item.recommendation_reason !== undefined && ri.item.recommendation_reason !== null
+                            ? ri.item.recommendation_reason
+                            : $r(
+                              'app.string.router_host_score_summary',
+                              ri.item.recommended_score,
+                              ri.item.available_providers.join(', ')
+                            )
                         )
                           .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                           .maxLines(1)
@@ -158,28 +211,32 @@ export struct PersonalRouterMeshSheet {
                       .alignItems(HorizontalAlign.Start)
                       .layoutWeight(1)
 
-                      if (this.selectedRouterHostId === cand.host_id) {
-                        OrbitIcon({
-                          icon: $r('app.media.ic_lucide_circle_check'),
-                          iconSize: 16,
-                          iconColor: this.store.palette.accentPrimary
-                        })
+                      if (this.selectedRouterHostId === ri.item.host_id) {
+                        SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                          .fontSize(18)
+                          .minFontScale(1)
+                          .maxFontScale(1)
+                          .fontColor([this.store.palette.accentPrimary])
+                          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                          .flexShrink(0)
                       }
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
                   }
                   .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                   .padding(OrbitTokens.SPACE_MD)
                   .borderRadius(OrbitTokens.RADIUS_MD)
-                  .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
-                  .onClick(() => {
-                    this.selectedRouterHostId = cand.host_id;
-                    this.store.loadRouterStatusForHost(cand.host_id);
+                  .attributeModifier(this.cardSurfaceMod)
+                  .accessibilitySelected(this.selectedRouterHostId === ri.item.host_id)
+                  .onClick((): void => {
+                    this.selectedRouterHostId = ri.item.host_id;
+                    this.store.triggerHapticPreset('selection');
+                    this.store.loadRouterStatusForHost(ri.item.host_id);
                   })
-                },
-                (cand: RouterHostCapabilitiesDto) => `rcand_${cand.host_id}`
-              )
+                })
+                .key((cand: RouterHostCapabilitiesDto): string => `rcand_${cand.host_id}`)
             }
             .width('100%')
           }
@@ -195,109 +252,84 @@ export struct PersonalRouterMeshSheet {
                   .layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.draftEnabled })
                   .selectedColor(this.store.palette.accentPrimaryFill)
-                  .onChange((val: boolean) => {
-                    this.draftEnabled = val;
+                  .switchPointColor(orbitSwitchPointColor(this.draftEnabled))
+                  .accessibilityText($r('app.string.router_enable_toggle'))
+                  .onChange((val: boolean): void => {
+                    if (val !== this.draftEnabled) {
+                      this.draftEnabled = val;
+                      this.store.triggerHapticPreset('selection');
+                    }
                   })
               }
               .width('100%')
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
               .alignItems(VerticalAlign.Center)
+              .onClick((): void => {
+                this.draftEnabled = !this.draftEnabled;
+                this.store.triggerHapticPreset('selection');
+              })
 
               Column({ space: OrbitTokens.SPACE_XS }) {
-                Text('Routing Scope')
+                Text($r('app.string.router_scope_label'))
                   .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                Row({ space: OrbitTokens.SPACE_XS }) {
-                  Button('Global Fleet', { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(
-                        this.draftScope === 'global_fleet'
-                          ? this.store.palette.onAccent
-                          : this.store.palette.fgSecondary,
-                        this.draftScope === 'global_fleet'
-                          ? this.store.palette.accentPrimaryFill
-                          : this.store.palette.subtleSurface
-                      )
-                    )
-                    .height(34)
-                    .layoutWeight(1)
-                    .onClick(() => {
-                      this.draftScope = 'global_fleet';
-                    })
-                  Button('Local Host Only', { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(
-                        this.draftScope === 'local_host_only'
-                          ? this.store.palette.onAccent
-                          : this.store.palette.fgSecondary,
-                        this.draftScope === 'local_host_only'
-                          ? this.store.palette.accentPrimaryFill
-                          : this.store.palette.subtleSurface
-                      )
-                    )
-                    .height(34)
-                    .layoutWeight(1)
-                    .onClick(() => {
-                      this.draftScope = 'local_host_only';
-                    })
-                }
-                .width('100%')
+                CapsuleSegmentButtonV2({
+                  items: this.scopeItems,
+                  selectedIndex: this.scopeIndex,
+                  onItemClicked: (idx: number): void => {
+                    const nextScope = idx === 1 ? 'local_host_only' : 'global_fleet';
+                    if (this.draftScope !== nextScope) {
+                      this.draftScope = nextScope;
+                      this.store.triggerHapticPreset('selection');
+                    }
+                  },
+                  itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+                  itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+                  itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+                  itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+                  itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+                  itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT),
+                  itemPadding: {
+                    top: LengthMetrics.vp(4),
+                    bottom: LengthMetrics.vp(4),
+                    start: LengthMetrics.vp(6),
+                    end: LengthMetrics.vp(6)
+                  }
+                })
+                  .width('100%')
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
 
               Column({ space: OrbitTokens.SPACE_XS }) {
-                Text('Pre-Review Policy')
+                Text($r('app.string.router_prereview_label'))
                   .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                Row({ space: OrbitTokens.SPACE_XS }) {
-                  Button('Off', { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(
-                        this.draftPreReview === 'disabled'
-                          ? this.store.palette.onAccent
-                          : this.store.palette.fgSecondary,
-                        this.draftPreReview === 'disabled'
-                          ? this.store.palette.accentPrimaryFill
-                          : this.store.palette.subtleSurface
-                      )
-                    )
-                    .height(32)
-                    .layoutWeight(1)
-                    .onClick(() => {
-                      this.draftPreReview = 'disabled';
-                    })
-                  Button('Medium Risk', { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(
-                        this.draftPreReview === 'medium_risk_only'
-                          ? this.store.palette.onAccent
-                          : this.store.palette.fgSecondary,
-                        this.draftPreReview === 'medium_risk_only'
-                          ? this.store.palette.accentPrimaryFill
-                          : this.store.palette.subtleSurface
-                      )
-                    )
-                    .height(32)
-                    .layoutWeight(1)
-                    .onClick(() => {
-                      this.draftPreReview = 'medium_risk_only';
-                    })
-                  Button('Assist', { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(
-                        this.draftPreReview === 'assist_only'
-                          ? this.store.palette.onAccent
-                          : this.store.palette.fgSecondary,
-                        this.draftPreReview === 'assist_only'
-                          ? this.store.palette.accentPrimaryFill
-                          : this.store.palette.subtleSurface
-                      )
-                    )
-                    .height(32)
-                    .layoutWeight(1)
-                    .onClick(() => {
-                      this.draftPreReview = 'assist_only';
-                    })
-                }
-                .width('100%')
+                CapsuleSegmentButtonV2({
+                  items: this.preReviewItems,
+                  selectedIndex: this.preReviewIndex,
+                  onItemClicked: (idx: number): void => {
+                    const nextPolicy = idx === 1
+                      ? 'medium_risk_only'
+                      : (idx === 2 ? 'assist_only' : 'disabled');
+                    if (this.draftPreReview !== nextPolicy) {
+                      this.draftPreReview = nextPolicy;
+                      this.store.triggerHapticPreset('selection');
+                    }
+                  },
+                  itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+                  itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+                  itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+                  itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+                  itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+                  itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT),
+                  itemPadding: {
+                    top: LengthMetrics.vp(4),
+                    bottom: LengthMetrics.vp(4),
+                    start: LengthMetrics.vp(4),
+                    end: LengthMetrics.vp(4)
+                  }
+                })
+                  .width('100%')
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
@@ -308,21 +340,39 @@ export struct PersonalRouterMeshSheet {
                   .layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.draftShareHermes })
                   .selectedColor(this.store.palette.accentPrimaryFill)
-                  .onChange((val: boolean) => {
-                    this.draftShareHermes = val;
+                  .switchPointColor(orbitSwitchPointColor(this.draftShareHermes))
+                  .accessibilityText($r('app.string.router_share_hermes'))
+                  .onChange((val: boolean): void => {
+                    if (val !== this.draftShareHermes) {
+                      this.draftShareHermes = val;
+                      this.store.triggerHapticPreset('selection');
+                    }
                   })
               }
               .width('100%')
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
               .alignItems(VerticalAlign.Center)
+              .onClick((): void => {
+                this.draftShareHermes = !this.draftShareHermes;
+                this.store.triggerHapticPreset('selection');
+              })
 
               Button($r('app.string.router_apply'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
                   orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
                 )
                 .width('100%')
-                .height(OrbitTokens.HIT_COMPACT)
+                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_MD,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .enabled(!this.store.routerMeshBusy)
-                .onClick(() => {
+                .onClick((): void => {
                   this.store.saveRouterConfig(
                     this.selectedRouterHostId,
                     this.buildUpdatedConfig(),
@@ -333,7 +383,7 @@ export struct PersonalRouterMeshSheet {
             .width('100%')
             .padding(OrbitTokens.SPACE_MD)
             .borderRadius(OrbitTokens.RADIUS_MD)
-            .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+            .attributeModifier(this.cardSurfaceMod)
           }
 
           // 3. Fleet Mesh Peers
@@ -341,58 +391,59 @@ export struct PersonalRouterMeshSheet {
 
           if (this.store.fleetMeshPeers.length === 0) {
             Column() {
-              Text('No daemon-to-daemon mesh peers configured yet.')
+              Text($r('app.string.router_no_mesh_peers'))
                 .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_MD)
             .borderRadius(OrbitTokens.RADIUS_MD)
-            .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+            .attributeModifier(this.cardSurfaceMod)
           } else {
             Column({ space: OrbitTokens.SPACE_XS }) {
-              ForEach(
-                this.store.fleetMeshPeers,
-                (row: OrbitMeshPeerRow) => {
+              Repeat<OrbitMeshPeerRow>(this.store.fleetMeshPeers)
+                .each((ri: RepeatItem<OrbitMeshPeerRow>): void => {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     Row()
                       .width(8)
                       .height(8)
                       .borderRadius(4)
-                      .backgroundColor(this.peerStatusColor(row.peer.status))
+                      .backgroundColor(this.peerStatusColor(ri.item.peer.status))
 
                     Column({ space: 2 }) {
-                      Text(`${row.owner_host_name} → ${row.peer.label}`)
+                      Text(`${ri.item.owner_host_name} → ${ri.item.peer.label}`)
                         .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(`${row.peer.status}${row.peer.hostname ? ` · ${row.peer.hostname}` : ''}`)
+                      Text(`${ri.item.peer.status}${ri.item.peer.hostname ? ` · ${ri.item.peer.hostname}` : ''}`)
                         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                         .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
                     }
                     .alignItems(HorizontalAlign.Start)
                     .layoutWeight(1)
 
-                    Toggle({ type: ToggleType.Switch, isOn: row.peer.enabled })
+                    Toggle({ type: ToggleType.Switch, isOn: ri.item.peer.enabled })
                       .selectedColor(this.store.palette.accentPrimaryFill)
-                      .onChange((nextOn: boolean) => {
-                        if (nextOn !== row.peer.enabled) {
+                      .switchPointColor(orbitSwitchPointColor(ri.item.peer.enabled))
+                      .onChange((nextOn: boolean): void => {
+                        if (nextOn !== ri.item.peer.enabled) {
                           this.store.toggleMeshPeerEnabled(
-                            row.owner_host_id,
-                            row.peer.registration_id,
-                            row.peer.label,
+                            ri.item.owner_host_id,
+                            ri.item.peer.registration_id,
+                            ri.item.peer.label,
                             nextOn
                           );
                         }
                       })
                   }
                   .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                   .padding(OrbitTokens.SPACE_MD)
                   .borderRadius(OrbitTokens.RADIUS_MD)
-                  .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                  .attributeModifier(this.cardSurfaceMod)
                   .alignItems(VerticalAlign.Center)
-                },
-                (row: OrbitMeshPeerRow) => `mesh_${row.owner_host_id}_${row.peer.registration_id}`
-              )
+                })
+                .key((row: OrbitMeshPeerRow): string => `mesh_${row.owner_host_id}_${row.peer.registration_id}`)
             }
             .width('100%')
           }

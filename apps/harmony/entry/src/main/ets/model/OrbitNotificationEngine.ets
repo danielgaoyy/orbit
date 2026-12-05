@@ -97,15 +97,6 @@ function sanitizePreviewText(raw: string): string {
   return `${collapsed.substring(0, MAX_PREVIEW_CHARS)}…`;
 }
 
-function normalizeErrorSummaryForDedup(raw: string): string {
-  const collapsed = raw.replace(/\s+/g, ' ').trim().toLowerCase();
-  const withoutEllipsis = collapsed.replace(/(\.{3}|…)+$/, '').trim();
-  if (withoutEllipsis.length <= 64) {
-    return withoutEllipsis;
-  }
-  return withoutEllipsis.substring(0, 64).trim();
-}
-
 /**
  * Centralized zero-knowledge notification copy builder matching `crates/orbit-daemon/src/push.rs`.
  * When `includeMessagePreview === false`, `optionalPreview` is completely ignored and NEVER
@@ -196,9 +187,11 @@ function parseTimestampMsSafe(rfc3339: string | null | undefined): number {
 }
 
 interface AgentObservedVersion {
-  readonly latestSeq: number;
-  readonly updatedAtMs: number;
-  readonly state: string;
+  latestSeq: number;
+  updatedAtMs: number;
+  state: string;
+  rawUpdatedAt: string;
+  rawUpdatedAtMs: number;
 }
 
 interface NonErrorBaseline {
@@ -238,13 +231,14 @@ export class OrbitNotificationEngine {
   private readonly lastCompletedSeqByKey: Map<string, number> = new Map<string, number>();
   private readonly lastCompletedUpdatedMsByKey: Map<string, number> = new Map<string, number>();
   private readonly notifiedHostPermKeys: Set<string> = new Set<string>();
+  private readonly hostPermKeysByThread: Map<string, Set<string>> = new Map<string, Set<string>>();
   private readonly notifiedBriefingPermKeys: Set<string> = new Set<string>();
   private readonly errorEpisodeByKey: Map<string, AgentErrorEpisodeState> =
     new Map<string, AgentErrorEpisodeState>();
+  private readonly activeErrorKeys: Set<string> = new Set<string>();
   private readonly observedNonErrorByKey: Map<string, NonErrorBaseline> =
     new Map<string, NonErrorBaseline>();
   private readonly activeBriefingErrorKeys: Set<string> = new Set<string>();
-  private readonly agentErrorSigByKey: Map<string, string> = new Map<string, string>();
   private readonly goalStatusByKey: Map<string, string> = new Map<string, string>();
   private readonly notifiedGoalTransitions: Set<string> = new Set<string>();
 
@@ -336,14 +330,28 @@ export class OrbitNotificationEngine {
     return itemMs <= baseline.updatedAtMs;
   }
 
-  private clearPermKeysForAgent(store: Set<string>, hostId: string, agentId: string): void {
-    const prefix = `perm:${hostId}::${agentId}`;
-    const keys = Array.from(store.values());
-    for (let i = 0; i < keys.length; i += 1) {
-      if (keys[i] === prefix || keys[i].startsWith(`${prefix}::`)) {
-        store.delete(keys[i]);
-      }
+  private addHostPermKey(threadKey: string, permKey: string): void {
+    this.notifiedHostPermKeys.add(permKey);
+    let bucket = this.hostPermKeysByThread.get(threadKey);
+    if (bucket === undefined) {
+      bucket = new Set<string>();
+      this.hostPermKeysByThread.set(threadKey, bucket);
     }
+    bucket.add(permKey);
+  }
+
+  private clearHostPermKeysForThread(threadKey: string): void {
+    if (this.notifiedHostPermKeys.size === 0) {
+      return;
+    }
+    const bucket = this.hostPermKeysByThread.get(threadKey);
+    if (bucket === undefined) {
+      return;
+    }
+    bucket.forEach((permKey: string): void => {
+      this.notifiedHostPermKeys.delete(permKey);
+    });
+    this.hostPermKeysByThread.delete(threadKey);
   }
 
   /**
@@ -423,19 +431,42 @@ export class OrbitNotificationEngine {
     const incomingSeq = typeof ag.latest_seq === 'number' && Number.isFinite(ag.latest_seq)
       ? Math.max(0, Math.floor(ag.latest_seq))
       : 0;
-    const incomingUpdatedMs = parseTimestampMsSafe(ag.updated_at_rfc3339);
     const prevVer = this.agentVersionByKey.get(key);
+    const rawUpdatedAt = typeof ag.updated_at_rfc3339 === 'string' ? ag.updated_at_rfc3339 : '';
+    const incomingUpdatedMs = (prevVer !== undefined && rawUpdatedAt === prevVer.rawUpdatedAt)
+      ? prevVer.rawUpdatedAtMs
+      : parseTimestampMsSafe(rawUpdatedAt);
     if (this.isStaleAgentSnapshot(key, prevVer, incomingSeq, incomingUpdatedMs, nextState)) {
       return;
     }
 
     const prevState = this.agentStateByKey.get(key) ?? '';
-    this.agentStateByKey.set(key, nextState);
-    this.agentVersionByKey.set(key, {
-      latestSeq: Math.max(incomingSeq, prevVer !== undefined ? prevVer.latestSeq : 0),
-      updatedAtMs: Math.max(incomingUpdatedMs, prevVer !== undefined ? prevVer.updatedAtMs : 0),
-      state: nextState
-    });
+    if (prevState !== nextState) {
+      this.agentStateByKey.set(key, nextState);
+    }
+    if (prevVer === undefined) {
+      this.agentVersionByKey.set(key, {
+        latestSeq: incomingSeq,
+        updatedAtMs: incomingUpdatedMs,
+        state: nextState,
+        rawUpdatedAt: rawUpdatedAt,
+        rawUpdatedAtMs: incomingUpdatedMs
+      });
+    } else {
+      if (incomingSeq > prevVer.latestSeq) {
+        prevVer.latestSeq = incomingSeq;
+      }
+      if (incomingUpdatedMs > prevVer.updatedAtMs) {
+        prevVer.updatedAtMs = incomingUpdatedMs;
+      }
+      if (prevVer.state !== nextState) {
+        prevVer.state = nextState;
+      }
+      if (prevVer.rawUpdatedAt !== rawUpdatedAt) {
+        prevVer.rawUpdatedAt = rawUpdatedAt;
+        prevVer.rawUpdatedAtMs = incomingUpdatedMs;
+      }
+    }
 
     // (a) Permission required
     const hasPendingPerm = ag.is_awaiting_permission ||
@@ -449,7 +480,7 @@ export class OrbitNotificationEngine {
           const suffix = reqId.length > 0 ? reqId : `seq_${item.seq}`;
           const permKey = `perm:${hostId}::${ag.agent_id}::${suffix}`;
           if (!this.notifiedHostPermKeys.has(permKey)) {
-            this.notifiedHostPermKeys.add(permKey);
+            this.addHostPermKey(key, permKey);
             if (!isBaseline && prefs.enabled && prefs.notify_permission_required && !viewed) {
               const previewText = (item.title ?? '').trim().length > 0
                 ? (item.title ?? '').trim()
@@ -479,7 +510,7 @@ export class OrbitNotificationEngine {
           ? `perm:${hostId}::${ag.agent_id}::${reqId}`
           : `perm:${hostId}::${ag.agent_id}`;
         if (!this.notifiedHostPermKeys.has(permKey)) {
-          this.notifiedHostPermKeys.add(permKey);
+          this.addHostPermKey(key, permKey);
           if (!isBaseline && prefs.enabled && prefs.notify_permission_required && !viewed) {
             const built = buildLocalNotificationCopy(
               'permission_required',
@@ -503,7 +534,7 @@ export class OrbitNotificationEngine {
         }
       }
     } else {
-      this.clearPermKeysForAgent(this.notifiedHostPermKeys, hostId, ag.agent_id);
+      this.clearHostPermKeysForThread(key);
     }
 
     // (b) Turn completed — aligns strictly with `crates/orbit-daemon/src/push.rs:580`:
@@ -558,8 +589,6 @@ export class OrbitNotificationEngine {
     // - Keeps `agentStateByKey` strictly decoupled from Briefing so `turn_completed` stays pure.
     const existingEp = this.errorEpisodeByKey.get(key);
     if (nextState === 'error') {
-      const errMsg = (ag.status?.message ?? '').trim();
-      const errSig = `error:${normalizeErrorSummaryForDedup(errMsg)}`;
       // Strictly discard errors dated before a known recovery boundary `recoveredAtMs` regardless
       // of HostDetail seq (since Briefing recovery carries no seq); only allow same-ms HostDetail
       // transitions when recovery itself came from HostDetail and seq strictly advanced.
@@ -640,10 +669,12 @@ export class OrbitNotificationEngine {
           )
         };
         this.errorEpisodeByKey.set(key, nextEp);
-        this.agentErrorSigByKey.set(key, errSig);
+        this.activeErrorKeys.add(key);
         if (shouldNotify && prefs.enabled && prefs.notify_agent_error && !viewed) {
           const trimmedTitle = ag.title.trim();
-          const preview = trimmedTitle.length > 0 ? `Error in ${trimmedTitle}` : errMsg;
+          const preview = trimmedTitle.length > 0
+            ? `Error in ${trimmedTitle}`
+            : (ag.status?.message ?? '').trim();
           const built = buildLocalNotificationCopy(
             'agent_error',
             hostName,
@@ -699,7 +730,7 @@ export class OrbitNotificationEngine {
             lastErrorSeq: existingEp.lastErrorSeq,
             lastErrorUpdatedAtMs: existingEp.lastErrorUpdatedAtMs
           });
-          this.agentErrorSigByKey.delete(key);
+          this.activeErrorKeys.delete(key);
         }
       } else {
         this.recordNonErrorBaseline(key, incomingUpdatedMs, incomingSeq, false);
@@ -900,7 +931,6 @@ export class OrbitNotificationEngine {
         const itemMs = typeof item.updated_at_ms === 'number' && Number.isFinite(item.updated_at_ms)
           ? Math.max(0, item.updated_at_ms)
           : 0;
-        const errSig = `error:${normalizeErrorSummaryForDedup(item.summary)}`;
         const existingEp = this.errorEpisodeByKey.get(key);
         const isStaleBriefingError =
           (
@@ -955,7 +985,7 @@ export class OrbitNotificationEngine {
           )
         };
         this.errorEpisodeByKey.set(key, nextEp);
-        this.agentErrorSigByKey.set(key, errSig);
+        this.activeErrorKeys.add(key);
         if (!isErrorBaseline && !alreadyInErrorOrNotified) {
           const prefs = getPrefsForHost(item.host_id);
           const viewed = isConversationVisiblyFocused(ctx, item.host_id, item.agent_id);
@@ -995,7 +1025,7 @@ export class OrbitNotificationEngine {
       }
       if (!this.notifiedBriefingPermKeys.has(permKey) && !this.notifiedHostPermKeys.has(permKey)) {
         this.notifiedBriefingPermKeys.add(permKey);
-        this.notifiedHostPermKeys.add(permKey);
+        this.addHostPermKey(this.threadKey(item.host_id, item.agent_id), permKey);
         const prefs = getPrefsForHost(item.host_id);
         const viewed = isConversationVisiblyFocused(ctx, item.host_id, item.agent_id);
         if (prefs.enabled && prefs.notify_permission_required && !viewed) {
@@ -1042,10 +1072,19 @@ export class OrbitNotificationEngine {
     }
 
     this.hasBriefingBaseline = true;
-    const prevBriefingKeys = Array.from(this.notifiedBriefingPermKeys.values());
-    for (let i = 0; i < prevBriefingKeys.length; i += 1) {
-      if (!activePermKeys.has(prevBriefingKeys[i])) {
-        this.notifiedBriefingPermKeys.delete(prevBriefingKeys[i]);
+    if (this.notifiedBriefingPermKeys.size > 0) {
+      if (activePermKeys.size === 0) {
+        this.notifiedBriefingPermKeys.clear();
+      } else {
+        const stalePermKeys: string[] = [];
+        this.notifiedBriefingPermKeys.forEach((permKey: string): void => {
+          if (!activePermKeys.has(permKey)) {
+            stalePermKeys.push(permKey);
+          }
+        });
+        for (let i = 0; i < stalePermKeys.length; i += 1) {
+          this.notifiedBriefingPermKeys.delete(stalePermKeys[i]);
+        }
       }
     }
 
@@ -1053,50 +1092,58 @@ export class OrbitNotificationEngine {
     // (a) a strictly newer non-error worker state for that agent in missions/other_active, OR
     // (b) an error previously tracked in Briefing's `needs_you` has disappeared from `needs_you`
     //     without any stale worker entry contradicting recovery (independent of stale HostDetail).
-    const allErrorKeys = Array.from(this.errorEpisodeByKey.keys());
-    for (let i = 0; i < allErrorKeys.length; i += 1) {
-      const errKey = allErrorKeys[i];
-      const ep = this.errorEpisodeByKey.get(errKey);
-      if (ep === undefined || !ep.inError || currentBriefingErrorKeys.has(errKey)) {
-        continue;
-      }
-      const workerState = briefingWorkerStateByKey.get(errKey);
-      const workerMs = briefingWorkerUpdatedMsByKey.get(errKey) ?? 0;
-      const errRefMs = Math.max(ep.errorBriefingMs, ep.errorUpdatedAtMs);
-      let briefingRecovered = false;
-      let recoveredMs = ep.recoveredAtMs;
-
-      if (workerState !== undefined) {
-        if (workerState !== 'error') {
-          const isStrictlyNewerWorker =
-            errRefMs === 0 || (workerMs > 0 && workerMs > errRefMs);
-          if (isStrictlyNewerWorker) {
-            briefingRecovered = true;
-            recoveredMs = Math.max(recoveredMs, workerMs);
-          }
+    if (this.activeErrorKeys.size > 0) {
+      const recoveredErrorKeys: string[] = [];
+      this.activeErrorKeys.forEach((errKey: string): void => {
+        const ep = this.errorEpisodeByKey.get(errKey);
+        if (ep === undefined || !ep.inError) {
+          recoveredErrorKeys.push(errKey);
+          return;
         }
-      } else if (this.activeBriefingErrorKeys.has(errKey)) {
-        // Error was previously reported in Briefing `needs_you` and is now gone from Briefing.
-        briefingRecovered = true;
-      }
+        if (currentBriefingErrorKeys.has(errKey)) {
+          return;
+        }
+        const workerState = briefingWorkerStateByKey.get(errKey);
+        const workerMs = briefingWorkerUpdatedMsByKey.get(errKey) ?? 0;
+        const errRefMs = Math.max(ep.errorBriefingMs, ep.errorUpdatedAtMs);
+        let briefingRecovered = false;
+        let recoveredMs = ep.recoveredAtMs;
 
-      if (briefingRecovered) {
-        this.errorEpisodeByKey.set(errKey, {
-          inError: false,
-          notified: false,
-          updatedAtMs: Math.max(ep.updatedAtMs, recoveredMs),
-          latestSeq: ep.latestSeq,
-          errorUpdatedAtMs: 0,
-          errorBriefingMs: 0,
-          errorSeq: 0,
-          minHostSeqForRecovery: 0,
-          minHostMsForRecovery: 0,
-          recoveredAtMs: recoveredMs,
-          recoveredByBriefing: true,
-          lastErrorSeq: ep.lastErrorSeq,
-          lastErrorUpdatedAtMs: ep.lastErrorUpdatedAtMs
-        });
-        this.agentErrorSigByKey.delete(errKey);
+        if (workerState !== undefined) {
+          if (workerState !== 'error') {
+            const isStrictlyNewerWorker =
+              errRefMs === 0 || (workerMs > 0 && workerMs > errRefMs);
+            if (isStrictlyNewerWorker) {
+              briefingRecovered = true;
+              recoveredMs = Math.max(recoveredMs, workerMs);
+            }
+          }
+        } else if (this.activeBriefingErrorKeys.has(errKey)) {
+          // Error was previously reported in Briefing `needs_you` and is now gone from Briefing.
+          briefingRecovered = true;
+        }
+
+        if (briefingRecovered) {
+          this.errorEpisodeByKey.set(errKey, {
+            inError: false,
+            notified: false,
+            updatedAtMs: Math.max(ep.updatedAtMs, recoveredMs),
+            latestSeq: ep.latestSeq,
+            errorUpdatedAtMs: 0,
+            errorBriefingMs: 0,
+            errorSeq: 0,
+            minHostSeqForRecovery: 0,
+            minHostMsForRecovery: 0,
+            recoveredAtMs: recoveredMs,
+            recoveredByBriefing: true,
+            lastErrorSeq: ep.lastErrorSeq,
+            lastErrorUpdatedAtMs: ep.lastErrorUpdatedAtMs
+          });
+          recoveredErrorKeys.push(errKey);
+        }
+      });
+      for (let i = 0; i < recoveredErrorKeys.length; i += 1) {
+        this.activeErrorKeys.delete(recoveredErrorKeys[i]);
       }
     }
     this.activeBriefingErrorKeys.clear();

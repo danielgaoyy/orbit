@@ -3,7 +3,8 @@ import { UIContext, UIUtils } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import {
   OrbitSentImagePreviewMeta,
-  recordRecentSentTurnImages
+  recordRecentSentTurnImages,
+  trimPromptImageCache
 } from '../components/stage/OrbitPromptImageCache';
 import {
   AcpAgentAvailabilityDto,
@@ -189,6 +190,8 @@ import {
   resolveOrbitPalette
 } from '../theme/OrbitTokens';
 import { OrbitDiagramSvgCache } from '../components/stage/DiagramSvgCache';
+import { trimDiagramMemCache } from '../components/stage/DiagramBlockView';
+import { clearStyledTextCaches } from '../components/stage/OrbitStyledTextCache';
 import {
   buildDiagramLightboxHtml,
   buildMathLightboxHtml
@@ -2599,6 +2602,9 @@ export class OrbitHarmonyStore {
       if (linkNavSeq === this.navigationSeq) {
         this.handleDeepLinkUri(uri, evKind, reqId, seq);
       }
+      // Pre-warm remaining paired hosts after the deep-link target host starts loading
+      // so cold-start deep links never issue a duplicate `hostDetailJsonAsync` for TARGET.
+      this.fleetStore.ensureAllHostsDetailsAsync();
     }
     if (this.pendingReplayFramesJson.length > 0) {
       const rHost = this.pendingReplayHostId;
@@ -3012,6 +3018,9 @@ export class OrbitHarmonyStore {
   public onMemoryPressure(): void {
     this.stageStore.trimBackgroundCaches();
     OrbitDiagramSvgCache.getInstance().trimOnMemoryPressure();
+    trimDiagramMemCache(8);
+    trimPromptImageCache();
+    clearStyledTextCaches();
     this.diagramRenderCache.clear();
     this.diagramRenderOrder = [];
     if (!this.showGitDiffSheet && !this.showInlineDiffInspector) {
@@ -4124,7 +4133,9 @@ export class OrbitHarmonyStore {
     } else {
       this.refreshSidebarAsync();
     }
-    this.fleetStore.ensureAllHostsDetailsAsync();
+    if (!hasValidPendingDeepLink) {
+      this.fleetStore.ensureAllHostsDetailsAsync();
+    }
     this.personalAgentStore.refreshBriefing(false);
     if (this.pushToken.length > 0) {
       this.syncPushTokenToAllHosts(false);
@@ -12772,6 +12783,22 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
+  public openContextOccupancySheet(): void {
+    if (
+      this.isNewSessionDraft ||
+      this.selectedHostId.length === 0 ||
+      this.selectedAgentId.length === 0
+    ) {
+      return;
+    }
+    this.shellStore.openModal({
+      kind: 'context_occupancy',
+      hostId: this.selectedHostId,
+      agentId: this.selectedAgentId
+    });
+    this.triggerHapticPreset('selection');
+  }
+
   // 18. Side Panel Tab Openers & Strictly Scoped Data-Isolation Helpers (PR-4)
   // Every scoped helper below reads ONLY its explicit `hostId`/`agentId`/`cwd`/`path` arguments
   // and NEVER falls back to global `this.selectedHostId` or `this.activeCwd`.
@@ -18212,7 +18239,6 @@ export class OrbitHarmonyStore {
   public openMathLightbox(tex: string, mathMl: string, isDark: boolean): number {
     const presentationId = this.shellStore.openModal({
       kind: 'diagram_viewer',
-      title: 'Formula',
       diagramSource: tex,
       diagramSvg: '',
       lightboxContentKind: 'math',

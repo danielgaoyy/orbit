@@ -738,6 +738,153 @@ export function projectTurnToStageRows(
   return out;
 }
 
+const ROW_SPLICE_CHUNK_SIZE: number = 1024;
+
+/**
+ * Inserts `items` into `target` at `startIndex` in bounded chunks to prevent call-stack
+ * overflow (`RangeError`) on very large un-windowed conversations.
+ */
+export function spliceInsertStageRows(
+  target: OrbitStageRow[],
+  startIndex: number,
+  items: OrbitStageRow[]
+): void {
+  const count = items.length;
+  if (count === 0) {
+    return;
+  }
+  if (count <= ROW_SPLICE_CHUNK_SIZE) {
+    target.splice(startIndex, 0, ...items);
+    return;
+  }
+  for (let offset = 0; offset < count; offset += ROW_SPLICE_CHUNK_SIZE) {
+    const end = Math.min(offset + ROW_SPLICE_CHUNK_SIZE, count);
+    const chunk: OrbitStageRow[] = items.slice(offset, end);
+    target.splice(startIndex + offset, 0, ...chunk);
+  }
+}
+
+/**
+ * Unified two-ended diff reconciling `target[startOffset..]` in-place against `nextSuffix`.
+ * Computes `commonPrefix` FIRST, then `commonSuffix` bounded by `minLen - commonPrefix`, so a
+ * mid-list insertion or `md_plain -> md_rich` promotion above an unchanged trailing row never
+ * tears down the preceding prefix. Retained live `target` instances are written back into
+ * `nextSuffix` so callers (e.g. `OrbitStageSession.cachedTurnRows`) keep aliasing live rows.
+ */
+export function reconcileStageRowsSuffixInPlace(
+  target: OrbitStageRow[],
+  startOffset: number,
+  nextSuffix: OrbitStageRow[],
+  dataSource?: OrbitStageRowsDataSource
+): void {
+  const base = Math.max(0, Math.min(startOffset, target.length));
+  const targetLen = target.length - base;
+  const nextLen = nextSuffix.length;
+  const minLen = Math.min(targetLen, nextLen);
+
+  // 1. Common prefix first (covers ~95% of streaming text deltas in a single pass).
+  let commonPrefix = 0;
+  while (commonPrefix < minLen) {
+    const existingRow = target[base + commonPrefix];
+    const nextRow = nextSuffix[commonPrefix];
+    if (existingRow.rowKey !== nextRow.rowKey || existingRow.kind !== nextRow.kind) {
+      break;
+    }
+    if (existingRow !== nextRow) {
+      existingRow.syncFrom(nextRow);
+      nextSuffix[commonPrefix] = existingRow;
+    }
+    commonPrefix += 1;
+  }
+
+  if (commonPrefix === targetLen && commonPrefix === nextLen) {
+    return;
+  }
+
+  // 2. Common suffix bounded by `minLen - commonPrefix` (handles pure head prepends,
+  // Turn-0 boundary merges, and mid-list edits above unchanged trailing rows).
+  const maxSuffix = minLen - commonPrefix;
+  let commonSuffix = 0;
+  while (commonSuffix < maxSuffix) {
+    const existingRow = target[target.length - 1 - commonSuffix];
+    const nextIdx = nextLen - 1 - commonSuffix;
+    const nextRow = nextSuffix[nextIdx];
+    if (existingRow.rowKey !== nextRow.rowKey || existingRow.kind !== nextRow.kind) {
+      break;
+    }
+    if (existingRow !== nextRow) {
+      existingRow.syncFrom(nextRow);
+      nextSuffix[nextIdx] = existingRow;
+    }
+    commonSuffix += 1;
+  }
+
+  // 3. Reconcile strictly the minimal middle span `[base + commonPrefix, target.length - commonSuffix)`.
+  const oldMidStart = base + commonPrefix;
+  const oldMidEnd = target.length - commonSuffix;
+  const oldMidCount = oldMidEnd - oldMidStart;
+  const nextMidStart = commonPrefix;
+  const nextMidEnd = nextLen - commonSuffix;
+  const newMidCount = nextMidEnd - nextMidStart;
+
+  if (oldMidCount === 0 && newMidCount === 0) {
+    return;
+  }
+
+  if (newMidCount === 0) {
+    target.splice(oldMidStart, oldMidCount);
+    if (dataSource !== undefined) {
+      dataSource.notifyDelete(oldMidStart, oldMidCount);
+    }
+    return;
+  }
+
+  if (oldMidCount === 0) {
+    const midInsert: OrbitStageRow[] = (nextMidStart === 0 && nextMidEnd === nextLen)
+      ? nextSuffix
+      : nextSuffix.slice(nextMidStart, nextMidEnd);
+    spliceInsertStageRows(target, oldMidStart, midInsert);
+    if (dataSource !== undefined) {
+      dataSource.notifyAdd(oldMidStart, midInsert.length);
+    }
+    return;
+  }
+
+  const existingMidMap: Map<string, OrbitStageRow> = new Map<string, OrbitStageRow>();
+  for (let i = oldMidStart; i < oldMidEnd; i++) {
+    const row = target[i];
+    const key = `${row.rowKey}#${row.kind}`;
+    if (!existingMidMap.has(key)) {
+      existingMidMap.set(key, row);
+    }
+  }
+  const midInsert: OrbitStageRow[] = [];
+  for (let i = nextMidStart; i < nextMidEnd; i++) {
+    const candidate = nextSuffix[i];
+    const key = `${candidate.rowKey}#${candidate.kind}`;
+    const reused = existingMidMap.get(key);
+    if (reused !== undefined) {
+      existingMidMap.delete(key);
+      if (reused !== candidate) {
+        reused.syncFrom(candidate);
+        nextSuffix[i] = reused;
+      }
+      midInsert.push(reused);
+    } else {
+      midInsert.push(candidate);
+    }
+  }
+
+  target.splice(oldMidStart, oldMidCount);
+  if (dataSource !== undefined) {
+    dataSource.notifyDelete(oldMidStart, oldMidCount);
+  }
+  spliceInsertStageRows(target, oldMidStart, midInsert);
+  if (dataSource !== undefined) {
+    dataSource.notifyAdd(oldMidStart, midInsert.length);
+  }
+}
+
 /**
  * Reconciles `target` (`@Trace stageRows`) in-place against `next` and emits exact minimal
  * `DataOperationType.ADD` / `DELETE` notifications to `dataSource` (when provided) so ArkUI
@@ -749,139 +896,5 @@ export function reconcileStageRowsInPlace(
   next: OrbitStageRow[],
   dataSource?: OrbitStageRowsDataSource
 ): void {
-  // Fast-path: identical key & kind sequence (covers ~95% of streaming text deltas!)
-  if (target.length === next.length) {
-    let allSameStructure = true;
-    for (let i = 0; i < target.length; i++) {
-      if (target[i].rowKey !== next[i].rowKey || target[i].kind !== next[i].kind) {
-        allSameStructure = false;
-        break;
-      }
-    }
-    if (allSameStructure) {
-      for (let i = 0; i < target.length; i++) {
-        if (target[i] !== next[i]) {
-          target[i].syncFrom(next[i]);
-        }
-      }
-      return;
-    }
-  }
-
-  // Fast-path: pure head prepend (loadOlder history pagination) — single atomic splice(0, 0, ...)
-  if (next.length > target.length && target.length > 0) {
-    const delta = next.length - target.length;
-    let tailMatches = true;
-    for (let i = 0; i < target.length; i++) {
-      if (
-        target[i].rowKey !== next[i + delta].rowKey ||
-        target[i].kind !== next[i + delta].kind
-      ) {
-        tailMatches = false;
-        break;
-      }
-    }
-    if (tailMatches) {
-      for (let i = 0; i < target.length; i++) {
-        const nextRow = next[i + delta];
-        if (target[i] !== nextRow) {
-          target[i].syncFrom(nextRow);
-        }
-      }
-      const headSlice: OrbitStageRow[] = next.slice(0, delta);
-      target.splice(0, 0, ...headSlice);
-      if (dataSource !== undefined) {
-        dataSource.notifyAdd(0, delta);
-      }
-      return;
-    }
-  }
-
-  // Fast-path: head replacement/prepend preserving common suffix (e.g. Turn 0 boundary merge)
-  if (target.length > 0 && next.length > 0) {
-    let commonSuffix = 0;
-    const minLen = Math.min(target.length, next.length);
-    while (
-      commonSuffix < minLen &&
-      target[target.length - 1 - commonSuffix].rowKey ===
-        next[next.length - 1 - commonSuffix].rowKey &&
-      target[target.length - 1 - commonSuffix].kind ===
-        next[next.length - 1 - commonSuffix].kind
-    ) {
-      commonSuffix += 1;
-    }
-    if (commonSuffix > 0 && commonSuffix < Math.max(target.length, next.length)) {
-      const oldHeadCount = target.length - commonSuffix;
-      const newHeadCount = next.length - commonSuffix;
-      // Only take head-suffix path when head actually changed and suffix covers a real tail.
-      if (oldHeadCount > 0 || newHeadCount > 0) {
-        for (let k = 0; k < commonSuffix; k++) {
-          const existingRow = target[target.length - 1 - k];
-          const nextRow = next[next.length - 1 - k];
-          if (existingRow !== nextRow) {
-            existingRow.syncFrom(nextRow);
-          }
-        }
-        if (oldHeadCount > 0) {
-          target.splice(0, oldHeadCount);
-          if (dataSource !== undefined) {
-            dataSource.notifyDelete(0, oldHeadCount);
-          }
-        }
-        if (newHeadCount > 0) {
-          const headInsert: OrbitStageRow[] = next.slice(0, newHeadCount);
-          target.splice(0, 0, ...headInsert);
-          if (dataSource !== undefined) {
-            dataSource.notifyAdd(0, newHeadCount);
-          }
-        }
-        return;
-      }
-    }
-  }
-
-  // Fast-path: common prefix preserved (streaming appends new blocks / turns at tail)
-  let commonPrefix = 0;
-  const minLen = Math.min(target.length, next.length);
-  while (
-    commonPrefix < minLen &&
-    target[commonPrefix].rowKey === next[commonPrefix].rowKey &&
-    target[commonPrefix].kind === next[commonPrefix].kind
-  ) {
-    if (target[commonPrefix] !== next[commonPrefix]) {
-      target[commonPrefix].syncFrom(next[commonPrefix]);
-    }
-    commonPrefix += 1;
-  }
-
-  const tailInsert: OrbitStageRow[] = [];
-  const existingTailMap: Map<string, OrbitStageRow> = new Map<string, OrbitStageRow>();
-  for (let i = commonPrefix; i < target.length; i++) {
-    existingTailMap.set(`${target[i].rowKey}#${target[i].kind}`, target[i]);
-  }
-  for (let i = commonPrefix; i < next.length; i++) {
-    const candidate = next[i];
-    const reused = existingTailMap.get(`${candidate.rowKey}#${candidate.kind}`);
-    if (reused !== undefined) {
-      if (reused !== candidate) {
-        reused.syncFrom(candidate);
-      }
-      tailInsert.push(reused);
-    } else {
-      tailInsert.push(candidate);
-    }
-  }
-  const deleteCount = target.length - commonPrefix;
-  if (deleteCount > 0) {
-    target.splice(commonPrefix, deleteCount);
-    if (dataSource !== undefined) {
-      dataSource.notifyDelete(commonPrefix, deleteCount);
-    }
-  }
-  if (tailInsert.length > 0) {
-    target.splice(commonPrefix, 0, ...tailInsert);
-    if (dataSource !== undefined) {
-      dataSource.notifyAdd(commonPrefix, tailInsert.length);
-    }
-  }
+  reconcileStageRowsSuffixInPlace(target, 0, next, dataSource);
 }

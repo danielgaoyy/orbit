@@ -12,6 +12,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,34 +23,49 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,7 +75,6 @@ import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitScopedOutcome
 import dev.orbit.android.store.isAsyncWorkRunning
-import dev.orbit.android.store.isBackgroundWaiting
 import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.store.isTimerWaiting
 import dev.orbit.android.store.updateWorkspaceBoardCas
@@ -74,14 +89,29 @@ import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.assignOrbitSubagentAvatars
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
+import uniffi.orbit_ffi_uniffi.FfiRichBlock
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceBoardSnapshot
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceEvent
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceEventKind
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceSummary
 import uniffi.orbit_ffi_uniffi.parseMarkdownPreview
 import java.util.concurrent.ConcurrentHashMap
+
+private const val DRAFT_PERSIST_DEBOUNCE_MS = 300L
+
+@Immutable
+private data class BoardStoreProjection(
+    val selectedHostId: String,
+    val boardCasSupported: Boolean,
+)
 
 internal data class WorkspaceBoardCasDraft(
     val content: String,
@@ -135,12 +165,32 @@ fun WorkspaceBoardSheet(
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val resolvedStore = rememberAmbientOrbitStore(store)
-    val storeUi = resolvedStore?.state?.collectAsStateWithLifecycle()?.value
-    val activeHostId = storeUi?.selectedHostId.orEmpty()
-    val boardCasSupported = storeUi?.selectedHost?.boardCasSupported == true
+
+    // Narrow projection so unrelated agent streaming updates never recompose the sheet (`A23-10`)
+    val initialProjection = remember(resolvedStore) {
+        val snap = resolvedStore?.state?.value
+        BoardStoreProjection(
+            selectedHostId = snap?.selectedHostId.orEmpty(),
+            boardCasSupported = snap?.selectedHost?.boardCasSupported == true,
+        )
+    }
+    val storeProjection by remember(resolvedStore) {
+        resolvedStore?.state
+            ?.map { ui ->
+                BoardStoreProjection(
+                    selectedHostId = ui.selectedHostId.orEmpty(),
+                    boardCasSupported = ui.selectedHost?.boardCasSupported == true,
+                )
+            }
+            ?.distinctUntilChanged()
+            ?: flowOf(BoardStoreProjection("", false))
+    }.collectAsStateWithLifecycle(initialValue = initialProjection)
+    val activeHostId = storeProjection.selectedHostId
+    val boardCasSupported = storeProjection.boardCasSupported
 
     var selectedWorkspaceId by remember(initialWorkspaceId) {
         mutableStateOf(
@@ -182,6 +232,12 @@ fun WorkspaceBoardSheet(
     val conflictEvents = remember(events) {
         events.filter { it.kind == FfiWorkspaceEventKind.CONFLICT_WARNING }
     }
+    val recentConflictEvents = remember(conflictEvents) {
+        conflictEvents.takeLast(5)
+    }
+    val recentTimelineEvents = remember(events) {
+        events.asReversed().take(25)
+    }
 
     var isEditingGoal by remember(activeHostId, selectedWorkspaceId) { mutableStateOf(false) }
     var goalDraft by remember(activeHostId, selectedWorkspaceId) {
@@ -207,6 +263,7 @@ fun WorkspaceBoardSheet(
     var casConflictRevision by remember(activeHostId, selectedWorkspaceId) { mutableStateOf<ULong?>(null) }
     var casConflictRemoteContent by remember(activeHostId, selectedWorkspaceId) { mutableStateOf("") }
     var draftIndicatorTick by remember(activeHostId, selectedWorkspaceId) { mutableLongStateOf(0L) }
+    var showDiscardBoardDialog by remember(activeHostId, selectedWorkspaceId) { mutableStateOf(false) }
 
     var isTimelineExpanded by remember { mutableStateOf(false) }
     var showAddPeerForm by remember(selectedWorkspaceId) { mutableStateOf(false) }
@@ -221,6 +278,29 @@ fun WorkspaceBoardSheet(
         val wsId = selectedWorkspaceId ?: return@remember false
         val saved = WorkspaceBoardDraftStore.get(activeHostId, wsId)
         saved != null && saved.content != board?.content.orEmpty()
+    }
+
+    // Off-main-thread UniFFI Markdown preview parsing, preserving prior blocks across same-workspace updates (`A23-10`)
+    val rawBoardPreview = remember(board?.content) { board?.content?.trim().orEmpty() }
+    val lastParsedWorkspaceId = remember { mutableStateOf(selectedWorkspaceId) }
+    val parsedBoardBlocks by produceState(
+        initialValue = emptyList<FfiRichBlock>(),
+        key1 = selectedWorkspaceId,
+        key2 = rawBoardPreview,
+        key3 = isEditingBoard,
+    ) {
+        if (lastParsedWorkspaceId.value != selectedWorkspaceId) {
+            lastParsedWorkspaceId.value = selectedWorkspaceId
+            value = emptyList()
+        }
+        if (isEditingBoard) return@produceState
+        if (rawBoardPreview.isEmpty()) {
+            value = emptyList()
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            runCatching { parseMarkdownPreview(rawBoardPreview, false) }.getOrDefault(emptyList())
+        }
     }
 
     LaunchedEffect(selectedWorkspaceId) {
@@ -240,7 +320,15 @@ fun WorkspaceBoardSheet(
         }
     }
 
-    // Persist unfinished draft (content + original baseRevision) ONLY on actual sheet dispose or
+    // Debounced draft persistence during active editing (no per-keystroke full-board diff or indicator churn, `A23-10`)
+    LaunchedEffect(isEditingBoard, activeHostId, selectedWorkspaceId, boardDraft, editBaseRevision) {
+        val wsId = selectedWorkspaceId ?: return@LaunchedEffect
+        if (!isEditingBoard) return@LaunchedEffect
+        delay(DRAFT_PERSIST_DEBOUNCE_MS)
+        WorkspaceBoardDraftStore.put(activeHostId, wsId, boardDraft, editBaseRevision)
+    }
+
+    // Persist unfinished draft (content + original baseRevision) immediately on actual sheet dispose or
     // workspace/host switch, reading the LIVE editing state so Save/Cancel clears are never resurrected (`H-43`, `P1-4`).
     DisposableEffect(activeHostId, selectedWorkspaceId) {
         onDispose {
@@ -268,12 +356,28 @@ fun WorkspaceBoardSheet(
         boardSaveError = null
         casConflictRevision = null
         casConflictRemoteContent = ""
+        showDiscardBoardDialog = false
         isEditingBoard = true
+        draftIndicatorTick += 1L
         haptics.perform(OrbitHapticTier.SELECTION)
+    }
+
+    fun confirmCancelBoardEdit(wsId: String) {
+        keyboardController?.hide()
+        showDiscardBoardDialog = false
+        WorkspaceBoardDraftStore.clear(activeHostId, wsId)
+        draftIndicatorTick += 1L
+        isEditingBoard = false
+        casConflictRevision = null
+        casConflictRemoteContent = ""
+        boardSaveError = null
+        boardDraft = board?.content.orEmpty()
+        editBaseRevision = board?.revision ?: workspace?.boardRevision ?: 0uL
     }
 
     fun submitBoardSave(wsId: String, forceOverwrite: Boolean) {
         if (isSavingBoard) return
+        keyboardController?.hide()
         val activeStore = resolvedStore
         val originHostId = activeHostId
         val draftToSave = boardDraft
@@ -348,6 +452,57 @@ fun WorkspaceBoardSheet(
         }
     }
 
+    // Discard confirmation dialog when cancelling modified BOARD.md draft (`A23-08`)
+    if (showDiscardBoardDialog && workspace != null) {
+        val targetWorkspaceId = workspace.workspaceId
+        AlertDialog(
+            onDismissRequest = { showDiscardBoardDialog = false },
+            containerColor = colors.surfaceOverlay,
+            title = {
+                Text(
+                    text = stringResource(R.string.w2_tools_git_discard_title),
+                    style = typography.bodySemiBold,
+                    color = colors.fgPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.w2_tools_board_unsaved_draft),
+                    style = typography.subhead,
+                    color = colors.fgSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        haptics.perform(OrbitHapticTier.WARNING)
+                        confirmCancelBoardEdit(targetWorkspaceId)
+                    },
+                ) {
+                    Text(
+                        text = stringResource(R.string.w2_tools_git_discard),
+                        style = typography.subheadSemiBold,
+                        color = colors.dangerRemoved,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardBoardDialog = false }) {
+                    Text(
+                        text = stringResource(R.string.nav_cancel),
+                        style = typography.subheadMedium,
+                        color = colors.fgSecondary,
+                    )
+                }
+            },
+        )
+    }
+
+    val headerIconColors = IconButtonDefaults.filledTonalIconButtonColors(
+        containerColor = colors.tonalContainer,
+        contentColor = colors.fgSecondary,
+    )
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -361,12 +516,12 @@ fun WorkspaceBoardSheet(
                 .imePadding()
                 .navigationBarsPadding(),
         ) {
-            // Clean Single-Bar Header
+            // Clean Single-Bar Header with native Material 3 48dp touch targets (`A23-08`)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = OrbitSpacing.lg)
-                    .padding(bottom = OrbitSpacing.sm),
+                    .padding(bottom = OrbitSpacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             ) {
@@ -384,47 +539,43 @@ fun WorkspaceBoardSheet(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (selectedWorkspaceId != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill, CircleShape)
-                            .clickable {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (selectedWorkspaceId != null) {
+                        FilledTonalIconButton(
+                            onClick = {
                                 haptics.perform(OrbitHapticTier.SELECTION)
                                 selectedWorkspaceId?.let { onFetchBoardAndEvents(it) }
                             },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.RefreshCw,
-                            contentDescription = stringResource(R.string.nav_refresh),
-                            tint = colors.fgSecondary,
-                            size = 15.dp,
-                        )
+                            shape = CircleShape,
+                            colors = headerIconColors,
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.RefreshCw,
+                                contentDescription = stringResource(R.string.nav_refresh),
+                                tint = colors.fgSecondary,
+                                size = 16.dp,
+                            )
+                        }
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable {
+                    FilledTonalIconButton(
+                        onClick = {
                             haptics.perform(OrbitHapticTier.SELECTION)
                             onDismiss()
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.nav_close),
-                        tint = colors.fgSecondary,
-                        size = 16.dp,
-                    )
+                        shape = CircleShape,
+                        colors = headerIconColors,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.X,
+                            contentDescription = stringResource(R.string.nav_close),
+                            tint = colors.fgSecondary,
+                            size = 16.dp,
+                        )
+                    }
                 }
             }
 
-            // Optional Workspace selector strip when >1 workspace exists
+            // Optional Workspace selector strip using native M3 FilterChip (`A23-08`)
             if (workspaces.size > 1) {
                 Row(
                     modifier = Modifier
@@ -432,27 +583,41 @@ fun WorkspaceBoardSheet(
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs),
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     workspaces.forEach { ws ->
                         val active = ws.workspaceId == selectedWorkspaceId
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (active) colors.primary else colors.elevated, CircleShape)
-                                .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                                .clickable {
-                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                    selectedWorkspaceId = ws.workspaceId
-                                }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = ws.title.ifBlank { OrbitFormatters.shortPath(ws.cwd) },
-                                style = typography.metaSemiBold,
-                                color = if (active) colors.onPrimary else colors.fgSecondary,
-                                maxLines = 1,
-                            )
-                        }
+                        FilterChip(
+                            selected = active,
+                            onClick = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                selectedWorkspaceId = ws.workspaceId
+                            },
+                            shape = CircleShape,
+                            label = {
+                                Text(
+                                    text = ws.title.ifBlank { OrbitFormatters.shortPath(ws.cwd) },
+                                    style = typography.metaSemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 200.dp),
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = colors.elevated,
+                                labelColor = colors.fgSecondary,
+                                selectedContainerColor = colors.primary,
+                                selectedLabelColor = colors.onPrimary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = active,
+                                borderColor = colors.hairline,
+                                selectedBorderColor = colors.primary,
+                                borderWidth = OrbitSpacing.hairline,
+                                selectedBorderWidth = OrbitSpacing.hairline,
+                            ),
+                        )
                     }
                 }
             }
@@ -481,6 +646,7 @@ fun WorkspaceBoardSheet(
                             text = stringResource(R.string.w2_tools_board_no_workspace_title),
                             style = typography.bodySemiBold,
                             color = colors.fgPrimary,
+                            textAlign = TextAlign.Center,
                         )
                         Text(
                             text = stringResource(R.string.w2_tools_board_no_workspace_body),
@@ -491,6 +657,7 @@ fun WorkspaceBoardSheet(
                     }
                 }
             } else {
+                val liveBoardRevision = board?.revision ?: workspace.boardRevision
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
@@ -499,7 +666,7 @@ fun WorkspaceBoardSheet(
                     verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
                 ) {
                     // 1. Workspace Header Card
-                    item(key = "ws_header") {
+                    item(key = "ws_header", contentType = "ws_header") {
                         OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                 Text(
@@ -519,7 +686,7 @@ fun WorkspaceBoardSheet(
                                     )
                                     BoardStatChip(
                                         iconRes = OrbitLucideIcons.FileText,
-                                        label = "v${board?.revision ?: workspace.boardRevision}",
+                                        label = "v$liveBoardRevision",
                                     )
                                     workspace.gitBranch?.takeIf { it.isNotBlank() }?.let { branch ->
                                         BoardStatChip(
@@ -533,12 +700,13 @@ fun WorkspaceBoardSheet(
                     }
 
                     // 2. Editable Mission Goal Card
-                    item(key = "mission_goal") {
+                    item(key = "mission_goal", contentType = "mission_goal") {
                         OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                 ) {
                                     OrbitLucideIcon(
                                         iconRes = OrbitLucideIcons.Target,
@@ -546,59 +714,60 @@ fun WorkspaceBoardSheet(
                                         tint = colors.fgMuted,
                                         size = 14.dp,
                                     )
-                                    Spacer(modifier = Modifier.size(6.dp))
                                     Text(
                                         text = stringResource(R.string.w2_tools_board_goal_section),
                                         style = typography.metaSemiBold,
                                         color = colors.fgMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Text(
-                                        text = stringResource(
+                                    BoardSectionActionButton(
+                                        label = stringResource(
                                             if (isEditingGoal) R.string.nav_save else R.string.w2_tools_board_edit,
                                         ),
-                                        style = typography.metaSemiBold,
-                                        color = colors.primary,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.ACTION)
-                                                if (isEditingGoal) {
-                                                    onUpdateGoal(workspace.workspaceId, goalDraft.trim())
-                                                    isEditingGoal = false
-                                                } else {
-                                                    goalDraft = workspace.missionGoal.orEmpty()
-                                                    isEditingGoal = true
-                                                }
+                                        contentColor = colors.primary,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.ACTION)
+                                            if (isEditingGoal) {
+                                                keyboardController?.hide()
+                                                onUpdateGoal(workspace.workspaceId, goalDraft.trim())
+                                                isEditingGoal = false
+                                            } else {
+                                                goalDraft = workspace.missionGoal.orEmpty()
+                                                isEditingGoal = true
                                             }
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        },
                                     )
                                 }
 
                                 if (isEditingGoal) {
-                                    Box(
+                                    val goalShape = RoundedCornerShape(10.dp)
+                                    BasicTextField(
+                                        value = goalDraft,
+                                        onValueChange = { goalDraft = it },
+                                        textStyle = typography.subhead.copy(color = colors.fgPrimary),
+                                        cursorBrush = SolidColor(colors.primary),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(colors.code)
-                                            .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(10.dp))
+                                            .heightIn(min = 64.dp)
+                                            .clip(goalShape)
+                                            .background(colors.code, goalShape)
+                                            .border(OrbitSpacing.hairline, colors.borderDefault, goalShape)
                                             .padding(10.dp),
-                                    ) {
-                                        if (goalDraft.isEmpty()) {
-                                            Text(
-                                                text = stringResource(R.string.w2_tools_board_goal_placeholder),
-                                                style = typography.subhead,
-                                                color = colors.fgMuted,
-                                            )
-                                        }
-                                        BasicTextField(
-                                            value = goalDraft,
-                                            onValueChange = { goalDraft = it },
-                                            textStyle = typography.subhead.copy(color = colors.fgPrimary),
-                                            cursorBrush = SolidColor(colors.primary),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
+                                        decorationBox = { inner ->
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                if (goalDraft.isEmpty()) {
+                                                    Text(
+                                                        text = stringResource(R.string.w2_tools_board_goal_placeholder),
+                                                        style = typography.subhead,
+                                                        color = colors.fgMuted,
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        },
+                                    )
                                 } else {
                                     val goalText = workspace.missionGoal?.trim().orEmpty()
                                     Text(
@@ -612,14 +781,14 @@ fun WorkspaceBoardSheet(
                     }
 
                     // 3. File Conflict Radar (conditional)
-                    if (conflictEvents.isNotEmpty()) {
-                        item(key = "conflict_radar") {
+                    if (recentConflictEvents.isNotEmpty()) {
+                        item(key = "conflict_radar", contentType = "conflict_radar") {
                             val warnShape = RoundedCornerShape(14.dp)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(warnShape)
-                                    .background(colors.warning.copy(alpha = if (colors.isDark) 0.14f else 0.08f), warnShape)
+                                    .background(colors.warningBg, warnShape)
                                     .border(OrbitSpacing.hairline, colors.warning.copy(alpha = 0.4f), warnShape)
                                     .padding(OrbitSpacing.md),
                                 verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
@@ -636,11 +805,11 @@ fun WorkspaceBoardSheet(
                                     )
                                     Text(
                                         text = stringResource(R.string.w2_tools_board_conflict_radar, conflictEvents.size),
-                                        style = typography.subheadSemiBold,
+                                        style = typography.subheadSemiBold.copy(fontFeatureSettings = "tnum"),
                                         color = colors.warning,
                                     )
                                 }
-                                conflictEvents.takeLast(5).forEach { ev ->
+                                recentConflictEvents.forEach { ev ->
                                     Text(
                                         text = ev.summary,
                                         style = typography.meta,
@@ -652,7 +821,7 @@ fun WorkspaceBoardSheet(
                     }
 
                     // 4. Shared Blackboard (`BOARD.md`) Optimistic CAS Viewer + Editor (`H-43`)
-                    item(key = "shared_board_cas") {
+                    item(key = "shared_board_cas", contentType = "shared_board_cas") {
                         OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                 Row(
@@ -674,84 +843,141 @@ fun WorkspaceBoardSheet(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    if (!isEditingBoard && hasSurvivingDraft) {
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(colors.warning.copy(alpha = 0.16f), CircleShape)
-                                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    if (isEditingBoard) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                         ) {
-                                            Text(
-                                                text = stringResource(R.string.w2_tools_board_unsaved_draft),
-                                                style = typography.metaMedium,
-                                                color = colors.warning,
+                                            BoardSectionActionButton(
+                                                label = stringResource(R.string.nav_cancel),
+                                                contentColor = colors.fgSecondary,
+                                                enabled = !isSavingBoard,
+                                                onClick = {
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    if (boardDraft != board?.content.orEmpty()) {
+                                                        showDiscardBoardDialog = true
+                                                    } else {
+                                                        confirmCancelBoardEdit(workspace.workspaceId)
+                                                    }
+                                                },
+                                            )
+                                            val canCasSave = !isSavingBoard && (resolvedStore == null || boardCasSupported)
+                                            BoardSectionActionButton(
+                                                label = stringResource(
+                                                    if (isSavingBoard) R.string.w2_tools_board_saving else R.string.nav_save,
+                                                ),
+                                                contentColor = colors.primary,
+                                                enabled = canCasSave,
+                                                onClick = {
+                                                    submitBoardSave(workspace.workspaceId, forceOverwrite = false)
+                                                },
                                             )
                                         }
-                                    }
-                                    if (isEditingBoard) {
-                                        Text(
-                                            text = stringResource(R.string.nav_cancel),
-                                            style = typography.metaMedium,
-                                            color = colors.fgMuted,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable(enabled = !isSavingBoard) {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    WorkspaceBoardDraftStore.clear(activeHostId, workspace.workspaceId)
-                                                    draftIndicatorTick += 1L
-                                                    isEditingBoard = false
-                                                    casConflictRevision = null
-                                                    casConflictRemoteContent = ""
-                                                    boardSaveError = null
-                                                    boardDraft = board?.content.orEmpty()
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        )
-                                        val canCasSave = !isSavingBoard && (resolvedStore == null || boardCasSupported)
-                                        Text(
-                                            text = stringResource(
-                                                if (isSavingBoard) R.string.w2_tools_board_saving else R.string.nav_save,
-                                            ),
-                                            style = typography.metaSemiBold,
-                                            color = if (canCasSave) colors.primary else colors.fgMuted,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable(enabled = canCasSave) {
-                                                    submitBoardSave(workspace.workspaceId, forceOverwrite = false)
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        )
                                     } else {
-                                        val rawBoardText = board?.content.orEmpty()
-                                        if (rawBoardText.isNotEmpty()) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(28.dp)
-                                                    .clip(CircleShape)
-                                                    .clickable {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                        ) {
+                                            val rawBoardText = board?.content.orEmpty()
+                                            if (rawBoardText.isNotEmpty()) {
+                                                FilledTonalIconButton(
+                                                    onClick = {
                                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                                         cm?.setPrimaryClip(ClipData.newPlainText("board_md", rawBoardText))
                                                         haptics.perform(OrbitHapticTier.SELECTION)
                                                         resolvedStore?.showToast(copiedBoardToast)
                                                     },
-                                                contentAlignment = Alignment.Center,
+                                                    shape = CircleShape,
+                                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                                        containerColor = colors.subtleFill,
+                                                        contentColor = colors.fgSecondary,
+                                                    ),
+                                                ) {
+                                                    OrbitLucideIcon(
+                                                        iconRes = OrbitLucideIcons.Copy,
+                                                        contentDescription = stringResource(R.string.nav_copy),
+                                                        tint = colors.fgSecondary,
+                                                        size = 15.dp,
+                                                    )
+                                                }
+                                            }
+                                            BoardSectionActionButton(
+                                                label = stringResource(R.string.w2_tools_board_edit),
+                                                contentColor = colors.primary,
+                                                onClick = { beginBoardEdit(workspace.workspaceId) },
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Live CAS revision & remote staleness row during editing, or surviving-draft badge when viewing (`A23-11`)
+                                if (isEditingBoard) {
+                                    val isBaseRevisionStale = liveBoardRevision > editBaseRevision
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(colors.subtleFill, CircleShape)
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        ) {
+                                            Text(
+                                                text = "v$editBaseRevision",
+                                                style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
+                                                color = colors.fgSecondary,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        if (isBaseRevisionStale && casConflictRevision == null) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(colors.warningBg, CircleShape)
+                                                    .border(
+                                                        OrbitSpacing.hairline,
+                                                        colors.warning.copy(alpha = 0.4f),
+                                                        CircleShape,
+                                                    )
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
                                                 OrbitLucideIcon(
-                                                    iconRes = OrbitLucideIcons.Copy,
-                                                    contentDescription = stringResource(R.string.nav_copy),
-                                                    tint = colors.fgSecondary,
-                                                    size = 14.dp,
+                                                    iconRes = OrbitLucideIcons.TriangleAlert,
+                                                    contentDescription = null,
+                                                    tint = colors.warning,
+                                                    size = 12.dp,
+                                                )
+                                                Text(
+                                                    text = "${stringResource(R.string.w2_tools_board_cas_conflict_title)} · v$liveBoardRevision",
+                                                    style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
+                                                    color = colors.warning,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
                                         }
+                                    }
+                                } else if (hasSurvivingDraft) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(colors.warningBg, CircleShape)
+                                            .border(
+                                                OrbitSpacing.hairline,
+                                                colors.warning.copy(alpha = 0.35f),
+                                                CircleShape,
+                                            )
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    ) {
                                         Text(
-                                            text = stringResource(R.string.w2_tools_board_edit),
-                                            style = typography.metaSemiBold,
-                                            color = colors.primary,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable { beginBoardEdit(workspace.workspaceId) }
-                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            text = stringResource(R.string.w2_tools_board_unsaved_draft),
+                                            style = typography.metaMedium,
+                                            color = colors.warning,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
@@ -763,7 +989,7 @@ fun WorkspaceBoardSheet(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(bannerShape)
-                                            .background(colors.warning.copy(alpha = if (colors.isDark) 0.16f else 0.10f), bannerShape)
+                                            .background(colors.warningBg, bannerShape)
                                             .border(OrbitSpacing.hairline, colors.warning.copy(alpha = 0.4f), bannerShape)
                                             .padding(OrbitSpacing.sm),
                                         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
@@ -778,21 +1004,19 @@ fun WorkspaceBoardSheet(
                                             destructive = true,
                                             enabled = !isSavingBoard,
                                             onClick = { submitBoardSave(workspace.workspaceId, forceOverwrite = true) },
+                                            modifier = Modifier.minimumInteractiveComponentSize(),
                                         )
                                     }
                                 }
 
-                                // Optimistic CAS Conflict Resolution Card (`Reload & Merge` / `Force Overwrite`) (`H-43`)
+                                // Optimistic CAS Conflict Resolution Card (`Reload & Merge` / `Force Overwrite`) (`H-43`, `A23-11`)
                                 casConflictRevision?.let { remoteRev ->
                                     val conflictShape = RoundedCornerShape(10.dp)
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(conflictShape)
-                                            .background(
-                                                colors.dangerRemoved.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-                                                conflictShape,
-                                            )
+                                            .background(colors.dangerBg, conflictShape)
                                             .border(OrbitSpacing.hairline, colors.dangerRemoved.copy(alpha = 0.45f), conflictShape)
                                             .padding(OrbitSpacing.sm),
                                         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
@@ -808,10 +1032,13 @@ fun WorkspaceBoardSheet(
                                                 remoteRev.toLong(),
                                                 editBaseRevision.toLong(),
                                             ),
-                                            style = typography.meta,
+                                            style = typography.meta.copy(fontFeatureSettings = "tnum"),
                                             color = colors.fgPrimary,
                                         )
-                                        Row(horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                        ) {
                                             GitPillButton(
                                                 label = stringResource(R.string.w2_tools_board_cas_reload_merge),
                                                 enabled = !isSavingBoard,
@@ -830,12 +1057,14 @@ fun WorkspaceBoardSheet(
                                                     casConflictRemoteContent = ""
                                                     haptics.perform(OrbitHapticTier.SELECTION)
                                                 },
+                                                modifier = Modifier.minimumInteractiveComponentSize(),
                                             )
                                             GitPillButton(
                                                 label = stringResource(R.string.w2_tools_board_cas_force_overwrite),
                                                 destructive = true,
                                                 enabled = !isSavingBoard,
                                                 onClick = { submitBoardSave(workspace.workspaceId, forceOverwrite = true) },
+                                                modifier = Modifier.minimumInteractiveComponentSize(),
                                             )
                                         }
                                     }
@@ -850,46 +1079,46 @@ fun WorkspaceBoardSheet(
                                 }
 
                                 if (isEditingBoard) {
-                                    Box(
+                                    // Full-area tappable BasicTextField (zero dead tap area below text, `A23-11`)
+                                    val editorShape = RoundedCornerShape(10.dp)
+                                    BasicTextField(
+                                        value = boardDraft,
+                                        onValueChange = { next -> boardDraft = next },
+                                        enabled = !isSavingBoard,
+                                        textStyle = typography.code.copy(color = colors.fgPrimary),
+                                        cursorBrush = SolidColor(colors.primary),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 200.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(colors.code)
-                                            .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(10.dp))
+                                            .heightIn(min = 180.dp)
+                                            .clip(editorShape)
+                                            .background(colors.code, editorShape)
+                                            .border(OrbitSpacing.hairline, colors.borderDefault, editorShape)
                                             .padding(10.dp),
-                                    ) {
-                                        BasicTextField(
-                                            value = boardDraft,
-                                            onValueChange = { next ->
-                                                boardDraft = next
-                                                WorkspaceBoardDraftStore.put(
-                                                    activeHostId,
-                                                    workspace.workspaceId,
-                                                    next,
-                                                    editBaseRevision,
-                                                )
-                                                draftIndicatorTick += 1L
-                                            },
-                                            enabled = !isSavingBoard,
-                                            textStyle = typography.code.copy(color = colors.fgPrimary),
-                                            cursorBrush = SolidColor(colors.primary),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
+                                        decorationBox = { inner ->
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                if (boardDraft.isEmpty()) {
+                                                    Text(
+                                                        text = stringResource(R.string.w2_tools_board_empty),
+                                                        style = typography.code,
+                                                        color = colors.fgMuted,
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        },
+                                    )
                                 } else {
-                                    val raw = board?.content?.trim().orEmpty()
-                                    if (raw.isEmpty()) {
+                                    if (rawBoardPreview.isEmpty()) {
                                         Text(
                                             text = stringResource(R.string.w2_tools_board_empty),
                                             style = typography.subhead,
                                             color = colors.fgMuted,
                                         )
                                     } else {
-                                        val blocks = remember(raw) {
-                                            runCatching { parseMarkdownPreview(raw, false) }.getOrDefault(emptyList())
-                                        }
-                                        MarkdownBlocks(blocks = blocks, fallbackText = raw)
+                                        MarkdownBlocks(
+                                            blocks = parsedBoardBlocks,
+                                            fallbackText = rawBoardPreview,
+                                        )
                                     }
                                 }
                             }
@@ -897,44 +1126,33 @@ fun WorkspaceBoardSheet(
                     }
 
                     // 5. Sibling Peers Roster Card
-                    item(key = "peers_roster") {
+                    item(key = "peers_roster", contentType = "peers_roster") {
                         OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                 ) {
                                     Text(
                                         text = stringResource(R.string.w2_tools_board_peers_section, peers.size),
-                                        style = typography.metaSemiBold,
+                                        style = typography.metaSemiBold.copy(fontFeatureSettings = "tnum"),
                                         color = colors.fgMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.SELECTION)
-                                                showAddPeerForm = !showAddPeerForm
-                                            }
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    ) {
-                                        OrbitLucideIcon(
-                                            iconRes = if (showAddPeerForm) OrbitLucideIcons.X else OrbitLucideIcons.Plus,
-                                            contentDescription = null,
-                                            tint = colors.primary,
-                                            size = 14.dp,
-                                        )
-                                        Text(
-                                            text = stringResource(
-                                                if (showAddPeerForm) R.string.nav_cancel else R.string.w2_tools_board_add_peer,
-                                            ),
-                                            style = typography.metaSemiBold,
-                                            color = colors.primary,
-                                        )
-                                    }
+                                    BoardSectionActionButton(
+                                        label = stringResource(
+                                            if (showAddPeerForm) R.string.nav_cancel else R.string.w2_tools_board_add_peer,
+                                        ),
+                                        iconRes = if (showAddPeerForm) OrbitLucideIcons.X else OrbitLucideIcons.Plus,
+                                        contentColor = if (showAddPeerForm) colors.fgSecondary else colors.primary,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            showAddPeerForm = !showAddPeerForm
+                                        },
+                                    )
                                 }
 
                                 AnimatedVisibility(visible = showAddPeerForm) {
@@ -943,8 +1161,8 @@ fun WorkspaceBoardSheet(
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(colors.code)
-                                            .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(10.dp))
-                                            .padding(OrbitSpacing.sm),
+                                            .border(OrbitSpacing.hairline, colors.borderDefault, RoundedCornerShape(10.dp))
+                                            .padding(OrbitSpacing.md),
                                         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                     ) {
                                         BasicTextField(
@@ -953,16 +1171,25 @@ fun WorkspaceBoardSheet(
                                             singleLine = true,
                                             textStyle = typography.code.copy(color = colors.fgPrimary),
                                             cursorBrush = SolidColor(colors.primary),
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 36.dp),
                                             decorationBox = { inner ->
-                                                if (peerHandleDraft.isEmpty()) {
-                                                    Text(
-                                                        text = stringResource(R.string.w2_tools_board_peer_handle_hint),
-                                                        style = typography.code,
-                                                        color = colors.fgMuted,
-                                                    )
+                                                Box(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    contentAlignment = Alignment.CenterStart,
+                                                ) {
+                                                    if (peerHandleDraft.isEmpty()) {
+                                                        Text(
+                                                            text = stringResource(R.string.w2_tools_board_peer_handle_hint),
+                                                            style = typography.code,
+                                                            color = colors.fgMuted,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                    inner()
                                                 }
-                                                inner()
                                             },
                                         )
                                         HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
@@ -973,21 +1200,27 @@ fun WorkspaceBoardSheet(
                                             cursorBrush = SolidColor(colors.primary),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .heightIn(min = 56.dp),
+                                                .heightIn(min = 64.dp),
                                             decorationBox = { inner ->
-                                                if (peerPromptDraft.isEmpty()) {
-                                                    Text(
-                                                        text = stringResource(R.string.w2_tools_board_peer_prompt_hint),
-                                                        style = typography.subhead,
-                                                        color = colors.fgMuted,
-                                                    )
+                                                Box(modifier = Modifier.fillMaxWidth()) {
+                                                    if (peerPromptDraft.isEmpty()) {
+                                                        Text(
+                                                            text = stringResource(R.string.w2_tools_board_peer_prompt_hint),
+                                                            style = typography.subhead,
+                                                            color = colors.fgMuted,
+                                                        )
+                                                    }
+                                                    inner()
                                                 }
-                                                inner()
                                             },
                                         )
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .padding(vertical = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.w2_tools_board_peer_worktree),
@@ -997,35 +1230,55 @@ fun WorkspaceBoardSheet(
                                             )
                                             Switch(
                                                 checked = peerWorktree,
-                                                onCheckedChange = { peerWorktree = it },
-                                                colors = SwitchDefaults.colors(checkedTrackColor = colors.directAdded),
+                                                onCheckedChange = {
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    peerWorktree = it
+                                                },
+                                                colors = SwitchDefaults.colors(
+                                                    checkedThumbColor = colors.onPrimary,
+                                                    checkedTrackColor = colors.primary,
+                                                    checkedBorderColor = colors.primary,
+                                                    uncheckedThumbColor = colors.fgSecondary,
+                                                    uncheckedTrackColor = colors.tonalContainer,
+                                                    uncheckedBorderColor = colors.borderDefault,
+                                                ),
                                             )
                                         }
                                         val canSpawn = peerPromptDraft.isNotBlank()
-                                        Box(
+                                        Button(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                keyboardController?.hide()
+                                                onSpawnPeer(
+                                                    workspace.workspaceId,
+                                                    peerHandleDraft.trim().removePrefix("@"),
+                                                    peerPromptDraft.trim(),
+                                                    peerWorktree,
+                                                )
+                                                peerHandleDraft = ""
+                                                peerPromptDraft = ""
+                                                showAddPeerForm = false
+                                            },
+                                            enabled = canSpawn,
+                                            shape = CircleShape,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = colors.primary,
+                                                contentColor = colors.onPrimary,
+                                                disabledContainerColor = colors.subtleFill,
+                                                disabledContentColor = colors.fgTertiary,
+                                            ),
+                                            contentPadding = PaddingValues(
+                                                horizontal = OrbitSpacing.lg,
+                                                vertical = 12.dp,
+                                            ),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .heightIn(min = 38.dp)
-                                                .clip(CircleShape)
-                                                .background(if (canSpawn) colors.primary else colors.fgMuted.copy(alpha = 0.25f))
-                                                .clickable(enabled = canSpawn) {
-                                                    haptics.perform(OrbitHapticTier.ACTION)
-                                                    onSpawnPeer(
-                                                        workspace.workspaceId,
-                                                        peerHandleDraft.trim().removePrefix("@"),
-                                                        peerPromptDraft.trim(),
-                                                        peerWorktree,
-                                                    )
-                                                    peerHandleDraft = ""
-                                                    peerPromptDraft = ""
-                                                    showAddPeerForm = false
-                                                },
-                                            contentAlignment = Alignment.Center,
+                                                .heightIn(min = 48.dp),
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.w2_tools_board_spawn_peer),
-                                                style = typography.metaSemiBold,
-                                                color = colors.onPrimary,
+                                                style = typography.subheadSemiBold,
+                                                textAlign = TextAlign.Center,
                                             )
                                         }
                                     }
@@ -1054,13 +1307,14 @@ fun WorkspaceBoardSheet(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
                                                 .clip(RoundedCornerShape(10.dp))
-                                                .clickable {
+                                                .clickable(role = Role.Button) {
                                                     haptics.perform(OrbitHapticTier.SELECTION)
                                                     onSelectPeer(peer.agentId)
                                                     onDismiss()
                                                 }
-                                                .padding(vertical = 8.dp),
+                                                .padding(horizontal = 4.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
@@ -1092,13 +1346,14 @@ fun WorkspaceBoardSheet(
                                                         Box(
                                                             modifier = Modifier
                                                                 .clip(CircleShape)
-                                                                .background(colors.relay.copy(alpha = 0.16f), CircleShape)
-                                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                                                .background(colors.infoBg, CircleShape)
+                                                                .padding(horizontal = 6.dp, vertical = 2.dp),
                                                         ) {
                                                             Text(
                                                                 text = stringResource(R.string.w2_tools_board_peer_current),
                                                                 style = typography.metaSemiBold,
                                                                 color = colors.relay,
+                                                                maxLines = 1,
                                                             )
                                                         }
                                                     }
@@ -1144,23 +1399,29 @@ fun WorkspaceBoardSheet(
                         }
                     }
 
-                    // 6. Collapsible Activity Timeline
-                    item(key = "activity_timeline") {
+                    // 6. Collapsible Activity Timeline (`A23-08`, `A23-10`)
+                    item(key = "activity_timeline", contentType = "activity_timeline") {
                         OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable {
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(role = Role.Button) {
                                             haptics.perform(OrbitHapticTier.SELECTION)
                                             isTimelineExpanded = !isTimelineExpanded
-                                        },
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                 ) {
                                     Text(
                                         text = stringResource(R.string.w2_tools_board_timeline_section, events.size),
-                                        style = typography.metaSemiBold,
+                                        style = typography.metaSemiBold.copy(fontFeatureSettings = "tnum"),
                                         color = colors.fgMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
                                     Text(
@@ -1170,11 +1431,22 @@ fun WorkspaceBoardSheet(
                                         ),
                                         style = typography.metaMedium,
                                         color = colors.fgSecondary,
+                                        maxLines = 1,
+                                    )
+                                    OrbitLucideIcon(
+                                        iconRes = if (isTimelineExpanded) {
+                                            OrbitLucideIcons.ChevronUp
+                                        } else {
+                                            OrbitLucideIcons.ChevronDown
+                                        },
+                                        contentDescription = null,
+                                        tint = colors.fgSecondary,
+                                        size = 14.dp,
                                     )
                                 }
 
                                 AnimatedVisibility(visible = isTimelineExpanded) {
-                                    if (events.isEmpty()) {
+                                    if (recentTimelineEvents.isEmpty()) {
                                         Text(
                                             text = stringResource(R.string.w2_tools_board_timeline_empty),
                                             style = typography.meta,
@@ -1182,7 +1454,7 @@ fun WorkspaceBoardSheet(
                                         )
                                     } else {
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            events.asReversed().take(25).forEach { ev ->
+                                            recentTimelineEvents.forEach { ev ->
                                                 Row(
                                                     verticalAlignment = Alignment.Top,
                                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1206,7 +1478,7 @@ fun WorkspaceBoardSheet(
                                                         )
                                                         Text(
                                                             text = OrbitFormatters.compactRelativeTime(ev.createdAtRfc3339),
-                                                            style = typography.meta,
+                                                            style = typography.meta.copy(fontFeatureSettings = "tnum"),
                                                             color = colors.fgMuted,
                                                         )
                                                     }
@@ -1221,6 +1493,48 @@ fun WorkspaceBoardSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BoardSectionActionButton(
+    label: String,
+    contentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    @DrawableRes iconRes: Int? = null,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(10.dp),
+        colors = ButtonDefaults.textButtonColors(
+            contentColor = contentColor,
+            disabledContentColor = colors.fgTertiary,
+        ),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 36.dp),
+    ) {
+        if (iconRes != null) {
+            OrbitLucideIcon(
+                iconRes = iconRes,
+                contentDescription = null,
+                tint = if (enabled) contentColor else colors.fgTertiary,
+                size = 14.dp,
+            )
+            Spacer(modifier = Modifier.size(4.dp))
+        }
+        Text(
+            text = label,
+            style = typography.metaSemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1243,7 +1557,7 @@ private fun BoardStatChip(@DrawableRes iconRes: Int, label: String) {
         )
         Text(
             text = label,
-            style = OrbitTheme.typography.metaMedium,
+            style = OrbitTheme.typography.metaMedium.copy(fontFeatureSettings = "tnum"),
             color = colors.fgSecondary,
             maxLines = 1,
         )

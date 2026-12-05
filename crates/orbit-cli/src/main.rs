@@ -2836,10 +2836,11 @@ pub(crate) async fn connect_cli_server(
     let trimmed = server.trim();
     if trimmed.starts_with("orbit://pair/") {
         let offer = PairingOffer::from_qr_uri(trimmed)?;
+        let custom_name = offer.normalized_label();
         let profile = SavedHostProfile {
             host_id: offer.host_id,
             hostname: offer.hostname,
-            custom_name: None,
+            custom_name,
             ssh_alias: None,
             route_mode: if via_relay {
                 HostRouteMode::RelayOnly

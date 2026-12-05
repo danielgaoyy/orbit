@@ -11,7 +11,12 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,6 +40,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -42,9 +49,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -73,7 +81,12 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -95,18 +108,20 @@ import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.exportHostPairingUri
 import dev.orbit.android.store.fetchUsageInsights
 import dev.orbit.android.store.runScopedCoreRpc
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
 import dev.orbit.android.ui.theme.OrbitAppearanceMode
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitGroupedSectionHeader
 import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitProviderIcon
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import dev.orbit.android.ui.theme.rememberReducedMotionEnabled
 import java.util.Locale
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -247,9 +262,10 @@ internal fun SettingsGeneralSubpage(
                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                         OrbitGroupedSectionHeader(
                             title = stringResource(R.string.w2_settings_general_default_mode_section),
+                            modifier = Modifier.semantics { heading() },
                         )
                         OrbitSettingsHighlightCard(highlighted = focusKey == "default_mode") {
-                            OrbitGroupedInsetCard {
+                            OrbitGroupedInsetCard(modifier = Modifier.selectableGroup()) {
                                 permissionOptions.forEachIndexed { idx, (mode, titleRes, descRes) ->
                                     OrbitSettingsChoiceRow(
                                         title = stringResource(titleRes),
@@ -275,7 +291,7 @@ internal fun SettingsGeneralSubpage(
                         Text(
                             text = stringResource(R.string.w2_settings_general_default_mode_hint),
                             style = typography.meta,
-                            color = colors.fgMuted,
+                            color = colors.fgTertiary,
                             modifier = Modifier.padding(horizontal = OrbitSpacing.xs),
                         )
                     }
@@ -286,9 +302,10 @@ internal fun SettingsGeneralSubpage(
                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                         OrbitGroupedSectionHeader(
                             title = stringResource(R.string.w2_settings_general_send_section),
+                            modifier = Modifier.semantics { heading() },
                         )
                         OrbitSettingsHighlightCard(highlighted = focusKey == "send_behavior") {
-                            OrbitGroupedInsetCard {
+                            OrbitGroupedInsetCard(modifier = Modifier.selectableGroup()) {
                                 sendBehaviorOptions.forEachIndexed { idx, (slug, titleRes, descRes) ->
                                     OrbitSettingsChoiceRow(
                                         title = stringResource(titleRes),
@@ -319,6 +336,7 @@ internal fun SettingsGeneralSubpage(
                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                         OrbitGroupedSectionHeader(
                             title = stringResource(R.string.w2_settings_general_language_section),
+                            modifier = Modifier.semantics { heading() },
                         )
                         OrbitSettingsHighlightCard(highlighted = focusKey == "language") {
                             OrbitGroupedInsetCard {
@@ -343,7 +361,7 @@ internal fun SettingsGeneralSubpage(
                         Text(
                             text = stringResource(R.string.w2_settings_general_language_hint),
                             style = typography.meta,
-                            color = colors.fgMuted,
+                            color = colors.fgTertiary,
                             modifier = Modifier.padding(horizontal = OrbitSpacing.xs),
                         )
                     }
@@ -354,6 +372,7 @@ internal fun SettingsGeneralSubpage(
                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                         OrbitGroupedSectionHeader(
                             title = stringResource(R.string.w2_settings_general_about_section),
+                            modifier = Modifier.semantics { heading() },
                         )
                         OrbitGroupedInsetCard {
                             OrbitSettingsKeyValueRow(
@@ -423,6 +442,7 @@ internal fun SettingsAppearanceSubpage(
             ) {
                 OrbitGroupedSectionHeader(
                     title = stringResource(R.string.w2_settings_appearance_theme_section),
+                    modifier = Modifier.semantics { heading() },
                 )
                 OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md)) {
@@ -456,6 +476,7 @@ internal fun SettingsAppearanceSubpage(
                                         style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
                                         maxLines = 1,
                                         softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -464,7 +485,7 @@ internal fun SettingsAppearanceSubpage(
                         Text(
                             text = stringResource(R.string.w2_settings_appearance_hint),
                             style = typography.meta,
-                            color = colors.fgMuted,
+                            color = colors.fgTertiary,
                         )
                     }
                 }
@@ -533,7 +554,9 @@ internal fun SettingsNotificationsSubpage(
                 ?: defaultPushPreferences()
         )
     }
-    var saving by remember { mutableStateOf(false) }
+    var saving by remember(hostId) { mutableStateOf(false) }
+    var requestSeq by remember(hostId) { mutableIntStateOf(0) }
+    var saveSeq by remember(hostId) { mutableIntStateOf(0) }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
@@ -565,13 +588,15 @@ internal fun SettingsNotificationsSubpage(
 
     suspend fun loadPushPrefs() {
         if (store == null || hostId.isBlank()) return
+        requestSeq += 1
+        val mySeq = requestSeq
         val outcome = store.runScopedCoreRpc(
             hostId = hostId,
             fallbackError = "Failed to load notification preferences",
         ) { activeCore, hid ->
             activeCore.listPushDevices(hid)
         }
-        if (outcome is OrbitScopedOutcome.Success) {
+        if (outcome is OrbitScopedOutcome.Success && mySeq == requestSeq) {
             prefs = outcome.value.preferences.toPushPreferences()
         }
     }
@@ -582,7 +607,11 @@ internal fun SettingsNotificationsSubpage(
 
     fun persistPrefs(updated: PushPreferences) {
         prefs = updated
+        requestSeq += 1
         if (store == null || hostId.isBlank()) return
+        saveSeq += 1
+        val mySaveSeq = saveSeq
+        val myReqSeq = requestSeq
         scope.launch {
             saving = true
             try {
@@ -601,7 +630,9 @@ internal fun SettingsNotificationsSubpage(
                 }
                 when (outcome) {
                     is OrbitScopedOutcome.Success -> {
-                        prefs = outcome.value.preferences.toPushPreferences()
+                        if (myReqSeq == requestSeq) {
+                            prefs = outcome.value.preferences.toPushPreferences()
+                        }
                         store.refreshPushDevices(hostId)
                     }
                     is OrbitScopedOutcome.Failure -> {
@@ -611,7 +642,9 @@ internal fun SettingsNotificationsSubpage(
                     OrbitScopedOutcome.Stale -> Unit
                 }
             } finally {
-                saving = false
+                if (mySaveSeq == saveSeq) {
+                    saving = false
+                }
             }
         }
     }
@@ -670,22 +703,21 @@ internal fun SettingsNotificationsSubpage(
                                         color = colors.fgPrimary,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(colors.primary, CircleShape)
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.ACTION)
-                                                if (!requestedPermissionOnce &&
-                                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                                                ) {
-                                                    requestedPermissionOnce = true
-                                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                                } else {
-                                                    openSystemNotificationSettings()
-                                                }
+                                    OrbitCompactActionPill(
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.ACTION)
+                                            if (!requestedPermissionOnce &&
+                                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                                            ) {
+                                                requestedPermissionOnce = true
+                                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            } else {
+                                                openSystemNotificationSettings()
                                             }
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        },
+                                        containerColor = colors.primary,
+                                        horizontalPadding = 12.dp,
+                                        verticalPadding = 6.dp,
                                     ) {
                                         Text(
                                             text = stringResource(R.string.w2_settings_notif_system_enable_cta),
@@ -702,6 +734,7 @@ internal fun SettingsNotificationsSubpage(
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                             OrbitGroupedSectionHeader(
                                 title = stringResource(R.string.w2_settings_notif_alerts_section),
+                                modifier = Modifier.semantics { heading() },
                             )
                             OrbitGroupedInsetCard {
                                 OrbitSettingsToggleRow(
@@ -756,7 +789,7 @@ internal fun SettingsNotificationsSubpage(
                             Text(
                                 text = stringResource(R.string.w2_settings_notif_hint),
                                 style = typography.meta,
-                                color = colors.fgMuted,
+                                color = colors.fgTertiary,
                                 modifier = Modifier.padding(horizontal = OrbitSpacing.xs),
                             )
                         }
@@ -788,10 +821,18 @@ internal fun SettingsHostsSubpage(
     val haptics = rememberOrbitHaptics()
     val scope = rememberCoroutineScope()
 
-    var fleetRelayDraft by remember(hosts) {
-        mutableStateOf(
-            hosts.firstOrNull { !it.relayUrl.isNullOrBlank() }?.relayUrl.orEmpty()
-        )
+    val compactHostLabels = remember(hosts) {
+        hosts.associate { host -> host.hostId to formatCompactHostCardLabel(host, hosts) }
+    }
+    val initialRelayUrl = remember(hosts) {
+        hosts.firstOrNull { !it.relayUrl.isNullOrBlank() }?.relayUrl.orEmpty()
+    }
+    var fleetRelayDraft by remember { mutableStateOf(initialRelayUrl) }
+    var relayDraftDirty by remember { mutableStateOf(false) }
+    LaunchedEffect(initialRelayUrl) {
+        if (!relayDraftDirty) {
+            fleetRelayDraft = initialRelayUrl
+        }
     }
     var applyingRelay by remember { mutableStateOf(false) }
 
@@ -834,6 +875,7 @@ internal fun SettingsHostsSubpage(
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                             OrbitGroupedSectionHeader(
                                 title = stringResource(R.string.w2_settings_hosts_paired_section),
+                                modifier = Modifier.semantics { heading() },
                             )
                             OrbitGroupedInsetCard {
                                 if (hosts.isEmpty()) {
@@ -841,13 +883,13 @@ internal fun SettingsHostsSubpage(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = OrbitSpacing.touchTarget)
-                                            .padding(horizontal = OrbitSpacing.lg),
+                                            .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                                         contentAlignment = Alignment.CenterStart,
                                     ) {
                                         Text(
                                             text = stringResource(R.string.w2_settings_hosts_empty),
                                             style = typography.subhead,
-                                            color = colors.fgMuted,
+                                            color = colors.fgTertiary,
                                         )
                                     }
                                     OrbitSettingsCardDivider()
@@ -855,6 +897,8 @@ internal fun SettingsHostsSubpage(
                                     hosts.forEach { host ->
                                         val isActive = host.hostId == selectedHostId
                                         val statusColor = hostConnectionDotColor(host.connectionState, colors)
+                                        val compactLabel = compactHostLabels[host.hostId]
+                                            ?: formatCompactHostCardLabel(host, hosts)
                                         val detailLine = buildString {
                                             append(
                                                 OrbitFormatters.topBarConnectionLabel(
@@ -873,7 +917,7 @@ internal fun SettingsHostsSubpage(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .heightIn(min = 56.dp)
-                                                .clickable {
+                                                .clickable(role = Role.Button) {
                                                     haptics.perform(OrbitHapticTier.SELECTION)
                                                     onInspectHost(host.hostId)
                                                 }
@@ -901,11 +945,11 @@ internal fun SettingsHostsSubpage(
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 ) {
                                                     Text(
-                                                        text = host.displayName,
+                                                        text = compactLabel,
                                                         style = typography.subheadMedium,
                                                         color = colors.fgPrimary,
                                                         maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
+                                                        overflow = TextOverflow.MiddleEllipsis,
                                                         modifier = Modifier.weight(1f, fill = false),
                                                     )
                                                     if (isActive && hosts.size > 1) {
@@ -919,7 +963,7 @@ internal fun SettingsHostsSubpage(
                                                 Text(
                                                     text = detailLine,
                                                     style = typography.meta,
-                                                    color = colors.fgMuted,
+                                                    color = colors.fgTertiary,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
@@ -927,7 +971,7 @@ internal fun SettingsHostsSubpage(
                                             OrbitLucideIcon(
                                                 iconRes = OrbitLucideIcons.ChevronRight,
                                                 contentDescription = null,
-                                                tint = colors.fgMuted,
+                                                tint = colors.fgTertiary,
                                                 size = 14.dp,
                                             )
                                         }
@@ -939,7 +983,7 @@ internal fun SettingsHostsSubpage(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = OrbitSpacing.touchTarget)
-                                        .clickable {
+                                        .clickable(role = Role.Button) {
                                             haptics.perform(OrbitHapticTier.ACTION)
                                             onPairNewHost()
                                         }
@@ -967,7 +1011,7 @@ internal fun SettingsHostsSubpage(
                                     OrbitLucideIcon(
                                         iconRes = OrbitLucideIcons.ChevronRight,
                                         contentDescription = null,
-                                        tint = colors.fgMuted,
+                                        tint = colors.fgTertiary,
                                         size = 14.dp,
                                     )
                                 }
@@ -977,16 +1021,18 @@ internal fun SettingsHostsSubpage(
 
                     if (hosts.isNotEmpty() && store != null) {
                         item(key = "hosts_fleet_relay") {
+                            val relaySectionTitle = stringResource(R.string.w2_settings_fleet_relay_section)
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
-                                    title = stringResource(R.string.w2_settings_fleet_relay_section),
+                                    title = relaySectionTitle,
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
                                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                         Text(
                                             text = stringResource(R.string.w2_settings_fleet_relay_hint),
                                             style = typography.meta,
-                                            color = colors.fgMuted,
+                                            color = colors.fgTertiary,
                                         )
                                         Box(
                                             modifier = Modifier
@@ -1001,68 +1047,83 @@ internal fun SettingsHostsSubpage(
                                                 Text(
                                                     text = stringResource(R.string.w2_settings_relay_placeholder),
                                                     style = typography.code,
-                                                    color = colors.fgMuted,
+                                                    color = colors.fgTertiary,
                                                 )
                                             }
                                             BasicTextField(
                                                 value = fleetRelayDraft,
-                                                onValueChange = { fleetRelayDraft = it },
+                                                onValueChange = {
+                                                    fleetRelayDraft = it
+                                                    relayDraftDirty = true
+                                                },
                                                 singleLine = true,
                                                 textStyle = typography.code.copy(color = colors.fgPrimary),
                                                 cursorBrush = SolidColor(colors.primary),
-                                                modifier = Modifier.fillMaxWidth(),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .semantics { contentDescription = relaySectionTitle },
                                             )
                                         }
-                                        Box(
+                                        Button(
+                                            onClick = {
+                                                val firstHostId = hosts.firstOrNull()?.hostId ?: return@Button
+                                                val trimmedRelay = fleetRelayDraft.trim()
+                                                focusManager.clearFocus()
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                applyingRelay = true
+                                                scope.launch {
+                                                    try {
+                                                        val res = store.runScopedCoreRpc(
+                                                            hostId = firstHostId,
+                                                            fallbackError = "Failed to apply fleet relay URL",
+                                                        ) { activeCore, _ ->
+                                                            activeCore.applyRelayToFleet(trimmedRelay)
+                                                        }
+                                                        when (res) {
+                                                            is OrbitScopedOutcome.Success -> {
+                                                                haptics.perform(OrbitHapticTier.SUCCESS)
+                                                                fleetRelayDraft = trimmedRelay
+                                                                relayDraftDirty = false
+                                                                store.reloadFleet()
+                                                                onShowToast(
+                                                                    context.getString(
+                                                                        R.string.w2_settings_apply_relay_done,
+                                                                        res.value.toInt(),
+                                                                    )
+                                                                )
+                                                            }
+                                                            is OrbitScopedOutcome.Failure -> {
+                                                                haptics.perform(OrbitHapticTier.WARNING)
+                                                                onShowToast(res.message)
+                                                            }
+                                                            OrbitScopedOutcome.Stale -> Unit
+                                                        }
+                                                    } finally {
+                                                        applyingRelay = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !applyingRelay,
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = orbitSettingsPrimaryButtonColors(colors),
+                                            elevation = null,
+                                            contentPadding = PaddingValues(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .heightIn(min = 44.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(
-                                                    if (!applyingRelay) colors.primary
-                                                    else colors.fgMuted.copy(alpha = 0.25f)
-                                                )
-                                                .clickable(enabled = !applyingRelay) {
-                                                    focusManager.clearFocus()
-                                                    haptics.perform(OrbitHapticTier.ACTION)
-                                                    applyingRelay = true
-                                                    scope.launch {
-                                                        try {
-                                                            val res = store.runScopedCoreRpc(
-                                                                hostId = hosts.first().hostId,
-                                                                fallbackError = "Failed to apply fleet relay URL",
-                                                            ) { activeCore, _ ->
-                                                                activeCore.applyRelayToFleet(fleetRelayDraft.trim())
-                                                            }
-                                                            when (res) {
-                                                                is OrbitScopedOutcome.Success -> {
-                                                                    haptics.perform(OrbitHapticTier.SUCCESS)
-                                                                    store.reloadFleet()
-                                                                    onShowToast(
-                                                                        context.getString(
-                                                                            R.string.w2_settings_apply_relay_done,
-                                                                            res.value.toInt(),
-                                                                        )
-                                                                    )
-                                                                }
-                                                                is OrbitScopedOutcome.Failure -> {
-                                                                    haptics.perform(OrbitHapticTier.WARNING)
-                                                                    onShowToast(res.message)
-                                                                }
-                                                                OrbitScopedOutcome.Stale -> Unit
-                                                            }
-                                                        } finally {
-                                                            applyingRelay = false
-                                                        }
-                                                    }
-                                                },
-                                            contentAlignment = Alignment.Center,
+                                                .heightIn(min = OrbitSpacing.touchTarget),
                                         ) {
-                                            Text(
-                                                text = stringResource(R.string.w2_settings_apply_relay_fleet),
-                                                style = typography.subheadSemiBold,
-                                                color = colors.onPrimary,
-                                            )
+                                            if (applyingRelay) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = colors.fgTertiary,
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = stringResource(R.string.w2_settings_apply_relay_fleet),
+                                                    style = typography.subheadSemiBold,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1081,6 +1142,7 @@ internal fun SettingsHostDetailSubpage(
     store: OrbitAndroidStore?,
     host: FfiHostCard?,
     isActiveHost: Boolean,
+    allHosts: List<FfiHostCard> = emptyList(),
     onReconnect: () -> Unit,
     onSwitchHost: () -> Unit,
     onSave: (
@@ -1121,7 +1183,7 @@ internal fun SettingsHostDetailSubpage(
                 Text(
                     text = stringResource(R.string.w2_settings_host_not_found),
                     style = typography.subhead,
-                    color = colors.fgMuted,
+                    color = colors.fgTertiary,
                 )
             }
         }
@@ -1151,6 +1213,9 @@ internal fun SettingsHostDetailSubpage(
     var pairingQrBitmap by remember(host.hostId) { mutableStateOf<ImageBitmap?>(null) }
     var exportingPairing by remember(host.hostId) { mutableStateOf(false) }
 
+    val compactHostLabel = remember(host, allHosts) {
+        formatCompactHostCardLabel(host, allHosts)
+    }
     val statusColor = hostConnectionDotColor(host.connectionState, colors)
     val statusText = OrbitFormatters.connectionLabel(host.connectionState, host.viaSshTunnel)
     val pingText = host.lastPingMs?.let { "$it ms" } ?: "—"
@@ -1169,7 +1234,7 @@ internal fun SettingsHostDetailSubpage(
             textContentColor = colors.fgSecondary,
             title = {
                 Text(
-                    text = stringResource(R.string.w2_settings_host_remove_title, host.displayName),
+                    text = stringResource(R.string.w2_settings_host_remove_title, compactHostLabel),
                     style = typography.title,
                 )
             },
@@ -1251,16 +1316,17 @@ internal fun SettingsHostDetailSubpage(
                         Text(
                             text = stringResource(R.string.w2_settings_host_export_pairing_hint),
                             style = typography.meta,
-                            color = colors.fgMuted,
+                            color = colors.fgTertiary,
                         )
                     }
                     exportedPairingUri?.let { uri ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = OrbitSpacing.touchTarget)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(colors.subtleFill)
-                                .clickable {
+                                .clickable(role = Role.Button) {
                                     copyToClipboardSensitive(context, "Pairing URI", uri, sensitive = true)
                                     haptics.perform(OrbitHapticTier.SUCCESS)
                                     onShowToast(context.getString(R.string.w2_settings_copied_toast, "Pairing URI"))
@@ -1305,8 +1371,9 @@ internal fun SettingsHostDetailSubpage(
             .navigationBarsPadding(),
     ) {
         OrbitSettingsTopBar(
-            title = host.displayName,
+            title = compactHostLabel,
             onBack = onBack,
+            titleOverflow = TextOverflow.MiddleEllipsis,
         )
 
         OrbitSettingsPullRefreshContainer(
@@ -1337,16 +1404,18 @@ internal fun SettingsHostDetailSubpage(
                 ) {
                     // 1. Diagnostics
                     item(key = "host_diagnostics") {
+                        val pubkeyLabel = stringResource(R.string.w2_settings_host_pubkey)
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                             OrbitGroupedSectionHeader(
                                 title = stringResource(R.string.w2_settings_host_diagnostics),
+                                modifier = Modifier.semantics { heading() },
                             )
                             OrbitGroupedInsetCard {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = OrbitSpacing.touchTarget)
-                                        .padding(horizontal = OrbitSpacing.lg),
+                                        .padding(horizontal = OrbitSpacing.lg, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
@@ -1360,20 +1429,19 @@ internal fun SettingsHostDetailSubpage(
                                         text = statusText,
                                         style = typography.subheadMedium,
                                         color = colors.fgPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Row(
-                                        modifier = Modifier
-                                            .height(32.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.subtleFill, CircleShape)
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.ACTION)
-                                                onReconnect()
-                                            }
-                                            .padding(horizontal = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    OrbitCompactActionPill(
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.ACTION)
+                                            onReconnect()
+                                        },
+                                        containerColor = colors.subtleFill,
+                                        minVisualHeight = 32.dp,
+                                        horizontalPadding = 10.dp,
+                                        verticalPadding = 6.dp,
                                     ) {
                                         OrbitLucideIcon(
                                             iconRes = OrbitLucideIcons.RefreshCw,
@@ -1404,37 +1472,42 @@ internal fun SettingsHostDetailSubpage(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = OrbitSpacing.touchTarget)
-                                        .clickable {
+                                        .clickable(role = Role.Button) {
                                             copyToClipboardSensitive(
                                                 context = context,
-                                                label = "Public Key",
+                                                label = pubkeyLabel,
                                                 value = host.daemonPubkeyB64,
                                             )
                                             haptics.perform(OrbitHapticTier.SELECTION)
                                             onShowToast(
-                                                context.getString(R.string.w2_settings_copied_toast, "Public Key")
+                                                context.getString(R.string.w2_settings_copied_toast, pubkeyLabel)
                                             )
                                         }
-                                        .padding(horizontal = OrbitSpacing.lg),
+                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
                                     Text(
-                                        text = stringResource(R.string.w2_settings_host_pubkey),
+                                        text = pubkeyLabel,
                                         style = typography.subhead,
                                         color = colors.fgPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
-                                    Spacer(modifier = Modifier.weight(1f))
                                     Text(
                                         text = "${host.daemonPubkeyB64.take(16)}…",
                                         style = typography.code,
-                                        color = colors.fgMuted,
+                                        color = colors.fgTertiary,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.weight(1f),
                                     )
                                     OrbitLucideIcon(
                                         iconRes = OrbitLucideIcons.Copy,
                                         contentDescription = stringResource(R.string.w2_settings_action_copy),
-                                        tint = colors.fgMuted,
+                                        tint = colors.fgTertiary,
                                         size = 14.dp,
                                     )
                                 }
@@ -1458,11 +1531,11 @@ internal fun SettingsHostDetailSubpage(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = OrbitSpacing.touchTarget)
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 haptics.perform(OrbitHapticTier.ACTION)
                                                 onSwitchHost()
                                             }
-                                            .padding(horizontal = OrbitSpacing.lg),
+                                            .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                                         contentAlignment = Alignment.CenterStart,
                                     ) {
                                         Text(
@@ -1482,6 +1555,7 @@ internal fun SettingsHostDetailSubpage(
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_host_mesh_section),
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 OrbitGroupedInsetCard {
                                     OrbitSettingsToggleRow(
@@ -1523,7 +1597,7 @@ internal fun SettingsHostDetailSubpage(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = OrbitSpacing.touchTarget)
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 haptics.perform(OrbitHapticTier.ACTION)
                                                 showPairingDialog = true
                                                 exportingPairing = true
@@ -1570,7 +1644,7 @@ internal fun SettingsHostDetailSubpage(
                                         OrbitLucideIcon(
                                             iconRes = OrbitLucideIcons.ChevronRight,
                                             contentDescription = null,
-                                            tint = colors.fgMuted,
+                                            tint = colors.fgTertiary,
                                             size = 14.dp,
                                         )
                                     }
@@ -1584,6 +1658,7 @@ internal fun SettingsHostDetailSubpage(
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                             OrbitGroupedSectionHeader(
                                 title = stringResource(R.string.w2_settings_host_connection),
+                                modifier = Modifier.semantics { heading() },
                             )
                             OrbitGroupedInsetCard {
                                 Column(
@@ -1627,6 +1702,7 @@ internal fun SettingsHostDetailSubpage(
                                                     style = if (selected) typography.metaSemiBold else typography.metaMedium,
                                                     maxLines = 1,
                                                     softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
                                         }
@@ -1659,28 +1735,28 @@ internal fun SettingsHostDetailSubpage(
                                 )
                             }
 
-                            Box(
+                            Button(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    haptics.perform(OrbitHapticTier.ACTION)
+                                    onSave(
+                                        customName.trim().ifBlank { null },
+                                        routeMode,
+                                        directEndpoint.trim().ifBlank { null },
+                                        relayUrl.trim().ifBlank { null },
+                                    )
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = orbitSettingsPrimaryButtonColors(colors),
+                                elevation = null,
+                                contentPadding = PaddingValues(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(OrbitSpacing.touchTarget)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(colors.primary)
-                                    .clickable {
-                                        focusManager.clearFocus()
-                                        haptics.perform(OrbitHapticTier.ACTION)
-                                        onSave(
-                                            customName.trim().ifBlank { null },
-                                            routeMode,
-                                            directEndpoint.trim().ifBlank { null },
-                                            relayUrl.trim().ifBlank { null },
-                                        )
-                                    },
-                                contentAlignment = Alignment.Center,
+                                    .heightIn(min = OrbitSpacing.touchTarget),
                             ) {
                                 Text(
                                     text = stringResource(R.string.w2_settings_host_save_reconnect),
                                     style = typography.subheadSemiBold,
-                                    color = colors.onPrimary,
                                 )
                             }
                         }
@@ -1692,11 +1768,12 @@ internal fun SettingsHostDetailSubpage(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(OrbitSpacing.touchTarget)
-                                    .clickable {
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .clickable(role = Role.Button) {
                                         haptics.perform(OrbitHapticTier.WARNING)
                                         showRemoveConfirm = true
-                                    },
+                                    }
+                                    .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
@@ -1732,6 +1809,7 @@ private suspend fun encodeQrBitmap(uri: String): ImageBitmap? = withContext(Disp
 // ---------------------------------------------------------------------------
 
 private val SettingsPairUriRegex = Regex("(orbit://(?:pair|sync-login)[^\\s\"'<>]+)", RegexOption.IGNORE_CASE)
+private val SettingsArgsWhitespaceRegex = Regex("\\s+")
 
 private fun readClipboardPairingUri(context: Context): String? {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
@@ -1880,7 +1958,8 @@ internal fun SettingsPairHostSubpage(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = !isPairing) {
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .clickable(enabled = !isPairing, role = Role.Button) {
                                         submitPair(detectedUri)
                                     },
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1914,7 +1993,7 @@ internal fun SettingsPairHostSubpage(
                                     Text(
                                         text = detectedUri,
                                         style = typography.code,
-                                        color = colors.fgMuted,
+                                        color = colors.fgTertiary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1972,66 +2051,68 @@ internal fun SettingsPairHostSubpage(
                                                     RoundedCornerShape(14.dp),
                                                 ),
                                         )
-                                        Box(
+                                        IconButton(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                scannerExpanded = false
+                                            },
                                             modifier = Modifier
                                                 .align(Alignment.TopEnd)
-                                                .padding(OrbitSpacing.sm)
-                                                .size(32.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0x99000000), CircleShape)
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    scannerExpanded = false
-                                                },
-                                            contentAlignment = Alignment.Center,
+                                                .padding(2.dp),
                                         ) {
-                                            OrbitLucideIcon(
-                                                iconRes = OrbitLucideIcons.X,
-                                                contentDescription = stringResource(R.string.nav_close),
-                                                tint = Color.White,
-                                                size = 15.dp,
-                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .background(colors.scrim.copy(alpha = 0.6f), CircleShape),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                OrbitLucideIcon(
+                                                    iconRes = OrbitLucideIcons.X,
+                                                    contentDescription = stringResource(R.string.nav_close),
+                                                    tint = Color.White,
+                                                    size = 15.dp,
+                                                )
+                                            }
                                         }
                                     }
                                     Text(
                                         text = "Point your camera at the QR code shown by `orbit pair`.",
                                         style = typography.meta,
-                                        color = colors.fgMuted,
+                                        color = colors.fgTertiary,
                                     )
                                 }
                             }
                         } else {
-                            val ctaShape = RoundedCornerShape(14.dp)
-                            Row(
+                            Button(
+                                onClick = {
+                                    haptics.perform(OrbitHapticTier.ACTION)
+                                    localError = null
+                                    if (hasCameraPermission) {
+                                        scannerExpanded = true
+                                    } else {
+                                        permissionLauncher.launch(Manifest.permission.CAMERA)
+                                    }
+                                },
+                                enabled = !isPairing,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = orbitSettingsPrimaryButtonColors(colors),
+                                elevation = null,
+                                contentPadding = PaddingValues(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.md),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 52.dp)
-                                    .clip(ctaShape)
-                                    .background(colors.primary, ctaShape)
-                                    .clickable(enabled = !isPairing) {
-                                        haptics.perform(OrbitHapticTier.ACTION)
-                                        localError = null
-                                        if (hasCameraPermission) {
-                                            scannerExpanded = true
-                                        } else {
-                                            permissionLauncher.launch(Manifest.permission.CAMERA)
-                                        }
-                                    }
-                                    .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.md),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center,
+                                    .heightIn(min = 52.dp),
                             ) {
                                 OrbitLucideIcon(
                                     iconRes = if (hasCameraPermission) OrbitLucideIcons.QrCode else OrbitLucideIcons.Camera,
                                     contentDescription = null,
-                                    tint = colors.onPrimary,
+                                    tint = if (!isPairing) colors.onPrimary else colors.fgTertiary,
                                     size = 18.dp,
                                 )
                                 Spacer(modifier = Modifier.size(OrbitSpacing.sm))
                                 Text(
                                     text = "Scan QR Code",
                                     style = typography.subheadSemiBold,
-                                    color = colors.onPrimary,
                                 )
                             }
                         }
@@ -2041,7 +2122,10 @@ internal fun SettingsPairHostSubpage(
                 // Manual Pairing URI Input
                 item(key = "pair_manual_uri") {
                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
-                        OrbitGroupedSectionHeader(title = "Pairing URI")
+                        OrbitGroupedSectionHeader(
+                            title = "Pairing URI",
+                            modifier = Modifier.semantics { heading() },
+                        )
                         OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                                 Row(
@@ -2064,7 +2148,7 @@ internal fun SettingsPairHostSubpage(
                                             Text(
                                                 text = "orbit://pair/...",
                                                 style = typography.code,
-                                                color = colors.fgMuted,
+                                                color = colors.fgTertiary,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
@@ -2083,37 +2167,38 @@ internal fun SettingsPairHostSubpage(
                                             keyboardActions = KeyboardActions(
                                                 onGo = { submitPair(manualUri) },
                                             ),
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .semantics { contentDescription = "Pairing URI" },
                                         )
                                     }
 
-                                    Box(
-                                        modifier = Modifier
-                                            .height(34.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.subtleFill, CircleShape)
-                                            .clickable(enabled = !isPairing) {
-                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                val clip = cm?.primaryClip
-                                                    ?.takeIf { it.itemCount > 0 }
-                                                    ?.getItemAt(0)
-                                                    ?.coerceToText(context)
-                                                    ?.toString()
-                                                    ?.trim()
-                                                    .orEmpty()
-                                                if (clip.isNotEmpty()) {
-                                                    manualUri = clip
-                                                    localError = null
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                }
+                                    OrbitCompactActionPill(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            val clip = cm?.primaryClip
+                                                ?.takeIf { it.itemCount > 0 }
+                                                ?.getItemAt(0)
+                                                ?.coerceToText(context)
+                                                ?.toString()
+                                                ?.trim()
+                                                .orEmpty()
+                                            if (clip.isNotEmpty()) {
+                                                manualUri = clip
+                                                localError = null
+                                                haptics.perform(OrbitHapticTier.SELECTION)
                                             }
-                                            .padding(horizontal = 12.dp),
-                                        contentAlignment = Alignment.Center,
+                                        },
+                                        enabled = !isPairing,
+                                        containerColor = colors.subtleFill,
+                                        minVisualHeight = 34.dp,
+                                        horizontalPadding = 12.dp,
+                                        verticalPadding = 6.dp,
                                     ) {
                                         Text(
                                             text = "Paste",
                                             style = typography.metaSemiBold,
-                                            color = colors.fgPrimary,
+                                            color = if (!isPairing) colors.fgPrimary else colors.fgTertiary,
                                         )
                                     }
                                 }
@@ -2130,7 +2215,7 @@ internal fun SettingsPairHostSubpage(
                         Text(
                             text = "Run `orbit pair` on your workstation or devbox to generate an encrypted Noise NK pairing QR code or URI.",
                             style = typography.meta,
-                            color = colors.fgMuted,
+                            color = colors.fgTertiary,
                             modifier = Modifier.padding(horizontal = OrbitSpacing.xs),
                         )
                     }
@@ -2144,7 +2229,7 @@ internal fun SettingsPairHostSubpage(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = OrbitSpacing.touchTarget)
-                                .clickable(enabled = canSubmit) { submitPair(trimmedUri) }
+                                .clickable(enabled = canSubmit, role = Role.Button) { submitPair(trimmedUri) }
                                 .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center,
@@ -2160,7 +2245,7 @@ internal fun SettingsPairHostSubpage(
                             Text(
                                 text = if (isPairing) "Pairing…" else stringResource(R.string.nav_pair_host),
                                 style = typography.subheadSemiBold,
-                                color = if (canSubmit || isPairing) colors.fgPrimary else colors.fgMuted,
+                                color = if (canSubmit || isPairing) colors.fgPrimary else colors.fgTertiary,
                             )
                         }
                     }
@@ -2174,7 +2259,7 @@ internal fun SettingsPairHostSubpage(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = OrbitSpacing.touchTarget)
-                                    .clickable(enabled = !isPairing) {
+                                    .clickable(enabled = !isPairing, role = Role.Button) {
                                         haptics.perform(OrbitHapticTier.ACTION)
                                         store.discoverLocalDaemon()
                                     }
@@ -2197,7 +2282,7 @@ internal fun SettingsPairHostSubpage(
                                 OrbitLucideIcon(
                                     iconRes = OrbitLucideIcons.ChevronRight,
                                     contentDescription = null,
-                                    tint = colors.fgMuted,
+                                    tint = colors.fgTertiary,
                                     size = 14.dp,
                                 )
                             }
@@ -2298,6 +2383,7 @@ internal fun SettingsAgentsModelsSubpage(
     val typography = OrbitTheme.typography
     val context = LocalContext.current
     val haptics = rememberOrbitHaptics()
+    val reducedMotion = rememberReducedMotionEnabled()
     val scope = rememberCoroutineScope()
 
     var scopedHostDetail by remember(hostId) {
@@ -2307,6 +2393,7 @@ internal fun SettingsAgentsModelsSubpage(
     var loadingAcp by remember(hostId) { mutableStateOf(false) }
     var testingAgentId by remember(hostId) { mutableStateOf<String?>(null) }
     var acpError by remember(hostId) { mutableStateOf<String?>(null) }
+    var requestSeq by remember(hostId, rootEpoch) { mutableIntStateOf(0) }
 
     var expandedPicker by remember(hostId) { mutableStateOf("") } // "", "provider", "model", "effort"
     var showAllProviders by remember(hostId) { mutableStateOf(false) }
@@ -2332,6 +2419,8 @@ internal fun SettingsAgentsModelsSubpage(
 
     suspend fun loadPageData(forceRefresh: Boolean) {
         if (store == null || hostId.isBlank()) return
+        requestSeq += 1
+        val mySeq = requestSeq
         loadingAcp = true
         if (forceRefresh) acpError = null
         try {
@@ -2342,7 +2431,7 @@ internal fun SettingsAgentsModelsSubpage(
                 runCatching { activeCore.refreshProviderModels(hid, forceRefresh) }
                 activeCore.hostDetail(hid)
             }
-            if (detailOutcome is OrbitScopedOutcome.Success && detailOutcome.value != null) {
+            if (mySeq == requestSeq && detailOutcome is OrbitScopedOutcome.Success && detailOutcome.value != null) {
                 scopedHostDetail = detailOutcome.value
             }
 
@@ -2350,7 +2439,7 @@ internal fun SettingsAgentsModelsSubpage(
             val cachedAcp = store.runScopedCoreRpc(hostId = hostId) { activeCore, hid ->
                 activeCore.listAcpAgents(hid)
             }
-            if (cachedAcp is OrbitScopedOutcome.Success) {
+            if (mySeq == requestSeq && cachedAcp is OrbitScopedOutcome.Success) {
                 acpAgents = cachedAcp.value
             }
 
@@ -2361,18 +2450,22 @@ internal fun SettingsAgentsModelsSubpage(
             ) { activeCore, hid ->
                 activeCore.refreshAcpRegistry(hid, null)
             }
-            when (refreshed) {
-                is OrbitScopedOutcome.Success -> {
-                    acpAgents = refreshed.value.agents
-                    acpError = null
+            if (mySeq == requestSeq) {
+                when (refreshed) {
+                    is OrbitScopedOutcome.Success -> {
+                        acpAgents = refreshed.value.agents
+                        acpError = null
+                    }
+                    is OrbitScopedOutcome.Failure -> {
+                        if (forceRefresh) acpError = refreshed.message
+                    }
+                    OrbitScopedOutcome.Stale -> Unit
                 }
-                is OrbitScopedOutcome.Failure -> {
-                    if (forceRefresh) acpError = refreshed.message
-                }
-                OrbitScopedOutcome.Stale -> Unit
             }
         } finally {
-            loadingAcp = false
+            if (mySeq == requestSeq) {
+                loadingAcp = false
+            }
         }
     }
 
@@ -2491,6 +2584,7 @@ internal fun SettingsAgentsModelsSubpage(
                                 }
                                 when (res) {
                                     is OrbitScopedOutcome.Success -> {
+                                        requestSeq += 1
                                         acpAgents = res.value
                                         haptics.perform(OrbitHapticTier.WARNING)
                                         onShowToast(context.getString(R.string.w2_settings_acp_deleted_toast))
@@ -2550,14 +2644,13 @@ internal fun SettingsAgentsModelsSubpage(
                         text = stringResource(R.string.w2_settings_acp_add_custom),
                         style = typography.title,
                         color = colors.fgPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = !savingCustomAcp) { showCreateAcpSheet = false },
-                        contentAlignment = Alignment.Center,
+                            .weight(1f)
+                            .semantics { heading() },
+                    )
+                    IconButton(
+                        onClick = { showCreateAcpSheet = false },
+                        enabled = !savingCustomAcp,
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.X,
@@ -2613,78 +2706,81 @@ internal fun SettingsAgentsModelsSubpage(
                     store != null &&
                     hostId.isNotBlank()
 
-                Box(
+                Button(
+                    onClick = {
+                        val activeStore = store ?: return@Button
+                        val cleanId = customAcpId.trim()
+                        val cleanName = customAcpName.trim()
+                        val cleanCmd = customAcpCommand.trim()
+                        val cleanArgs = customAcpArgs.trim()
+                            .split(SettingsArgsWhitespaceRegex)
+                            .filter { it.isNotEmpty() }
+                        val spec = FfiAcpAgentSpec(
+                            id = cleanId,
+                            name = cleanName,
+                            description = "",
+                            command = cleanCmd,
+                            args = cleanArgs,
+                            env = emptyMap(),
+                            installHint = null,
+                            homepage = null,
+                            version = null,
+                            source = FfiAcpAgentSource.CUSTOM,
+                            enabled = true,
+                        )
+                        savingCustomAcp = true
+                        customAcpError = null
+                        scope.launch {
+                            try {
+                                val res = activeStore.runScopedCoreRpc(
+                                    hostId = hostId,
+                                    fallbackError = "Failed to save custom ACP agent",
+                                ) { activeCore, hid ->
+                                    activeCore.upsertCustomAcpAgent(hid, spec)
+                                }
+                                when (res) {
+                                    is OrbitScopedOutcome.Success -> {
+                                        requestSeq += 1
+                                        acpAgents = res.value
+                                        showCreateAcpSheet = false
+                                        customAcpId = ""
+                                        customAcpName = ""
+                                        customAcpCommand = ""
+                                        customAcpArgs = ""
+                                        customAcpError = null
+                                        haptics.perform(OrbitHapticTier.SUCCESS)
+                                        onShowToast(context.getString(R.string.w2_settings_acp_saved_toast))
+                                    }
+                                    is OrbitScopedOutcome.Failure -> {
+                                        customAcpError = res.message
+                                        haptics.perform(OrbitHapticTier.WARNING)
+                                    }
+                                    OrbitScopedOutcome.Stale -> showCreateAcpSheet = false
+                                }
+                            } finally {
+                                savingCustomAcp = false
+                            }
+                        }
+                    },
+                    enabled = canSave,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = orbitSettingsPrimaryButtonColors(colors),
+                    elevation = null,
+                    contentPadding = PaddingValues(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(OrbitSpacing.touchTarget)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (canSave) colors.primary else colors.fgMuted.copy(alpha = 0.25f))
-                        .clickable(enabled = canSave) {
-                            val cleanId = customAcpId.trim()
-                            val cleanName = customAcpName.trim()
-                            val cleanCmd = customAcpCommand.trim()
-                            val cleanArgs = customAcpArgs.trim()
-                                .split(Regex("\\s+"))
-                                .filter { it.isNotEmpty() }
-                            val spec = FfiAcpAgentSpec(
-                                id = cleanId,
-                                name = cleanName,
-                                description = "",
-                                command = cleanCmd,
-                                args = cleanArgs,
-                                env = emptyMap(),
-                                installHint = null,
-                                homepage = null,
-                                version = null,
-                                source = FfiAcpAgentSource.CUSTOM,
-                                enabled = true,
-                            )
-                            savingCustomAcp = true
-                            customAcpError = null
-                            scope.launch {
-                                try {
-                                    val res = store!!.runScopedCoreRpc(
-                                        hostId = hostId,
-                                        fallbackError = "Failed to save custom ACP agent",
-                                    ) { activeCore, hid ->
-                                        activeCore.upsertCustomAcpAgent(hid, spec)
-                                    }
-                                    when (res) {
-                                        is OrbitScopedOutcome.Success -> {
-                                            acpAgents = res.value
-                                            showCreateAcpSheet = false
-                                            customAcpId = ""
-                                            customAcpName = ""
-                                            customAcpCommand = ""
-                                            customAcpArgs = ""
-                                            customAcpError = null
-                                            haptics.perform(OrbitHapticTier.SUCCESS)
-                                            onShowToast(context.getString(R.string.w2_settings_acp_saved_toast))
-                                        }
-                                        is OrbitScopedOutcome.Failure -> {
-                                            customAcpError = res.message
-                                            haptics.perform(OrbitHapticTier.WARNING)
-                                        }
-                                        OrbitScopedOutcome.Stale -> showCreateAcpSheet = false
-                                    }
-                                } finally {
-                                    savingCustomAcp = false
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
+                        .heightIn(min = OrbitSpacing.touchTarget),
                 ) {
                     if (savingCustomAcp) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = colors.onPrimary,
+                            color = colors.fgTertiary,
                         )
                     } else {
                         Text(
                             text = stringResource(R.string.w2_settings_action_save),
                             style = typography.subheadSemiBold,
-                            color = colors.onPrimary,
                         )
                     }
                 }
@@ -2738,6 +2834,7 @@ internal fun SettingsAgentsModelsSubpage(
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_agents_defaults_section),
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 OrbitGroupedInsetCard {
                                     // Row 1: Default Provider
@@ -2745,7 +2842,7 @@ internal fun SettingsAgentsModelsSubpage(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = OrbitSpacing.touchTarget)
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 haptics.perform(OrbitHapticTier.SELECTION)
                                                 expandedPicker = if (expandedPicker == "provider") "" else "provider"
                                             }
@@ -2757,6 +2854,8 @@ internal fun SettingsAgentsModelsSubpage(
                                             text = stringResource(R.string.w2_settings_agents_default_provider),
                                             style = typography.subheadMedium,
                                             color = colors.fgPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
                                         OrbitProviderIcon(provider = currentProvider, size = 15.dp)
@@ -2774,29 +2873,40 @@ internal fun SettingsAgentsModelsSubpage(
                                                 OrbitLucideIcons.ChevronDown
                                             },
                                             contentDescription = null,
-                                            tint = colors.fgMuted,
+                                            tint = colors.fgTertiary,
                                             size = 14.dp,
                                         )
                                     }
 
-                                    AnimatedVisibility(visible = expandedPicker == "provider") {
+                                    AnimatedVisibility(
+                                        visible = expandedPicker == "provider",
+                                        enter = expandVertically(animationSpec = OrbitMotion.uiSpec(reducedMotion)) +
+                                            fadeIn(animationSpec = OrbitMotion.uiSpec(reducedMotion)),
+                                        exit = shrinkVertically(animationSpec = OrbitMotion.exitSpec(reducedMotion)) +
+                                            fadeOut(animationSpec = OrbitMotion.exitSpec(reducedMotion)),
+                                    ) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .background(colors.subtleFill.copy(alpha = 0.55f)),
+                                                .background(colors.subtleFill.copy(alpha = 0.55f))
+                                                .selectableGroup(),
                                         ) {
                                             selectableProviders.forEach { cat ->
                                                 val isSel = cat.provider == currentProvider
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .heightIn(min = 44.dp)
-                                                        .clickable {
-                                                            haptics.perform(OrbitHapticTier.SELECTION)
-                                                            store?.switchDraftProvider(cat.provider)
-                                                            expandedPicker = ""
-                                                        }
-                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 8.dp),
+                                                        .heightIn(min = OrbitSpacing.touchTarget)
+                                                        .selectable(
+                                                            selected = isSel,
+                                                            role = Role.RadioButton,
+                                                            onClick = {
+                                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                                store?.switchDraftProvider(cat.provider)
+                                                                expandedPicker = ""
+                                                            },
+                                                        )
+                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                                 ) {
@@ -2827,7 +2937,7 @@ internal fun SettingsAgentsModelsSubpage(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = OrbitSpacing.touchTarget)
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 haptics.perform(OrbitHapticTier.SELECTION)
                                                 expandedPicker = if (expandedPicker == "model") "" else "model"
                                             }
@@ -2839,6 +2949,8 @@ internal fun SettingsAgentsModelsSubpage(
                                             text = stringResource(R.string.w2_settings_agents_default_model),
                                             style = typography.subheadMedium,
                                             color = colors.fgPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
                                         Text(
@@ -2858,38 +2970,49 @@ internal fun SettingsAgentsModelsSubpage(
                                                 OrbitLucideIcons.ChevronDown
                                             },
                                             contentDescription = null,
-                                            tint = colors.fgMuted,
+                                            tint = colors.fgTertiary,
                                             size = 14.dp,
                                         )
                                     }
 
-                                    AnimatedVisibility(visible = expandedPicker == "model") {
+                                    AnimatedVisibility(
+                                        visible = expandedPicker == "model",
+                                        enter = expandVertically(animationSpec = OrbitMotion.uiSpec(reducedMotion)) +
+                                            fadeIn(animationSpec = OrbitMotion.uiSpec(reducedMotion)),
+                                        exit = shrinkVertically(animationSpec = OrbitMotion.exitSpec(reducedMotion)) +
+                                            fadeOut(animationSpec = OrbitMotion.exitSpec(reducedMotion)),
+                                    ) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .background(colors.subtleFill.copy(alpha = 0.55f)),
+                                                .background(colors.subtleFill.copy(alpha = 0.55f))
+                                                .selectableGroup(),
                                         ) {
                                             currentCatalog.models.forEach { spec ->
                                                 val isSel = spec.id == currentModelId
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .heightIn(min = 44.dp)
-                                                        .clickable {
-                                                            haptics.perform(OrbitHapticTier.SELECTION)
-                                                            val nextEffort = OrbitFormatters.resolveEffort(
-                                                                spec = spec,
-                                                                desired = currentEffort,
-                                                                catalogDefault = currentCatalog.configuredDefaultEffort,
-                                                            )
-                                                            store?.selectProviderModelAndEffort(
-                                                                provider = currentProvider,
-                                                                model = spec.id,
-                                                                effort = nextEffort,
-                                                            )
-                                                            expandedPicker = ""
-                                                        }
-                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 8.dp),
+                                                        .heightIn(min = OrbitSpacing.touchTarget)
+                                                        .selectable(
+                                                            selected = isSel,
+                                                            role = Role.RadioButton,
+                                                            onClick = {
+                                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                                val nextEffort = OrbitFormatters.resolveEffort(
+                                                                    spec = spec,
+                                                                    desired = currentEffort,
+                                                                    catalogDefault = currentCatalog.configuredDefaultEffort,
+                                                                )
+                                                                store?.selectProviderModelAndEffort(
+                                                                    provider = currentProvider,
+                                                                    model = spec.id,
+                                                                    effort = nextEffort,
+                                                                )
+                                                                expandedPicker = ""
+                                                            },
+                                                        )
+                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                                 ) {
@@ -2905,7 +3028,7 @@ internal fun SettingsAgentsModelsSubpage(
                                                             Text(
                                                                 text = spec.description,
                                                                 style = typography.meta,
-                                                                color = colors.fgMuted,
+                                                                color = colors.fgTertiary,
                                                                 maxLines = 1,
                                                                 overflow = TextOverflow.Ellipsis,
                                                             )
@@ -2931,7 +3054,7 @@ internal fun SettingsAgentsModelsSubpage(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = OrbitSpacing.touchTarget)
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 haptics.perform(OrbitHapticTier.SELECTION)
                                                 expandedPicker = if (expandedPicker == "effort") "" else "effort"
                                             }
@@ -2943,6 +3066,8 @@ internal fun SettingsAgentsModelsSubpage(
                                             text = stringResource(R.string.w2_settings_agents_default_effort),
                                             style = typography.subheadMedium,
                                             color = colors.fgPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
                                         Text(
@@ -2959,33 +3084,44 @@ internal fun SettingsAgentsModelsSubpage(
                                                 OrbitLucideIcons.ChevronDown
                                             },
                                             contentDescription = null,
-                                            tint = colors.fgMuted,
+                                            tint = colors.fgTertiary,
                                             size = 14.dp,
                                         )
                                     }
 
-                                    AnimatedVisibility(visible = expandedPicker == "effort") {
+                                    AnimatedVisibility(
+                                        visible = expandedPicker == "effort",
+                                        enter = expandVertically(animationSpec = OrbitMotion.uiSpec(reducedMotion)) +
+                                            fadeIn(animationSpec = OrbitMotion.uiSpec(reducedMotion)),
+                                        exit = shrinkVertically(animationSpec = OrbitMotion.exitSpec(reducedMotion)) +
+                                            fadeOut(animationSpec = OrbitMotion.exitSpec(reducedMotion)),
+                                    ) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .background(colors.subtleFill.copy(alpha = 0.55f)),
+                                                .background(colors.subtleFill.copy(alpha = 0.55f))
+                                                .selectableGroup(),
                                         ) {
                                             availableEfforts.forEach { eff ->
                                                 val isSel = eff == currentEffort
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .heightIn(min = 44.dp)
-                                                        .clickable {
-                                                            haptics.perform(OrbitHapticTier.SELECTION)
-                                                            store?.selectProviderModelAndEffort(
-                                                                provider = currentProvider,
-                                                                model = currentModelId,
-                                                                effort = eff,
-                                                            )
-                                                            expandedPicker = ""
-                                                        }
-                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 8.dp),
+                                                        .heightIn(min = OrbitSpacing.touchTarget)
+                                                        .selectable(
+                                                            selected = isSel,
+                                                            role = Role.RadioButton,
+                                                            onClick = {
+                                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                                store?.selectProviderModelAndEffort(
+                                                                    provider = currentProvider,
+                                                                    model = currentModelId,
+                                                                    effort = eff,
+                                                                )
+                                                                expandedPicker = ""
+                                                            },
+                                                        )
+                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                                 ) {
@@ -2998,7 +3134,7 @@ internal fun SettingsAgentsModelsSubpage(
                                                         Text(
                                                             text = OrbitFormatters.effortDescription(eff),
                                                             style = typography.meta,
-                                                            color = colors.fgMuted,
+                                                            color = colors.fgTertiary,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
@@ -3024,46 +3160,56 @@ internal fun SettingsAgentsModelsSubpage(
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_agents_catalog_section),
+                                    modifier = Modifier.semantics { heading() },
                                     trailing = if (installedProviderKinds.isNotEmpty() &&
                                         allCatalogs.size > installedCatalogs.size
                                     ) {
                                         {
-                                            Text(
-                                                text = if (showAllProviders) {
-                                                    stringResource(R.string.w2_settings_agents_show_installed)
-                                                } else {
-                                                    stringResource(
-                                                        R.string.w2_settings_agents_show_all,
-                                                        allCatalogs.size,
-                                                    )
+                                            OrbitCompactActionPill(
+                                                onClick = {
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    showAllProviders = !showAllProviders
                                                 },
-                                                style = typography.metaMedium,
-                                                color = colors.primary,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .clickable {
-                                                        haptics.perform(OrbitHapticTier.SELECTION)
-                                                        showAllProviders = !showAllProviders
-                                                    }
-                                                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                                            )
+                                                containerColor = Color.Transparent,
+                                                minVisualHeight = 30.dp,
+                                                horizontalPadding = 8.dp,
+                                                verticalPadding = 6.dp,
+                                            ) {
+                                                Text(
+                                                    text = if (showAllProviders) {
+                                                        stringResource(R.string.w2_settings_agents_show_installed)
+                                                    } else {
+                                                        stringResource(
+                                                            R.string.w2_settings_agents_show_all,
+                                                            allCatalogs.size,
+                                                        )
+                                                    },
+                                                    style = typography.metaMedium,
+                                                    color = colors.primary,
+                                                )
+                                            }
                                         }
                                     } else {
                                         null
                                     },
                                 )
-                                OrbitGroupedInsetCard {
+                                OrbitGroupedInsetCard(modifier = Modifier.selectableGroup()) {
                                     displayedCatalogs.forEachIndexed { idx, cat ->
                                         val isInstalled = installedProviderKinds.isEmpty() ||
                                             cat.provider in installedProviderKinds
+                                        val isCurrentProvider = cat.provider == currentProvider
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .heightIn(min = 52.dp)
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    store?.switchDraftProvider(cat.provider)
-                                                }
+                                                .selectable(
+                                                    selected = isCurrentProvider,
+                                                    role = Role.RadioButton,
+                                                    onClick = {
+                                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                                        store?.switchDraftProvider(cat.provider)
+                                                    },
+                                                )
                                                 .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
@@ -3076,7 +3222,7 @@ internal fun SettingsAgentsModelsSubpage(
                                                 Text(
                                                     text = OrbitFormatters.providerLabel(cat.provider),
                                                     style = typography.subheadMedium,
-                                                    color = if (isInstalled) colors.fgPrimary else colors.fgMuted,
+                                                    color = if (isInstalled) colors.fgPrimary else colors.fgTertiary,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
@@ -3086,10 +3232,10 @@ internal fun SettingsAgentsModelsSubpage(
                                                         cat.models.size,
                                                     ),
                                                     style = typography.meta,
-                                                    color = colors.fgMuted,
+                                                    color = colors.fgTertiary,
                                                 )
                                             }
-                                            if (cat.provider == currentProvider) {
+                                            if (isCurrentProvider) {
                                                 OrbitLucideIcon(
                                                     iconRes = OrbitLucideIcons.Check,
                                                     contentDescription = null,
@@ -3099,7 +3245,7 @@ internal fun SettingsAgentsModelsSubpage(
                                             }
                                         }
                                         if (idx < displayedCatalogs.lastIndex) {
-                                            OrbitSettingsInsetDivider(startPaddingDp = 50)
+                                            OrbitSettingsInsetDivider(startPaddingDp = 46)
                                         }
                                     }
                                 }
@@ -3111,20 +3257,19 @@ internal fun SettingsAgentsModelsSubpage(
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_acp_section),
+                                    modifier = Modifier.semantics { heading() },
                                     trailing = {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(colors.elevated, CircleShape)
-                                                .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    customAcpError = null
-                                                    showCreateAcpSheet = true
-                                                }
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        OrbitCompactActionPill(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                customAcpError = null
+                                                showCreateAcpSheet = true
+                                            },
+                                            containerColor = colors.elevated,
+                                            borderColor = colors.hairline,
+                                            minVisualHeight = 32.dp,
+                                            horizontalPadding = 10.dp,
+                                            verticalPadding = 6.dp,
                                         ) {
                                             OrbitLucideIcon(
                                                 iconRes = OrbitLucideIcons.Plus,
@@ -3190,7 +3335,7 @@ internal fun SettingsAgentsModelsSubpage(
                                                             color = if (avail.installed) {
                                                                 colors.directAdded
                                                             } else {
-                                                                colors.fgMuted
+                                                                colors.fgTertiary
                                                             },
                                                         )
                                                     }
@@ -3203,79 +3348,81 @@ internal fun SettingsAgentsModelsSubpage(
                                                             }
                                                         },
                                                         style = typography.code,
-                                                        color = colors.fgMuted,
+                                                        color = colors.fgTertiary,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
                                                 }
 
                                                 // Test CTA -> non-blocking Toast (H-56)
-                                                Box(
-                                                    modifier = Modifier
-                                                        .heightIn(min = 32.dp)
-                                                        .clip(CircleShape)
-                                                        .background(colors.subtleFill, CircleShape)
-                                                        .clickable(enabled = testingAgentId == null && store != null) {
-                                                            testingAgentId = avail.spec.id
-                                                            haptics.perform(OrbitHapticTier.ACTION)
-                                                            scope.launch {
-                                                                try {
-                                                                    val res = store!!.runScopedCoreRpc(
-                                                                        hostId = hostId,
-                                                                        fallbackError = "ACP probe failed",
-                                                                    ) { activeCore, hid ->
-                                                                        activeCore.testAcpAgent(hid, avail.spec.id, null)
-                                                                    }
-                                                                    when (res) {
-                                                                        is OrbitScopedOutcome.Success -> {
-                                                                            val probe = res.value
-                                                                            if (probe.ok) {
-                                                                                haptics.perform(OrbitHapticTier.SUCCESS)
-                                                                                onShowToast(
-                                                                                    context.getString(
-                                                                                        R.string.w2_settings_acp_test_ok,
-                                                                                        probe.agentId,
-                                                                                        probe.latencyMs.toLong(),
-                                                                                    )
-                                                                                )
-                                                                            } else {
-                                                                                haptics.perform(OrbitHapticTier.WARNING)
-                                                                                val detail = probe.error?.trim().orEmpty()
-                                                                                onShowToast(
-                                                                                    if (detail.isNotEmpty()) {
-                                                                                        context.getString(
-                                                                                            R.string.w2_settings_acp_test_failed_detail,
-                                                                                            probe.agentId,
-                                                                                            detail,
-                                                                                        )
-                                                                                    } else {
-                                                                                        context.getString(
-                                                                                            R.string.w2_settings_acp_test_failed,
-                                                                                            probe.agentId,
-                                                                                        )
-                                                                                    }
-                                                                                )
-                                                                            }
-                                                                        }
-                                                                        is OrbitScopedOutcome.Failure -> {
-                                                                            haptics.perform(OrbitHapticTier.WARNING)
+                                                OrbitCompactActionPill(
+                                                    onClick = {
+                                                        val activeStore = store ?: return@OrbitCompactActionPill
+                                                        testingAgentId = avail.spec.id
+                                                        haptics.perform(OrbitHapticTier.ACTION)
+                                                        scope.launch {
+                                                            try {
+                                                                val res = activeStore.runScopedCoreRpc(
+                                                                    hostId = hostId,
+                                                                    fallbackError = "ACP probe failed",
+                                                                ) { activeCore, hid ->
+                                                                    activeCore.testAcpAgent(hid, avail.spec.id, null)
+                                                                }
+                                                                when (res) {
+                                                                    is OrbitScopedOutcome.Success -> {
+                                                                        val probe = res.value
+                                                                        if (probe.ok) {
+                                                                            haptics.perform(OrbitHapticTier.SUCCESS)
                                                                             onShowToast(
                                                                                 context.getString(
-                                                                                    R.string.w2_settings_acp_test_failed_detail,
-                                                                                    avail.spec.id,
-                                                                                    res.message,
+                                                                                    R.string.w2_settings_acp_test_ok,
+                                                                                    probe.agentId,
+                                                                                    probe.latencyMs.toLong(),
                                                                                 )
                                                                             )
+                                                                        } else {
+                                                                            haptics.perform(OrbitHapticTier.WARNING)
+                                                                            val detail = probe.error?.trim().orEmpty()
+                                                                            onShowToast(
+                                                                                if (detail.isNotEmpty()) {
+                                                                                    context.getString(
+                                                                                        R.string.w2_settings_acp_test_failed_detail,
+                                                                                        probe.agentId,
+                                                                                        detail,
+                                                                                    )
+                                                                                } else {
+                                                                                    context.getString(
+                                                                                        R.string.w2_settings_acp_test_failed,
+                                                                                        probe.agentId,
+                                                                                    )
+                                                                                }
+                                                                            )
                                                                         }
-                                                                        OrbitScopedOutcome.Stale -> Unit
                                                                     }
-                                                                } finally {
+                                                                    is OrbitScopedOutcome.Failure -> {
+                                                                        haptics.perform(OrbitHapticTier.WARNING)
+                                                                        onShowToast(
+                                                                            context.getString(
+                                                                                R.string.w2_settings_acp_test_failed_detail,
+                                                                                avail.spec.id,
+                                                                                res.message,
+                                                                            )
+                                                                        )
+                                                                    }
+                                                                    OrbitScopedOutcome.Stale -> Unit
+                                                                }
+                                                            } finally {
+                                                                if (testingAgentId == avail.spec.id) {
                                                                     testingAgentId = null
                                                                 }
                                                             }
                                                         }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                                    contentAlignment = Alignment.Center,
+                                                    },
+                                                    enabled = testingAgentId == null && store != null,
+                                                    containerColor = colors.subtleFill,
+                                                    minVisualHeight = 32.dp,
+                                                    horizontalPadding = 10.dp,
+                                                    verticalPadding = 6.dp,
                                                 ) {
                                                     Text(
                                                         text = stringResource(
@@ -3286,20 +3433,20 @@ internal fun SettingsAgentsModelsSubpage(
                                                             }
                                                         ),
                                                         style = typography.metaSemiBold,
-                                                        color = colors.primary,
+                                                        color = if (testingAgentId == null && store != null) {
+                                                            colors.primary
+                                                        } else {
+                                                            colors.fgTertiary
+                                                        },
                                                     )
                                                 }
 
                                                 if (isCustom) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(32.dp)
-                                                            .clip(CircleShape)
-                                                            .clickable {
-                                                                haptics.perform(OrbitHapticTier.WARNING)
-                                                                confirmDeleteAcp = avail
-                                                            },
-                                                        contentAlignment = Alignment.Center,
+                                                    IconButton(
+                                                        onClick = {
+                                                            haptics.perform(OrbitHapticTier.WARNING)
+                                                            confirmDeleteAcp = avail
+                                                        },
                                                     ) {
                                                         OrbitLucideIcon(
                                                             iconRes = OrbitLucideIcons.Trash2,
@@ -3337,6 +3484,22 @@ private fun defaultPatternKindForTool(toolKind: PermissionRuleToolKind): Permiss
         PermissionRuleToolKind.FILE_WRITE, PermissionRuleToolKind.FILE_READ -> PermissionRulePatternKind.PATH_GLOB
         else -> PermissionRulePatternKind.TOOL_NAME
     }
+
+@StringRes
+private fun permissionRuleToolLabelRes(toolKind: PermissionRuleToolKind): Int = when (toolKind) {
+    PermissionRuleToolKind.SHELL -> R.string.w2_settings_rule_tool_shell
+    PermissionRuleToolKind.FILE_WRITE -> R.string.w2_settings_rule_tool_file_write
+    PermissionRuleToolKind.FILE_READ -> R.string.w2_settings_rule_tool_file_read
+    PermissionRuleToolKind.MCP_TOOL -> R.string.w2_settings_rule_tool_mcp
+    PermissionRuleToolKind.NETWORK -> R.string.w2_settings_rule_tool_network
+    PermissionRuleToolKind.ANY -> R.string.w2_settings_rule_tool_any
+}
+
+@StringRes
+private fun permissionRuleScopeLabelRes(scopeKind: PermissionRuleScopeKind): Int = when (scopeKind) {
+    PermissionRuleScopeKind.HOST -> R.string.w2_settings_rule_scope_host
+    PermissionRuleScopeKind.PROJECT -> R.string.w2_settings_rule_scope_project
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -3377,13 +3540,22 @@ internal fun SettingsPermissionsGuardianSubpage(
     var newRuleError by remember { mutableStateOf<String?>(null) }
 
     var confirmDeleteRule by remember { mutableStateOf<PermissionRuleRecord?>(null) }
+    var requestSeq by remember(hostId, rootEpoch) { mutableIntStateOf(0) }
 
-    val hostActiveCwd = remember(liveUi, hostId) {
+    val hostActiveCwd = remember(
+        liveUi?.selectedHostId,
+        liveUi?.activeCwd,
+        liveUi?.projects,
+        liveUi?.hostDetail,
+        hostId,
+    ) {
         collectHostScopedCwds(liveUi, hostId).firstOrNull()
     }
 
     suspend fun loadAll() {
         if (store == null || hostId.isBlank()) return
+        requestSeq += 1
+        val mySeq = requestSeq
         loading = true
         errorText = null
         try {
@@ -3399,6 +3571,7 @@ internal fun SettingsPermissionsGuardianSubpage(
             ) { activeCore, hid ->
                 activeCore.listPermissionRules(hid, hostActiveCwd)
             }
+            if (mySeq != requestSeq) return
             when (gOutcome) {
                 is OrbitScopedOutcome.Success -> guardianConfig = gOutcome.value.config
                 is OrbitScopedOutcome.Failure -> errorText = gOutcome.message
@@ -3410,7 +3583,9 @@ internal fun SettingsPermissionsGuardianSubpage(
                 OrbitScopedOutcome.Stale -> return
             }
         } finally {
-            loading = false
+            if (mySeq == requestSeq) {
+                loading = false
+            }
         }
     }
 
@@ -3424,6 +3599,8 @@ internal fun SettingsPermissionsGuardianSubpage(
         if (store == null || hostId.isBlank() || savingGuardian) return
         val prev = guardianConfig
         guardianConfig = next
+        requestSeq += 1
+        val mySeq = requestSeq
         savingGuardian = true
         scope.launch {
             try {
@@ -3435,12 +3612,16 @@ internal fun SettingsPermissionsGuardianSubpage(
                 }
                 when (outcome) {
                     is OrbitScopedOutcome.Success -> {
-                        guardianConfig = outcome.value.config
+                        if (mySeq == requestSeq) {
+                            guardianConfig = outcome.value.config
+                        }
                         haptics.perform(OrbitHapticTier.SUCCESS)
                         store.refreshPermissionRulesAndGuardian()
                     }
                     is OrbitScopedOutcome.Failure -> {
-                        guardianConfig = prev
+                        if (mySeq == requestSeq) {
+                            guardianConfig = prev
+                        }
                         haptics.perform(OrbitHapticTier.WARNING)
                         onShowToast(outcome.message)
                     }
@@ -3485,6 +3666,7 @@ internal fun SettingsPermissionsGuardianSubpage(
                                 }
                                 when (res) {
                                     is OrbitScopedOutcome.Success -> {
+                                        requestSeq += 1
                                         rules = rules.filterNot { it.id == ruleId }
                                         haptics.perform(OrbitHapticTier.WARNING)
                                         onShowToast(context.getString(R.string.w2_settings_rule_deleted_toast))
@@ -3561,14 +3743,13 @@ internal fun SettingsPermissionsGuardianSubpage(
                         text = stringResource(R.string.w2_settings_rules_new),
                         style = typography.title,
                         color = colors.fgPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = !savingRule) { showNewRuleSheet = false },
-                        contentAlignment = Alignment.Center,
+                            .weight(1f)
+                            .semantics { heading() },
+                    )
+                    IconButton(
+                        onClick = { showNewRuleSheet = false },
+                        enabled = !savingRule,
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.X,
@@ -3586,14 +3767,16 @@ internal fun SettingsPermissionsGuardianSubpage(
                 OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md)) {
                         // Decision
-                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = stringResource(R.string.w2_settings_rule_decision_label),
                                 style = typography.metaMedium,
                                 color = colors.fgSecondary,
                             )
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .selectableGroup(),
                                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                             ) {
                                 listOf(
@@ -3601,20 +3784,19 @@ internal fun SettingsPermissionsGuardianSubpage(
                                     PermissionRuleDecision.DENY to R.string.w2_settings_rule_deny,
                                 ).forEach { (dec, labelRes) ->
                                     val selected = newRuleDecision == dec
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 38.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (selected) colors.primary else colors.subtleFill,
-                                                CircleShape,
-                                            )
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.SELECTION)
-                                                newRuleDecision = dec
-                                            },
-                                        contentAlignment = Alignment.Center,
+                                    OrbitCompactActionPill(
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            newRuleDecision = dec
+                                        },
+                                        selected = selected,
+                                        role = Role.RadioButton,
+                                        containerColor = if (selected) colors.primary else colors.subtleFill,
+                                        fillMaxWidth = true,
+                                        minVisualHeight = 38.dp,
+                                        horizontalPadding = 12.dp,
+                                        verticalPadding = 6.dp,
+                                        modifier = Modifier.weight(1f),
                                     ) {
                                         Text(
                                             text = stringResource(labelRes),
@@ -3628,14 +3810,16 @@ internal fun SettingsPermissionsGuardianSubpage(
 
                         // Scope
                         if (!hostActiveCwd.isNullOrBlank()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = stringResource(R.string.w2_settings_rule_scope_label),
                                     style = typography.metaMedium,
                                     color = colors.fgSecondary,
                                 )
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .selectableGroup(),
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
                                     listOf(
@@ -3643,20 +3827,19 @@ internal fun SettingsPermissionsGuardianSubpage(
                                         PermissionRuleScopeKind.PROJECT to R.string.w2_settings_rule_scope_project,
                                     ).forEach { (sc, labelRes) ->
                                         val selected = newRuleScope == sc
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .heightIn(min = 38.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (selected) colors.primary else colors.subtleFill,
-                                                    CircleShape,
-                                                )
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    newRuleScope = sc
-                                                },
-                                            contentAlignment = Alignment.Center,
+                                        OrbitCompactActionPill(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                newRuleScope = sc
+                                            },
+                                            selected = selected,
+                                            role = Role.RadioButton,
+                                            containerColor = if (selected) colors.primary else colors.subtleFill,
+                                            fillMaxWidth = true,
+                                            minVisualHeight = 38.dp,
+                                            horizontalPadding = 12.dp,
+                                            verticalPadding = 6.dp,
+                                            modifier = Modifier.weight(1f),
                                         ) {
                                             Text(
                                                 text = stringResource(labelRes),
@@ -3670,7 +3853,7 @@ internal fun SettingsPermissionsGuardianSubpage(
                         }
 
                         // Tool Kind
-                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = stringResource(R.string.w2_settings_rule_tool_label),
                                 style = typography.metaMedium,
@@ -3679,25 +3862,23 @@ internal fun SettingsPermissionsGuardianSubpage(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .selectableGroup()
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                             ) {
                                 toolKinds.forEach { (kind, labelRes) ->
                                     val selected = newRuleToolKind == kind
-                                    Box(
-                                        modifier = Modifier
-                                            .heightIn(min = 34.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (selected) colors.primary else colors.subtleFill,
-                                                CircleShape,
-                                            )
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.SELECTION)
-                                                newRuleToolKind = kind
-                                            }
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                                        contentAlignment = Alignment.Center,
+                                    OrbitCompactActionPill(
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            newRuleToolKind = kind
+                                        },
+                                        selected = selected,
+                                        role = Role.RadioButton,
+                                        containerColor = if (selected) colors.primary else colors.subtleFill,
+                                        minVisualHeight = 34.dp,
+                                        horizontalPadding = 12.dp,
+                                        verticalPadding = 6.dp,
                                     ) {
                                         Text(
                                             text = stringResource(labelRes),
@@ -3710,9 +3891,10 @@ internal fun SettingsPermissionsGuardianSubpage(
                         }
 
                         // Pattern
+                        val patternLabel = stringResource(R.string.w2_settings_rule_pattern_label)
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                             Text(
-                                text = stringResource(R.string.w2_settings_rule_pattern_label),
+                                text = patternLabel,
                                 style = typography.metaMedium,
                                 color = colors.fgSecondary,
                             )
@@ -3729,7 +3911,7 @@ internal fun SettingsPermissionsGuardianSubpage(
                                     Text(
                                         text = patternPlaceholder,
                                         style = typography.code,
-                                        color = colors.fgMuted,
+                                        color = colors.fgTertiary,
                                     )
                                 }
                                 BasicTextField(
@@ -3738,7 +3920,9 @@ internal fun SettingsPermissionsGuardianSubpage(
                                     singleLine = true,
                                     textStyle = typography.code.copy(color = colors.fgPrimary),
                                     cursorBrush = SolidColor(colors.primary),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics { contentDescription = patternLabel },
                                 )
                             }
                         }
@@ -3746,78 +3930,88 @@ internal fun SettingsPermissionsGuardianSubpage(
                 }
 
                 val canSave = newRulePattern.isNotBlank() && !savingRule && store != null && hostId.isNotBlank()
-                Box(
+                Button(
+                    onClick = {
+                        val activeStore = store ?: return@Button
+                        val effectiveScope = if (newRuleScope == PermissionRuleScopeKind.PROJECT &&
+                            !hostActiveCwd.isNullOrBlank()
+                        ) {
+                            PermissionRuleScopeKind.PROJECT
+                        } else {
+                            PermissionRuleScopeKind.HOST
+                        }
+                        val input = UpsertPermissionRuleInput(
+                            id = null,
+                            scopeKind = effectiveScope,
+                            projectCwd = if (effectiveScope == PermissionRuleScopeKind.PROJECT) {
+                                hostActiveCwd
+                            } else {
+                                null
+                            },
+                            provider = null,
+                            toolKind = newRuleToolKind,
+                            patternKind = defaultPatternKindForTool(newRuleToolKind),
+                            pattern = newRulePattern.trim(),
+                            decision = newRuleDecision,
+                            source = PermissionRuleSource.MANUAL,
+                            note = null,
+                        )
+                        savingRule = true
+                        newRuleError = null
+                        scope.launch {
+                            var savedOk = false
+                            try {
+                                val res = activeStore.runScopedCoreRpc(
+                                    hostId = hostId,
+                                    fallbackError = "Failed to save rule",
+                                ) { activeCore, hid ->
+                                    activeCore.upsertPermissionRule(hid, input)
+                                }
+                                when (res) {
+                                    is OrbitScopedOutcome.Success -> {
+                                        newRulePattern = ""
+                                        newRuleError = null
+                                        showNewRuleSheet = false
+                                        haptics.perform(OrbitHapticTier.SUCCESS)
+                                        onShowToast(context.getString(R.string.w2_settings_rule_saved_toast))
+                                        savedOk = true
+                                    }
+                                    is OrbitScopedOutcome.Failure -> {
+                                        newRuleError = res.message
+                                        haptics.perform(OrbitHapticTier.WARNING)
+                                    }
+                                    OrbitScopedOutcome.Stale -> showNewRuleSheet = false
+                                }
+                            } finally {
+                                savingRule = false
+                            }
+                            if (savedOk) {
+                                loadAll()
+                                activeStore.refreshPermissionRulesAndGuardian()
+                            }
+                        }
+                    },
+                    enabled = canSave,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = orbitSettingsPrimaryButtonColors(colors),
+                    elevation = null,
+                    contentPadding = PaddingValues(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(OrbitSpacing.touchTarget)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (canSave) colors.primary else colors.fgMuted.copy(alpha = 0.25f))
-                        .clickable(enabled = canSave) {
-                            val effectiveScope = if (newRuleScope == PermissionRuleScopeKind.PROJECT &&
-                                !hostActiveCwd.isNullOrBlank()
-                            ) {
-                                PermissionRuleScopeKind.PROJECT
-                            } else {
-                                PermissionRuleScopeKind.HOST
-                            }
-                            val input = UpsertPermissionRuleInput(
-                                id = null,
-                                scopeKind = effectiveScope,
-                                projectCwd = if (effectiveScope == PermissionRuleScopeKind.PROJECT) {
-                                    hostActiveCwd
-                                } else {
-                                    null
-                                },
-                                provider = null,
-                                toolKind = newRuleToolKind,
-                                patternKind = defaultPatternKindForTool(newRuleToolKind),
-                                pattern = newRulePattern.trim(),
-                                decision = newRuleDecision,
-                                source = PermissionRuleSource.MANUAL,
-                                note = null,
-                            )
-                            savingRule = true
-                            newRuleError = null
-                            scope.launch {
-                                var savedOk = false
-                                try {
-                                    val res = store!!.runScopedCoreRpc(
-                                        hostId = hostId,
-                                        fallbackError = "Failed to save rule",
-                                    ) { activeCore, hid ->
-                                        activeCore.upsertPermissionRule(hid, input)
-                                    }
-                                    when (res) {
-                                        is OrbitScopedOutcome.Success -> {
-                                            newRulePattern = ""
-                                            newRuleError = null
-                                            showNewRuleSheet = false
-                                            haptics.perform(OrbitHapticTier.SUCCESS)
-                                            onShowToast(context.getString(R.string.w2_settings_rule_saved_toast))
-                                            savedOk = true
-                                        }
-                                        is OrbitScopedOutcome.Failure -> {
-                                            newRuleError = res.message
-                                            haptics.perform(OrbitHapticTier.WARNING)
-                                        }
-                                        OrbitScopedOutcome.Stale -> showNewRuleSheet = false
-                                    }
-                                } finally {
-                                    savingRule = false
-                                }
-                                if (savedOk) {
-                                    loadAll()
-                                    store.refreshPermissionRulesAndGuardian()
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
+                        .heightIn(min = OrbitSpacing.touchTarget),
                 ) {
-                    Text(
-                        text = stringResource(R.string.w2_settings_action_save),
-                        style = typography.subheadSemiBold,
-                        color = colors.onPrimary,
-                    )
+                    if (savingRule) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.fgTertiary,
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.w2_settings_action_save),
+                            style = typography.subheadSemiBold,
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(OrbitSpacing.md))
             }
@@ -3875,6 +4069,7 @@ internal fun SettingsPermissionsGuardianSubpage(
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_guardian_section),
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 val cfg = guardianConfig
                                 if (loading && cfg == null) {
@@ -3893,7 +4088,7 @@ internal fun SettingsPermissionsGuardianSubpage(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .heightIn(min = OrbitSpacing.touchTarget)
-                                                    .padding(horizontal = OrbitSpacing.lg, vertical = 8.dp),
+                                                    .padding(horizontal = OrbitSpacing.lg, vertical = 4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                             ) {
@@ -3901,34 +4096,41 @@ internal fun SettingsPermissionsGuardianSubpage(
                                                     text = stringResource(R.string.w2_settings_guardian_max_risk),
                                                     style = typography.subheadMedium,
                                                     color = colors.fgPrimary,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f),
                                                 )
-                                                listOf(
-                                                    GuardianRiskLevel.LOW to R.string.w2_settings_risk_low,
-                                                    GuardianRiskLevel.MEDIUM to R.string.w2_settings_risk_medium,
-                                                ).forEach { (level, labelRes) ->
-                                                    val selected = cfg.autoApproveMaxRisk == level
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .heightIn(min = 32.dp)
-                                                            .clip(CircleShape)
-                                                            .background(
-                                                                if (selected) colors.primary else colors.subtleFill,
-                                                                CircleShape,
-                                                            )
-                                                            .clickable(enabled = !savingGuardian) {
+                                                Row(
+                                                    modifier = Modifier.selectableGroup(),
+                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    listOf(
+                                                        GuardianRiskLevel.LOW to R.string.w2_settings_risk_low,
+                                                        GuardianRiskLevel.MEDIUM to R.string.w2_settings_risk_medium,
+                                                    ).forEach { (level, labelRes) ->
+                                                        val selected = cfg.autoApproveMaxRisk == level
+                                                        OrbitCompactActionPill(
+                                                            onClick = {
+                                                                haptics.perform(OrbitHapticTier.SELECTION)
                                                                 if (!selected) {
                                                                     saveGuardian(cfg.copy(autoApproveMaxRisk = level))
                                                                 }
-                                                            }
-                                                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                                                        contentAlignment = Alignment.Center,
-                                                    ) {
-                                                        Text(
-                                                            text = stringResource(labelRes),
-                                                            style = typography.metaSemiBold,
-                                                            color = if (selected) colors.onPrimary else colors.fgSecondary,
-                                                        )
+                                                            },
+                                                            enabled = !savingGuardian,
+                                                            selected = selected,
+                                                            role = Role.RadioButton,
+                                                            containerColor = if (selected) colors.primary else colors.subtleFill,
+                                                            minVisualHeight = 32.dp,
+                                                            horizontalPadding = 12.dp,
+                                                            verticalPadding = 6.dp,
+                                                        ) {
+                                                            Text(
+                                                                text = stringResource(labelRes),
+                                                                style = typography.metaSemiBold,
+                                                                color = if (selected) colors.onPrimary else colors.fgSecondary,
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3973,20 +4175,19 @@ internal fun SettingsPermissionsGuardianSubpage(
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_rules_section),
+                                    modifier = Modifier.semantics { heading() },
                                     trailing = {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(colors.elevated, CircleShape)
-                                                .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                                                .clickable {
-                                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                                    newRuleError = null
-                                                    showNewRuleSheet = true
-                                                }
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        OrbitCompactActionPill(
+                                            onClick = {
+                                                haptics.perform(OrbitHapticTier.SELECTION)
+                                                newRuleError = null
+                                                showNewRuleSheet = true
+                                            },
+                                            containerColor = colors.elevated,
+                                            borderColor = colors.hairline,
+                                            minVisualHeight = 32.dp,
+                                            horizontalPadding = 10.dp,
+                                            verticalPadding = 6.dp,
                                         ) {
                                             OrbitLucideIcon(
                                                 iconRes = OrbitLucideIcons.Plus,
@@ -4011,12 +4212,20 @@ internal fun SettingsPermissionsGuardianSubpage(
                                     OrbitGroupedInsetCard {
                                         rules.forEachIndexed { idx, rule ->
                                             val isAllow = rule.decision == PermissionRuleDecision.ALLOW
+                                            val toolLabel = stringResource(permissionRuleToolLabelRes(rule.toolKind))
+                                            val scopeLabel = stringResource(permissionRuleScopeLabelRes(rule.scopeKind))
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
+                                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                                    .padding(
+                                                        start = OrbitSpacing.lg,
+                                                        end = OrbitSpacing.xs,
+                                                        top = 10.dp,
+                                                        bottom = 10.dp,
+                                                    ),
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                                             ) {
                                                 Column(
                                                     modifier = Modifier.weight(1f),
@@ -4030,9 +4239,11 @@ internal fun SettingsPermissionsGuardianSubpage(
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
                                                     Text(
-                                                        text = "${rule.toolKind.name.lowercase(Locale.ROOT)} · ${rule.scopeKind.name.lowercase(Locale.ROOT)} · ${rule.matchCount}×",
+                                                        text = "$toolLabel · $scopeLabel · ${rule.matchCount}×",
                                                         style = typography.meta,
-                                                        color = colors.fgMuted,
+                                                        color = colors.fgTertiary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                     )
                                                 }
                                                 OrbitSettingsBadgePill(
@@ -4045,15 +4256,11 @@ internal fun SettingsPermissionsGuardianSubpage(
                                                     ),
                                                     color = if (isAllow) colors.directAdded else colors.dangerRemoved,
                                                 )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(34.dp)
-                                                        .clip(CircleShape)
-                                                        .clickable {
-                                                            haptics.perform(OrbitHapticTier.WARNING)
-                                                            confirmDeleteRule = rule
-                                                        },
-                                                    contentAlignment = Alignment.Center,
+                                                IconButton(
+                                                    onClick = {
+                                                        haptics.perform(OrbitHapticTier.WARNING)
+                                                        confirmDeleteRule = rule
+                                                    },
                                                 ) {
                                                     OrbitLucideIcon(
                                                         iconRes = OrbitLucideIcons.Trash2,
@@ -4127,6 +4334,7 @@ internal fun SettingsUsageQuotasSubpage(
     }
     var loading by remember(hostId) { mutableStateOf(false) }
     var errorText by remember(hostId) { mutableStateOf<String?>(null) }
+    var requestSeq by remember(hostId, rootEpoch) { mutableIntStateOf(0) }
 
     LaunchedEffect(liveUi?.hostDetail, hostId) {
         val current = liveUi?.hostDetail
@@ -4141,6 +4349,9 @@ internal fun SettingsUsageQuotasSubpage(
             onRefreshQuotasFallback()
             return
         }
+        requestSeq += 1
+        val mySeq = requestSeq
+        val targetDays = selectedDays.toUInt()
         loading = true
         errorText = null
         try {
@@ -4148,23 +4359,27 @@ internal fun SettingsUsageQuotasSubpage(
                 runCatching { activeCore.refreshQuotas(hid) }
                 activeCore.hostDetail(hid)?.quotas
             }
-            if (quotaOutcome is OrbitScopedOutcome.Success && quotaOutcome.value != null) {
+            if (mySeq == requestSeq && quotaOutcome is OrbitScopedOutcome.Success && quotaOutcome.value != null) {
                 hostQuotas = quotaOutcome.value
             }
 
-            val insightsOutcome = store.fetchUsageInsights(hostId = hostId, days = selectedDays.toUInt())
-            when (insightsOutcome) {
-                is OrbitScopedOutcome.Success -> {
-                    snapshot = insightsOutcome.value
-                    errorText = null
+            val insightsOutcome = store.fetchUsageInsights(hostId = hostId, days = targetDays)
+            if (mySeq == requestSeq) {
+                when (insightsOutcome) {
+                    is OrbitScopedOutcome.Success -> {
+                        snapshot = insightsOutcome.value
+                        errorText = null
+                    }
+                    is OrbitScopedOutcome.Failure -> {
+                        errorText = insightsOutcome.message
+                    }
+                    OrbitScopedOutcome.Stale -> Unit
                 }
-                is OrbitScopedOutcome.Failure -> {
-                    errorText = insightsOutcome.message
-                }
-                OrbitScopedOutcome.Stale -> Unit
             }
         } finally {
-            loading = false
+            if (mySeq == requestSeq) {
+                loading = false
+            }
         }
     }
 
@@ -4245,6 +4460,8 @@ internal fun SettingsUsageQuotasSubpage(
                                         text = stringResource(labelRes),
                                         style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
                                         maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -4277,6 +4494,7 @@ internal fun SettingsUsageQuotasSubpage(
                                 Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                     OrbitGroupedSectionHeader(
                                         title = stringResource(R.string.w2_settings_usage_summary_section),
+                                        modifier = Modifier.semantics { heading() },
                                     )
                                     OrbitGroupedInsetCard {
                                         OrbitSettingsKeyValueRow(
@@ -4314,6 +4532,7 @@ internal fun SettingsUsageQuotasSubpage(
                                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                         OrbitGroupedSectionHeader(
                                             title = stringResource(R.string.w2_settings_usage_by_model),
+                                            modifier = Modifier.semantics { heading() },
                                         )
                                         OrbitGroupedInsetCard {
                                             val topModels = snap.byModel.take(6)
@@ -4340,7 +4559,7 @@ internal fun SettingsUsageQuotasSubpage(
                                                         Text(
                                                             text = "${formatRawProviderSlug(row.provider)} · ${formatTokenCompact(row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens)}",
                                                             style = typography.meta,
-                                                            color = colors.fgMuted,
+                                                            color = colors.fgTertiary,
                                                         )
                                                     }
                                                     Text(
@@ -4364,6 +4583,7 @@ internal fun SettingsUsageQuotasSubpage(
                                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                         OrbitGroupedSectionHeader(
                                             title = stringResource(R.string.w2_settings_usage_by_project),
+                                            modifier = Modifier.semantics { heading() },
                                         )
                                         OrbitGroupedInsetCard {
                                             val topProjects = snap.byProject.take(5)
@@ -4394,7 +4614,7 @@ internal fun SettingsUsageQuotasSubpage(
                                                                 proj.turns.toInt(),
                                                             ),
                                                             style = typography.meta,
-                                                            color = colors.fgMuted,
+                                                            color = colors.fgTertiary,
                                                         )
                                                     }
                                                     Text(
@@ -4418,6 +4638,7 @@ internal fun SettingsUsageQuotasSubpage(
                                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                         OrbitGroupedSectionHeader(
                                             title = stringResource(R.string.w2_settings_usage_forecasts),
+                                            modifier = Modifier.semantics { heading() },
                                         )
                                         OrbitGroupedInsetCard {
                                             snap.forecasts.forEachIndexed { idx, fc ->
@@ -4443,7 +4664,7 @@ internal fun SettingsUsageQuotasSubpage(
                                                         Text(
                                                             text = "%.1f%%/h".format(Locale.US, fc.burnRatePctPerHour),
                                                             style = typography.meta,
-                                                            color = colors.fgMuted,
+                                                            color = colors.fgTertiary,
                                                         )
                                                     }
                                                     Text(
@@ -4471,6 +4692,7 @@ internal fun SettingsUsageQuotasSubpage(
                                     Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                         OrbitGroupedSectionHeader(
                                             title = stringResource(R.string.w2_settings_usage_daily),
+                                            modifier = Modifier.semantics { heading() },
                                         )
                                         OrbitGroupedInsetCard {
                                             val recent = snap.daily.takeLast(7).reversed()
@@ -4478,6 +4700,7 @@ internal fun SettingsUsageQuotasSubpage(
                                                 OrbitSettingsKeyValueRow(
                                                     label = pt.date,
                                                     value = "${formatTokenCompact(pt.inputTokens + pt.outputTokens + pt.cacheReadTokens + pt.cacheWriteTokens)} · ${formatUsdAmount(pt.costUsd)}",
+                                                    labelStyle = typography.subheadTabular,
                                                 )
                                                 if (idx < recent.lastIndex) {
                                                     OrbitSettingsCardDivider()
@@ -4494,6 +4717,7 @@ internal fun SettingsUsageQuotasSubpage(
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_usage_live_quotas),
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 OrbitGroupedInsetCard {
                                     if (hostQuotas.isEmpty()) {
@@ -4501,13 +4725,13 @@ internal fun SettingsUsageQuotasSubpage(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .heightIn(min = OrbitSpacing.touchTarget)
-                                                .padding(horizontal = OrbitSpacing.lg),
+                                                .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
                                             contentAlignment = Alignment.CenterStart,
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.w2_settings_usage_no_quotas),
                                                 style = typography.subhead,
-                                                color = colors.fgMuted,
+                                                color = colors.fgTertiary,
                                             )
                                         }
                                     } else {

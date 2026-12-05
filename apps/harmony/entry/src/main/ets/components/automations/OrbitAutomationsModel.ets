@@ -661,29 +661,21 @@ export function computeAutomationsDataFingerprint(data: OrbitScopedAutomationsDa
 
 /**
  * Non-reactive shared 1Hz ticker for leaf `OrbitAutomationCountdownText` components.
- * Starts a single interval only while at least one armed countdown badge is mounted on screen,
- * updating only the leaf text node without mutating any parent page state or rebuilding list rows.
+ * Starts a single interval only while unpaused and at least one visible, non-expired countdown
+ * is subscribed, updating only the leaf text node without mutating parent page state.
  */
 export class OrbitAutomationSecondClock {
   private readonly listeners: Map<number, (nowMs: number) => void> = new Map<number, (nowMs: number) => void>();
   private nextId: number = 0;
   private timerId: number = -1;
+  private paused: boolean = false;
 
   public subscribe(listener: (nowMs: number) => void): () => void {
     this.nextId += 1;
     const listenerId = this.nextId;
     this.listeners.set(listenerId, listener);
-    if (this.timerId === -1) {
-      this.timerId = setInterval((): void => {
-        if (this.listeners.size === 0) {
-          this.stop();
-          return;
-        }
-        const now = Date.now();
-        this.listeners.forEach((cb: (nowMs: number) => void): void => {
-          cb(now);
-        });
-      }, 1000);
+    if (!this.paused) {
+      this.ensureRunning();
     }
     return (): void => {
       this.listeners.delete(listenerId);
@@ -693,8 +685,66 @@ export class OrbitAutomationSecondClock {
     };
   }
 
+  public pause(): void {
+    this.setPaused(true);
+  }
+
+  public resume(): void {
+    this.setPaused(false);
+  }
+
+  public setPaused(paused: boolean): void {
+    if (this.paused === paused) {
+      return;
+    }
+    this.paused = paused;
+    if (this.paused) {
+      this.stop();
+      return;
+    }
+    if (this.listeners.size > 0) {
+      this.broadcast(Date.now());
+      if (!this.paused && this.listeners.size > 0) {
+        this.ensureRunning();
+      }
+    }
+  }
+
+  public get isPaused(): boolean {
+    return this.paused;
+  }
+
   public get activeSubscriberCount(): number {
     return this.listeners.size;
+  }
+
+  private ensureRunning(): void {
+    if (this.timerId !== -1 || this.paused || this.listeners.size === 0) {
+      return;
+    }
+    this.timerId = setInterval((): void => {
+      if (this.paused || this.listeners.size === 0) {
+        this.stop();
+        return;
+      }
+      this.broadcast(Date.now());
+      if (this.paused || this.listeners.size === 0) {
+        this.stop();
+      }
+    }, 1000);
+  }
+
+  private broadcast(nowMs: number): void {
+    const ids: number[] = [];
+    this.listeners.forEach((_cb: (nowMs: number) => void, id: number): void => {
+      ids.push(id);
+    });
+    for (let i = 0; i < ids.length; i++) {
+      const cb = this.listeners.get(ids[i]);
+      if (cb !== undefined) {
+        cb(nowMs);
+      }
+    }
   }
 
   private stop(): void {

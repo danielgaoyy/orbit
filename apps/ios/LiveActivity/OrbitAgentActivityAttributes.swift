@@ -5,8 +5,8 @@ import ActivityKit
 
 #if canImport(ActivityKit)
 @available(iOS 16.2, *)
-public struct OrbitAgentActivityAttributes: ActivityAttributes {
-    public struct ContentState: Codable, Hashable {
+public struct OrbitAgentActivityAttributes: ActivityAttributes, Sendable {
+    public struct ContentState: Codable, Hashable, Sendable {
         /// Matches Rust daemon `PushDispatchPayload.event_kind` (`permission_required`, `turn_completed`, `agent_error`, `goal_finished`, `timer_fired`, `running`).
         public var eventKind: String
         public var hostId: String
@@ -73,8 +73,10 @@ public struct OrbitAgentActivityAttributes: ActivityAttributes {
             let agentId = try c.decodeIfPresent(String.self, forKey: .agentId)
             let title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Orbit"
             let body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
-            let deepLink = try c.decodeIfPresent(String.self, forKey: .deepLink)
-                ?? Self.fallbackDeepLink(hostId: hostId, agentId: agentId)
+            let decodedDeepLink = try c.decodeIfPresent(String.self, forKey: .deepLink)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let deepLink = (decodedDeepLink?.isEmpty == false ? decodedDeepLink : nil)
+                ?? Self.deepLink(hostId: hostId, agentId: agentId)
 
             self.eventKind = eventKind
             self.hostId = hostId
@@ -83,10 +85,21 @@ public struct OrbitAgentActivityAttributes: ActivityAttributes {
             self.body = body
             self.deepLink = deepLink
 
-            let derivedHostName = title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.hostName = try c.decodeIfPresent(String.self, forKey: .hostName)
-                ?? (derivedHostName?.isEmpty == false ? derivedHostName! : hostId)
-            self.agentTitle = try c.decodeIfPresent(String.self, forKey: .agentTitle) ?? title
+            let derivedHostName: String?
+            if let separatorRange = title.range(of: "·", options: .backwards) {
+                let candidate = title[separatorRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                derivedHostName = candidate.isEmpty ? nil : candidate
+            } else {
+                derivedHostName = nil
+            }
+            let decodedHostName = try c.decodeIfPresent(String.self, forKey: .hostName)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            self.hostName = (decodedHostName?.isEmpty == false ? decodedHostName : nil)
+                ?? derivedHostName
+                ?? hostId
+            let decodedAgentTitle = try c.decodeIfPresent(String.self, forKey: .agentTitle)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            self.agentTitle = (decodedAgentTitle?.isEmpty == false ? decodedAgentTitle : nil) ?? title
             let inferredRunning = (eventKind == "running")
             self.isRunning = try c.decodeIfPresent(Bool.self, forKey: .isRunning) ?? inferredRunning
             let inferredPending = (eventKind == "permission_required") ? 1 : 0
@@ -121,22 +134,34 @@ public struct OrbitAgentActivityAttributes: ActivityAttributes {
             eventKind == "agent_error"
         }
 
-        private static func fallbackDeepLink(hostId: String, agentId: String?) -> String {
-            guard !hostId.isEmpty else { return "orbit://open" }
-            if let agentId, !agentId.isEmpty {
-                return "orbit://open?host=\(hostId)&agent=\(agentId)"
+        /// Builds a percent-encoded `orbit://open` deep link using `URLComponents` and `URLQueryItem`.
+        public static func deepLink(hostId: String, agentId: String?) -> String {
+            var components = URLComponents()
+            components.scheme = "orbit"
+            components.host = "open"
+            let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+            var queryItems: [URLQueryItem] = []
+            if !trimmedHost.isEmpty {
+                queryItems.append(URLQueryItem(name: "host", value: trimmedHost))
+                if let trimmedAgent = agentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !trimmedAgent.isEmpty {
+                    queryItems.append(URLQueryItem(name: "agent", value: trimmedAgent))
+                }
             }
-            return "orbit://open?host=\(hostId)"
+            if !queryItems.isEmpty {
+                components.queryItems = queryItems
+            }
+            return components.string ?? "orbit://open"
         }
 
         private static func defaultStatusLabel(for eventKind: String) -> String {
             switch eventKind {
-            case "permission_required": return "Approval needed"
-            case "turn_completed": return "Completed"
-            case "agent_error": return "Error"
-            case "goal_finished": return "Goal finished"
-            case "timer_fired": return "Trigger fired"
-            default: return "Running"
+            case "permission_required": return NSLocalizedString("Approval needed", comment: "")
+            case "turn_completed": return NSLocalizedString("Completed", comment: "")
+            case "agent_error": return NSLocalizedString("Error", comment: "")
+            case "goal_finished": return NSLocalizedString("Goal finished", comment: "")
+            case "timer_fired": return NSLocalizedString("Trigger fired", comment: "")
+            default: return NSLocalizedString("Running", comment: "")
             }
         }
     }

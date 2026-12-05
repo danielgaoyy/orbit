@@ -2,6 +2,23 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
 
+// MARK: - Shared Off-Main QR Bitmap Generator (Single Reusable CIContext)
+
+private final class OrbitQrCodeGenerator: @unchecked Sendable {
+    static let shared = OrbitQrCodeGenerator()
+    private let context = CIContext()
+
+    func makeImage(from string: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
 // MARK: - Group 2: Fleet & Sync Subpages (Hosts, Host Detail, Pair New Host, Cloud Sync)
 
 struct OrbitSettingsHostsPage: View {
@@ -15,142 +32,158 @@ struct OrbitSettingsHostsPage: View {
     @State private var relayStatusMessage: String? = nil
     @State private var relayErrorMessage: String? = nil
 
+    private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
+
     var body: some View {
+        let hosts = store.hosts
         let outdatedHosts = store.outdatedOnlineHosts
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
-                // 1. Paired Hosts
-                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                    OrbitSettingsSectionHeader(
-                        title: OrbitL10n.tr("Paired Hosts"),
-                        trailingTitle: outdatedHosts.isEmpty
-                            ? nil
-                            : (outdatedHosts.count > 1
-                                ? OrbitL10n.fmt("Update All (%d)", outdatedHosts.count)
-                                : OrbitL10n.tr("Update Host")),
-                        trailingAction: outdatedHosts.isEmpty ? nil : {
-                            OrbitHaptics.trigger(.action)
-                            store.upgradeAllOutdatedHosts()
-                        }
-                    )
+        let hostLabels = Dictionary(
+            hosts.map { ($0.hostId, OrbitFormatters.compactHostLabel(for: $0, in: hosts)) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
-                    VStack(spacing: 0) {
-                        if store.hosts.isEmpty {
-                            HStack(spacing: OrbitSpacing.sm) {
-                                Image(systemName: "network")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 20, alignment: .center)
-                                Text(OrbitL10n.tr("No hosts paired yet"))
-                                    .font(OrbitTypography.subhead(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                Spacer()
-                            }
-                            .padding(.horizontal, OrbitSpacing.lg)
-                            .frame(minHeight: 48)
-                        } else {
-                            ForEach(Array(store.hosts.enumerated()), id: \.element.hostId) { idx, host in
-                                if idx > 0 {
-                                    OrbitHairline().padding(.leading, 48)
-                                }
-                                Button {
-                                    OrbitHaptics.trigger(.selection)
-                                    onSelectHostDetail(host.hostId)
-                                } label: {
-                                    hostRow(host)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        OrbitHairline().padding(.leading, 48)
-
+        List {
+            // 1. Paired Hosts
+            Section {
+                if hosts.isEmpty {
+                    HStack(spacing: OrbitSpacing.sm) {
+                        Image(systemName: "network")
+                            .font(OrbitTypography.iconSmall)
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: 20, alignment: .center)
+                            .accessibilityHidden(true)
+                        Text(OrbitL10n.tr("No hosts paired yet"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                        Spacer()
+                    }
+                    .frame(minHeight: OrbitSpacing.hitTarget - 16)
+                    .orbitSubpageRowSurface(palette, focusKey: "hosts", activeFocusKey: focusKey, insets: Self.rowInsets)
+                } else {
+                    ForEach(Array(hosts.enumerated()), id: \.element.hostId) { idx, host in
+                        let isActive = host.hostId == store.selectedHostId
+                        let compactLabel = hostLabels[host.hostId] ?? OrbitFormatters.compactHostLabel(for: host, in: hosts)
                         Button {
                             OrbitHaptics.trigger(.selection)
-                            onOpenPairHost()
+                            onSelectHostDetail(host.hostId)
                         } label: {
-                            HStack(spacing: OrbitSpacing.md) {
-                                Image(systemName: "qrcode.viewfinder")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(palette.primary)
-                                    .frame(width: 20, alignment: .center)
-                                Text(OrbitL10n.tr("Pair New Host"))
-                                    .font(OrbitTypography.subhead(.medium))
-                                    .foregroundStyle(palette.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(palette.fgFaint)
-                            }
-                            .padding(.horizontal, OrbitSpacing.lg)
-                            .frame(minHeight: OrbitSpacing.hitTarget + 4)
-                            .contentShape(Rectangle())
+                            hostRow(host, compactLabel: compactLabel, isActive: isActive, totalHostCount: hosts.count)
                         }
-                        .buttonStyle(.plain)
+                        .tint(palette.fgPrimary)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
+                        .orbitSubpageRowSurface(
+                            palette,
+                            focusKey: idx == 0 ? "hosts" : nil,
+                            activeFocusKey: focusKey,
+                            insets: Self.rowInsets
+                        )
                     }
-                    .orbitGroupedInsetCard()
-                    .orbitSettingsFocusHighlight("hosts", activeFocusKey: focusKey)
                 }
 
-                // 2. One-Click Fleet Relay Sync
-                if !store.hosts.isEmpty {
-                    VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("Fleet Relay"))
-                        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                            Text(OrbitL10n.tr("Apply one E2EE relay URL across all paired hosts for off-LAN access."))
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-
-                            TextField("wss://relay.orbit.dev", text: $fleetRelayDraft)
-                                .font(OrbitTypography.code(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .padding(.horizontal, OrbitSpacing.md)
-                                .frame(minHeight: 40)
-                                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                            Button {
-                                OrbitHaptics.trigger(.action)
-                                let trimmed = fleetRelayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !trimmed.isEmpty else {
-                                    relayErrorMessage = OrbitL10n.tr("Enter a valid relay URL.")
-                                    relayStatusMessage = nil
-                                    OrbitHaptics.trigger(.warning)
-                                    return
-                                }
-                                relayErrorMessage = nil
-                                store.applyRelayToFleet(trimmed)
-                                relayStatusMessage = OrbitL10n.fmt("Applied relay to %d host(s).", store.hosts.count)
-                            } label: {
-                                Text(OrbitL10n.tr("Apply Relay to All Hosts"))
-                                    .font(OrbitTypography.subhead(.semibold))
-                                    .foregroundStyle(palette.onPrimary)
-                                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                                    .background(palette.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if let status = relayStatusMessage, !status.isEmpty {
-                                Text(status)
-                                    .font(OrbitTypography.meta(.medium))
-                                    .foregroundStyle(palette.direct)
-                            }
-                            if let err = relayErrorMessage, !err.isEmpty {
-                                Text(err)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.danger)
-                            }
-                        }
-                        .padding(OrbitSpacing.lg)
-                        .orbitGroupedInsetCard()
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    onOpenPairHost()
+                } label: {
+                    HStack(spacing: OrbitSpacing.md) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(OrbitTypography.icon)
+                            .foregroundStyle(palette.primary)
+                            .frame(width: 20, alignment: .center)
+                            .accessibilityHidden(true)
+                        Text(OrbitL10n.tr("Pair New Host"))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(OrbitTypography.iconMicro)
+                            .foregroundStyle(palette.fgFaint)
+                            .accessibilityHidden(true)
                     }
+                    .frame(minHeight: OrbitSpacing.hitTarget - 16)
+                    .contentShape(Rectangle())
+                }
+                .tint(palette.primary)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            } header: {
+                OrbitSubpageSectionHeader(
+                    title: OrbitL10n.tr("Paired Hosts"),
+                    trailingTitle: outdatedHosts.isEmpty
+                        ? nil
+                        : (outdatedHosts.count > 1
+                            ? OrbitL10n.fmt("Update All (%d)", outdatedHosts.count)
+                            : OrbitL10n.tr("Update Host")),
+                    trailingAction: outdatedHosts.isEmpty ? nil : {
+                        OrbitHaptics.trigger(.action)
+                        store.upgradeAllOutdatedHosts()
+                    }
+                )
+            }
+
+            // 2. One-Click Fleet Relay Sync
+            if !hosts.isEmpty {
+                Section {
+                    VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                        Text(OrbitL10n.tr("Apply one E2EE relay URL across all paired hosts for off-LAN access."))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+
+                        TextField("wss://relay.orbit.dev", text: $fleetRelayDraft)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .keyboardType(.URL)
+                            .textContentType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .padding(.horizontal, OrbitSpacing.md)
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        Button {
+                            OrbitHaptics.trigger(.action)
+                            let trimmed = fleetRelayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else {
+                                relayErrorMessage = OrbitL10n.tr("Enter a valid relay URL.")
+                                relayStatusMessage = nil
+                                OrbitHaptics.trigger(.warning)
+                                return
+                            }
+                            relayErrorMessage = nil
+                            store.applyRelayToFleet(trimmed)
+                            relayStatusMessage = OrbitL10n.fmt("Applied relay to %d host(s).", store.hosts.count)
+                        } label: {
+                            Text(OrbitL10n.tr("Apply Relay to All Hosts"))
+                                .font(OrbitTypography.subhead(.semibold))
+                                .foregroundStyle(palette.onPrimary)
+                                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                                .background(palette.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+
+                        if let status = relayStatusMessage, !status.isEmpty {
+                            Text(status)
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.direct)
+                                .monospacedDigit()
+                        }
+                        if let err = relayErrorMessage, !err.isEmpty {
+                            Text(err)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.danger)
+                        }
+                    }
+                    .orbitSubpageRowSurface(
+                        palette,
+                        insets: EdgeInsets(top: OrbitSpacing.lg, leading: OrbitSpacing.lg, bottom: OrbitSpacing.lg, trailing: OrbitSpacing.lg)
+                    )
+                } header: {
+                    OrbitSubpageSectionHeader(title: OrbitL10n.tr("Fleet Relay"))
                 }
             }
-            .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.lg)
         }
+        .orbitSubpageListStyle(palette)
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             OrbitHaptics.trigger(.selection)
@@ -161,7 +194,6 @@ struct OrbitSettingsHostsPage: View {
                 }
             }
         }
-        .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Hosts"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -177,8 +209,12 @@ struct OrbitSettingsHostsPage: View {
         }
     }
 
-    private func hostRow(_ host: FfiHostCard) -> some View {
-        let isActive = host.hostId == store.selectedHostId
+    private func hostRow(
+        _ host: FfiHostCard,
+        compactLabel: String,
+        isActive: Bool,
+        totalHostCount: Int
+    ) -> some View {
         let detailParts: [String] = {
             var parts = [OrbitFormatters.compactTopBarConnectionLabel(for: host)]
             if let ping = host.lastPingMs {
@@ -195,50 +231,55 @@ struct OrbitSettingsHostsPage: View {
                 .fill(palette.connectionColor(host.connectionState))
                 .frame(width: 8, height: 8)
                 .frame(width: 20, alignment: .center)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(host.displayName)
+                    Text(compactLabel)
                         .font(OrbitTypography.subhead(.medium))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
 
-                    if isActive && store.hosts.count > 1 {
+                    if isActive && totalHostCount > 1 {
                         Text(OrbitL10n.tr("Active"))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(OrbitTypography.meta(.medium))
                             .foregroundStyle(palette.fgSecondary)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
+                            .padding(.vertical, 2)
                             .background(palette.subtleFill, in: Capsule())
+                            .fixedSize()
                     }
 
                     if store.hostUpgradeStates[host.hostId]?.isUpgrading == true {
-                        OrbitSpinnerRingView(color: palette.accentSky, size: 11)
+                        OrbitSpinnerRingView(color: palette.accentSky, size: 12)
+                            .accessibilityHidden(true)
                     } else if store.isHostDaemonOutdated(host) || store.isHostProtocolBehind(host) {
                         Text(OrbitL10n.tr("Update"))
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.accentSky)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
+                            .padding(.vertical, 2)
                             .background(palette.accentSky.opacity(0.14), in: Capsule())
+                            .fixedSize()
                     }
                 }
 
                 Text(detailParts.joined(separator: " · "))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
+                    .monospacedDigit()
                     .lineLimit(1)
             }
 
             Spacer(minLength: OrbitSpacing.sm)
 
             Image(systemName: "chevron.right")
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(OrbitTypography.iconMicro)
                 .foregroundStyle(palette.fgFaint)
+                .accessibilityHidden(true)
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 10)
-        .frame(minHeight: 56)
+        .frame(minHeight: 36)
         .contentShape(Rectangle())
     }
 }
@@ -259,41 +300,49 @@ struct OrbitSettingsHostDetailPage: View {
     @State private var confirmRemoveHost = false
 
     @State private var exportedPairingUri: String? = nil
+    @State private var exportedQrImage: UIImage? = nil
     @State private var exportedForHostId: String = ""
     @State private var exportingQr = false
     @State private var exportErrorText: String? = nil
+    @State private var exportQrTask: Task<Void, Never>? = nil
 
     @State private var meshBusy = false
     @State private var pendingMeshParticipate: Bool? = nil
+    @State private var meshTask: Task<Void, Never>? = nil
     @State private var scopeNonce: UInt64 = 0
 
     private let selectableRouteModes: [FfiHostRouteMode] = [.auto, .directOnly, .relayOnly]
+    private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
+    private static let cardInsets = EdgeInsets(top: OrbitSpacing.lg, leading: OrbitSpacing.lg, bottom: OrbitSpacing.lg, trailing: OrbitSpacing.lg)
 
     private var host: FfiHostCard? {
         store.hosts.first { $0.hostId == hostId }
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            if let host = host {
-                VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
-                    diagnosticsSection(host)
-                    fleetMeshParticipationSection(host)
-                    sharePairingQrSection(host)
-                    connectionSection(host)
-                    dangerSection(host)
-                }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.vertical, OrbitSpacing.lg)
+        let currentHost = host
+        let hostLabel = currentHost.map { OrbitFormatters.compactHostLabel(for: $0, in: store.hosts) }
+
+        List {
+            if let currentHost {
+                let resolvedLabel = hostLabel ?? OrbitFormatters.compactHostLabel(for: currentHost, in: store.hosts)
+                diagnosticsSection(currentHost)
+                fleetMeshParticipationSection(currentHost)
+                sharePairingQrSection(currentHost, hostLabel: resolvedLabel)
+                connectionSection(currentHost)
+                dangerSection(currentHost)
             } else {
-                OrbitSettingsEmptyCard(
-                    icon: "server.rack",
-                    title: OrbitL10n.tr("Host Not Found"),
-                    subtitle: OrbitL10n.tr("This host is no longer paired.")
-                )
-                .padding(OrbitSpacing.lg)
+                Section {
+                    OrbitSubpageEmptyRow(
+                        icon: "server.rack",
+                        title: OrbitL10n.tr("Host Not Found"),
+                        subtitle: OrbitL10n.tr("This host is no longer paired.")
+                    )
+                    .orbitSubpageRowSurface(palette, insets: Self.cardInsets)
+                }
             }
         }
+        .orbitSubpageListStyle(palette)
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             OrbitHaptics.trigger(.selection)
@@ -302,27 +351,37 @@ struct OrbitSettingsHostDetailPage: View {
                 store.reloadHostDetail(hostId)
             }
         }
-        .background(palette.groupedCanvas.ignoresSafeArea())
-        .navigationTitle(host?.displayName ?? OrbitL10n.tr("Host"))
+        .navigationTitle(hostLabel ?? OrbitL10n.tr("Host"))
         .navigationBarTitleDisplayMode(.inline)
         .task(id: hostId) {
+            cancelPendingTasks()
             scopeNonce &+= 1
+            exportingQr = false
+            meshBusy = false
             exportedPairingUri = nil
+            exportedQrImage = nil
             exportedForHostId = ""
             exportErrorText = nil
             pendingMeshParticipate = nil
             syncFields()
             store.reloadHostDetail(hostId)
         }
+        .onDisappear {
+            cancelPendingTasks()
+            scopeNonce &+= 1
+            exportingQr = false
+            meshBusy = false
+            pendingMeshParticipate = nil
+        }
         .confirmationDialog(
             OrbitL10n.tr("Remove this host from Orbit?"),
             isPresented: $confirmRemoveHost,
             titleVisibility: .visible
         ) {
-            if let host = host {
-                Button(OrbitL10n.fmt("Remove %@", host.displayName), role: .destructive) {
+            if let currentHost {
+                Button(OrbitL10n.fmt("Remove %@", hostLabel ?? OrbitFormatters.compactHostLabel(for: currentHost, in: store.hosts)), role: .destructive) {
                     OrbitHaptics.trigger(.warning)
-                    store.removeHost(host.hostId)
+                    store.removeHost(currentHost.hostId)
                     onHostRemoved()
                 }
             }
@@ -330,6 +389,14 @@ struct OrbitSettingsHostDetailPage: View {
         } message: {
             Text(OrbitL10n.tr("Running remote agent sessions on the host will not be terminated."))
         }
+    }
+
+    @MainActor
+    private func cancelPendingTasks() {
+        exportQrTask?.cancel()
+        exportQrTask = nil
+        meshTask?.cancel()
+        meshTask = nil
     }
 
     private func syncFields() {
@@ -352,208 +419,214 @@ struct OrbitSettingsHostDetailPage: View {
             return parts.isEmpty ? "—" : parts.joined(separator: " · ")
         }()
 
-        return VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Diagnostics"))
+        return Section {
+            HStack(spacing: OrbitSpacing.sm) {
+                Circle()
+                    .fill(palette.connectionColor(host.connectionState))
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
 
-            VStack(spacing: 0) {
+                Text(OrbitFormatters.connectionLabel(host.connectionState))
+                    .font(OrbitTypography.subhead(.medium))
+                    .foregroundStyle(palette.fgPrimary)
+
+                Spacer(minLength: OrbitSpacing.xs)
+
+                Button {
+                    OrbitHaptics.trigger(.action)
+                    store.reconnectHost(host.hostId)
+                } label: {
+                    HStack(spacing: OrbitSpacing.xs) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(OrbitTypography.iconMicro)
+                            .accessibilityHidden(true)
+                        Text(OrbitL10n.tr("Reconnect"))
+                            .font(OrbitTypography.meta(.semibold))
+                    }
+                    .foregroundStyle(palette.primary)
+                    .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 32)
+                    .background(palette.subtleFill, in: Capsule())
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+            }
+            .orbitSubpageRowSurface(
+                palette,
+                focusKey: "host_detail",
+                activeFocusKey: focusKey,
+                insets: EdgeInsets(top: OrbitSpacing.xs, leading: OrbitSpacing.lg, bottom: OrbitSpacing.xs, trailing: OrbitSpacing.lg)
+            )
+
+            metricRow(label: OrbitL10n.tr("Latency"), value: host.lastPingMs.map { "\($0) ms" } ?? "—")
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+            metricRow(label: OrbitL10n.tr("Daemon"), value: daemonSummary)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+            if OrbitFormatters.isHostOnline(host.connectionState) {
+                let upState = store.hostUpgradeStates[host.hostId]
+                let isOutdated = store.isHostDaemonOutdated(host) || store.isHostProtocolBehind(host)
+
                 HStack(spacing: OrbitSpacing.sm) {
-                    Circle()
-                        .fill(palette.connectionColor(host.connectionState))
-                        .frame(width: 8, height: 8)
-
-                    Text(OrbitFormatters.connectionLabel(host.connectionState))
-                        .font(OrbitTypography.subhead(.medium))
-                        .foregroundStyle(palette.fgPrimary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OrbitL10n.tr("Daemon Update"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                        if let err = upState?.error, !err.isEmpty {
+                            Text(err)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.danger)
+                                .lineLimit(2)
+                        } else if let msg = upState?.statusMessage, !msg.isEmpty {
+                            Text(msg)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.accentSky)
+                                .lineLimit(1)
+                        } else {
+                            Text(isOutdated
+                                ? OrbitL10n.fmt("Update to v%@ available", store.appShortVersion)
+                                : OrbitL10n.fmt("Up to date (v%@)", store.appShortVersion))
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(isOutdated ? palette.accentSky : palette.fgMuted)
+                                .monospacedDigit()
+                        }
+                    }
 
                     Spacer(minLength: OrbitSpacing.xs)
 
-                    Button {
-                        OrbitHaptics.trigger(.action)
-                        store.reconnectHost(host.hostId)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(OrbitL10n.tr("Reconnect"))
+                    if upState?.isUpgrading == true {
+                        OrbitSpinnerRingView(color: palette.accentSky, size: 14)
+                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                            .accessibilityLabel(OrbitL10n.tr("Loading…"))
+                    } else {
+                        Button {
+                            OrbitHaptics.trigger(.action)
+                            store.upgradeHostDaemon(host.hostId)
+                        } label: {
+                            Text(isOutdated ? OrbitL10n.tr("Update Now") : OrbitL10n.tr("Re-sync"))
                                 .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(isOutdated ? palette.onPrimary : palette.fgPrimary)
+                                .padding(.horizontal, OrbitSpacing.md)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 32)
+                                .background(isOutdated ? palette.accentSky : palette.subtleFill, in: Capsule())
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                         }
-                        .foregroundStyle(palette.primary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.subtleFill, in: Capsule())
+                        .buttonStyle(.borderless)
                     }
-                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .frame(minHeight: OrbitSpacing.hitTarget)
+                .orbitSubpageRowSurface(
+                    palette,
+                    insets: EdgeInsets(top: 6, leading: OrbitSpacing.lg, bottom: 6, trailing: OrbitSpacing.lg)
+                )
+            }
 
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                metricRow(label: OrbitL10n.tr("Latency"), value: host.lastPingMs.map { "\($0) ms" } ?? "—")
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                metricRow(label: OrbitL10n.tr("Daemon"), value: daemonSummary)
-
-                if OrbitFormatters.isHostOnline(host.connectionState) {
-                    let upState = store.hostUpgradeStates[host.hostId]
-                    let isOutdated = store.isHostDaemonOutdated(host) || store.isHostProtocolBehind(host)
-
-                    OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                    HStack(spacing: OrbitSpacing.sm) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(OrbitL10n.tr("Daemon Update"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            if let err = upState?.error, !err.isEmpty {
-                                Text(err)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.danger)
-                                    .lineLimit(2)
-                            } else if let msg = upState?.statusMessage, !msg.isEmpty {
-                                Text(msg)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.accentSky)
-                                    .lineLimit(1)
-                            } else {
-                                Text(isOutdated
-                                    ? OrbitL10n.fmt("Update to v%@ available", store.appShortVersion)
-                                    : OrbitL10n.fmt("Up to date (v%@)", store.appShortVersion))
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(isOutdated ? palette.accentSky : palette.fgMuted)
-                            }
-                        }
-
-                        Spacer(minLength: OrbitSpacing.xs)
-
-                        if upState?.isUpgrading == true {
-                            OrbitSpinnerRingView(color: palette.accentSky, size: 14)
-                        } else {
-                            Button {
-                                OrbitHaptics.trigger(.action)
-                                store.upgradeHostDaemon(host.hostId)
-                            } label: {
-                                Text(isOutdated ? OrbitL10n.tr("Update Now") : OrbitL10n.tr("Re-sync"))
-                                    .font(OrbitTypography.meta(.semibold))
-                                    .foregroundStyle(isOutdated ? palette.onPrimary : palette.fgPrimary)
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 30)
-                                    .background(isOutdated ? palette.accentSky : palette.subtleFill, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 9)
+            Button {
+                UIPasteboard.general.string = host.daemonPubkeyB64
+                OrbitHaptics.trigger(.selection)
+                store.showToast(OrbitL10n.tr("Copied public key"))
+            } label: {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Public Key"))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    Text("\(String(host.daemonPubkeyB64.prefix(16)))…")
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "doc.on.doc")
+                        .font(OrbitTypography.iconMicro)
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
                 }
+                .frame(minHeight: OrbitSpacing.hitTarget - 20)
+                .contentShape(Rectangle())
+            }
+            .tint(palette.fgPrimary)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(OrbitL10n.tr("Copies public key to clipboard"))
+            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
 
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
+            if let err = host.lastError, !err.isEmpty {
+                Text(err)
+                    .font(OrbitTypography.code(.regular))
+                    .foregroundStyle(palette.danger)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            }
 
+            if !OrbitFormatters.isHostOnline(host.connectionState),
+               (host.relayUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(OrbitL10n.tr("No E2EE Relay configured for this host. Add a relay URL below or share one from Orbit Desktop to reach it off-LAN."))
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            }
+
+            if host.hostId != store.selectedHostId {
                 Button {
-                    UIPasteboard.general.string = host.daemonPubkeyB64
                     OrbitHaptics.trigger(.selection)
-                    store.showToast(OrbitL10n.tr("Copied public key"))
+                    store.selectHost(host.hostId)
+                    dismiss()
                 } label: {
-                    HStack(spacing: OrbitSpacing.sm) {
-                        Text(OrbitL10n.tr("Public Key"))
-                            .font(OrbitTypography.subhead(.regular))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer(minLength: OrbitSpacing.sm)
-                        Text("\(String(host.daemonPubkeyB64.prefix(16)))…")
-                            .font(OrbitTypography.code(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
+                    HStack {
+                        Text(OrbitL10n.tr("Switch to This Host"))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.primary)
+                        Spacer()
                     }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .frame(minHeight: OrbitSpacing.hitTarget - 20)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-
-                if let err = host.lastError, !err.isEmpty {
-                    OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                    Text(err)
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.danger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, OrbitSpacing.sm)
-                }
-
-                if !OrbitFormatters.isHostOnline(host.connectionState),
-                   (host.relayUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                    Text(OrbitL10n.tr("No E2EE Relay configured for this host. Add a relay URL below or share one from Orbit Desktop to reach it off-LAN."))
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.warning)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, OrbitSpacing.sm)
-                }
-
-                if host.hostId != store.selectedHostId {
-                    OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        store.selectHost(host.hostId)
-                        dismiss()
-                    } label: {
-                        HStack {
-                            Text(OrbitL10n.tr("Switch to This Host"))
-                                .font(OrbitTypography.subhead(.medium))
-                                .foregroundStyle(palette.primary)
-                            Spacer()
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .frame(minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                .tint(palette.primary)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             }
-            .orbitGroupedInsetCard()
-            .orbitSettingsFocusHighlight("host_detail", activeFocusKey: focusKey)
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Diagnostics"))
         }
     }
 
     private func fleetMeshParticipationSection(_ host: FfiHostCard) -> some View {
         let isParticipating = pendingMeshParticipate ?? host.meshParticipate
-        return VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Fleet Mesh"))
-            VStack(spacing: 0) {
-                Toggle(isOn: Binding(
-                    get: { isParticipating },
-                    set: { nextVal in
-                        toggleMeshParticipate(hostId: host.hostId, participate: nextVal)
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(OrbitL10n.tr("Participate in Fleet Mesh"))
-                            .font(OrbitTypography.subhead(.regular))
-                            .foregroundStyle(palette.fgPrimary)
-                        Text(OrbitL10n.tr("Allow cross-host agent delegation with other paired hosts"))
-                            .font(OrbitTypography.meta(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                    }
+        return Section {
+            Toggle(isOn: Binding(
+                get: { isParticipating },
+                set: { nextVal in
+                    toggleMeshParticipate(hostId: host.hostId, participate: nextVal)
                 }
-                .tint(palette.direct)
-                .disabled(meshBusy)
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.vertical, 10)
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(OrbitL10n.tr("Participate in Fleet Mesh"))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                    Text(OrbitL10n.tr("Allow cross-host agent delegation with other paired hosts"))
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                }
             }
-            .orbitGroupedInsetCard()
+            .tint(palette.direct)
+            .disabled(meshBusy)
             .onChange(of: host.meshParticipate) { confirmed in
                 if pendingMeshParticipate == confirmed {
                     pendingMeshParticipate = nil
                 }
             }
+            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Fleet Mesh"))
         }
     }
 
-    private func sharePairingQrSection(_ host: FfiHostCard) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Share Pairing QR"))
+    private func sharePairingQrSection(_ host: FfiHostCard, hostLabel: String) -> some View {
+        Section {
             VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
                 Text(OrbitL10n.tr("Generate a pairing QR code or URI to link this host on another device."))
                     .font(OrbitTypography.meta(.regular))
@@ -561,7 +634,7 @@ struct OrbitSettingsHostDetailPage: View {
 
                 if let uri = exportedPairingUri, !uri.isEmpty, exportedForHostId == host.hostId {
                     VStack(spacing: OrbitSpacing.sm) {
-                        if let qrImage = generateQrUIImage(from: uri) {
+                        if let qrImage = exportedQrImage {
                             Image(uiImage: qrImage)
                                 .interpolation(.none)
                                 .resizable()
@@ -569,6 +642,7 @@ struct OrbitSettingsHostDetailPage: View {
                                 .frame(width: 196, height: 196)
                                 .padding(OrbitSpacing.md)
                                 .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .accessibilityLabel(OrbitL10n.fmt("Pairing QR code for %@", hostLabel))
                         }
 
                         Text(OrbitL10n.tr("Keep this QR code private — it grants paired access to this host."))
@@ -587,12 +661,15 @@ struct OrbitSettingsHostDetailPage: View {
                                     .foregroundStyle(palette.onPrimary)
                                     .frame(maxWidth: .infinity, minHeight: 36)
                                     .background(palette.primary, in: Capsule())
+                                    .frame(minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
 
                             Button {
                                 OrbitHaptics.trigger(.selection)
                                 exportedPairingUri = nil
+                                exportedQrImage = nil
                                 exportedForHostId = ""
                             } label: {
                                 Text(OrbitL10n.tr("Hide"))
@@ -601,8 +678,10 @@ struct OrbitSettingsHostDetailPage: View {
                                     .padding(.horizontal, OrbitSpacing.md)
                                     .frame(minHeight: 36)
                                     .background(palette.subtleFill, in: Capsule())
+                                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -613,9 +692,11 @@ struct OrbitSettingsHostDetailPage: View {
                         HStack(spacing: 6) {
                             if exportingQr {
                                 OrbitSpinnerRingView(color: palette.fgPrimary, size: 13)
+                                    .accessibilityHidden(true)
                             } else {
                                 Image(systemName: "qrcode")
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(OrbitTypography.icon)
+                                    .accessibilityHidden(true)
                             }
                             Text(OrbitL10n.tr("Show Pairing QR"))
                                 .font(OrbitTypography.subhead(.medium))
@@ -623,8 +704,9 @@ struct OrbitSettingsHostDetailPage: View {
                         .foregroundStyle(palette.fgPrimary)
                         .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .disabled(exportingQr)
                 }
 
@@ -634,115 +716,124 @@ struct OrbitSettingsHostDetailPage: View {
                         .foregroundStyle(palette.danger)
                 }
             }
-            .padding(OrbitSpacing.lg)
-            .orbitGroupedInsetCard()
+            .orbitSubpageRowSurface(palette, insets: Self.cardInsets)
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Share Pairing QR"))
         }
     }
 
     private func connectionSection(_ host: FfiHostCard) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Connection"))
-
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+        Group {
+            Section {
+                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
                     Text(OrbitL10n.tr("Route Mode"))
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgSecondary)
 
-                    HStack(spacing: 3) {
+                    Picker(OrbitL10n.tr("Route Mode"), selection: $selectedRouteMode) {
                         ForEach(selectableRouteModes, id: \.self) { mode in
-                            let isSelected = selectedRouteMode == mode
-                            Button {
-                                OrbitHaptics.trigger(.selection)
-                                selectedRouteMode = mode
-                            } label: {
-                                Text(OrbitL10n.tr(OrbitFormatters.routeModeLabel(mode)))
-                                    .font(OrbitTypography.meta(isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
-                                    .frame(maxWidth: .infinity, minHeight: 32)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(isSelected ? palette.elevated : Color.clear)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(isSelected ? palette.hairline : Color.clear, lineWidth: 0.5)
-                                    )
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                            Text(OrbitL10n.tr(OrbitFormatters.routeModeLabel(mode))).tag(mode)
                         }
                     }
-                    .padding(3)
-                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .onChange(of: selectedRouteMode) { _ in
+                        OrbitHaptics.trigger(.selection)
+                    }
                 }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.vertical, OrbitSpacing.md)
+                .orbitSubpageRowSurface(
+                    palette,
+                    insets: EdgeInsets(top: OrbitSpacing.md, leading: OrbitSpacing.lg, bottom: OrbitSpacing.md, trailing: OrbitSpacing.lg)
+                )
 
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                groupedInputRow(label: OrbitL10n.tr("Display Name"), placeholder: host.hostname, text: $customHostName, isMono: false)
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
+                groupedInputRow(
+                    label: OrbitL10n.tr("Display Name"),
+                    placeholder: host.hostname,
+                    text: $customHostName,
+                    isMono: false,
+                    isUrl: false
+                )
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
                 groupedInputRow(
                     label: OrbitL10n.tr("Direct Endpoint"),
                     placeholder: OrbitEndpointLogic.sanitizeDirectEndpoints(host.directEndpoints).first ?? "ws://192.168.1.x:6868",
                     text: $customDirectEndpoint,
-                    isMono: true
+                    isMono: true,
+                    isUrl: true
                 )
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                groupedInputRow(label: OrbitL10n.tr("Relay URL"), placeholder: "wss://relay.orbit.dev", text: $relayUrl, isMono: true)
-            }
-            .orbitGroupedInsetCard()
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
 
-            Button {
-                OrbitHaptics.trigger(.success)
-                store.saveHostConfig(
-                    hostId: host.hostId,
-                    customName: customHostName,
-                    routeMode: selectedRouteMode,
-                    customDirectEndpoint: customDirectEndpoint,
-                    relayUrl: relayUrl
+                groupedInputRow(
+                    label: OrbitL10n.tr("Relay URL"),
+                    placeholder: "wss://relay.orbit.dev",
+                    text: $relayUrl,
+                    isMono: true,
+                    isUrl: true
                 )
-            } label: {
-                Text(OrbitL10n.tr("Save & Reconnect"))
-                    .font(OrbitTypography.subhead(.semibold))
-                    .foregroundStyle(palette.onPrimary)
-                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                    .background(palette.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .contentShape(Rectangle())
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            } header: {
+                OrbitSubpageSectionHeader(title: OrbitL10n.tr("Connection"))
             }
-            .buttonStyle(.plain)
-            .padding(.top, OrbitSpacing.xs)
 
-            if store.hosts.count > 1, !relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Button {
-                    OrbitHaptics.trigger(.action)
-                    store.applyRelayToFleet(relayUrl)
-                } label: {
-                    Text(OrbitL10n.tr("Share Relay with All Hosts"))
-                        .font(OrbitTypography.subhead(.medium))
-                        .foregroundStyle(palette.primary)
-                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                        .orbitGroupedInsetCard(cornerRadius: 12)
-                        .contentShape(Rectangle())
+            Section {
+                VStack(spacing: OrbitSpacing.sm) {
+                    Button {
+                        OrbitHaptics.trigger(.success)
+                        store.saveHostConfig(
+                            hostId: host.hostId,
+                            customName: customHostName,
+                            routeMode: selectedRouteMode,
+                            customDirectEndpoint: customDirectEndpoint,
+                            relayUrl: relayUrl
+                        )
+                    } label: {
+                        Text(OrbitL10n.tr("Save & Reconnect"))
+                            .font(OrbitTypography.subhead(.semibold))
+                            .foregroundStyle(palette.onPrimary)
+                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                            .background(palette.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+
+                    if store.hosts.count > 1, !relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            OrbitHaptics.trigger(.action)
+                            store.applyRelayToFleet(relayUrl)
+                        } label: {
+                            Text(OrbitL10n.tr("Share Relay with All Hosts"))
+                                .font(OrbitTypography.subhead(.medium))
+                                .foregroundStyle(palette.primary)
+                                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                                .orbitGroupedInsetCard(cornerRadius: 12)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                    }
                 }
-                .buttonStyle(.plain)
+                .orbitSubpageClearRow()
             }
         }
     }
 
     private func dangerSection(_ host: FfiHostCard) -> some View {
-        Button {
-            OrbitHaptics.trigger(.warning)
-            confirmRemoveHost = true
-        } label: {
-            Text(OrbitL10n.tr("Remove Host"))
-                .font(OrbitTypography.subhead(.medium))
-                .foregroundStyle(palette.danger)
-                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                .orbitGroupedInsetCard()
-                .contentShape(Rectangle())
+        Section {
+            Button(role: .destructive) {
+                OrbitHaptics.trigger(.warning)
+                confirmRemoveHost = true
+            } label: {
+                Text(OrbitL10n.tr("Remove Host"))
+                    .font(OrbitTypography.subhead(.medium))
+                    .foregroundStyle(palette.danger)
+                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+            }
+            .orbitSubpageRowSurface(
+                palette,
+                insets: EdgeInsets(top: 0, leading: OrbitSpacing.lg, bottom: 0, trailing: OrbitSpacing.lg)
+            )
         }
-        .buttonStyle(.plain)
     }
 
     private func metricRow(label: String, value: String) -> some View {
@@ -754,31 +845,33 @@ struct OrbitSettingsHostDetailPage: View {
             Text(value)
                 .font(OrbitTypography.code(.regular))
                 .foregroundStyle(palette.fgMuted)
+                .monospacedDigit()
                 .lineLimit(1)
+                .truncationMode(.middle)
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .frame(minHeight: OrbitSpacing.hitTarget)
+        .frame(minHeight: OrbitSpacing.hitTarget - 20)
+        .accessibilityElement(children: .combine)
     }
 
     private func groupedInputRow(
         label: String,
         placeholder: String,
         text: Binding<String>,
-        isMono: Bool
+        isMono: Bool,
+        isUrl: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
             Text(label)
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgSecondary)
             TextField(placeholder, text: text)
                 .font(isMono ? OrbitTypography.code(.regular) : OrbitTypography.subhead(.regular))
                 .foregroundStyle(palette.fgPrimary)
+                .keyboardType(isUrl ? .URL : .default)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .frame(minHeight: 30)
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 10)
     }
 
     @MainActor
@@ -787,13 +880,30 @@ struct OrbitSettingsHostDetailPage: View {
         let capturedNonce = scopeNonce
         exportingQr = true
         exportErrorText = nil
-        Task { @MainActor in
+        exportQrTask?.cancel()
+        exportQrTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    exportingQr = false
+                    exportQrTask = nil
+                }
+            }
             let outcome = await store.exportHostPairingUri(hostId: targetHostId)
             guard !Task.isCancelled, scopeNonce == capturedNonce, targetHostId == hostId else { return }
-            exportingQr = false
             switch outcome {
             case let .success(uri):
+                let qrDetached = Task.detached(priority: .userInitiated) { () -> UIImage? in
+                    guard !Task.isCancelled else { return nil }
+                    return OrbitQrCodeGenerator.shared.makeImage(from: uri)
+                }
+                let qrImage = await withTaskCancellationHandler {
+                    await qrDetached.value
+                } onCancel: {
+                    qrDetached.cancel()
+                }
+                guard !Task.isCancelled, scopeNonce == capturedNonce, targetHostId == hostId else { return }
                 exportedPairingUri = uri
+                exportedQrImage = qrImage
                 exportedForHostId = targetHostId
                 OrbitHaptics.trigger(.success)
             case .stale:
@@ -812,12 +922,18 @@ struct OrbitSettingsHostDetailPage: View {
         meshBusy = true
         pendingMeshParticipate = participate
         OrbitHaptics.trigger(.selection)
-        Task { @MainActor in
+        meshTask?.cancel()
+        meshTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    meshBusy = false
+                    meshTask = nil
+                }
+            }
             let outcome = await store.runScopedCoreRpc(hostId: targetHostId) { core, hid in
                 try core.setHostMeshParticipate(hostId: hid, participate: participate)
             }
             guard !Task.isCancelled, scopeNonce == capturedNonce, targetHostId == hostId else { return }
-            meshBusy = false
             switch outcome {
             case .success:
                 store.reloadFleet()
@@ -835,17 +951,6 @@ struct OrbitSettingsHostDetailPage: View {
             }
         }
     }
-
-    private func generateQrUIImage(from string: String) -> UIImage? {
-        let context = CIContext()
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(string.utf8)
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else { return nil }
-        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImage)
-    }
 }
 
 struct OrbitSettingsPairHostPage: View {
@@ -858,96 +963,115 @@ struct OrbitSettingsPairHostPage: View {
     @State private var isScannerSheetPresented: Bool = false
     @State private var isPairing: Bool = false
     @State private var errorMessage: String? = nil
+    @State private var isMounted: Bool = true
 
     private var trimmedUri: String {
         pairUriInput.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
+        let isActionDisabled = trimmedUri.isEmpty || isPairing
+
+        List {
+            Section {
                 Button {
                     OrbitHaptics.trigger(.action)
                     isScannerSheetPresented = true
                 } label: {
                     HStack(spacing: OrbitSpacing.sm) {
                         Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(OrbitTypography.icon)
+                            .accessibilityHidden(true)
                         Text(OrbitL10n.tr("Scan QR Code"))
                             .font(OrbitTypography.subhead(.semibold))
                     }
                     .foregroundStyle(palette.onPrimary)
                     .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget + 4)
                     .background(palette.primary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .orbitSettingsFocusHighlight("pair_host", activeFocusKey: focusKey)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .orbitSettingsFocusHighlight("pair_host", activeFocusKey: focusKey)
+                .buttonStyle(.borderless)
+                .orbitSubpageClearRow()
+            }
 
-                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                    OrbitSettingsSectionHeader(title: OrbitL10n.tr("Pairing URI"))
-                    VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                        HStack(spacing: OrbitSpacing.sm) {
-                            TextField("orbit://pair?...", text: $pairUriInput)
-                                .font(OrbitTypography.code(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .submitLabel(.go)
-                                .onSubmit { submitManualPair() }
-                                .frame(minHeight: 38)
+            Section {
+                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                    HStack(spacing: OrbitSpacing.sm) {
+                        TextField("orbit://pair?...", text: $pairUriInput)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .onSubmit { submitManualPair() }
+                            .frame(minHeight: OrbitSpacing.hitTarget)
 
-                            Button {
-                                if let pasted = UIPasteboard.general.string {
-                                    pairUriInput = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    OrbitHaptics.trigger(.selection)
-                                }
-                            } label: {
-                                Text(OrbitL10n.tr("Paste"))
-                                    .font(OrbitTypography.meta(.semibold))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .padding(.horizontal, 12)
-                                    .frame(height: 32)
-                                    .background(palette.subtleFill, in: Capsule())
+                        Button {
+                            if let pasted = UIPasteboard.general.string {
+                                pairUriInput = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                                OrbitHaptics.trigger(.selection)
                             }
-                            .buttonStyle(.plain)
+                        } label: {
+                            Text(OrbitL10n.tr("Paste"))
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .padding(.horizontal, OrbitSpacing.md)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 32)
+                                .background(palette.subtleFill, in: Capsule())
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                         }
-
-                        if let err = errorMessage, !err.isEmpty {
-                            Text(err)
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.danger)
-                        }
+                        .buttonStyle(.borderless)
                     }
-                    .padding(OrbitSpacing.lg)
-                    .orbitGroupedInsetCard()
-                }
 
+                    if let err = errorMessage, !err.isEmpty {
+                        Text(err)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.danger)
+                    }
+                }
+                .orbitSubpageRowSurface(
+                    palette,
+                    insets: EdgeInsets(top: OrbitSpacing.sm, leading: OrbitSpacing.lg, bottom: OrbitSpacing.sm, trailing: OrbitSpacing.lg)
+                )
+            } header: {
+                OrbitSubpageSectionHeader(title: OrbitL10n.tr("Pairing URI"))
+            }
+
+            Section {
                 Button {
                     submitManualPair()
                 } label: {
                     HStack(spacing: 6) {
                         if isPairing {
                             OrbitSpinnerRingView(color: palette.fgPrimary, size: 13)
+                                .accessibilityHidden(true)
                         }
                         Text(isPairing ? OrbitL10n.tr("Pairing…") : OrbitL10n.tr("Pair Host"))
                             .font(OrbitTypography.subhead(.semibold))
                     }
                     .foregroundStyle(palette.fgPrimary)
                     .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                    .orbitGroupedInsetCard()
-                    .opacity(trimmedUri.isEmpty || isPairing ? 0.45 : 1.0)
+                    .opacity(isActionDisabled ? 0.45 : 1.0)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(trimmedUri.isEmpty || isPairing)
+                .tint(palette.fgPrimary)
+                .disabled(isActionDisabled)
+                .orbitSubpageRowSurface(
+                    palette,
+                    insets: EdgeInsets(top: 0, leading: OrbitSpacing.lg, bottom: 0, trailing: OrbitSpacing.lg)
+                )
             }
-            .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.lg)
         }
+        .orbitSubpageListStyle(palette)
         .scrollDismissesKeyboard(.interactively)
-        .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Pair New Host"))
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { isMounted = true }
+        .onDisappear { isMounted = false }
         .sheet(isPresented: $isScannerSheetPresented) {
             QrPairSheet(store: store)
                 .environment(\.orbitPalette, palette)
@@ -975,6 +1099,7 @@ struct OrbitSettingsPairHostPage: View {
         }
         store.pairHostAsync(uri: uri) { ok in
             isPairing = false
+            guard isMounted else { return }
             if ok {
                 pairUriInput = ""
                 onPaired()
@@ -997,6 +1122,9 @@ struct OrbitSettingsCloudSyncPage: View {
     @State private var cloudConfirmPassphraseInput = ""
     @State private var cloudGeneratedKey: String? = nil
     @State private var isScanLinkPresented = false
+    @State private var confirmSignOut = false
+
+    private static let cardInsets = EdgeInsets(top: OrbitSpacing.lg, leading: OrbitSpacing.lg, bottom: OrbitSpacing.lg, trailing: OrbitSpacing.lg)
 
     var body: some View {
         let status = store.cloudSyncStatus
@@ -1007,66 +1135,66 @@ struct OrbitSettingsCloudSyncPage: View {
             let low = $0.lowercased()
             return low.contains("401") || low.contains("bad credentials") || low.contains("expired") || low.contains("revoked")
         } ?? false)
+        let badge = statusBadgeInfo(state: state, isAuthError: isAuthError)
 
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
-                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                    HStack {
-                        OrbitSettingsSectionHeader(title: OrbitL10n.tr("GitHub E2EE Vault"))
-                        Spacer()
-                        statusBadge(state: state, isAuthError: isAuthError)
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: OrbitSpacing.md) {
+                    if let flow = store.cloudSyncDeviceFlow {
+                        deviceFlowContent(flow)
+                    } else if state == .signedOut {
+                        signedOutContent(oauthReady: oauthReady)
+                    } else if state == .locked, let status {
+                        lockedContent(status)
+                    } else if let status {
+                        readyContent(status)
                     }
 
-                    VStack(alignment: .leading, spacing: OrbitSpacing.md) {
-                        if let flow = store.cloudSyncDeviceFlow {
-                            deviceFlowContent(flow)
-                        } else if state == .signedOut {
-                            signedOutContent(oauthReady: oauthReady)
-                        } else if state == .locked, let status {
-                            lockedContent(status)
-                        } else if let status {
-                            readyContent(status)
-                        }
+                    if let err = combinedError, !err.isEmpty {
+                        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                            Text(err)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.danger)
 
-                        if let err = combinedError, !err.isEmpty {
-                            VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                                Text(err)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.danger)
-
-                                if (isAuthError || state == .error) && store.cloudSyncDeviceFlow == nil {
-                                    Button {
-                                        store.startGithubCloudLogin(
-                                            clientIdOverride: cloudClientIdInput.isEmpty ? nil : cloudClientIdInput
-                                        )
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            if store.cloudSyncBusy {
-                                                OrbitSpinnerRingView(color: palette.onPrimary, size: 13)
-                                            } else {
-                                                Image(systemName: "arrow.clockwise")
-                                            }
-                                            Text(OrbitL10n.tr("Sign In Again with GitHub"))
-                                                .font(OrbitTypography.meta(.semibold))
+                            if (isAuthError || state == .error) && store.cloudSyncDeviceFlow == nil {
+                                Button {
+                                    store.startGithubCloudLogin(
+                                        clientIdOverride: cloudClientIdInput.isEmpty ? nil : cloudClientIdInput
+                                    )
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if store.cloudSyncBusy {
+                                            OrbitSpinnerRingView(color: palette.onPrimary, size: 13)
+                                                .accessibilityHidden(true)
+                                        } else {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(OrbitTypography.iconSmall)
+                                                .accessibilityHidden(true)
                                         }
-                                        .foregroundStyle(palette.onPrimary)
-                                        .frame(maxWidth: .infinity, minHeight: 38)
-                                        .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        Text(OrbitL10n.tr("Sign In Again with GitHub"))
+                                            .font(OrbitTypography.meta(.semibold))
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(store.cloudSyncBusy)
+                                    .foregroundStyle(palette.onPrimary)
+                                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                                    .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.borderless)
+                                .disabled(store.cloudSyncBusy)
                             }
                         }
                     }
-                    .padding(OrbitSpacing.lg)
-                    .orbitGroupedInsetCard()
-                    .orbitSettingsFocusHighlight("cloud_sync", activeFocusKey: focusKey)
                 }
+                .orbitSubpageRowSurface(palette, focusKey: "cloud_sync", activeFocusKey: focusKey, insets: Self.cardInsets)
+            } header: {
+                OrbitSubpageSectionHeader(
+                    title: OrbitL10n.tr("GitHub E2EE Vault"),
+                    trailingBadgeText: badge?.text,
+                    trailingBadgeColor: badge?.color
+                )
             }
-            .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.lg)
         }
+        .orbitSubpageListStyle(palette)
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             OrbitHaptics.trigger(.selection)
@@ -1075,7 +1203,6 @@ struct OrbitSettingsCloudSyncPage: View {
                 store.reloadFleet()
             }
         }
-        .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Cloud Sync"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -1094,23 +1221,32 @@ struct OrbitSettingsCloudSyncPage: View {
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
+        .confirmationDialog(
+            OrbitL10n.tr("Sign out of Cloud Sync?"),
+            isPresented: $confirmSignOut,
+            titleVisibility: .visible
+        ) {
+            Button(OrbitL10n.tr("Sign Out"), role: .destructive) {
+                OrbitHaptics.trigger(.warning)
+                store.logoutCloudSync(clearLocalHosts: false)
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: {
+            Text(OrbitL10n.tr("Paired hosts on this device will remain intact."))
+        }
     }
 
-    @ViewBuilder
-    private func statusBadge(state: FfiCloudSyncState, isAuthError: Bool) -> some View {
+    private func statusBadgeInfo(state: FfiCloudSyncState, isAuthError: Bool) -> (text: String, color: Color)? {
         if state == .error || isAuthError {
-            Text(OrbitL10n.tr("Auth Expired"))
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.danger)
-        } else if state == .ready {
-            Text(OrbitL10n.tr("Synced"))
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.direct)
-        } else if state == .locked {
-            Text(OrbitL10n.tr("Locked"))
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.warning)
+            return (OrbitL10n.tr("Auth Expired"), palette.danger)
         }
+        if state == .ready {
+            return (OrbitL10n.tr("Synced"), palette.direct)
+        }
+        if state == .locked {
+            return (OrbitL10n.tr("Locked"), palette.warning)
+        }
+        return nil
     }
 
     private func deviceFlowContent(_ flow: FfiGitHubDeviceFlowStart) -> some View {
@@ -1122,40 +1258,56 @@ struct OrbitSettingsCloudSyncPage: View {
             HStack {
                 Text(flow.userCode)
                     .font(.system(.title3, design: .monospaced).weight(.bold))
+                    .monospacedDigit()
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
-                Button(OrbitL10n.tr("Copy")) {
+                Button {
                     UIPasteboard.general.string = flow.userCode
                     OrbitHaptics.trigger(.selection)
                     store.showToast(OrbitL10n.tr("Code copied"))
+                } label: {
+                    Text(OrbitL10n.tr("Copy"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.accentSky)
+                        .padding(.horizontal, OrbitSpacing.xs)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.accentSky)
+                .buttonStyle(.borderless)
+                .accessibilityLabel(OrbitL10n.tr("Copy code"))
             }
-            .padding(OrbitSpacing.sm)
+            .padding(.horizontal, OrbitSpacing.md)
+            .padding(.vertical, OrbitSpacing.xs)
             .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             HStack(spacing: OrbitSpacing.sm) {
                 Button {
                     UIPasteboard.general.string = flow.userCode
                     if let url = URL(string: flow.verificationUri) {
+                        // OAuth Device Flow intentionally opens in system browser.
                         UIApplication.shared.open(url)
                     }
                 } label: {
                     Text(OrbitL10n.tr("Copy & Open GitHub"))
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.onPrimary)
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
                         .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
 
-                Button(OrbitL10n.tr("Cancel")) {
+                Button {
                     store.cancelGithubCloudLogin()
+                } label: {
+                    Text(OrbitL10n.tr("Cancel"))
+                        .font(OrbitTypography.subhead(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .padding(.horizontal, OrbitSpacing.sm)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
-                .font(OrbitTypography.subhead(.medium))
-                .foregroundStyle(palette.fgSecondary)
-                .padding(.horizontal, OrbitSpacing.sm)
+                .buttonStyle(.borderless)
             }
         }
     }
@@ -1168,11 +1320,13 @@ struct OrbitSettingsCloudSyncPage: View {
 
         if !cloudUseTokenFallback {
             if !oauthReady {
-                TextField("GitHub OAuth Client ID (Ov23li...)", text: $cloudClientIdInput)
+                TextField(OrbitL10n.tr("GitHub OAuth Client ID (Ov23li...)"), text: $cloudClientIdInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(OrbitTypography.code(.regular))
-                    .padding(10)
+                    .foregroundStyle(palette.fgPrimary)
+                    .padding(.horizontal, OrbitSpacing.md)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                     .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             Button {
@@ -1183,24 +1337,30 @@ struct OrbitSettingsCloudSyncPage: View {
                 HStack(spacing: 6) {
                     if store.cloudSyncBusy {
                         OrbitSpinnerRingView(color: palette.onPrimary, size: 13)
+                            .accessibilityHidden(true)
                     } else {
                         Image(systemName: "icloud.and.arrow.down")
+                            .font(OrbitTypography.iconSmall)
+                            .accessibilityHidden(true)
                     }
                     Text(OrbitL10n.tr("Sign in with GitHub"))
                         .font(OrbitTypography.subhead(.semibold))
                 }
                 .foregroundStyle(palette.onPrimary)
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
                 .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .disabled(store.cloudSyncBusy)
         } else {
             SecureField(OrbitL10n.tr("GitHub Token (gist scope)"), text: $cloudTokenInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(OrbitTypography.code(.regular))
-                .padding(10)
+                .foregroundStyle(palette.fgPrimary)
+                .padding(.horizontal, OrbitSpacing.md)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             HStack(spacing: OrbitSpacing.sm) {
@@ -1211,19 +1371,26 @@ struct OrbitSettingsCloudSyncPage: View {
                     Text(store.cloudSyncBusy ? OrbitL10n.tr("Verifying…") : OrbitL10n.tr("Continue with Token"))
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.onPrimary)
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
                         .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .disabled(store.cloudSyncBusy)
 
-                Button(OrbitL10n.tr("Create Token")) {
+                Button {
                     if let url = URL(string: "https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync") {
-                        UIApplication.shared.open(url)
+                        OrbitExternalLinkRouter.open(url)
                     }
+                } label: {
+                    Text(OrbitL10n.tr("Create Token"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.accentSky)
+                        .padding(.horizontal, OrbitSpacing.xs)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.accentSky)
+                .buttonStyle(.borderless)
             }
         }
 
@@ -1236,8 +1403,10 @@ struct OrbitSettingsCloudSyncPage: View {
                 : OrbitL10n.tr("Or sign in with a Personal Access Token (gist)"))
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgMuted)
+                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget, alignment: .leading)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
 
         OrbitHairline()
 
@@ -1247,14 +1416,17 @@ struct OrbitSettingsCloudSyncPage: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "qrcode.viewfinder")
+                    .font(OrbitTypography.iconSmall)
+                    .accessibilityHidden(true)
                 Text(OrbitL10n.tr("Scan 1-Step Device Link QR"))
                     .font(OrbitTypography.subhead(.semibold))
             }
             .foregroundStyle(palette.fgPrimary)
-            .frame(maxWidth: .infinity, minHeight: 40)
+            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
             .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
     }
 
     @ViewBuilder
@@ -1271,33 +1443,46 @@ struct OrbitSettingsCloudSyncPage: View {
                     .foregroundStyle(palette.fgSecondary)
             }
             Spacer()
-            Button(OrbitL10n.tr("Sign Out")) {
-                store.logoutCloudSync(clearLocalHosts: false)
+            Button {
+                OrbitHaptics.trigger(.warning)
+                confirmSignOut = true
+            } label: {
+                Text(OrbitL10n.tr("Sign Out"))
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(palette.danger)
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
-            .font(OrbitTypography.meta(.semibold))
-            .foregroundStyle(palette.danger)
+            .buttonStyle(.borderless)
         }
 
         if let gen = cloudGeneratedKey {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                 HStack {
                     Text(OrbitL10n.tr("Generated Recovery Key (save it!)"))
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.direct)
                     Spacer()
-                    Button(OrbitL10n.tr("Copy")) {
+                    Button {
                         UIPasteboard.general.string = gen
+                        OrbitHaptics.trigger(.selection)
                         store.showToast(OrbitL10n.tr("Recovery Key copied"))
+                    } label: {
+                        Text(OrbitL10n.tr("Copy"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.accentSky)
+                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
+                            .contentShape(Rectangle())
                     }
-                    .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.accentSky)
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(OrbitL10n.tr("Copy recovery key"))
                 }
                 Text(gen)
                     .font(OrbitTypography.code(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .textSelection(.enabled)
             }
-            .padding(10)
+            .padding(OrbitSpacing.md)
             .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
 
@@ -1307,16 +1492,22 @@ struct OrbitSettingsCloudSyncPage: View {
                 : OrbitL10n.tr("Create Sync Passphrase"),
             text: $cloudPassphraseInput
         )
+        .font(OrbitTypography.subhead(.regular))
+        .foregroundStyle(palette.fgPrimary)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
-        .padding(10)
+        .padding(.horizontal, OrbitSpacing.md)
+        .frame(minHeight: OrbitSpacing.hitTarget)
         .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
         if !status.remoteVaultExists && cloudGeneratedKey == nil {
             SecureField(OrbitL10n.tr("Confirm Sync Passphrase"), text: $cloudConfirmPassphraseInput)
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgPrimary)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .padding(10)
+                .padding(.horizontal, OrbitSpacing.md)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
 
@@ -1333,21 +1524,28 @@ struct OrbitSettingsCloudSyncPage: View {
                     : (status.remoteVaultExists ? OrbitL10n.tr("Unlock & Sync") : OrbitL10n.tr("Encrypt & Sync")))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.onPrimary)
-                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
                     .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .disabled(store.cloudSyncBusy)
 
             if !status.remoteVaultExists {
-                Button(OrbitL10n.tr("Generate Key")) {
+                Button {
                     let rec = store.generateCloudSyncPassphrase()
                     cloudGeneratedKey = rec
                     cloudPassphraseInput = rec
                     cloudConfirmPassphraseInput = rec
+                } label: {
+                    Text(OrbitL10n.tr("Generate Key"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.accentSky)
+                        .padding(.horizontal, OrbitSpacing.xs)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.accentSky)
+                .buttonStyle(.borderless)
             }
         }
     }
@@ -1359,31 +1557,42 @@ struct OrbitSettingsCloudSyncPage: View {
                 Text("@\(status.accountLogin ?? "github")")
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
-                Text("\(status.syncedHostCount) hosts · \(status.syncedProjectCount) projects · rev #\(status.lastVaultRevision)")
+                Text(OrbitL10n.fmt(
+                    "%d hosts · %d projects · rev #%llu",
+                    Int(status.syncedHostCount),
+                    Int(status.syncedProjectCount),
+                    status.lastVaultRevision
+                ))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
+                    .monospacedDigit()
             }
             Spacer()
             Button {
                 OrbitHaptics.trigger(.action)
                 store.syncCloudNow()
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: OrbitSpacing.xs) {
                     if store.cloudSyncBusy {
                         OrbitSpinnerRingView(color: palette.onPrimary, size: 12)
+                            .accessibilityHidden(true)
                     } else {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(OrbitTypography.iconMicro)
+                            .accessibilityHidden(true)
                     }
                     Text(OrbitL10n.tr("Sync"))
                 }
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.onPrimary)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, 6)
                 .frame(minHeight: 32)
                 .background(palette.primary, in: Capsule())
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .disabled(store.cloudSyncBusy)
         }
 
@@ -1416,8 +1625,8 @@ struct OrbitSettingsCloudSyncPage: View {
 
         OrbitHairline()
 
-        HStack {
-            Button(OrbitL10n.tr("Copy Link URI")) {
+        HStack(spacing: OrbitSpacing.xs) {
+            Button {
                 if let uri = store.exportCloudSyncDeviceLinkUri() {
                     UIPasteboard.general.string = uri
                     OrbitHaptics.trigger(.selection)
@@ -1425,26 +1634,51 @@ struct OrbitSettingsCloudSyncPage: View {
                 } else {
                     store.showToast(OrbitL10n.tr("Unlock Cloud Sync first"), isWarning: true)
                 }
+            } label: {
+                Text(OrbitL10n.tr("Copy Link URI"))
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.accentSky)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
             }
-            .font(OrbitTypography.meta(.medium))
-            .foregroundStyle(palette.accentSky)
+            .buttonStyle(.borderless)
 
             if let gistUrl = status.gistHtmlUrl, let url = URL(string: gistUrl), !gistUrl.isEmpty {
-                Text("·").foregroundStyle(palette.fgMuted)
-                Button(OrbitL10n.tr("View Secret Gist")) {
-                    UIApplication.shared.open(url)
+                Text("·")
+                    .foregroundStyle(palette.fgMuted)
+                    .accessibilityHidden(true)
+                Button {
+                    OrbitExternalLinkRouter.open(url)
+                } label: {
+                    Text(OrbitL10n.tr("View Secret Gist"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.accentSky)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
-                .font(OrbitTypography.meta(.medium))
-                .foregroundStyle(palette.accentSky)
+                .buttonStyle(.borderless)
             }
-            Spacer()
-            Button(OrbitL10n.tr("Sign Out")) {
-                store.logoutCloudSync(clearLocalHosts: false)
+            Spacer(minLength: OrbitSpacing.xs)
+            Button {
+                OrbitHaptics.trigger(.warning)
+                confirmSignOut = true
+            } label: {
+                Text(OrbitL10n.tr("Sign Out"))
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(palette.danger)
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
-            .font(OrbitTypography.meta(.semibold))
-            .foregroundStyle(palette.danger)
+            .buttonStyle(.borderless)
         }
     }
+}
+
+// MARK: - Cached Fallback Provider Catalogs (Loaded Once Off Main Actor)
+
+@MainActor
+private enum OrbitFallbackCatalogCache {
+    static var cached: [FfiProviderModelCatalog]? = nil
 }
 
 // MARK: - Group 3: Agents & Safety Subpages (Agents & Models, Permissions & Guardian, Usage & Quotas)
@@ -1456,22 +1690,110 @@ struct OrbitSettingsAgentsModelsPage: View {
     let focusKey: String?
 
     @Environment(\.orbitPalette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum ExpandedDefaultPicker: Equatable {
-        case provider
-        case model
-        case effort
+    private struct Scope: Equatable {
+        let hostId: String
+        let rootEpoch: UInt64
+        let hostEpoch: UInt64
     }
 
-    @State private var expandedPicker: ExpandedDefaultPicker? = nil
+    private struct CatalogSnapshot {
+        let selectableProviders: [FfiProviderModelCatalog]
+        let displayedCatalogs: [FfiProviderModelCatalog]
+        let hasHiddenUninstalled: Bool
+        let activeModels: [FfiProviderModelSpec]
+        let activeModelLabel: String
+        let availableEfforts: [FfiReasoningEffort]
+
+        static func build(
+            hostDetail: FfiHostDetail?,
+            hostCard: FfiHostCard?,
+            fallbackCatalogs: [FfiProviderModelCatalog],
+            selectedProvider: FfiProviderKind,
+            selectedModel: String?,
+            showAllProviders: Bool
+        ) -> CatalogSnapshot {
+            let liveRaw = hostDetail?.providerCatalogs ?? []
+            let sourceRaw = liveRaw.isEmpty ? fallbackCatalogs : liveRaw
+            var seenProviders: Set<FfiProviderKind> = []
+            var allCatalogs: [FfiProviderModelCatalog] = []
+            allCatalogs.reserveCapacity(sourceRaw.count)
+            for cat in sourceRaw where seenProviders.insert(cat.provider).inserted {
+                allCatalogs.append(cat)
+            }
+
+            let rawInstalled = hostDetail?.host.availableProviders ?? hostCard?.availableProviders ?? []
+            var seenInstalled: Set<FfiProviderKind> = []
+            let installedKinds = rawInstalled.filter { seenInstalled.insert($0).inserted }
+
+            let byProvider = Dictionary(allCatalogs.map { ($0.provider, $0) }, uniquingKeysWith: { first, _ in first })
+            let installedCatalogs: [FfiProviderModelCatalog] = installedKinds.isEmpty
+                ? allCatalogs
+                : installedKinds.map { prov in
+                    byProvider[prov] ?? FfiProviderModelCatalog(
+                        provider: prov,
+                        models: [],
+                        configuredDefaultModel: nil,
+                        configuredDefaultEffort: nil
+                    )
+                }
+
+            let selectableProviders = installedCatalogs.isEmpty ? allCatalogs : installedCatalogs
+            let displayedCatalogs = showAllProviders ? allCatalogs : installedCatalogs
+            let hasHiddenUninstalled = !installedKinds.isEmpty && allCatalogs.count > installedCatalogs.count
+
+            let activeModels = byProvider[selectedProvider]?.models ?? []
+            let activeModelLabel: String = {
+                if let raw = selectedModel, !raw.isEmpty {
+                    if let spec = activeModels.first(where: { $0.id == raw }), !spec.label.isEmpty {
+                        return spec.label
+                    }
+                    return raw
+                }
+                return OrbitL10n.tr("Default")
+            }()
+
+            let availableEfforts: [FfiReasoningEffort] = {
+                let spec: FfiProviderModelSpec? = {
+                    if let raw = selectedModel, let match = activeModels.first(where: { $0.id == raw }) {
+                        return match
+                    }
+                    return activeModels.first(where: { $0.isDefault }) ?? activeModels.first
+                }()
+                if let spec, !spec.thinkingOptions.isEmpty {
+                    var seenEfforts: Set<FfiReasoningEffort> = []
+                    return spec.thinkingOptions.map(\.effort).filter { seenEfforts.insert($0).inserted }
+                }
+                return [.low, .medium, .high, .xhigh]
+            }()
+
+            return CatalogSnapshot(
+                selectableProviders: selectableProviders,
+                displayedCatalogs: displayedCatalogs,
+                hasHiddenUninstalled: hasHiddenUninstalled,
+                activeModels: activeModels,
+                activeModelLabel: activeModelLabel,
+                availableEfforts: availableEfforts
+            )
+        }
+    }
+
     @State private var showAllProviders: Bool = false
+    @State private var fallbackCatalogs: [FfiProviderModelCatalog] = []
     @State private var acpAgents: [FfiAcpAgentAvailability] = []
     @State private var loadingRegistry: Bool = false
     @State private var testingAgentId: String? = nil
+    @State private var testAcpTask: Task<Void, Never>? = nil
+    @State private var deleteAcpTask: Task<Void, Never>? = nil
     @State private var isAddCustomAcpPresented: Bool = false
     @State private var confirmDeleteAcp: FfiAcpAgentAvailability? = nil
     @State private var scopeNonce: UInt64 = 0
+
+    private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
+
+    private var currentScope: Scope {
+        Scope(hostId: hostId, rootEpoch: rootEpoch, hostEpoch: store.hostSelectionEpoch)
+    }
 
     private var hostDetail: FfiHostDetail? {
         guard !hostId.isEmpty else { return store.currentHostDetail }
@@ -1482,126 +1804,52 @@ struct OrbitSettingsAgentsModelsPage: View {
         store.hosts.first(where: { $0.hostId == hostId }) ?? store.activeHost
     }
 
-    private var allProviderCatalogs: [FfiProviderModelCatalog] {
-        var raw = hostDetail?.providerCatalogs ?? []
-        if raw.isEmpty, let core = store.core {
-            raw = core.fallbackProviderCatalogs()
-        }
-        var seen: Set<FfiProviderKind> = []
-        var out: [FfiProviderModelCatalog] = []
-        for cat in raw where seen.insert(cat.provider).inserted {
-            out.append(cat)
-        }
-        if out.isEmpty {
-            for prov in [FfiProviderKind.claudeCode, .codex, .antigravity] {
-                out.append(store.catalog(for: prov))
-            }
-        }
-        return out
-    }
-
-    private var installedProviderKinds: [FfiProviderKind] {
-        let raw = hostDetail?.host.availableProviders ?? hostCard?.availableProviders ?? []
-        var seen: Set<FfiProviderKind> = []
-        return raw.filter { seen.insert($0).inserted }
-    }
-
-    private var installedProviderCatalogs: [FfiProviderModelCatalog] {
-        let all = allProviderCatalogs
-        let installed = installedProviderKinds
-        guard !installed.isEmpty else { return all }
-        let byProv = Dictionary(uniqueKeysWithValues: all.map { ($0.provider, $0) })
-        return installed.map { prov in
-            byProv[prov] ?? FfiProviderModelCatalog(
-                provider: prov,
-                models: [],
-                configuredDefaultModel: nil,
-                configuredDefaultEffort: nil
-            )
-        }
-    }
-
-    private var selectableProviders: [FfiProviderModelCatalog] {
-        let installed = installedProviderCatalogs
-        return installed.isEmpty ? allProviderCatalogs : installed
-    }
-
-    private var displayedCatalogs: [FfiProviderModelCatalog] {
-        showAllProviders ? allProviderCatalogs : installedProviderCatalogs
-    }
-
-    private var hasHiddenUninstalledProviders: Bool {
-        !installedProviderKinds.isEmpty && allProviderCatalogs.count > installedProviderCatalogs.count
-    }
-
-    private var activeProviderCatalog: FfiProviderModelCatalog {
-        if let match = allProviderCatalogs.first(where: { $0.provider == store.selectedProvider }) {
-            return match
-        }
-        return store.catalog(for: store.selectedProvider)
-    }
-
-    private var activeModels: [FfiProviderModelSpec] {
-        activeProviderCatalog.models
-    }
-
-    private var activeModelLabel: String {
-        if let raw = store.selectedModel, !raw.isEmpty {
-            if let spec = activeModels.first(where: { $0.id == raw }), !spec.label.isEmpty {
-                return spec.label
-            }
-            return raw
-        }
-        return OrbitL10n.tr("Default")
-    }
-
-    private var availableEfforts: [FfiReasoningEffort] {
-        let spec: FfiProviderModelSpec? = {
-            if let raw = store.selectedModel {
-                if let match = activeModels.first(where: { $0.id == raw }) {
-                    return match
-                }
-            }
-            return activeModels.first(where: { $0.isDefault }) ?? activeModels.first
-        }()
-        if let spec, !spec.thinkingOptions.isEmpty {
-            var seen: Set<FfiReasoningEffort> = []
-            return spec.thinkingOptions.map(\.effort).filter { seen.insert($0).inserted }
-        }
-        return [.low, .medium, .high, .xhigh]
-    }
-
     var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
-                // 1. Default Composer Provider / Model / Effort (ALL 3 interactive — H-56)
-                defaultsSection
+        let effectiveFallback = fallbackCatalogs.isEmpty ? (OrbitFallbackCatalogCache.cached ?? []) : fallbackCatalogs
+        let snapshot = CatalogSnapshot.build(
+            hostDetail: hostDetail,
+            hostCard: hostCard,
+            fallbackCatalogs: effectiveFallback,
+            selectedProvider: store.selectedProvider,
+            selectedModel: store.selectedModel,
+            showAllProviders: showAllProviders
+        )
+        let scope = currentScope
 
-                // 2. Installed Providers Catalog (refresh via pull-to-refresh)
-                providersCatalogSection
+        List {
+            // 1. Default Composer Provider / Model / Effort (ALL 3 interactive — H-56)
+            defaultsSection(snapshot)
 
-                // 3. ACP Registry (refresh via pull-to-refresh; Add via modal sheet; Test via Toast)
-                acpRegistrySection
-            }
-            .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.lg)
+            // 2. Installed Providers Catalog (refresh via pull-to-refresh)
+            providersCatalogSection(snapshot)
+
+            // 3. ACP Registry (refresh via pull-to-refresh; Add via modal sheet; Test via Toast)
+            acpRegistrySection
         }
+        .orbitSubpageListStyle(palette)
         .refreshable {
             OrbitHaptics.trigger(.selection)
             await OrbitSettingsRefreshHelper.settle {
                 await refreshAll(force: true)
             }
         }
-        .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Agents & Models"))
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(hostId)::\(rootEpoch)") {
+        .task(id: scope) {
+            cancelMutationTasks()
             scopeNonce &+= 1
-            expandedPicker = nil
             showAllProviders = false
             acpAgents = hostDetail?.acpAgents ?? []
             testingAgentId = nil
+            loadingRegistry = false
+            await loadFallbackCatalogsIfNeeded()
             await refreshAll(force: false)
+        }
+        .onDisappear {
+            cancelMutationTasks()
+            scopeNonce &+= 1
+            testingAgentId = nil
+            loadingRegistry = false
         }
         .sheet(isPresented: $isAddCustomAcpPresented) {
             OrbitAddCustomAcpSheet(store: store, hostId: hostId) { updated in
@@ -1629,405 +1877,345 @@ struct OrbitSettingsAgentsModelsPage: View {
         }
     }
 
-    private var defaultsSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Default Composer"))
+    @MainActor
+    private func cancelMutationTasks() {
+        testAcpTask?.cancel()
+        testAcpTask = nil
+        deleteAcpTask?.cancel()
+        deleteAcpTask = nil
+    }
 
-            VStack(spacing: 0) {
-                // Row 1: Provider
-                VStack(spacing: 0) {
+    private func defaultsSection(_ snapshot: CatalogSnapshot) -> some View {
+        let effortLabel = store.selectedEffort.map { OrbitFormatters.compactEffortLabel($0) } ?? OrbitL10n.tr("Default")
+        return Section {
+            // Row 1: Provider (native Menu)
+            Menu {
+                ForEach(snapshot.selectableProviders, id: \.provider) { cat in
                     Button {
-                        OrbitHaptics.trigger(.selection)
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            expandedPicker = (expandedPicker == .provider) ? nil : .provider
-                        }
+                        selectDefaultProvider(cat)
                     } label: {
-                        HStack(spacing: OrbitSpacing.sm) {
-                            Text(OrbitL10n.tr("Provider"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer(minLength: OrbitSpacing.sm)
-                            OrbitProviderIcon(provider: store.selectedProvider, size: 15)
-                            Text(OrbitFormatters.providerLabel(store.selectedProvider))
-                                .font(OrbitTypography.code(.medium))
-                                .foregroundStyle(palette.primary)
-                                .lineLimit(1)
-                            Image(systemName: expandedPicker == .provider ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .frame(minHeight: OrbitSpacing.hitTarget + 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if expandedPicker == .provider {
-                        VStack(spacing: 2) {
-                            ForEach(selectableProviders, id: \.provider) { cat in
-                                let selected = cat.provider == store.selectedProvider
-                                Button {
-                                    selectDefaultProvider(cat.provider)
-                                } label: {
-                                    HStack(spacing: OrbitSpacing.sm) {
-                                        OrbitProviderIcon(provider: cat.provider, size: 15)
-                                        Text(OrbitFormatters.providerLabel(cat.provider))
-                                            .font(OrbitTypography.meta(selected ? .semibold : .regular))
-                                            .foregroundStyle(selected ? palette.primary : palette.fgPrimary)
-                                        Spacer()
-                                        if selected {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(palette.primary)
-                                        }
-                                    }
-                                    .padding(.horizontal, OrbitSpacing.md)
-                                    .frame(minHeight: 38)
-                                    .background(
-                                        selected ? palette.subtleFill : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, OrbitSpacing.sm)
-                        .padding(.bottom, OrbitSpacing.sm)
-                    }
-                }
-
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                // Row 2: Model
-                VStack(spacing: 0) {
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            expandedPicker = (expandedPicker == .model) ? nil : .model
-                        }
-                    } label: {
-                        HStack(spacing: OrbitSpacing.sm) {
-                            Text(OrbitL10n.tr("Model"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer(minLength: OrbitSpacing.sm)
-                            Text(activeModelLabel)
-                                .font(OrbitTypography.code(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(1)
-                            Image(systemName: expandedPicker == .model ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .frame(minHeight: OrbitSpacing.hitTarget + 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if expandedPicker == .model {
-                        VStack(spacing: 2) {
-                            if activeModels.isEmpty {
-                                Text(OrbitL10n.tr("No models reported for this provider yet."))
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, OrbitSpacing.md)
-                                    .padding(.vertical, OrbitSpacing.xs)
-                            } else {
-                                ForEach(activeModels, id: \.id) { spec in
-                                    let selected = store.selectedModel == spec.id
-                                    Button {
-                                        selectDefaultModel(spec.id)
-                                    } label: {
-                                        HStack(spacing: OrbitSpacing.sm) {
-                                            Text(spec.label.isEmpty ? spec.id : spec.label)
-                                                .font(OrbitTypography.meta(selected ? .semibold : .regular))
-                                                .foregroundStyle(selected ? palette.primary : palette.fgPrimary)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            if selected {
-                                                Image(systemName: "checkmark")
-                                                    .font(.system(size: 12, weight: .semibold))
-                                                    .foregroundStyle(palette.primary)
-                                            }
-                                        }
-                                        .padding(.horizontal, OrbitSpacing.md)
-                                        .frame(minHeight: 38)
-                                        .background(
-                                            selected ? palette.subtleFill : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        )
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, OrbitSpacing.sm)
-                        .padding(.bottom, OrbitSpacing.sm)
-                    }
-                }
-
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                // Row 3: Effort
-                VStack(spacing: 0) {
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            expandedPicker = (expandedPicker == .effort) ? nil : .effort
-                        }
-                    } label: {
-                        HStack(spacing: OrbitSpacing.sm) {
-                            Text(OrbitL10n.tr("Effort"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer(minLength: OrbitSpacing.sm)
-                            Text(store.selectedEffort.map { OrbitFormatters.compactEffortLabel($0) } ?? OrbitL10n.tr("Default"))
-                                .font(OrbitTypography.code(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                            Image(systemName: expandedPicker == .effort ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .frame(minHeight: OrbitSpacing.hitTarget + 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if expandedPicker == .effort {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: OrbitSpacing.xs + 2) {
-                                ForEach(availableEfforts, id: \.self) { effort in
-                                    let selected = store.selectedEffort == effort
-                                    Button {
-                                        selectDefaultEffort(effort)
-                                    } label: {
-                                        Text(OrbitFormatters.compactEffortLabel(effort))
-                                            .font(OrbitTypography.meta(selected ? .semibold : .medium))
-                                            .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
-                                            .padding(.horizontal, 12)
-                                            .frame(minHeight: 32)
-                                            .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal, OrbitSpacing.lg)
-                            .padding(.bottom, OrbitSpacing.md)
+                        if cat.provider == store.selectedProvider {
+                            Label(OrbitFormatters.providerLabel(cat.provider), systemImage: "checkmark")
+                        } else {
+                            Text(OrbitFormatters.providerLabel(cat.provider))
                         }
                     }
                 }
+            } label: {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Provider"))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    OrbitProviderIcon(provider: store.selectedProvider, size: 15)
+                        .accessibilityHidden(true)
+                    Text(OrbitFormatters.providerLabel(store.selectedProvider))
+                        .font(OrbitTypography.code(.medium))
+                        .foregroundStyle(palette.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(OrbitTypography.iconMicro)
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: OrbitSpacing.hitTarget - 20)
+                .contentShape(Rectangle())
             }
-            .orbitGroupedInsetCard()
-            .orbitSettingsFocusHighlight("agents_models", activeFocusKey: focusKey)
+            .disabled(snapshot.selectableProviders.isEmpty)
+            .accessibilityElement(children: .combine)
+            .orbitSubpageRowSurface(palette, focusKey: "agents_models", activeFocusKey: focusKey, insets: Self.rowInsets)
+
+            // Row 2: Model (native Menu)
+            Menu {
+                if snapshot.activeModels.isEmpty {
+                    Text(OrbitL10n.tr("No models reported for this provider yet."))
+                } else {
+                    ForEach(snapshot.activeModels, id: \.id) { spec in
+                        let title = spec.label.isEmpty ? spec.id : spec.label
+                        Button {
+                            selectDefaultModel(spec.id)
+                        } label: {
+                            if store.selectedModel == spec.id {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Model"))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    Text(snapshot.activeModelLabel)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(OrbitTypography.iconMicro)
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: OrbitSpacing.hitTarget - 20)
+                .contentShape(Rectangle())
+            }
+            .accessibilityElement(children: .combine)
+            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+            // Row 3: Effort (native Menu)
+            Menu {
+                ForEach(snapshot.availableEfforts, id: \.self) { effort in
+                    Button {
+                        selectDefaultEffort(effort)
+                    } label: {
+                        if store.selectedEffort == effort {
+                            Label(OrbitFormatters.compactEffortLabel(effort), systemImage: "checkmark")
+                        } else {
+                            Text(OrbitFormatters.compactEffortLabel(effort))
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Effort"))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    Text(effortLabel)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(OrbitTypography.iconMicro)
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: OrbitSpacing.hitTarget - 20)
+                .contentShape(Rectangle())
+            }
+            .accessibilityElement(children: .combine)
+            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Default Composer"))
         }
     }
 
-    private var providersCatalogSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Installed Providers"))
-
-            if displayedCatalogs.isEmpty {
-                OrbitSettingsEmptyCard(
+    private func providersCatalogSection(_ snapshot: CatalogSnapshot) -> some View {
+        Section {
+            if snapshot.displayedCatalogs.isEmpty {
+                OrbitSubpageEmptyRow(
                     icon: "cpu",
                     title: OrbitL10n.tr("No Provider Catalogs"),
                     subtitle: OrbitL10n.tr("Pull down to refresh installed providers from your host.")
                 )
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(displayedCatalogs.enumerated()), id: \.element.provider) { idx, cat in
-                        if idx > 0 {
-                            OrbitHairline().padding(.leading, 48)
-                        }
-                        let selected = cat.provider == store.selectedProvider
-                        Button {
-                            selectDefaultProvider(cat.provider)
-                        } label: {
-                            HStack(spacing: OrbitSpacing.md) {
-                                OrbitProviderIcon(provider: cat.provider, size: 18)
-                                    .frame(width: 22, alignment: .center)
+                ForEach(snapshot.displayedCatalogs, id: \.provider) { cat in
+                    let selected = cat.provider == store.selectedProvider
+                    Button {
+                        selectDefaultProvider(cat)
+                    } label: {
+                        HStack(spacing: OrbitSpacing.md) {
+                            OrbitProviderIcon(provider: cat.provider, size: 18)
+                                .frame(width: 22, alignment: .center)
+                                .accessibilityHidden(true)
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(OrbitFormatters.providerLabel(cat.provider))
-                                        .font(OrbitTypography.subhead(.medium))
-                                        .foregroundStyle(palette.fgPrimary)
-                                    Text(cat.models.count == 1
-                                        ? OrbitL10n.tr("1 model")
-                                        : OrbitL10n.fmt("%d models", cat.models.count))
-                                        .font(OrbitTypography.meta(.regular))
-                                        .foregroundStyle(palette.fgMuted)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                                if selected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(palette.primary)
-                                }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(OrbitFormatters.providerLabel(cat.provider))
+                                    .font(OrbitTypography.subhead(.medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                Text(cat.models.count == 1
+                                    ? OrbitL10n.tr("1 model")
+                                    : OrbitL10n.fmt("%d models", cat.models.count))
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .monospacedDigit()
                             }
-                            .padding(.horizontal, OrbitSpacing.lg)
-                            .padding(.vertical, 10)
-                            .frame(minHeight: 52)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if hasHiddenUninstalledProviders {
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        Button {
-                            OrbitHaptics.trigger(.selection)
-                            showAllProviders.toggle()
-                        } label: {
-                            Text(showAllProviders
-                                ? OrbitL10n.tr("Show Installed Only")
-                                : OrbitL10n.tr("Show All Providers"))
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgSecondary)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .contentShape(Rectangle())
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .font(OrbitTypography.iconSmall)
+                                    .foregroundStyle(palette.primary)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .frame(minHeight: 34)
+                        .contentShape(Rectangle())
                     }
+                    .tint(palette.fgPrimary)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
                 }
-                .orbitGroupedInsetCard()
+
+                if snapshot.hasHiddenUninstalled {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        showAllProviders.toggle()
+                    } label: {
+                        Text(showAllProviders
+                            ? OrbitL10n.tr("Show Installed Only")
+                            : OrbitL10n.tr("Show All Providers"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .tint(palette.fgSecondary)
+                    .orbitSubpageRowSurface(
+                        palette,
+                        insets: EdgeInsets(top: 0, leading: OrbitSpacing.lg, bottom: 0, trailing: OrbitSpacing.lg)
+                    )
+                }
             }
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Installed Providers"))
         }
     }
 
     private var acpRegistrySection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            HStack(spacing: OrbitSpacing.sm) {
-                Text(OrbitL10n.tr("ACP Registry"))
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .textCase(.uppercase)
-                Spacer()
-                if !hostId.isEmpty {
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        isAddCustomAcpPresented = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(OrbitL10n.tr("Add"))
-                                .font(OrbitTypography.meta(.semibold))
-                        }
-                        .foregroundStyle(palette.fgPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(height: 28)
-                        .background(palette.elevated, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, OrbitSpacing.xs)
-
+        Section {
             if hostId.isEmpty {
-                OrbitSettingsEmptyCard(
+                OrbitSubpageEmptyRow(
                     icon: "cpu",
                     title: OrbitL10n.tr("No Host Selected"),
                     subtitle: OrbitL10n.tr("Pair or select a host to manage ACP agents.")
                 )
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else if loadingRegistry && acpAgents.isEmpty {
-                OrbitSettingsLoadingCard()
+                OrbitSubpageLoadingRow()
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else if acpAgents.isEmpty {
-                OrbitSettingsEmptyCard(
+                OrbitSubpageEmptyRow(
                     icon: "terminal",
                     title: OrbitL10n.tr("No ACP Agents"),
                     subtitle: OrbitL10n.tr("Pull down to refresh the registry or add a custom ACP agent.")
                 )
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(acpAgents.enumerated()), id: \.element.spec.id) { idx, item in
-                        if idx > 0 {
-                            OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        }
-                        HStack(spacing: OrbitSpacing.sm) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(item.spec.name)
-                                        .font(OrbitTypography.subhead(.medium))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .lineLimit(1)
-                                    Text(item.installed ? OrbitL10n.tr("Installed") : OrbitL10n.tr("Not Installed"))
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(item.installed ? palette.direct : palette.fgMuted)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(
-                                            (item.installed ? palette.direct : palette.fgMuted).opacity(0.12),
-                                            in: Capsule()
-                                        )
-                                }
-                                let cmdLine = ([item.spec.command] + item.spec.args).joined(separator: " ")
-                                Text(cmdLine)
-                                    .font(OrbitTypography.code(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            Button {
-                                testAcpAgent(agentId: item.spec.id)
-                            } label: {
-                                if testingAgentId == item.spec.id {
-                                    OrbitSpinnerRingView(color: palette.primary, size: 12)
-                                        .frame(width: 44, height: 30)
-                                } else {
-                                    Text(OrbitL10n.tr("Test"))
-                                        .font(OrbitTypography.meta(.semibold))
-                                        .foregroundStyle(palette.primary)
-                                        .padding(.horizontal, 10)
-                                        .frame(height: 30)
-                                        .background(palette.subtleFill, in: Capsule())
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(testingAgentId != nil)
-
+                ForEach(acpAgents, id: \.spec.id) { item in
+                    acpAgentRow(item)
+                        .orbitSubpageRowSurface(
+                            palette,
+                            insets: EdgeInsets(top: 8, leading: OrbitSpacing.lg, bottom: 8, trailing: OrbitSpacing.lg)
+                        )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if item.spec.source == .custom {
-                                Button {
+                                Button(role: .destructive) {
+                                    OrbitHaptics.trigger(.warning)
                                     confirmDeleteAcp = item
                                 } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(palette.danger)
-                                        .frame(width: 30, height: 30)
-                                        .background(palette.subtleFill, in: Circle())
+                                    Label(OrbitL10n.tr("Delete"), systemImage: "trash")
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 11)
-                    }
                 }
-                .orbitGroupedInsetCard()
+            }
+        } header: {
+            OrbitSubpageSectionHeader(
+                title: OrbitL10n.tr("ACP Registry"),
+                trailingTitle: hostId.isEmpty ? nil : OrbitL10n.tr("Add"),
+                trailingSystemImage: hostId.isEmpty ? nil : "plus",
+                trailingIsCapsule: true,
+                trailingAccessibilityLabel: hostId.isEmpty ? nil : OrbitL10n.tr("Add Custom ACP Agent"),
+                trailingAction: hostId.isEmpty ? nil : {
+                    OrbitHaptics.trigger(.selection)
+                    isAddCustomAcpPresented = true
+                }
+            )
+        }
+    }
+
+    private func acpAgentRow(_ item: FfiAcpAgentAvailability) -> some View {
+        let cmdLine = ([item.spec.command] + item.spec.args).joined(separator: " ")
+        return HStack(spacing: OrbitSpacing.sm) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.spec.name)
+                        .font(OrbitTypography.subhead(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                    Text(item.installed ? OrbitL10n.tr("Installed") : OrbitL10n.tr("Not Installed"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(item.installed ? palette.direct : palette.fgMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (item.installed ? palette.direct : palette.fgMuted).opacity(0.12),
+                            in: Capsule()
+                        )
+                        .fixedSize()
+                }
+                Text(cmdLine)
+                    .font(OrbitTypography.code(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: OrbitSpacing.md) {
+                Button {
+                    testAcpAgent(agentId: item.spec.id)
+                } label: {
+                    Group {
+                        if testingAgentId == item.spec.id {
+                            OrbitSpinnerRingView(color: palette.primary, size: 12)
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: 32)
+                        } else {
+                            Text(OrbitL10n.tr("Test"))
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.primary)
+                                .padding(.horizontal, OrbitSpacing.md)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 32)
+                                .background(palette.subtleFill, in: Capsule())
+                        }
+                    }
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(testingAgentId != nil)
+                .accessibilityLabel(OrbitL10n.fmt("Test %@", item.spec.name))
+
+                if item.spec.source == .custom {
+                    Button {
+                        OrbitHaptics.trigger(.warning)
+                        confirmDeleteAcp = item
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(OrbitTypography.iconSmall)
+                            .foregroundStyle(palette.danger)
+                            .frame(width: 32, height: 32)
+                            .background(palette.subtleFill, in: Circle())
+                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(OrbitL10n.fmt("Delete %@", item.spec.name))
+                }
             }
         }
     }
 
-    private func selectDefaultProvider(_ provider: FfiProviderKind) {
+    private func selectDefaultProvider(_ catalog: FfiProviderModelCatalog) {
         OrbitHaptics.trigger(.selection)
-        let cat = allProviderCatalogs.first(where: { $0.provider == provider }) ?? store.catalog(for: provider)
-        let defaultModel = cat.configuredDefaultModel ?? cat.models.first(where: { $0.isDefault })?.id ?? cat.models.first?.id
-        let defaultEffort = cat.configuredDefaultEffort
+        let resolved = catalog.models.isEmpty ? store.catalog(for: catalog.provider) : catalog
+        let defaultModel = resolved.configuredDefaultModel
+            ?? resolved.models.first(where: { $0.isDefault })?.id
+            ?? resolved.models.first?.id
+        let defaultEffort = resolved.configuredDefaultEffort
         if store.selectedAgentId != nil && store.activeAgent == nil {
-            store.selectedProvider = provider
+            store.selectedProvider = catalog.provider
             store.selectedModel = defaultModel
             store.selectedEffort = defaultEffort
         } else {
-            store.applyModelSelection(provider: provider, modelId: defaultModel, effort: defaultEffort)
-        }
-        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-            if expandedPicker == .provider { expandedPicker = nil }
+            store.applyModelSelection(provider: catalog.provider, modelId: defaultModel, effort: defaultEffort)
         }
     }
 
@@ -2038,9 +2226,6 @@ struct OrbitSettingsAgentsModelsPage: View {
         } else {
             store.applyModelSelection(provider: store.selectedProvider, modelId: modelId, effort: store.selectedEffort)
         }
-        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-            if expandedPicker == .model { expandedPicker = nil }
-        }
     }
 
     private func selectDefaultEffort(_ effort: FfiReasoningEffort) {
@@ -2050,9 +2235,29 @@ struct OrbitSettingsAgentsModelsPage: View {
         } else {
             store.applyModelSelection(provider: store.selectedProvider, modelId: store.selectedModel, effort: effort)
         }
-        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-            if expandedPicker == .effort { expandedPicker = nil }
+    }
+
+    @MainActor
+    private func loadFallbackCatalogsIfNeeded() async {
+        guard fallbackCatalogs.isEmpty else { return }
+        if let cached = OrbitFallbackCatalogCache.cached, !cached.isEmpty {
+            fallbackCatalogs = cached
+            return
         }
+        guard let core = store.core else { return }
+        let capturedNonce = scopeNonce
+        let detached = Task.detached(priority: .userInitiated) { () -> [FfiProviderModelCatalog] in
+            guard !Task.isCancelled else { return [] }
+            return core.fallbackProviderCatalogs()
+        }
+        let loaded = await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+        guard !Task.isCancelled, scopeNonce == capturedNonce, !loaded.isEmpty else { return }
+        OrbitFallbackCatalogCache.cached = loaded
+        fallbackCatalogs = loaded
     }
 
     @MainActor
@@ -2061,10 +2266,16 @@ struct OrbitSettingsAgentsModelsPage: View {
         guard !target.isEmpty else { return }
         let capturedNonce = scopeNonce
         loadingRegistry = true
+        defer {
+            if scopeNonce == capturedNonce {
+                loadingRegistry = false
+            }
+        }
 
         _ = await store.runScopedCoreRpc(hostId: target) { core, hid in
             core.refreshProviderModels(hostId: hid, forceRefresh: force)
         }
+        guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
         store.reloadHostDetail(target)
 
         let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid -> [FfiAcpAgentAvailability] in
@@ -2078,7 +2289,6 @@ struct OrbitSettingsAgentsModelsPage: View {
             return try core.refreshAcpRegistry(hostId: hid, registryUrl: nil).agents
         }
         guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
-        loadingRegistry = false
         switch outcome {
         case let .success(list):
             acpAgents = list
@@ -2098,17 +2308,23 @@ struct OrbitSettingsAgentsModelsPage: View {
         let capturedNonce = scopeNonce
         testingAgentId = agentId
         OrbitHaptics.trigger(.action)
-        Task { @MainActor in
+        testAcpTask?.cancel()
+        testAcpTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    testingAgentId = nil
+                    testAcpTask = nil
+                }
+            }
             let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid in
                 try core.testAcpAgent(hostId: hid, agentId: agentId, cwd: nil)
             }
             guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
-            testingAgentId = nil
             switch outcome {
             case let .success(probe):
                 if probe.ok {
                     OrbitHaptics.trigger(.success)
-                    store.showToast(OrbitL10n.fmt("%@ ready · %dms", probe.agentId, Int(probe.latencyMs)))
+                    store.showToast(OrbitL10n.fmt("%@ ready · %dms", probe.agentId, Int(clamping: probe.latencyMs)))
                 } else {
                     OrbitHaptics.trigger(.warning)
                     let detail = probe.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2131,7 +2347,13 @@ struct OrbitSettingsAgentsModelsPage: View {
         let target = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         let capturedNonce = scopeNonce
-        Task { @MainActor in
+        deleteAcpTask?.cancel()
+        deleteAcpTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    deleteAcpTask = nil
+                }
+            }
             let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid in
                 try core.deleteCustomAcpAgent(hostId: hid, agentId: agentId)
             }
@@ -2165,6 +2387,9 @@ private struct OrbitAddCustomAcpSheet: View {
     @State private var argsText = ""
     @State private var saving = false
     @State private var formError: String? = nil
+    @State private var saveTask: Task<Void, Never>? = nil
+
+    private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
 
     private var canSave: Bool {
         !saving
@@ -2175,29 +2400,34 @@ private struct OrbitAddCustomAcpSheet: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: OrbitSpacing.md) {
-                    if let err = formError, !err.isEmpty {
-                        OrbitSettingsErrorCard(message: err)
+            List {
+                if let err = formError, !err.isEmpty {
+                    Section {
+                        OrbitSubpageErrorRow(message: err)
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
                     }
-
-                    VStack(spacing: 0) {
-                        fieldRow(label: OrbitL10n.tr("Agent ID"), placeholder: "my-acp-agent", text: $agentId, isMono: true)
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        fieldRow(label: OrbitL10n.tr("Display Name"), placeholder: "My ACP Agent", text: $name, isMono: false)
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        fieldRow(label: OrbitL10n.tr("Command"), placeholder: "npx", text: $command, isMono: true)
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        fieldRow(label: OrbitL10n.tr("Arguments"), placeholder: "-y @example/acp-agent", text: $argsText, isMono: true)
-                    }
-                    .orbitGroupedInsetCard()
                 }
-                .padding(OrbitSpacing.lg)
+
+                Section {
+                    fieldRow(label: OrbitL10n.tr("Agent ID"), placeholder: "my-acp-agent", text: $agentId, isMono: true)
+                        .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    fieldRow(label: OrbitL10n.tr("Display Name"), placeholder: OrbitL10n.tr("My ACP Agent"), text: $name, isMono: false)
+                        .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    fieldRow(label: OrbitL10n.tr("Command"), placeholder: "npx", text: $command, isMono: true)
+                        .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    fieldRow(label: OrbitL10n.tr("Arguments"), placeholder: "-y @example/acp-agent", text: $argsText, isMono: true)
+                        .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                }
             }
+            .orbitSubpageListStyle(palette)
             .scrollDismissesKeyboard(.interactively)
-            .background(palette.groupedCanvas.ignoresSafeArea())
             .navigationTitle(OrbitL10n.tr("Add Custom ACP Agent"))
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear {
+                saveTask?.cancel()
+                saveTask = nil
+                saving = false
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(OrbitL10n.tr("Cancel")) { dismiss() }
@@ -2214,7 +2444,7 @@ private struct OrbitAddCustomAcpSheet: View {
     }
 
     private func fieldRow(label: String, placeholder: String, text: Binding<String>, isMono: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
             Text(label)
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgSecondary)
@@ -2225,8 +2455,6 @@ private struct OrbitAddCustomAcpSheet: View {
                 .autocorrectionDisabled()
                 .frame(minHeight: 30)
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 10)
     }
 
     @MainActor
@@ -2248,11 +2476,14 @@ private struct OrbitAddCustomAcpSheet: View {
             source: .custom,
             enabled: true
         )
-        Task { @MainActor in
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
             let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
                 try core.upsertCustomAcpAgent(hostId: hid, spec: spec)
             }
+            guard !Task.isCancelled else { return }
             saving = false
+            saveTask = nil
             switch outcome {
             case let .success(updated):
                 OrbitHaptics.trigger(.success)
@@ -2277,6 +2508,12 @@ struct OrbitSettingsPermissionsGuardianPage: View {
 
     @Environment(\.orbitPalette) private var palette
 
+    private struct Scope: Equatable {
+        let hostId: String
+        let rootEpoch: UInt64
+        let hostEpoch: UInt64
+    }
+
     @State private var loadedHostId: String?
     @State private var guardianLoadError: String?
     @State private var loadGeneration: UInt64 = 0
@@ -2284,54 +2521,72 @@ struct OrbitSettingsPermissionsGuardianPage: View {
     @State private var rules: [PermissionRuleRecord] = []
     @State private var loading: Bool = false
     @State private var savingGuardian: Bool = false
+    @State private var saveGuardianTask: Task<Void, Never>? = nil
+    @State private var deleteRuleTask: Task<Void, Never>? = nil
     @State private var errorText: String? = nil
     @State private var isAddRulePresented: Bool = false
     @State private var confirmDeleteRule: PermissionRuleRecord? = nil
     @State private var scopeNonce: UInt64 = 0
 
+    private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
+
+    private var currentScope: Scope {
+        Scope(hostId: hostId, rootEpoch: rootEpoch, hostEpoch: store.hostSelectionEpoch)
+    }
+
     var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
-                if hostId.isEmpty {
-                    OrbitSettingsEmptyCard(
+        let scope = currentScope
+
+        List {
+            if hostId.isEmpty {
+                Section {
+                    OrbitSubpageEmptyRow(
                         icon: "shield",
                         title: OrbitL10n.tr("No Host Selected"),
                         subtitle: OrbitL10n.tr("Pair or select a host to configure Guardian policy and rules.")
                     )
-                } else {
-                    if let err = errorText, !err.isEmpty {
-                        OrbitSettingsErrorCard(message: err)
-                    }
-
-                    // 1. Guardian Policy (NO duplicate Default Permission Mode — exclusively in General H-55!)
-                    if let error = guardianLoadError {
-                        OrbitSettingsErrorCard(message: error)
-                    }
-                    guardianSection
-
-                    // 2. Recent Guardian Audits
-                    if let audits = guardianSnapshot?.recentAudits, !audits.isEmpty {
-                        recentAuditsSection(Array(audits.prefix(6)))
-                    }
-
-                    // 3. Saved Permission Rules
-                    permissionRulesSection
+                    .orbitSubpageRowSurface(palette, focusKey: "permissions_guardian", activeFocusKey: focusKey, insets: Self.rowInsets)
                 }
+            } else {
+                if let err = errorText, !err.isEmpty {
+                    Section {
+                        OrbitSubpageErrorRow(message: err)
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    }
+                }
+
+                // 1. Guardian Policy (NO duplicate Default Permission Mode — exclusively in General H-55!)
+                if let error = guardianLoadError, !error.isEmpty {
+                    Section {
+                        OrbitSubpageErrorRow(message: error)
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    }
+                }
+                guardianSection
+
+                // 2. Recent Guardian Audits
+                if let audits = guardianSnapshot?.recentAudits, !audits.isEmpty {
+                    recentAuditsSection(Array(audits.prefix(6)))
+                }
+
+                // 3. Saved Permission Rules
+                permissionRulesSection
             }
-            .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.lg)
         }
+        .orbitSubpageListStyle(palette)
         .refreshable {
             OrbitHaptics.trigger(.selection)
             await OrbitSettingsRefreshHelper.settle {
                 await loadAll()
             }
         }
-        .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Permissions & Guardian"))
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(hostId)::\(rootEpoch)") {
+        .task(id: scope) {
+            cancelMutationTasks()
             scopeNonce &+= 1
+            savingGuardian = false
+            loading = false
             if loadedHostId != hostId {
                 loadedHostId = hostId
                 guardianSnapshot = (hostId == store.selectedHostId) ? store.guardianConfigSnapshot : nil
@@ -2340,6 +2595,13 @@ struct OrbitSettingsPermissionsGuardianPage: View {
             errorText = nil
             guardianLoadError = nil
             await loadAll()
+        }
+        .onDisappear {
+            cancelMutationTasks()
+            scopeNonce &+= 1
+            loadGeneration &+= 1
+            savingGuardian = false
+            loading = false
         }
         .sheet(isPresented: $isAddRulePresented) {
             OrbitAddPermissionRuleSheet(store: store, hostId: hostId) { saved in
@@ -2374,111 +2636,110 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         }
     }
 
-    @ViewBuilder
-    private var guardianSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Guardian Policy"))
+    @MainActor
+    private func cancelMutationTasks() {
+        saveGuardianTask?.cancel()
+        saveGuardianTask = nil
+        deleteRuleTask?.cancel()
+        deleteRuleTask = nil
+    }
 
+    private var guardianSection: some View {
+        Section {
             if loading && guardianSnapshot == nil {
-                OrbitSettingsLoadingCard()
+                OrbitSubpageLoadingRow()
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else if let cfg = guardianSnapshot?.config {
-                VStack(spacing: 0) {
-                    Toggle(OrbitL10n.tr("Enable Guardian"), isOn: Binding(
-                        get: { cfg.enabled },
+                Toggle(OrbitL10n.tr("Enable Guardian"), isOn: Binding(
+                    get: { cfg.enabled },
+                    set: { val in
+                        var next = cfg
+                        next.enabled = val
+                        saveGuardian(next)
+                    }
+                ))
+                .font(OrbitTypography.subhead(.medium))
+                .foregroundStyle(palette.fgPrimary)
+                .tint(palette.direct)
+                .disabled(savingGuardian)
+                .orbitSubpageRowSurface(palette, focusKey: "permissions_guardian", activeFocusKey: focusKey, insets: Self.rowInsets)
+
+                if cfg.enabled {
+                    HStack(spacing: OrbitSpacing.sm) {
+                        Text(OrbitL10n.tr("Max Auto-Approve Risk"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                        Spacer(minLength: OrbitSpacing.xs)
+                        HStack(spacing: OrbitSpacing.sm) {
+                            riskChip(label: OrbitL10n.tr("Low"), level: .low, current: cfg.autoApproveMaxRisk) {
+                                var next = cfg
+                                next.autoApproveMaxRisk = .low
+                                saveGuardian(next)
+                            }
+                            riskChip(label: OrbitL10n.tr("Medium"), level: .medium, current: cfg.autoApproveMaxRisk) {
+                                var next = cfg
+                                next.autoApproveMaxRisk = .medium
+                                saveGuardian(next)
+                            }
+                        }
+                    }
+                    .orbitSubpageRowSurface(
+                        palette,
+                        insets: EdgeInsets(top: OrbitSpacing.xs, leading: OrbitSpacing.lg, bottom: OrbitSpacing.xs, trailing: OrbitSpacing.lg)
+                    )
+
+                    Toggle(OrbitL10n.tr("Auto-Approve Read-Only Tools"), isOn: Binding(
+                        get: { cfg.allowReadOnlyTools },
                         set: { val in
                             var next = cfg
-                            next.enabled = val
+                            next.allowReadOnlyTools = val
                             saveGuardian(next)
                         }
                     ))
-                    .font(OrbitTypography.subhead(.medium))
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundStyle(palette.fgPrimary)
                     .tint(palette.direct)
                     .disabled(savingGuardian)
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 11)
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
 
-                    if cfg.enabled {
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        HStack(spacing: OrbitSpacing.sm) {
-                            Text(OrbitL10n.tr("Max Auto-Approve Risk"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer()
-                            HStack(spacing: 6) {
-                                riskChip(label: OrbitL10n.tr("Low"), level: .low, current: cfg.autoApproveMaxRisk) {
-                                    var next = cfg
-                                    next.autoApproveMaxRisk = .low
-                                    saveGuardian(next)
-                                }
-                                riskChip(label: OrbitL10n.tr("Medium"), level: .medium, current: cfg.autoApproveMaxRisk) {
-                                    var next = cfg
-                                    next.autoApproveMaxRisk = .medium
-                                    saveGuardian(next)
-                                }
-                            }
+                    Toggle(OrbitL10n.tr("Auto-Approve Workspace Tests"), isOn: Binding(
+                        get: { cfg.allowWorkspaceTests },
+                        set: { val in
+                            var next = cfg
+                            next.allowWorkspaceTests = val
+                            saveGuardian(next)
                         }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
+                    ))
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .tint(palette.direct)
+                    .disabled(savingGuardian)
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
 
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        Toggle(OrbitL10n.tr("Auto-Approve Read-Only Tools"), isOn: Binding(
-                            get: { cfg.allowReadOnlyTools },
-                            set: { val in
-                                var next = cfg
-                                next.allowReadOnlyTools = val
-                                saveGuardian(next)
-                            }
-                        ))
-                        .font(OrbitTypography.subhead(.regular))
-                        .tint(palette.direct)
-                        .disabled(savingGuardian)
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
-
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        Toggle(OrbitL10n.tr("Auto-Approve Workspace Tests"), isOn: Binding(
-                            get: { cfg.allowWorkspaceTests },
-                            set: { val in
-                                var next = cfg
-                                next.allowWorkspaceTests = val
-                                saveGuardian(next)
-                            }
-                        ))
-                        .font(OrbitTypography.subhead(.regular))
-                        .tint(palette.direct)
-                        .disabled(savingGuardian)
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
-
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        Toggle(OrbitL10n.tr("LLM Tier-2 Classifier"), isOn: Binding(
-                            get: { cfg.llmTier2Enabled },
-                            set: { val in
-                                var next = cfg
-                                next.llmTier2Enabled = val
-                                saveGuardian(next)
-                            }
-                        ))
-                        .font(OrbitTypography.subhead(.regular))
-                        .tint(palette.direct)
-                        .disabled(savingGuardian)
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
-                    }
+                    Toggle(OrbitL10n.tr("LLM Tier-2 Classifier"), isOn: Binding(
+                        get: { cfg.llmTier2Enabled },
+                        set: { val in
+                            var next = cfg
+                            next.llmTier2Enabled = val
+                            saveGuardian(next)
+                        }
+                    ))
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .tint(palette.direct)
+                    .disabled(savingGuardian)
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
                 }
-                .orbitGroupedInsetCard()
-                .orbitSettingsFocusHighlight("permissions_guardian", activeFocusKey: focusKey)
             } else {
-                OrbitSettingsEmptyCard(
+                OrbitSubpageEmptyRow(
                     icon: "shield",
                     title: OrbitL10n.tr("Guardian Unavailable"),
                     subtitle: OrbitL10n.tr("Pull down to reload Guardian policy from this host.")
                 )
+                .orbitSubpageRowSurface(palette, focusKey: "permissions_guardian", activeFocusKey: focusKey, insets: Self.rowInsets)
             }
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Guardian Policy"))
         }
     }
 
@@ -2493,144 +2754,148 @@ struct OrbitSettingsPermissionsGuardianPage: View {
             Text(label)
                 .font(OrbitTypography.meta(selected ? .semibold : .medium))
                 .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
-                .padding(.horizontal, 11)
-                .frame(height: 30)
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, 6)
+                .frame(minHeight: 32)
                 .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .disabled(savingGuardian)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func recentAuditsSection(_ audits: [GuardianAuditEntry]) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Recent Guardian Audits"))
-            VStack(spacing: 0) {
-                ForEach(Array(audits.enumerated()), id: \.element.id) { idx, audit in
-                    if idx > 0 {
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
+        Section {
+            ForEach(audits, id: \.id) { audit in
+                let decision = audit.assessment.decision
+                let color: Color = {
+                    switch decision {
+                    case .autoAllow: return palette.direct
+                    case .autoDeny: return palette.danger
+                    case .requireHuman: return palette.warning
                     }
-                    let decision = audit.assessment.decision
-                    let color: Color = {
-                        switch decision {
-                        case .autoAllow: return palette.direct
-                        case .autoDeny: return palette.danger
-                        case .requireHuman: return palette.warning
-                        }
-                    }()
-                    let label: String = {
-                        switch decision {
-                        case .autoAllow: return OrbitL10n.tr("Allow")
-                        case .autoDeny: return OrbitL10n.tr("Deny")
-                        case .requireHuman: return OrbitL10n.tr("Ask")
-                        }
-                    }()
-                    HStack(spacing: OrbitSpacing.sm) {
-                        Text(label)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(color)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(color.opacity(0.14), in: Capsule())
+                }()
+                let label: String = {
+                    switch decision {
+                    case .autoAllow: return OrbitL10n.tr("Allow")
+                    case .autoDeny: return OrbitL10n.tr("Deny")
+                    case .requireHuman: return OrbitL10n.tr("Ask")
+                    }
+                }()
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(label)
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(color)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(color.opacity(0.14), in: Capsule())
+                        .fixedSize()
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(audit.targetSummary.isEmpty ? audit.toolName : audit.targetSummary)
-                                .font(OrbitTypography.code(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
-                            Text(audit.assessment.reason)
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(audit.targetSummary.isEmpty ? audit.toolName : audit.targetSummary)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(audit.assessment.reason)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 10)
+                    Spacer(minLength: 0)
                 }
+                .accessibilityElement(children: .combine)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             }
-            .orbitGroupedInsetCard()
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Recent Guardian Audits"))
         }
     }
 
     private var permissionRulesSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            HStack {
-                Text(OrbitL10n.tr("Permission Rules"))
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .textCase(.uppercase)
-                Spacer()
-                Button {
-                    OrbitHaptics.trigger(.selection)
-                    isAddRulePresented = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(OrbitL10n.tr("Add"))
-                            .font(OrbitTypography.meta(.semibold))
-                    }
-                    .foregroundStyle(palette.fgPrimary)
-                    .padding(.horizontal, 11)
-                    .frame(height: 28)
-                    .background(palette.elevated, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, OrbitSpacing.xs)
-
+        Section {
             if rules.isEmpty && !loading {
-                OrbitSettingsEmptyCard(
+                OrbitSubpageEmptyRow(
                     icon: "list.bullet.rectangle",
                     title: OrbitL10n.tr("No Permission Rules"),
                     subtitle: OrbitL10n.tr("Add allow or deny rules for shell commands, file paths, or MCP tools.")
                 )
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else if !rules.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(Array(rules.enumerated()), id: \.element.id) { idx, rule in
-                        if idx > 0 {
-                            OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                        }
-                        HStack(spacing: OrbitSpacing.sm) {
-                            let isAllow = rule.decision == .allow
-                            let color = isAllow ? palette.direct : palette.danger
-                            Text(isAllow ? OrbitL10n.tr("Allow") : OrbitL10n.tr("Deny"))
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(color)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(color.opacity(0.14), in: Capsule())
+                ForEach(rules, id: \.id) { rule in
+                    let isAllow = rule.decision == .allow
+                    let color = isAllow ? palette.direct : palette.danger
+                    let scopeLabel = rule.scopeKind == .project ? OrbitL10n.tr("Project") : OrbitL10n.tr("Host")
+                    HStack(spacing: OrbitSpacing.sm) {
+                        Text(isAllow ? OrbitL10n.tr("Allow") : OrbitL10n.tr("Deny"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(color)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(color.opacity(0.14), in: Capsule())
+                            .fixedSize()
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(rule.pattern)
-                                    .font(OrbitTypography.code(.medium))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .lineLimit(2)
-                                Text("\(toolKindLabel(rule.toolKind)) · \(rule.scopeKind == .project ? OrbitL10n.tr("Project") : OrbitL10n.tr("Host")) · \(rule.matchCount) hits")
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            Button {
-                                confirmDeleteRule = rule
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(palette.danger)
-                                    .frame(width: 32, height: 32)
-                                    .background(palette.subtleFill, in: Circle())
-                            }
-                            .buttonStyle(.plain)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(rule.pattern)
+                                .font(OrbitTypography.code(.medium))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(2)
+                            Text(OrbitL10n.fmt(
+                                "%@ · %@ · %llu hits",
+                                toolKindLabel(rule.toolKind),
+                                scopeLabel,
+                                rule.matchCount
+                            ))
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .monospacedDigit()
+                                .lineLimit(1)
                         }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Button {
+                            OrbitHaptics.trigger(.warning)
+                            confirmDeleteRule = rule
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(OrbitTypography.iconSmall)
+                                .foregroundStyle(palette.danger)
+                                .frame(width: 32, height: 32)
+                                .background(palette.subtleFill, in: Circle())
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(OrbitL10n.fmt("Delete \"%@\"", rule.pattern))
+                    }
+                    .orbitSubpageRowSurface(
+                        palette,
+                        insets: EdgeInsets(top: 8, leading: OrbitSpacing.lg, bottom: 8, trailing: OrbitSpacing.lg)
+                    )
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            OrbitHaptics.trigger(.warning)
+                            confirmDeleteRule = rule
+                        } label: {
+                            Label(OrbitL10n.tr("Delete"), systemImage: "trash")
+                        }
                     }
                 }
-                .orbitGroupedInsetCard()
             }
+        } header: {
+            OrbitSubpageSectionHeader(
+                title: OrbitL10n.tr("Permission Rules"),
+                trailingTitle: OrbitL10n.tr("Add"),
+                trailingSystemImage: "plus",
+                trailingIsCapsule: true,
+                trailingAccessibilityLabel: OrbitL10n.tr("Add Permission Rule"),
+                trailingAction: {
+                    OrbitHaptics.trigger(.selection)
+                    isAddRulePresented = true
+                }
+            )
         }
     }
 
@@ -2697,12 +2962,18 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         savingGuardian = true
         errorText = nil
         OrbitHaptics.trigger(.selection)
-        Task { @MainActor in
+        saveGuardianTask?.cancel()
+        saveGuardianTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    savingGuardian = false
+                    saveGuardianTask = nil
+                }
+            }
             let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid in
                 try core.updateGuardianConfig(hostId: hid, config: config)
             }
             guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
-            savingGuardian = false
             switch outcome {
             case let .success(snap):
                 guardianSnapshot = snap
@@ -2724,7 +2995,13 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         let target = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         let capturedNonce = scopeNonce
-        Task { @MainActor in
+        deleteRuleTask?.cancel()
+        deleteRuleTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    deleteRuleTask = nil
+                }
+            }
             let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid in
                 try core.deletePermissionRule(hostId: hid, ruleId: ruleId)
             }
@@ -2763,14 +3040,13 @@ private struct OrbitAddPermissionRuleSheet: View {
     @State private var note = ""
     @State private var saving = false
     @State private var formError: String? = nil
+    @State private var saveTask: Task<Void, Never>? = nil
 
-    private var availableProjectCwds: [String] {
-        orbitCollectHostProjectCwds(store: store, hostId: hostId)
-    }
+    private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
 
-    private var resolvedProjectCwd: String? {
+    private func resolveProjectCwd(in cwds: [String]) -> String? {
         let clean = selectedProjectCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty, clean != "~", availableProjectCwds.contains(clean) {
+        if !clean.isEmpty, clean != "~", cwds.contains(clean) {
             return clean
         }
         if hostId == store.selectedHostId {
@@ -2779,17 +3055,7 @@ private struct OrbitAddPermissionRuleSheet: View {
                 return active
             }
         }
-        return availableProjectCwds.first
-    }
-
-    private var canSubmitRule: Bool {
-        guard !saving, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return false
-        }
-        if scopeKind == .project {
-            return resolvedProjectCwd != nil
-        }
-        return true
+        return cwds.first
     }
 
     private var patternKind: PermissionRulePatternKind {
@@ -2809,142 +3075,141 @@ private struct OrbitAddPermissionRuleSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: OrbitSpacing.md) {
-                    if let err = formError, !err.isEmpty {
-                        OrbitSettingsErrorCard(message: err)
-                    }
-
-                    VStack(spacing: 0) {
-                        HStack {
-                            Text(OrbitL10n.tr("Decision"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer()
-                            Picker("", selection: $decision) {
-                                Text(OrbitL10n.tr("Allow")).tag(PermissionRuleDecision.allow)
-                                Text(OrbitL10n.tr("Deny")).tag(PermissionRuleDecision.deny)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 164)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
-
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        HStack {
-                            Text(OrbitL10n.tr("Tool"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer()
-                            Picker("", selection: $toolKind) {
-                                Text(OrbitL10n.tr("Shell")).tag(PermissionRuleToolKind.shell)
-                                Text(OrbitL10n.tr("File Write")).tag(PermissionRuleToolKind.fileWrite)
-                                Text(OrbitL10n.tr("File Read")).tag(PermissionRuleToolKind.fileRead)
-                                Text(OrbitL10n.tr("MCP Tool")).tag(PermissionRuleToolKind.mcpTool)
-                                Text(OrbitL10n.tr("Network")).tag(PermissionRuleToolKind.network)
-                                Text(OrbitL10n.tr("Any")).tag(PermissionRuleToolKind.any)
-                            }
-                            .pickerStyle(.menu)
-                            .tint(palette.fgPrimary)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 8)
-
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        HStack {
-                            Text(OrbitL10n.tr("Scope"))
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer()
-                            Picker("", selection: $scopeKind) {
-                                Text(OrbitL10n.tr("Host")).tag(PermissionRuleScopeKind.host)
-                                Text(OrbitL10n.tr("Project")).tag(PermissionRuleScopeKind.project)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 164)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
-
-                        if scopeKind == .project {
-                            OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                            if let projectCwd = resolvedProjectCwd {
-                                HStack(spacing: OrbitSpacing.sm) {
-                                    Text(OrbitL10n.tr("Project"))
-                                        .font(OrbitTypography.subhead(.regular))
-                                        .foregroundStyle(palette.fgPrimary)
-                                    Spacer(minLength: OrbitSpacing.sm)
-                                    if availableProjectCwds.count > 1 {
-                                        Picker("", selection: Binding(
-                                            get: { projectCwd },
-                                            set: { selectedProjectCwd = $0 }
-                                        )) {
-                                            ForEach(availableProjectCwds, id: \.self) { cwd in
-                                                Text(OrbitFormatters.shortPath(cwd)).tag(cwd)
-                                            }
-                                        }
-                                        .pickerStyle(.menu)
-                                        .tint(palette.primary)
-                                    } else {
-                                        Text(OrbitFormatters.shortPath(projectCwd))
-                                            .font(OrbitTypography.code(.regular))
-                                            .foregroundStyle(palette.fgSecondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                }
-                                .padding(.horizontal, OrbitSpacing.lg)
-                                .padding(.vertical, 10)
-                            } else {
-                                Text(OrbitL10n.tr("No project directory is available on this host. Switch scope to Host or open a workspace first."))
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.warning)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, OrbitSpacing.lg)
-                                    .padding(.vertical, 10)
-                            }
-                        }
-
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(OrbitL10n.tr("Pattern"))
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgSecondary)
-                            TextField(patternPlaceholder, text: $pattern)
-                                .font(OrbitTypography.code(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .frame(minHeight: 30)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
-
-                        OrbitHairline().padding(.leading, OrbitSpacing.lg)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(OrbitL10n.tr("Note (Optional)"))
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgSecondary)
-                            TextField(OrbitL10n.tr("Reason for this rule"), text: $note)
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                                .frame(minHeight: 30)
-                        }
-                        .padding(.horizontal, OrbitSpacing.lg)
-                        .padding(.vertical, 10)
-                    }
-                    .orbitGroupedInsetCard()
-                }
-                .padding(OrbitSpacing.lg)
+        let cwds = orbitCollectHostProjectCwds(store: store, hostId: hostId)
+        let resolvedCwd = resolveProjectCwd(in: cwds)
+        let canSubmitRule: Bool = {
+            guard !saving, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
             }
+            if scopeKind == .project {
+                return resolvedCwd != nil
+            }
+            return true
+        }()
+
+        NavigationStack {
+            List {
+                if let err = formError, !err.isEmpty {
+                    Section {
+                        OrbitSubpageErrorRow(message: err)
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    }
+                }
+
+                Section {
+                    HStack {
+                        Text(OrbitL10n.tr("Decision"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                        Spacer()
+                        Picker(OrbitL10n.tr("Decision"), selection: $decision) {
+                            Text(OrbitL10n.tr("Allow")).tag(PermissionRuleDecision.allow)
+                            Text(OrbitL10n.tr("Deny")).tag(PermissionRuleDecision.deny)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 164)
+                    }
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+                    HStack {
+                        Text(OrbitL10n.tr("Tool"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                        Spacer()
+                        Picker(OrbitL10n.tr("Tool"), selection: $toolKind) {
+                            Text(OrbitL10n.tr("Shell")).tag(PermissionRuleToolKind.shell)
+                            Text(OrbitL10n.tr("File Write")).tag(PermissionRuleToolKind.fileWrite)
+                            Text(OrbitL10n.tr("File Read")).tag(PermissionRuleToolKind.fileRead)
+                            Text(OrbitL10n.tr("MCP Tool")).tag(PermissionRuleToolKind.mcpTool)
+                            Text(OrbitL10n.tr("Network")).tag(PermissionRuleToolKind.network)
+                            Text(OrbitL10n.tr("Any")).tag(PermissionRuleToolKind.any)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .tint(palette.fgPrimary)
+                    }
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+                    HStack {
+                        Text(OrbitL10n.tr("Scope"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                        Spacer()
+                        Picker(OrbitL10n.tr("Scope"), selection: $scopeKind) {
+                            Text(OrbitL10n.tr("Host")).tag(PermissionRuleScopeKind.host)
+                            Text(OrbitL10n.tr("Project")).tag(PermissionRuleScopeKind.project)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 164)
+                    }
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+                    if scopeKind == .project {
+                        if let projectCwd = resolvedCwd {
+                            HStack(spacing: OrbitSpacing.sm) {
+                                Text(OrbitL10n.tr("Project"))
+                                    .font(OrbitTypography.subhead(.regular))
+                                    .foregroundStyle(palette.fgPrimary)
+                                Spacer(minLength: OrbitSpacing.sm)
+                                if cwds.count > 1 {
+                                    Picker(OrbitL10n.tr("Project"), selection: Binding(
+                                        get: { projectCwd },
+                                        set: { selectedProjectCwd = $0 }
+                                    )) {
+                                        ForEach(cwds, id: \.self) { cwd in
+                                            Text(OrbitFormatters.shortPath(cwd)).tag(cwd)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.menu)
+                                    .tint(palette.primary)
+                                } else {
+                                    Text(OrbitFormatters.shortPath(projectCwd))
+                                        .font(OrbitTypography.code(.regular))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                        } else {
+                            Text(OrbitL10n.tr("No project directory is available on this host. Switch scope to Host or open a workspace first."))
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.warning)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                        Text(OrbitL10n.tr("Pattern"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                        TextField(patternPlaceholder, text: $pattern)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .frame(minHeight: 30)
+                    }
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+                    VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                        Text(OrbitL10n.tr("Note (Optional)"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                        TextField(OrbitL10n.tr("Reason for this rule"), text: $note)
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .frame(minHeight: 30)
+                    }
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                }
+            }
+            .orbitSubpageListStyle(palette)
             .scrollDismissesKeyboard(.interactively)
-            .background(palette.groupedCanvas.ignoresSafeArea())
             .navigationTitle(OrbitL10n.tr("Add Permission Rule"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2953,22 +3218,27 @@ private struct OrbitAddPermissionRuleSheet: View {
                         .foregroundStyle(palette.fgSecondary)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(OrbitL10n.tr("Save")) { saveRule() }
+                    Button(OrbitL10n.tr("Save")) { saveRule(resolvedProjectCwd: resolvedCwd) }
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.primary)
                         .disabled(!canSubmitRule)
                 }
             }
             .onAppear {
-                if selectedProjectCwd.isEmpty, let initial = resolvedProjectCwd {
+                if selectedProjectCwd.isEmpty, let initial = resolvedCwd {
                     selectedProjectCwd = initial
                 }
+            }
+            .onDisappear {
+                saveTask?.cancel()
+                saveTask = nil
+                saving = false
             }
         }
     }
 
     @MainActor
-    private func saveRule() {
+    private func saveRule(resolvedProjectCwd: String?) {
         let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !saving else { return }
         let projectCwd: String?
@@ -2997,11 +3267,14 @@ private struct OrbitAddPermissionRuleSheet: View {
             source: .manual,
             note: cleanNote.isEmpty ? nil : cleanNote
         )
-        Task { @MainActor in
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
             let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
                 try core.upsertPermissionRule(hostId: hid, rule: input)
             }
+            guard !Task.isCancelled else { return }
             saving = false
+            saveTask = nil
             switch outcome {
             case let .success(saved):
                 OrbitHaptics.trigger(.success)
@@ -3026,11 +3299,25 @@ struct OrbitSettingsUsageQuotasPage: View {
 
     @Environment(\.orbitPalette) private var palette
 
+    private struct Scope: Equatable {
+        let hostId: String
+        let rootEpoch: UInt64
+        let hostEpoch: UInt64
+        let days: UInt32
+    }
+
     @State private var selectedDays: UInt32 = 7
     @State private var snapshot: FfiUsageInsightsSnapshot? = nil
     @State private var loading: Bool = false
     @State private var errorText: String? = nil
     @State private var scopeNonce: UInt64 = 0
+
+    private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
+    private static let quotaInsets = EdgeInsets(top: OrbitSpacing.md, leading: OrbitSpacing.lg, bottom: OrbitSpacing.md, trailing: OrbitSpacing.lg)
+
+    private var currentScope: Scope {
+        Scope(hostId: hostId, rootEpoch: rootEpoch, hostEpoch: store.hostSelectionEpoch, days: selectedDays)
+    }
 
     private var quotas: [FfiProviderQuota] {
         guard !hostId.isEmpty else { return store.currentHostDetail?.quotas ?? [] }
@@ -3040,224 +3327,258 @@ struct OrbitSettingsUsageQuotasPage: View {
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
-                // Period switcher (7D / 30D)
-                Picker("", selection: $selectedDays) {
+        let scope = currentScope
+        let currentQuotas = quotas
+
+        List {
+            // Period switcher (7D / 30D)
+            Section {
+                Picker(OrbitL10n.tr("Usage Period"), selection: $selectedDays) {
                     Text(OrbitL10n.tr("7 Days")).tag(UInt32(7))
                     Text(OrbitL10n.tr("30 Days")).tag(UInt32(30))
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
+                .frame(minHeight: OrbitSpacing.hitTarget)
+                .onChange(of: selectedDays) { _ in
+                    OrbitHaptics.trigger(.selection)
+                }
                 .orbitSettingsFocusHighlight("usage_quotas", activeFocusKey: focusKey)
+                .orbitSubpageClearRow()
+            }
 
-                if hostId.isEmpty {
-                    OrbitSettingsEmptyCard(
+            if hostId.isEmpty {
+                Section {
+                    OrbitSubpageEmptyRow(
                         icon: "chart.bar",
                         title: OrbitL10n.tr("No Host Selected"),
                         subtitle: OrbitL10n.tr("Pair or select a host to inspect usage insights and quotas.")
                     )
-                } else {
-                    if loading && snapshot == nil {
-                        OrbitSettingsLoadingCard()
-                    }
-                    if let err = errorText, !err.isEmpty {
-                        OrbitSettingsErrorCard(message: err)
-                    }
-
-                    if let snap = snapshot {
-                        summarySection(snap)
-                        if !snap.byModel.isEmpty {
-                            byModelSection(Array(snap.byModel.prefix(6)))
-                        }
-                        if !snap.byProject.isEmpty {
-                            byProjectSection(Array(snap.byProject.prefix(5)))
-                        }
-                        if !snap.forecasts.isEmpty {
-                            forecastsSection(snap.forecasts)
-                        }
-                        if !snap.daily.isEmpty {
-                            dailySection(Array(snap.daily.suffix(7)))
-                        }
-                    }
-
-                    liveQuotasSection
+                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
                 }
+            } else {
+                if loading && snapshot == nil {
+                    Section {
+                        OrbitSubpageLoadingRow()
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    }
+                }
+                if let err = errorText, !err.isEmpty {
+                    Section {
+                        OrbitSubpageErrorRow(message: err)
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    }
+                }
+
+                if let snap = snapshot {
+                    summarySection(snap)
+                    if !snap.byModel.isEmpty {
+                        byModelSection(Array(snap.byModel.prefix(6)))
+                    }
+                    if !snap.byProject.isEmpty {
+                        byProjectSection(Array(snap.byProject.prefix(5)))
+                    }
+                    if !snap.forecasts.isEmpty {
+                        forecastsSection(snap.forecasts)
+                    }
+                    if !snap.daily.isEmpty {
+                        dailySection(Array(snap.daily.suffix(7)))
+                    }
+                }
+
+                liveQuotasSection(currentQuotas)
             }
-            .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.lg)
         }
+        .orbitSubpageListStyle(palette)
         .refreshable {
             OrbitHaptics.trigger(.selection)
             await OrbitSettingsRefreshHelper.settle {
                 await loadUsage()
             }
         }
-        .background(palette.groupedCanvas.ignoresSafeArea())
         .navigationTitle(OrbitL10n.tr("Usage & Quotas"))
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(hostId)::\(rootEpoch)::\(selectedDays)") {
+        .task(id: scope) {
             scopeNonce &+= 1
             snapshot = nil
             errorText = nil
+            loading = false
             await loadUsage()
+        }
+        .onDisappear {
+            scopeNonce &+= 1
+            loading = false
         }
     }
 
     private func summarySection(_ snap: FfiUsageInsightsSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Summary"))
-            VStack(spacing: 0) {
-                usageMetricRow(label: OrbitL10n.tr("Total Spend"), value: formatUsd(snap.totalCostUsd), valueColor: palette.fgPrimary)
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                usageMetricRow(label: OrbitL10n.tr("Cache Savings"), value: formatUsd(snap.totalCacheSavingsUsd), valueColor: palette.direct)
-                OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens &+ snap.totalCacheReadTokens &+ snap.totalCacheWriteTokens
-                usageMetricRow(
-                    label: OrbitL10n.tr("Tokens & Turns"),
-                    value: "\(formatTokenCompact(totalTokens)) · \(snap.totalTurns) turns",
-                    valueColor: palette.fgMuted
-                )
-            }
-            .orbitGroupedInsetCard()
+        let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens &+ snap.totalCacheReadTokens &+ snap.totalCacheWriteTokens
+        return Section {
+            usageMetricRow(label: OrbitL10n.tr("Total Spend"), value: formatUsd(snap.totalCostUsd), valueColor: palette.fgPrimary)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            usageMetricRow(label: OrbitL10n.tr("Cache Savings"), value: formatUsd(snap.totalCacheSavingsUsd), valueColor: palette.direct)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            usageMetricRow(
+                label: OrbitL10n.tr("Tokens & Turns"),
+                value: "\(formatTokenCompact(totalTokens)) · \(turnsLabel(snap.totalTurns))",
+                valueColor: palette.fgMuted
+            )
+            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Summary"))
         }
     }
 
     private func byModelSection(_ rows: [FfiUsageModelBreakdown]) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("By Model"))
-            VStack(spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
-                    if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
-                    HStack(spacing: OrbitSpacing.sm) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(row.model)
-                                .font(OrbitTypography.subhead(.medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
-                            Text("\(row.provider) · \(formatTokenCompact(row.inputTokens &+ row.outputTokens &+ row.cacheReadTokens &+ row.cacheWriteTokens))")
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        Spacer(minLength: OrbitSpacing.sm)
-                        Text(formatUsd(row.costUsd))
-                            .font(OrbitTypography.code(.medium))
-                            .foregroundStyle(palette.fgSecondary)
+        let stableRows = orbitStableItems(rows) { "\($0.provider)::\($0.model)" }
+        return Section {
+            ForEach(stableRows) { item in
+                let row = item.value
+                let rowTokens = row.inputTokens &+ row.outputTokens &+ row.cacheReadTokens &+ row.cacheWriteTokens
+                HStack(spacing: OrbitSpacing.sm) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.model)
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("\(row.provider) · \(formatTokenCompact(rowTokens))")
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .monospacedDigit()
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 10)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    Text(formatUsd(row.costUsd))
+                        .font(OrbitTypography.code(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .monospacedDigit()
+                        .fixedSize()
                 }
+                .accessibilityElement(children: .combine)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             }
-            .orbitGroupedInsetCard()
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("By Model"))
         }
     }
 
     private func byProjectSection(_ rows: [FfiUsageProjectBreakdown]) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("By Project"))
-            VStack(spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { idx, proj in
-                    if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
-                    HStack(spacing: OrbitSpacing.sm) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(OrbitFormatters.shortPath(proj.workspaceCwd))
-                                .font(OrbitTypography.subhead(.medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
-                            Text("\(formatTokenCompact(proj.totalTokens)) · \(proj.turns) turns")
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        Spacer(minLength: OrbitSpacing.sm)
-                        Text(formatUsd(proj.costUsd))
-                            .font(OrbitTypography.code(.medium))
-                            .foregroundStyle(palette.fgSecondary)
+        let stableRows = orbitStableItems(rows) { $0.workspaceCwd }
+        return Section {
+            ForEach(stableRows) { item in
+                let proj = item.value
+                HStack(spacing: OrbitSpacing.sm) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OrbitFormatters.shortPath(proj.workspaceCwd))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("\(formatTokenCompact(proj.totalTokens)) · \(turnsLabel(proj.turns))")
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .monospacedDigit()
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 10)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    Text(formatUsd(proj.costUsd))
+                        .font(OrbitTypography.code(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .monospacedDigit()
+                        .fixedSize()
                 }
+                .accessibilityElement(children: .combine)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             }
-            .orbitGroupedInsetCard()
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("By Project"))
         }
     }
 
     private func forecastsSection(_ rows: [FfiQuotaDepletionForecast]) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Depletion Forecasts"))
-            VStack(spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { idx, fc in
-                    if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
-                    HStack(spacing: OrbitSpacing.sm) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(fc.provider) · \(fc.windowLabel)")
-                                .font(OrbitTypography.subhead(.medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
-                            Text(String(format: "%.1f%%/h", fc.burnRatePctPerHour))
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        Spacer(minLength: OrbitSpacing.sm)
-                        Text("\(Int(fc.remainingPercent.rounded()))%")
-                            .font(OrbitTypography.code(.semibold))
-                            .foregroundStyle(fc.likelyToExhaustBeforeReset ? palette.warning : palette.direct)
+        let stableRows = orbitStableItems(rows) { "\($0.provider)::\($0.windowLabel)" }
+        return Section {
+            ForEach(stableRows) { item in
+                let fc = item.value
+                HStack(spacing: OrbitSpacing.sm) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(fc.provider) · \(fc.windowLabel)")
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                        Text(OrbitL10n.fmt("%.1f%%/h", fc.burnRatePctPerHour))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .monospacedDigit()
                     }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, 10)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    Text("\(Int(fc.remainingPercent.rounded()))%")
+                        .font(OrbitTypography.code(.semibold))
+                        .foregroundStyle(fc.likelyToExhaustBeforeReset ? palette.warning : palette.direct)
+                        .monospacedDigit()
+                        .fixedSize()
                 }
+                .accessibilityElement(children: .combine)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             }
-            .orbitGroupedInsetCard()
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Depletion Forecasts"))
         }
     }
 
     private func dailySection(_ rows: [FfiUsageDailyPoint]) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Daily Activity"))
-            VStack(spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { idx, pt in
-                    if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
-                    HStack {
-                        Text(pt.date)
-                            .font(OrbitTypography.code(.regular))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer()
-                        Text("\(formatTokenCompact(pt.inputTokens &+ pt.outputTokens)) · \(formatUsd(pt.costUsd))")
-                            .font(OrbitTypography.code(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .frame(minHeight: 40)
+        let stableRows = orbitStableItems(rows) { $0.date }
+        return Section {
+            ForEach(stableRows) { item in
+                let pt = item.value
+                HStack {
+                    Text(pt.date)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                        .monospacedDigit()
+                    Spacer()
+                    Text("\(formatTokenCompact(pt.inputTokens &+ pt.outputTokens)) · \(formatUsd(pt.costUsd))")
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .monospacedDigit()
                 }
+                .frame(minHeight: OrbitSpacing.hitTarget - 20)
+                .accessibilityElement(children: .combine)
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             }
-            .orbitGroupedInsetCard()
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Daily Activity"))
         }
     }
 
-    private var liveQuotasSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-            OrbitSettingsSectionHeader(title: OrbitL10n.tr("Live Provider Quotas"))
-
-            if quotas.isEmpty {
-                OrbitSettingsEmptyCard(
+    private func liveQuotasSection(_ currentQuotas: [FfiProviderQuota]) -> some View {
+        let stableQuotas = orbitStableItems(currentQuotas) { "\($0.provider)::\($0.accountLabel ?? "")" }
+        return Section {
+            if stableQuotas.isEmpty {
+                OrbitSubpageEmptyRow(
                     icon: "gauge.medium",
                     title: OrbitL10n.tr("No Active Rate-Limit Windows"),
                     subtitle: OrbitL10n.tr("Pull down to query live provider quotas from your host.")
                 )
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(quotas.enumerated()), id: \.offset) { idx, quota in
-                        if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
-                        quotaBlock(quota)
-                    }
+                ForEach(stableQuotas) { item in
+                    quotaBlock(item.value)
+                        .orbitSubpageRowSurface(palette, insets: Self.quotaInsets)
                 }
-                .orbitGroupedInsetCard()
             }
+        } header: {
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Live Provider Quotas"))
         }
     }
 
     private func quotaBlock(_ quota: FfiProviderQuota) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm + 2) {
+        let stableWindows = orbitStableItems(quota.windows) { $0.label }
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm + 2) {
             HStack(spacing: OrbitSpacing.sm) {
                 OrbitProviderIcon(provider: quota.provider, size: 15)
+                    .accessibilityHidden(true)
                 Text(quota.providerLabel)
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
@@ -3273,6 +3594,8 @@ struct OrbitSettingsUsageQuotasPage: View {
                     Text(formatUsd(credits))
                         .font(OrbitTypography.code(.medium))
                         .foregroundStyle(palette.direct)
+                        .monospacedDigit()
+                        .fixedSize()
                 }
             }
 
@@ -3282,22 +3605,21 @@ struct OrbitSettingsUsageQuotasPage: View {
                     .foregroundStyle(palette.warning)
             }
 
-            if quota.windows.isEmpty && quota.error == nil {
+            if stableWindows.isEmpty && quota.error == nil {
                 Text(OrbitL10n.tr("No active rate-limit windows"))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
             } else {
-                ForEach(Array(quota.windows.enumerated()), id: \.offset) { _, win in
-                    quotaWindowBar(win)
+                ForEach(stableWindows) { item in
+                    quotaWindowBar(item.value)
                 }
             }
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, OrbitSpacing.md)
     }
 
     private func quotaWindowBar(_ window: FfiQuotaWindow) -> some View {
         let clampedPct = min(100.0, max(0.0, Double(window.usedPercent)))
+        let pctInt = Int(clampedPct.rounded())
         let isRemainingStyle = window.label.localizedCaseInsensitiveContains("remaining")
         let normalizedUsedPct = isRemainingStyle ? (100.0 - clampedPct) : clampedPct
         let displayLabel = window.label
@@ -3308,6 +3630,11 @@ struct OrbitSettingsUsageQuotasPage: View {
             if normalizedUsedPct >= 70 { return palette.warning }
             return palette.direct
         }()
+        let percentText = isRemainingStyle
+            ? OrbitL10n.fmt("%d%% left", pctInt)
+            : OrbitL10n.fmt("%d%% used", pctInt)
+        let resetText = OrbitFormatters.resetCountdown(rfc3339: window.resetsAtRfc3339)
+        let accessibilitySummary = resetText.map { "\(percentText), \($0)" } ?? percentText
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: OrbitSpacing.xs) {
@@ -3316,15 +3643,17 @@ struct OrbitSettingsUsageQuotasPage: View {
                     .foregroundStyle(palette.fgSecondary)
                     .lineLimit(1)
                 Spacer(minLength: OrbitSpacing.xs)
-                if let reset = OrbitFormatters.resetCountdown(rfc3339: window.resetsAtRfc3339) {
+                if let reset = resetText {
                     Text(reset)
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
+                        .monospacedDigit()
                         .fixedSize()
                 }
-                Text(isRemainingStyle ? "\(Int(clampedPct.rounded()))% left" : "\(Int(clampedPct.rounded()))% used")
+                Text(percentText)
                     .font(OrbitTypography.code(.medium))
                     .foregroundStyle(barColor)
+                    .monospacedDigit()
                     .fixedSize()
             }
 
@@ -3339,7 +3668,11 @@ struct OrbitSettingsUsageQuotasPage: View {
                 }
             }
             .frame(height: 3.5)
+            .accessibilityHidden(true)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(displayLabel)
+        .accessibilityValue(accessibilitySummary)
     }
 
     private func usageMetricRow(label: String, value: String, valueColor: Color) -> some View {
@@ -3351,9 +3684,16 @@ struct OrbitSettingsUsageQuotasPage: View {
             Text(value)
                 .font(OrbitTypography.code(.medium))
                 .foregroundStyle(valueColor)
+                .monospacedDigit()
         }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .frame(minHeight: OrbitSpacing.hitTarget)
+        .frame(minHeight: OrbitSpacing.hitTarget - 20)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func turnsLabel(_ count: UInt32) -> String {
+        count == 1
+            ? OrbitL10n.fmt("%llu turn", UInt64(count))
+            : OrbitL10n.fmt("%llu turns", UInt64(count))
     }
 
     private func formatUsd(_ value: Double) -> String {
@@ -3380,16 +3720,21 @@ struct OrbitSettingsUsageQuotasPage: View {
         let capturedNonce = scopeNonce
         let days = selectedDays
         loading = true
+        defer {
+            if scopeNonce == capturedNonce {
+                loading = false
+            }
+        }
         errorText = nil
 
         _ = await store.runScopedCoreRpc(hostId: target) { core, hid in
             core.refreshQuotas(hostId: hid)
         }
+        guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
         let outcome = await store.fetchUsageInsights(hostId: target, days: days)
+        guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
         store.reloadHostDetail(target)
 
-        guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
-        loading = false
         switch outcome {
         case let .success(snap):
             snapshot = snap

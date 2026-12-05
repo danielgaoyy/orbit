@@ -12,6 +12,15 @@ import {
 
 export type OrbitAgentListItemVariant = 'row' | 'card';
 
+const TIMER_WAIT_RE: RegExp = /^waiting\b.*\btimers?\b/i;
+const CLAUDE_PREFIX_RE: RegExp = /^Claude\s+/i;
+
+export interface OrbitSidebarRowDisplayState {
+  readonly rowStatus: string;
+  readonly isUnread: boolean;
+  readonly hasArmedTimers: boolean;
+}
+
 export function isAgentListItemActiveStatus(status: string): boolean {
   return status === 'running' || status === 'awaiting_permission';
 }
@@ -35,14 +44,8 @@ export function resolveAgentListStatusResource(status: string): Resource {
   return $r('app.string.overview_subagentIdle');
 }
 
-function isAgentStatusCanceled(agent: AgentCardDto | null | undefined): boolean {
-  if (agent === null || agent === undefined) {
-    return false;
-  }
-  const state = agent.status?.state ?? '';
-  const lower = (agent.status_label ?? '').toLowerCase();
+function isLowerLabelCanceled(lower: string): boolean {
   return (
-    state === 'closed' ||
     lower.includes('cancel') ||
     lower.includes('interrupt') ||
     lower.includes('stopped') ||
@@ -50,13 +53,50 @@ function isAgentStatusCanceled(agent: AgentCardDto | null | undefined): boolean 
   );
 }
 
-function isAgentStatusFailed(agent: AgentCardDto | null | undefined): boolean {
+function isLowerLabelFailed(lower: string): boolean {
+  return lower.includes('error') || lower.includes('fail');
+}
+
+function isAgentStatusCanceled(agent: AgentCardDto | null | undefined): boolean {
   if (agent === null || agent === undefined) {
     return false;
   }
   const state = agent.status?.state ?? '';
+  if (state === 'closed') {
+    return true;
+  }
   const lower = (agent.status_label ?? '').toLowerCase();
-  return state === 'error' || lower.includes('error') || lower.includes('fail');
+  return lower.length > 0 && isLowerLabelCanceled(lower);
+}
+
+function isTimerOnlyWaitingNonRunning(agent: AgentCardDto): boolean {
+  if (typeof agent.has_armed_timers === 'boolean') {
+    return agent.has_armed_timers;
+  }
+  const lbl = (agent.status_label ?? '').trim();
+  return lbl.length > 0 && TIMER_WAIT_RE.test(lbl);
+}
+
+function isAsyncWorkRunningNonRunning(agent: AgentCardDto, timerWaiting: boolean): boolean {
+  if (agent.has_running_subagents === true) {
+    return true;
+  }
+  if (timerWaiting) {
+    return false;
+  }
+  return (
+    agent.has_pending_async_work === true ||
+    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)
+  );
+}
+
+function isSessionInFlightNonRunning(agent: AgentCardDto): boolean {
+  return (
+    agent.has_running_subagents === true ||
+    agent.has_pending_async_work === true ||
+    isTimerOnlyWaitingNonRunning(agent) ||
+    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)
+  );
 }
 
 export function isAgentTimerOnlyWaiting(agent: AgentCardDto | null | undefined): boolean {
@@ -66,38 +106,34 @@ export function isAgentTimerOnlyWaiting(agent: AgentCardDto | null | undefined):
   if (mapAgentCardToListStatus(agent) === 'running') {
     return false;
   }
-  if (typeof agent.has_armed_timers === 'boolean') {
-    return agent.has_armed_timers;
-  }
-  const lbl = (agent.status_label ?? '').trim();
-  return /^waiting\b.*\btimers?\b/i.test(lbl);
+  return isTimerOnlyWaitingNonRunning(agent);
 }
 
 export function isAgentAsyncWorkRunning(agent: AgentCardDto | null | undefined): boolean {
   if (agent === null || agent === undefined) {
     return false;
   }
-  const timerWaiting = isAgentTimerOnlyWaiting(agent);
   if (agent.has_running_subagents === true) {
     return true;
   }
-  const bgWaiting = isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label);
-  if (bgWaiting && !timerWaiting) {
-    return true;
-  }
-  return agent.has_pending_async_work === true && !timerWaiting;
+  const timerWaiting = isAgentTimerOnlyWaiting(agent);
+  return isAsyncWorkRunningNonRunning(agent, timerWaiting);
 }
 
 export function isAgentSessionInFlight(agent: AgentCardDto | null | undefined): boolean {
   if (agent === null || agent === undefined) {
     return false;
   }
-  return (
-    mapAgentCardToListStatus(agent) === 'running' ||
+  if (
     agent.has_running_subagents === true ||
-    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label) ||
-    isAgentTimerOnlyWaiting(agent) ||
-    agent.has_pending_async_work === true
+    agent.has_pending_async_work === true ||
+    mapAgentCardToListStatus(agent) === 'running'
+  ) {
+    return true;
+  }
+  return (
+    isTimerOnlyWaitingNonRunning(agent) ||
+    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)
   );
 }
 
@@ -106,16 +142,19 @@ export function isSidebarConversationEffectiveUnread(
   convUnread: boolean,
   isSelected: boolean
 ): boolean {
-  if (isSelected || mapAgentCardToListStatus(agent) === 'running' || agent.is_awaiting_permission) {
+  if (isSelected || agent.is_awaiting_permission) {
+    return false;
+  }
+  if (mapAgentCardToListStatus(agent) === 'running') {
     return false;
   }
   if (agent.attention === 'manual_unread' || agent.attention === 'error') {
     return true;
   }
-  if (isAgentSessionInFlight(agent)) {
+  if (!convUnread) {
     return false;
   }
-  return convUnread;
+  return !isSessionInFlightNonRunning(agent);
 }
 
 export function mapAgentCardToSidebarRowStatus(agent: AgentCardDto): string {
@@ -123,10 +162,54 @@ export function mapAgentCardToSidebarRowStatus(agent: AgentCardDto): string {
   if (base === 'awaiting_permission' || base === 'failed' || base === 'running') {
     return base;
   }
-  if (isAgentAsyncWorkRunning(agent)) {
+  if (isAsyncWorkRunningNonRunning(agent, isTimerOnlyWaitingNonRunning(agent))) {
     return 'running';
   }
   return base;
+}
+
+export function resolveSidebarRowDisplayState(
+  agent: AgentCardDto,
+  convUnread: boolean,
+  isSelected: boolean
+): OrbitSidebarRowDisplayState {
+  const base = mapAgentCardToListStatus(agent);
+  if (base === 'running') {
+    return {
+      rowStatus: 'running',
+      isUnread: false,
+      hasArmedTimers: false
+    };
+  }
+  const timerOnlyWaiting = isTimerOnlyWaitingNonRunning(agent);
+  const bgWaiting =
+    !timerOnlyWaiting &&
+    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label);
+  const rowStatus =
+    base === 'awaiting_permission' || base === 'failed'
+      ? base
+      : (agent.has_running_subagents === true ||
+          (!timerOnlyWaiting && (agent.has_pending_async_work === true || bgWaiting))
+        ? 'running'
+        : base);
+  let isUnread = false;
+  if (!isSelected && !agent.is_awaiting_permission) {
+    if (agent.attention === 'manual_unread' || agent.attention === 'error') {
+      isUnread = true;
+    } else if (convUnread) {
+      const inFlight =
+        agent.has_running_subagents === true ||
+        agent.has_pending_async_work === true ||
+        timerOnlyWaiting ||
+        bgWaiting;
+      isUnread = !inFlight;
+    }
+  }
+  return {
+    rowStatus: rowStatus,
+    isUnread: isUnread,
+    hasArmedTimers: timerOnlyWaiting
+  };
 }
 
 export function isAgentTimerOrBackgroundWaiting(agent: AgentCardDto | null | undefined): boolean {
@@ -169,21 +252,24 @@ export function mapAgentCardToListStatus(agent: AgentCardDto): string {
     (typeof agent.is_foreground_running === 'boolean'
       ? agent.is_foreground_running
       : !isBgWaiting &&
-        (isAgentForegroundRunning(agent.is_running, agent.has_background_tasks, agent.status_label) ||
-          state === 'initializing' ||
+        (state === 'initializing' ||
           state === 'running' ||
-          state === 'autonomous_wakeup'));
+          state === 'autonomous_wakeup' ||
+          isAgentForegroundRunning(agent.is_running, false, agent.status_label)));
   if (fgRunning) {
     return 'running';
   }
-  if (isAgentTimerOrBackgroundWaiting(agent)) {
+  if (agent.has_armed_timers === true || isBgWaiting || isWakeupWaiting) {
     return 'idle';
   }
-  if (isAgentStatusFailed(agent)) {
-    return 'failed';
-  }
-  if (isAgentStatusCanceled(agent)) {
-    return 'canceled';
+  const lowerLabel = (agent.status_label ?? '').toLowerCase();
+  if (lowerLabel.length > 0) {
+    if (isLowerLabelFailed(lowerLabel)) {
+      return 'failed';
+    }
+    if (isLowerLabelCanceled(lowerLabel)) {
+      return 'canceled';
+    }
   }
   return 'idle';
 }
@@ -207,6 +293,55 @@ export function mapBriefingStateToListStatus(
   return 'idle';
 }
 
+function formatCompactModelString(provider: string, formatted: string): string {
+  const compact = provider === 'claude_code'
+    ? formatted.replace(CLAUDE_PREFIX_RE, '').trim()
+    : formatted.trim();
+  return compact.length > 0 && compact.toLowerCase() !== 'default' ? compact : '';
+}
+
+export function buildProviderModelLabelIndex(
+  catalogs: ProviderModelCatalogDto[]
+): Map<string, Map<string, string>> {
+  const index = new Map<string, Map<string, string>>();
+  for (let i = 0; i < catalogs.length; i += 1) {
+    const cat = catalogs[i];
+    const providerKey = cat.provider.trim().toLowerCase();
+    let modelMap = index.get(providerKey);
+    if (modelMap === undefined) {
+      modelMap = new Map<string, string>();
+      index.set(providerKey, modelMap);
+    }
+    for (let j = 0; j < cat.models.length; j += 1) {
+      const spec = cat.models[j];
+      if (!modelMap.has(spec.id)) {
+        modelMap.set(spec.id, spec.label);
+      }
+    }
+  }
+  return index;
+}
+
+export function resolveCompactAgentModelLabelFromIndex(
+  agent: AgentCardDto | null | undefined,
+  index: Map<string, Map<string, string>>
+): string {
+  if (agent === null || agent === undefined) {
+    return '';
+  }
+  const rawModel = (agent.model ?? '').trim();
+  if (rawModel.length === 0 || rawModel.toLowerCase() === 'default') {
+    return '';
+  }
+  const provider = agent.provider.trim().toLowerCase();
+  if (provider === 'acp') {
+    return rawModel;
+  }
+  const modelMap = index.get(provider);
+  const formatted = modelMap !== undefined ? (modelMap.get(rawModel) ?? rawModel) : rawModel;
+  return formatCompactModelString(provider, formatted);
+}
+
 export function resolveCompactAgentModelLabel(
   agent: AgentCardDto | null | undefined,
   catalogs: ProviderModelCatalogDto[]
@@ -223,6 +358,7 @@ export function resolveCompactAgentModelLabel(
     return rawModel;
   }
   let formatted = rawModel;
+  let matched = false;
   for (let i = 0; i < catalogs.length; i += 1) {
     const cat = catalogs[i];
     if (cat.provider.trim().toLowerCase() !== provider) {
@@ -232,14 +368,15 @@ export function resolveCompactAgentModelLabel(
       const spec = cat.models[j];
       if (spec.id === rawModel) {
         formatted = spec.label;
+        matched = true;
         break;
       }
     }
+    if (matched) {
+      break;
+    }
   }
-  const compact = provider === 'claude_code'
-    ? formatted.replace(/^Claude\s+/i, '').trim()
-    : formatted.trim();
-  return compact.length > 0 && compact.toLowerCase() !== 'default' ? compact : '';
+  return formatCompactModelString(provider, formatted);
 }
 
 export function resolveAgentFallbackLabel(agent: AgentCardDto | null | undefined): string {
@@ -308,23 +445,39 @@ export function resolveCrewSubagentDepth(
   if (curr === null) {
     return 1;
   }
-  let currHost = startHost;
-  let depth = 1;
-  const visited = new Set<string>([`${startHost}::${childId}`]);
-  while (curr !== null && depth < 6) {
+  const firstParentId = (curr.parent_agent_id ?? '').trim();
+  if (firstParentId.length === 0 || firstParentId === rootAgentId) {
+    return 1;
+  }
+  const firstParentHost = (curr.parent_host_id ?? '').trim();
+  const firstNextHost = firstParentHost.length > 0 ? firstParentHost : startHost;
+  if (firstNextHost === startHost && firstParentId === childId) {
+    return 1;
+  }
+  let next = findAgentOnHost(firstNextHost, firstParentId);
+  if (next === null) {
+    return 1;
+  }
+  let currHost = firstNextHost;
+  let depth = 2;
+  curr = next;
+  let visited: Set<string> | null = null;
+  while (depth < 6) {
     const parentId = (curr.parent_agent_id ?? '').trim();
     if (parentId.length === 0 || parentId === rootAgentId) {
       break;
     }
-    const nextHost = (curr.parent_host_id ?? '').trim().length > 0
-      ? (curr.parent_host_id ?? '').trim()
-      : currHost;
+    const trimmedParentHost = (curr.parent_host_id ?? '').trim();
+    const nextHost = trimmedParentHost.length > 0 ? trimmedParentHost : currHost;
+    if (visited === null) {
+      visited = new Set<string>([`${startHost}::${childId}`, `${firstNextHost}::${firstParentId}`]);
+    }
     const visitKey = `${nextHost}::${parentId}`;
     if (visited.has(visitKey)) {
       break;
     }
     visited.add(visitKey);
-    const next = findAgentOnHost(nextHost, parentId);
+    next = findAgentOnHost(nextHost, parentId);
     if (next === null) {
       break;
     }
@@ -361,7 +514,7 @@ export function mapCrewSubagentStatus(
     ) {
       return base;
     }
-    if (isAgentSessionInFlight(live)) {
+    if (isSessionInFlightNonRunning(live)) {
       return 'running';
     }
     if (

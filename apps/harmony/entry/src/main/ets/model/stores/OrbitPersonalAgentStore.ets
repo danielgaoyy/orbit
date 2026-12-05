@@ -66,7 +66,16 @@ export class OrbitPersonalAgentStore {
   private lastBriefingFetchMs: number = 0;
   private briefingInvalidated: boolean = true;
   private briefingTimerId: number = -1;
-  private lastActivityFetchMs: number = 0;
+  private lastBriefingRawJson: string | null = null;
+  private lastBriefingHostArg: string | null = null;
+  private lastScopedHost: string = '';
+  private lastScopedAgent: string = '';
+  private lastScopedRawJson: string | null = null;
+  private lastScopedSourceRef: PersonalAgentBriefingDto | null = null;
+  private lastScopedResult: PersonalAgentBriefingDto | null = null;
+  private readonly lastActivityFetchMsByScope: Map<string, number> = new Map<string, number>();
+  private lastActivityScopeKey: string = '';
+  private lastActivityRawJson: string | null = null;
   private activityTimerId: number = -1;
   private activityGen: number = 0;
   private pendingActivityHostId: string = '';
@@ -77,6 +86,19 @@ export class OrbitPersonalAgentStore {
 
   public bindBridge(bridge: OrbitPersonalAgentBridge | null): void {
     this.bridge = bridge;
+    this.lastBriefingRawJson = null;
+    this.lastBriefingHostArg = null;
+    this.clearScopedBriefingCache();
+    this.lastActivityScopeKey = '';
+    this.lastActivityRawJson = null;
+  }
+
+  private clearScopedBriefingCache(): void {
+    this.lastScopedHost = '';
+    this.lastScopedAgent = '';
+    this.lastScopedRawJson = null;
+    this.lastScopedSourceRef = null;
+    this.lastScopedResult = null;
   }
 
   public setBriefingAppliedCallback(callback: OrbitBriefingAppliedCallback | null): void {
@@ -98,6 +120,12 @@ export class OrbitPersonalAgentStore {
   }
 
   public setRouterHosts(hosts: RouterHostCapabilitiesDto[]): void {
+    if (this.routerHosts === hosts) {
+      return;
+    }
+    if (hosts.length === 0 && this.routerHosts.length === 0) {
+      return;
+    }
     this.routerHostById.clear();
     for (let i = 0; i < hosts.length; i++) {
       this.routerHostById.set(hosts[i].host_id, hosts[i]);
@@ -250,7 +278,7 @@ export class OrbitPersonalAgentStore {
     this.briefingFetchedWhileIdle = false;
     const nowMs = Date.now();
     const elapsed = nowMs - this.lastBriefingFetchMs;
-    if (!force && this.lastBriefingFetchMs > 0 && elapsed < BRIEFING_THROTTLE_MS) {
+    if (!force && this.lastBriefingFetchMs > 0 && elapsed >= 0 && elapsed < BRIEFING_THROTTLE_MS) {
       if (this.briefingTimerId === -1) {
         const waitMs = Math.max(1, BRIEFING_THROTTLE_MS - elapsed);
         this.briefingTimerId = setTimeout((): void => {
@@ -280,6 +308,18 @@ export class OrbitPersonalAgentStore {
         ? this.primaryRouterHostId.trim()
         : null;
       const raw = this.bridge.personalAgentBriefingJson(hostArg);
+      if (
+        this.briefing !== null &&
+        this.lastBriefingRawJson !== null &&
+        this.lastBriefingRawJson === raw &&
+        this.lastBriefingHostArg === hostArg
+      ) {
+        this.lastBriefingFetchMs = Date.now();
+        this.briefingInvalidated = false;
+        this.loadedVisitToken = this.currentVisitToken;
+        this.briefingFetchedWhileIdle = this.activeVisitPaKey.length === 0;
+        return this.briefing;
+      }
       const parsed = JSON.parse(raw) as PersonalAgentBriefingDto;
       // Only mark the visit snapshot loaded and clear dirty AFTER parse succeeds so a failed
       // bridge call preserves the last good UI snapshot while remaining retryable on next ensure.
@@ -287,7 +327,9 @@ export class OrbitPersonalAgentStore {
       this.briefingInvalidated = false;
       this.loadedVisitToken = this.currentVisitToken;
       this.briefingFetchedWhileIdle = this.activeVisitPaKey.length === 0;
-      this.applyBriefing(parsed);
+      this.lastBriefingRawJson = raw;
+      this.lastBriefingHostArg = hostArg;
+      this.applyBriefingInternal(parsed);
       return parsed;
     } catch (err) {
       this.briefingInvalidated = true;
@@ -299,6 +341,13 @@ export class OrbitPersonalAgentStore {
   }
 
   public applyBriefing(next: PersonalAgentBriefingDto): void {
+    this.lastBriefingRawJson = null;
+    this.lastBriefingHostArg = null;
+    this.clearScopedBriefingCache();
+    this.applyBriefingInternal(next);
+  }
+
+  private applyBriefingInternal(next: PersonalAgentBriefingDto): void {
     this.decisionByKey.clear();
     const items = next.needs_you ?? [];
     for (let i = 0; i < items.length; i++) {
@@ -323,22 +372,67 @@ export class OrbitPersonalAgentStore {
     if (cleanHost.length === 0) {
       return null;
     }
+    const cleanAgent = agentId !== null ? agentId.trim() : '';
     let rawBriefing: PersonalAgentBriefingDto | null = null;
+    let cacheRawJson: string | null = null;
     if (this.bridge !== null) {
-      try {
-        const raw = this.bridge.personalAgentBriefingJson(cleanHost);
-        rawBriefing = JSON.parse(raw) as PersonalAgentBriefingDto;
-      } catch (err) {
-        orbitLogWarn('OrbitPersonalAgentStore', 'Scoped personalAgentBriefingJson failed', err as Object);
+      if (!this.briefingInvalidated && this.briefing !== null && this.lastBriefingHostArg === cleanHost) {
         rawBriefing = this.briefing;
+        cacheRawJson = this.lastBriefingRawJson;
+        if (
+          this.lastScopedResult !== null &&
+          this.lastScopedHost === cleanHost &&
+          this.lastScopedAgent === cleanAgent &&
+          this.lastScopedSourceRef === rawBriefing
+        ) {
+          return this.lastScopedResult;
+        }
+      } else {
+        try {
+          const raw = this.bridge.personalAgentBriefingJson(cleanHost);
+          if (
+            this.lastScopedResult !== null &&
+            this.lastScopedHost === cleanHost &&
+            this.lastScopedAgent === cleanAgent &&
+            this.lastScopedRawJson !== null &&
+            this.lastScopedRawJson === raw
+          ) {
+            return this.lastScopedResult;
+          }
+          cacheRawJson = raw;
+          if (this.briefing !== null && this.lastBriefingRawJson !== null && this.lastBriefingRawJson === raw) {
+            rawBriefing = this.briefing;
+          } else if (
+            this.lastScopedSourceRef !== null &&
+            this.lastScopedRawJson !== null &&
+            this.lastScopedRawJson === raw
+          ) {
+            rawBriefing = this.lastScopedSourceRef;
+          } else {
+            rawBriefing = JSON.parse(raw) as PersonalAgentBriefingDto;
+          }
+        } catch (err) {
+          orbitLogWarn('OrbitPersonalAgentStore', 'Scoped personalAgentBriefingJson failed', err as Object);
+          rawBriefing = this.briefing;
+          cacheRawJson = null;
+        }
       }
     } else {
       rawBriefing = this.briefing;
+      if (
+        rawBriefing !== null &&
+        this.lastScopedResult !== null &&
+        this.lastScopedHost === cleanHost &&
+        this.lastScopedAgent === cleanAgent &&
+        this.lastScopedSourceRef === rawBriefing &&
+        this.lastScopedRawJson === null
+      ) {
+        return this.lastScopedResult;
+      }
     }
     if (rawBriefing === null) {
       return null;
     }
-    const cleanAgent = agentId !== null ? agentId.trim() : '';
     const matchesTarget = (entryHostId: string, entryAgentId: string): boolean => {
       if (entryHostId !== cleanHost) {
         return false;
@@ -491,7 +585,7 @@ export class OrbitPersonalAgentStore {
     )
       ? rawBriefing.personal_agent
       : null;
-    return {
+    const projected: PersonalAgentBriefingDto = {
       personal_agent: scopedPa,
       needs_you: needsYou,
       missions: missions,
@@ -510,6 +604,12 @@ export class OrbitPersonalAgentStore {
         auto_handled: 0
       }
     };
+    this.lastScopedHost = cleanHost;
+    this.lastScopedAgent = cleanAgent;
+    this.lastScopedRawJson = cacheRawJson;
+    this.lastScopedSourceRef = rawBriefing;
+    this.lastScopedResult = projected;
+    return projected;
   }
 
   public async refreshActivity(
@@ -528,8 +628,9 @@ export class OrbitPersonalAgentStore {
       return this.inFlightActivityPromise;
     }
     const nowMs = Date.now();
-    const elapsed = nowMs - this.lastActivityFetchMs;
-    if (!force && this.lastActivityFetchMs > 0 && elapsed < ACTIVITY_THROTTLE_MS) {
+    const prevFetchMs = this.lastActivityFetchMsByScope.get(scopeKey) ?? 0;
+    const elapsed = nowMs - prevFetchMs;
+    if (!force && prevFetchMs > 0 && elapsed >= 0 && elapsed < ACTIVITY_THROTTLE_MS) {
       this.pendingActivityHostId = cleanHost;
       this.pendingActivityLimit = clampedLimit;
       this.pendingActivitySinceMs = sinceMs;
@@ -541,7 +642,7 @@ export class OrbitPersonalAgentStore {
             this.pendingActivityHostId,
             this.pendingActivityLimit,
             this.pendingActivitySinceMs
-          ).catch((err: Object) => {
+          ).catch((err: Object): void => {
             orbitLogWarn('OrbitPersonalAgentStore', 'Deferred activity fetch failed', err);
           });
         }, waitMs);
@@ -565,7 +666,7 @@ export class OrbitPersonalAgentStore {
     }
     const clampedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const scopeKey = `${hostId}|${clampedLimit}|${sinceMs !== null ? sinceMs : ''}`;
-    this.lastActivityFetchMs = Date.now();
+    this.lastActivityFetchMsByScope.set(scopeKey, Date.now());
     this.activityGen += 1;
     const reqGen = this.activityGen;
     const promise: Promise<void> = this.bridge
@@ -574,8 +675,17 @@ export class OrbitPersonalAgentStore {
         if (reqGen !== this.activityGen) {
           return;
         }
+        if (this.lastActivityRawJson === raw && this.lastActivityScopeKey === scopeKey) {
+          return;
+        }
         const parsed = JSON.parse(raw) as PersonalAgentActivityEntryDto[];
-        this.activity = Array.isArray(parsed) ? parsed : [];
+        const nextList: PersonalAgentActivityEntryDto[] = Array.isArray(parsed) ? parsed : [];
+        this.lastActivityRawJson = raw;
+        this.lastActivityScopeKey = scopeKey;
+        if (nextList.length === 0 && this.activity.length === 0) {
+          return;
+        }
+        this.activity = nextList;
       })
       .catch((err: Object): void => {
         orbitLogWarn('OrbitPersonalAgentStore', 'listPersonalAgentActivityJson failed', err);
@@ -603,5 +713,7 @@ export class OrbitPersonalAgentStore {
     this.activityGen += 1;
     this.inFlightActivityPromise = null;
     this.inFlightActivityScopeKey = '';
+    this.lastActivityFetchMsByScope.clear();
+    this.clearScopedBriefingCache();
   }
 }

@@ -1,3 +1,5 @@
+import { common } from '@kit.AbilityKit';
+import { LengthMetrics, UIContext } from '@kit.ArkUI';
 import {
   DiffFileDto,
   DiffLineDto,
@@ -25,7 +27,8 @@ import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
   ORBIT_CODE_HIGHLIGHT_PAGE_LINES,
   OrbitCodeLineItem,
-  OrbitVirtualCodeDataSource
+  OrbitVirtualCodeDataSource,
+  measureCodeLineDisplayColumns
 } from './OrbitVirtualCodeDataSource';
 import {
   OrbitSidePanelTab,
@@ -34,6 +37,7 @@ import {
   isSameFileTarget
 } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
@@ -41,7 +45,10 @@ import {
   orbitInputMono,
   orbitInputSubhead,
   orbitSearchIcons,
+  orbitSpanMetaFont,
   orbitSpanMonoFont,
+  orbitSurface,
+  orbitSwitchPointColor,
   orbitTextBody,
   orbitTextMeta,
   orbitTextMono,
@@ -49,11 +56,75 @@ import {
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitDisclosureChevron, OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitDisclosureChevron,
+  OrbitIcon,
+  OrbitSpinner,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
+} from '../common/OrbitCommonControls';
+import {
+  handleOrbitHorizontalDidScroll,
+  handleOrbitHorizontalScrollTouch,
+  handleOrbitHorizontalWillScroll,
+  sampleOrbitHorizontalScroller
+} from '../shell/DrawerGestureLogic';
 import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
 
 const INITIAL_DIFF_LINE_CAP: number = 120;
+const MAX_DIFF_CONTENT_WIDTH_VP: number = 4400;
+const MAX_CODE_CONTENT_WIDTH_VP: number = 4800;
+
+function resolveActiveMonoFontScale(uiContext: UIContext): number {
+  try {
+    const rawCtx = uiContext.getHostContext();
+    if (rawCtx !== undefined) {
+      const uiAbilityCtx = rawCtx as common.UIAbilityContext;
+      const rawScale = uiAbilityCtx.config?.fontSizeScale;
+      if (rawScale !== undefined && Number.isFinite(rawScale) && rawScale > 0) {
+        return Math.max(0.85, Math.min(OrbitTokens.MAX_FONT_SCALE_BODY, rawScale));
+      }
+    }
+  } catch (_err) {
+    // Fall back to default unscaled monospace metrics when host context is unavailable.
+  }
+  return 1.0;
+}
+
+function resolvePrStateFgColor(
+  state: string | null | undefined,
+  isDraft: boolean | undefined
+): ResourceColor {
+  const upper = (state ?? 'OPEN').trim().toUpperCase();
+  if (upper === 'MERGED') {
+    return ORBIT_COLOR.statusRelay;
+  }
+  if (upper === 'CLOSED') {
+    return ORBIT_COLOR.statusDanger;
+  }
+  if (upper === 'DRAFT' || isDraft === true) {
+    return ORBIT_COLOR.fgSecondary;
+  }
+  return ORBIT_COLOR.statusDirect;
+}
+
+function resolvePrStateBgColor(
+  state: string | null | undefined,
+  isDraft: boolean | undefined
+): ResourceColor {
+  const upper = (state ?? 'OPEN').trim().toUpperCase();
+  if (upper === 'MERGED') {
+    return ORBIT_COLOR.statusRelaySoft;
+  }
+  if (upper === 'CLOSED') {
+    return ORBIT_COLOR.statusDangerSoft;
+  }
+  if (upper === 'DRAFT' || isDraft === true) {
+    return ORBIT_COLOR.subtleSurface;
+  }
+  return ORBIT_COLOR.statusDirectSoft;
+}
 
 interface OrbitFileTarget {
   hostId: string;
@@ -112,6 +183,8 @@ export struct OrbitScopedGitTabView {
   @Local private discardConfirmInput: string = '';
   @Local private discardIncludeUntracked: boolean = false;
   @Local private diffModeState: OrbitGitDiffModeState = 'idle';
+  @Local private diffViewportWidthVp: number = 340;
+  @Local private diffScrollXOffsetVp: number = 0;
 
   private lastTargetKey: string = '';
   private lastBoundHostId: string = '';
@@ -120,6 +193,9 @@ export struct OrbitScopedGitTabView {
   private targetVersion: number = 0;
   @Local private isRefreshing: boolean = false;
   private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
+  private readonly diffVScroller: Scroller = new Scroller();
+  private readonly diffHScroller: Scroller = new Scroller();
+  private readonly gitActionScroller: Scroller = new Scroller();
   private collabSeq: number = 0;
   private writeSeq: number = 0;
   private commitDraftVersion: number = 0;
@@ -213,6 +289,7 @@ export struct OrbitScopedGitTabView {
       this.discardTargetPath = '';
       this.discardConfirmInput = '';
       this.discardIncludeUntracked = false;
+      this.resetDiffHorizontalScroll();
       this.reloadScopedGit(true, true);
       void this.refreshCollabStatus();
       return;
@@ -220,6 +297,7 @@ export struct OrbitScopedGitTabView {
     const desiredStaged = this.tab.gitStaged === true;
     if (this.tab.gitStaged !== undefined && desiredStaged !== this.stagedMode) {
       this.stagedMode = desiredStaged;
+      this.resetDiffHorizontalScroll();
       this.reloadScopedGit(true, false);
       return;
     }
@@ -460,7 +538,7 @@ export struct OrbitScopedGitTabView {
       },
       secondaryButton: {
         value: $r('app.string.git_stash_save'),
-        fontColor: this.store.palette.accentPrimary,
+        fontColor: ORBIT_COLOR.accentPrimary,
         action: () => {
           void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
             this.store.gitSaveScopedStash(h, c, null, true)
@@ -553,190 +631,394 @@ export struct OrbitScopedGitTabView {
     return !this.writeBusy && matchesGitDiscardConfirmation(this.discardTargetPath, this.discardConfirmInput);
   }
 
-  private formatLineGutter(ln: DiffLineDto): string {
+  @Computed
+  get fileGutterDigitsMap(): Map<string, number> {
+    const map: Map<string, number> = new Map<string, number>();
+    const files = this.diffFiles;
+    for (let fIdx = 0; fIdx < files.length; fIdx++) {
+      const df: DiffFileDto = files[fIdx];
+      let maxLineNo = 0;
+      for (let lIdx = 0; lIdx < df.lines.length; lIdx++) {
+        const ln: DiffLineDto = df.lines[lIdx];
+        if (ln.old_line !== null && ln.old_line > maxLineNo) {
+          maxLineNo = ln.old_line;
+        }
+        if (ln.new_line !== null && ln.new_line > maxLineNo) {
+          maxLineNo = ln.new_line;
+        }
+      }
+      const digits = maxLineNo >= 100000 ? 6 : (maxLineNo >= 10000 ? 5 : (maxLineNo >= 1000 ? 4 : 3));
+      map.set(df.path, digits);
+    }
+    return map;
+  }
+
+  @Computed
+  get diffMaxVisualWidthCols(): number {
+    const rows = this.flatDiffRows;
+    let maxCols = 40;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.rowKind !== 'diff_line' || row.line === null) {
+        continue;
+      }
+      const ln = row.line;
+      const contentCols = measureCodeLineDisplayColumns(ln.content);
+      const isHeader = ln.kind === 'hunk_header' || ln.kind === 'meta';
+      const gutterCols = isHeader ? 0 : (this.gutterDigitsForFile(row.filePath) * 2 + 4);
+      const totalCols = contentCols + gutterCols;
+      if (totalCols > maxCols) {
+        maxCols = totalCols;
+      }
+    }
+    return maxCols;
+  }
+
+  private gutterDigitsForFile(filePath: string): number {
+    return this.fileGutterDigitsMap.get(filePath) ?? 3;
+  }
+
+  private diffPinnedRowWidthVp(): number {
+    return Math.max(200, this.diffViewportWidthVp - OrbitTokens.SPACE_MD * 2);
+  }
+
+  private computedDiffContentWidthVp(): number {
+    const scale = resolveActiveMonoFontScale(this.getUIContext());
+    const needed = Math.round(
+      this.diffMaxVisualWidthCols * 8.0 * scale +
+      OrbitTokens.SPACE_SM * 2 +
+      OrbitTokens.SPACE_MD * 2 +
+      24
+    );
+    return Math.max(this.diffViewportWidthVp, Math.min(MAX_DIFF_CONTENT_WIDTH_VP, needed));
+  }
+
+  private syncDiffHorizontalOffset(): void {
+    const sample = sampleOrbitHorizontalScroller(this.diffHScroller);
+    if (!sample.offsetKnown) {
+      return;
+    }
+    const maxScrollX = Math.max(0, this.computedDiffContentWidthVp() - this.diffViewportWidthVp);
+    const clampedX = Math.max(0, Math.min(maxScrollX, sample.xOffsetVp));
+    if (Math.abs(clampedX - this.diffScrollXOffsetVp) >= 0.5) {
+      this.diffScrollXOffsetVp = clampedX;
+    }
+  }
+
+  private resetDiffHorizontalScroll(): void {
+    this.diffScrollXOffsetVp = 0;
+    try {
+      this.diffHScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    } catch (_err) {
+      // Ignore if diff horizontal Scroll is not mounted.
+    }
+  }
+
+  private formatLineGutter(ln: DiffLineDto, digits: number = 3): string {
     if (ln.kind === 'hunk_header' || ln.kind === 'meta') {
       return '';
     }
-    const oldStr = ln.old_line !== null ? ln.old_line.toString().padStart(3, ' ') : '   ';
-    const newStr = ln.new_line !== null ? ln.new_line.toString().padStart(3, ' ') : '   ';
-    return `${oldStr} ${newStr} `;
+    const blank = ''.padStart(digits, ' ');
+    const oldStr = ln.old_line !== null ? ln.old_line.toString().padStart(digits, ' ') : blank;
+    const newStr = ln.new_line !== null ? ln.new_line.toString().padStart(digits, ' ') : blank;
+    return `${oldStr} ${newStr}`;
   }
 
   @Builder
   private renderScopedDiffList() {
-    List({ space: 0 }) {
-      Repeat<FlatDiffRowDto>(this.flatDiffRows)
-        .key((r: FlatDiffRowDto): string => r.key)
-        .templateId((r: FlatDiffRowDto): string => r.rowKind)
-        .template('file_header', (ri: RepeatItem<FlatDiffRowDto>) => {
-          ListItem() {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              // Sibling clickable header area (no nested Button inside Button; BUG-022)
-              Row({ space: OrbitTokens.SPACE_XS }) {
-                OrbitDisclosureChevron({
-                  expanded: !ri.item.isCollapsed,
-                  iconSize: 12,
-                  slotSize: 16,
-                  iconColor: this.store.palette.fgMuted
-                })
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Scroll(this.diffHScroller) {
+        List({ space: 0, scroller: this.diffVScroller }) {
+          Repeat<FlatDiffRowDto>(this.flatDiffRows)
+            .key((r: FlatDiffRowDto): string => r.key)
+            .templateId((r: FlatDiffRowDto): string => r.rowKind)
+            .template('file_header', (ri: RepeatItem<FlatDiffRowDto>) => {
+              ListItem() {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  // Sibling clickable header area (no nested Button inside Button; BUG-022)
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    OrbitDisclosureChevron({
+                      expanded: !ri.item.isCollapsed,
+                      iconSize: 12,
+                      slotSize: 16,
+                      iconColor: ORBIT_COLOR.fgMuted
+                    })
 
-                Text(ri.item.filePath)
-                  .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Bold))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
+                    Text(ri.item.filePath)
+                      .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .ellipsisMode(EllipsisMode.CENTER)
+                      .layoutWeight(1)
 
-                if (ri.item.additions > 0) {
-                  Text(`+${ri.item.additions}`)
-                    .attributeModifier(orbitTextMeta(this.store.palette.statusDirect, FontWeight.Bold))
-                }
-                if (ri.item.deletions > 0) {
-                  Text(`-${ri.item.deletions}`)
-                    .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Bold))
-                }
-              }
-              .layoutWeight(1)
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .alignItems(VerticalAlign.Center)
-              .onClick(() => {
-                dismissHarmonyKeyboard(this.getUIContext());
-                this.toggleFileCollapsed(ri.item.filePath);
-              })
-
-              if (!this.stagedMode) {
-                Button($r('app.string.git_discard'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ left: 10, right: 10 })
-                  .enabled(!this.writeBusy)
-                  .onClick(() => {
-                    const targetPath = this.resolveRowActionPath(ri.item.filePath);
-                    this.openDiscardConfirmForFile(targetPath);
-                  })
-              }
-
-              Button(
-                this.stagedMode ? $r('app.string.git_unstage') : $r('app.string.git_stage'),
-                { type: ButtonType.Capsule, stateEffect: true }
-              )
-                .attributeModifier(
-                  orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
-                )
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({ left: 10, right: 10 })
-                .enabled(!this.writeBusy)
-                .onClick(() => {
-                  const targetPath = this.resolveRowActionPath(ri.item.filePath);
-                  if (this.stagedMode) {
-                    void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                      this.store.gitUnstageScopedPaths(h, c, [targetPath], false)
-                    );
-                  } else {
-                    void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                      this.store.gitStageScopedPaths(h, c, [targetPath], false)
-                    );
+                    if (ri.item.additions > 0) {
+                      Text(`+${ri.item.additions}`)
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDirect, FontWeight.Bold))
+                        .fontFeature('"tnum" 1')
+                    }
+                    if (ri.item.deletions > 0) {
+                      Text(`-${ri.item.deletions}`)
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Bold))
+                        .fontFeature('"tnum" 1')
+                    }
                   }
-                })
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 4, bottom: 4 })
-            .margin({ top: OrbitTokens.SPACE_XS })
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .alignItems(VerticalAlign.Center)
-          }
-        })
-        .template('show_more', (ri: RepeatItem<FlatDiffRowDto>) => {
-          ListItem() {
-            Button({ type: ButtonType.Normal, stateEffect: true }) {
-              Row({ space: OrbitTokens.SPACE_XS }) {
-                Text($r('app.string.git_show_all_lines', ri.item.totalLineCount))
-                  .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
-                Text(`(+${ri.item.hiddenLineCount})`)
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              }
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .backgroundColor(this.store.palette.subtleSurface)
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .margin({ top: 2, bottom: OrbitTokens.SPACE_XS })
-            .onClick(() => {
-              this.expandAllLinesForFile(ri.item.filePath);
-            })
-          }
-        })
-        .template('diff_line', (ri: RepeatItem<FlatDiffRowDto>) => {
-          ListItem() {
-            if (ri.item.line !== null) {
-              Row() {
-                Text() {
-                  Span(this.formatLineGutter(ri.item.line))
-                    .font(orbitSpanMonoFont())
-                    .fontColor(this.store.palette.fgMuted)
-                  Span(
-                    ri.item.line.kind === 'added'
-                      ? '+ '
-                      : (ri.item.line.kind === 'removed'
-                        ? '- '
-                        : (ri.item.line.kind === 'hunk_header' || ri.item.line.kind === 'meta' ? '' : '  '))
+                  .layoutWeight(1)
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .alignItems(VerticalAlign.Center)
+                  .accessibilityGroup(true)
+                  .onClick(() => {
+                    dismissHarmonyKeyboard(this.getUIContext());
+                    this.toggleFileCollapsed(ri.item.filePath);
+                  })
+
+                  if (!this.stagedMode) {
+                    Button($r('app.string.git_discard'), { type: ButtonType.Capsule, stateEffect: true })
+                      .attributeModifier(
+                        orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.statusDangerSoft)
+                      )
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                      .enabled(!this.writeBusy)
+                      .onClick(() => {
+                        const targetPath = this.resolveRowActionPath(ri.item.filePath);
+                        this.openDiscardConfirmForFile(targetPath);
+                      })
+                  }
+
+                  Button(
+                    this.stagedMode ? $r('app.string.git_unstage') : $r('app.string.git_stage'),
+                    { type: ButtonType.Capsule, stateEffect: true }
                   )
-                    .font(orbitSpanMonoFont(FontWeight.Bold))
-                    .fontColor(
-                      ri.item.line.kind === 'added'
-                        ? this.store.palette.statusDirect
-                        : (ri.item.line.kind === 'removed' ? this.store.palette.statusDanger : this.store.palette.fgMuted)
+                    .attributeModifier(
+                      orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft)
                     )
-                  Span(ri.item.line.content)
-                    .font(orbitSpanMonoFont())
-                    .fontColor(
-                      ri.item.line.kind === 'added'
-                        ? this.store.palette.statusDirect
-                        : (ri.item.line.kind === 'removed'
-                          ? this.store.palette.statusDanger
-                          : (ri.item.line.kind === 'hunk_header' || ri.item.line.kind === 'meta'
-                            ? this.store.palette.accentPrimary
-                            : this.store.palette.fgPrimary))
-                    )
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                    .enabled(!this.writeBusy)
+                    .onClick(() => {
+                      const targetPath = this.resolveRowActionPath(ri.item.filePath);
+                      if (this.stagedMode) {
+                        void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                          this.store.gitUnstageScopedPaths(h, c, [targetPath], false)
+                        );
+                      } else {
+                        void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                          this.store.gitStageScopedPaths(h, c, [targetPath], false)
+                        );
+                      }
+                    })
                 }
-                .copyOption(CopyOptions.LocalDevice)
-                .width('100%')
+                .width(this.diffPinnedRowWidthVp())
+                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 4, bottom: 4 })
+                .margin({ left: this.diffScrollXOffsetVp, top: OrbitTokens.SPACE_XS })
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .alignItems(VerticalAlign.Center)
               }
               .width('100%')
-              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 2, bottom: 2 })
-              .backgroundColor(
-                ri.item.line.kind === 'added'
-                  ? this.store.palette.diffAddedBg
-                  : (ri.item.line.kind === 'removed' ? this.store.palette.diffRemovedBg : this.store.palette.code)
-              )
-              .onClick(() => {
-                const ln = ri.item.line;
-                if (ln !== null && ln.kind !== 'meta' && ln.kind !== 'hunk_header') {
-                  this.store.quoteDiffLineIntoComposer(this.resolveRowActionPath(ri.item.filePath), ln);
+              .align(Alignment.Start)
+            })
+            .template('show_more', (ri: RepeatItem<FlatDiffRowDto>) => {
+              ListItem() {
+                Button({ type: ButtonType.Normal, stateEffect: true }) {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    Text($r('app.string.git_show_all_lines', ri.item.totalLineCount))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+                      .fontFeature('"tnum" 1')
+                    Text(`(+${ri.item.hiddenLineCount})`)
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                      .fontFeature('"tnum" 1')
+                  }
                 }
-              })
+                .width(this.diffPinnedRowWidthVp())
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                .backgroundColor(ORBIT_COLOR.subtleSurface)
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .margin({ left: this.diffScrollXOffsetVp, top: 2, bottom: OrbitTokens.SPACE_XS })
+                .accessibilityGroup(true)
+                .onClick(() => {
+                  this.expandAllLinesForFile(ri.item.filePath);
+                })
+              }
+              .width('100%')
+              .align(Alignment.Start)
+            })
+            .template('diff_line', (ri: RepeatItem<FlatDiffRowDto>) => {
+              ListItem() {
+                if (ri.item.line !== null) {
+                  if (ri.item.line.kind === 'hunk_header' || ri.item.line.kind === 'meta') {
+                    Row() {
+                      Text(ri.item.line.content)
+                        .fontFamily(OrbitTokens.FAMILY_MONO)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontWeight(
+                          ri.item.line.kind === 'hunk_header' ? FontWeight.Medium : FontWeight.Normal
+                        )
+                        .fontColor(
+                          ri.item.line.kind === 'hunk_header'
+                            ? ORBIT_COLOR.statusInfo
+                            : ORBIT_COLOR.fgSecondary
+                        )
+                        .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .ellipsisMode(EllipsisMode.END)
+                        .copyOption(CopyOptions.LocalDevice)
+                        .layoutWeight(1)
+                    }
+                    .width('100%')
+                    .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 3, bottom: 3 })
+                    .backgroundColor(ORBIT_COLOR.subtleSurface)
+                    .alignItems(VerticalAlign.Center)
+                    .accessibilityGroup(true)
+                  } else {
+                    Row({ space: 0 }) {
+                      Text(this.formatLineGutter(ri.item.line, this.gutterDigitsForFile(ri.item.filePath)))
+                        .fontFamily(OrbitTokens.FAMILY_MONO)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontColor(
+                          (ri.item.line.kind === 'added' || ri.item.line.kind === 'removed')
+                            ? ORBIT_COLOR.fgSecondary
+                            : ORBIT_COLOR.fgMuted
+                        )
+                        .fontFeature('"tnum" 1')
+                        .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                        .maxLines(1)
+                        .flexShrink(0)
+                        .padding({ right: 6 })
+                      Text(
+                        ri.item.line.kind === 'added'
+                          ? '+'
+                          : (ri.item.line.kind === 'removed' ? '-' : ' ')
+                      )
+                        .fontFamily(OrbitTokens.FAMILY_MONO)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(
+                          ri.item.line.kind === 'added'
+                            ? ORBIT_COLOR.statusDirect
+                            : (ri.item.line.kind === 'removed' ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted)
+                        )
+                        .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                        .maxLines(1)
+                        .flexShrink(0)
+                        .padding({ right: 6 })
+                      Text(ri.item.line.content)
+                        .fontFamily(OrbitTokens.FAMILY_MONO)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontColor(
+                          ri.item.line.kind === 'added'
+                            ? ORBIT_COLOR.statusDirect
+                            : (ri.item.line.kind === 'removed' ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgPrimary)
+                        )
+                        .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .ellipsisMode(EllipsisMode.END)
+                        .copyOption(CopyOptions.LocalDevice)
+                        .layoutWeight(1)
+                    }
+                    .width('100%')
+                    .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 2, bottom: 2 })
+                    .backgroundColor(
+                      ri.item.line.kind === 'added'
+                        ? ORBIT_COLOR.diffAddedBg
+                        : (ri.item.line.kind === 'removed' ? ORBIT_COLOR.diffRemovedBg : ORBIT_COLOR.code)
+                    )
+                    .alignItems(VerticalAlign.Center)
+                    .accessibilityGroup(true)
+                    .onClick(() => {
+                      const ln = ri.item.line;
+                      if (ln !== null && ln.kind !== 'meta' && ln.kind !== 'hunk_header') {
+                        this.store.quoteDiffLineIntoComposer(this.resolveRowActionPath(ri.item.filePath), ln);
+                      }
+                    })
+                  }
+                }
+              }
+              .width('100%')
+            })
+            .each((_ri: RepeatItem<FlatDiffRowDto>) => {
+              ListItem() {}
+            })
+            .virtualScroll({ totalCount: this.flatDiffRows.length })
+        }
+        .width(this.computedDiffContentWidthVp())
+        .height('100%')
+        .alignListItem(ListItemAlign.Start)
+        .cachedCount(8)
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          bottom: this.store.keyboardHeightVp > 0
+            ? OrbitTokens.SPACE_MD
+            : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+        })
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+        .onWillScroll(
+          (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+            if (
+              (this.store.shellStore.isTextInputFocused || this.store.keyboardHeightVp > 0) &&
+              isUserInitiatedScrollSource(scrollSource) &&
+              Math.abs(scrollOffset) > 1
+            ) {
+              dismissHarmonyKeyboard(this.getUIContext());
             }
           }
+        )
+      }
+      .align(Alignment.TopStart)
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Auto)
+      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(12) })
+      .width('100%')
+      .height('100%')
+      .onTouch((event: TouchEvent): void => {
+        handleOrbitHorizontalScrollTouch(event, this.diffHScroller);
+      })
+      .onWillScroll(
+        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
+        }
+      )
+      .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+        handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        this.syncDiffHorizontalOffset();
+      })
+      .onAreaChange((_oldArea: Area, newArea: Area): void => {
+        const w = Number(newArea.width);
+        if (Number.isFinite(w) && w > 120 && Math.abs(w - this.diffViewportWidthVp) >= 2) {
+          this.diffViewportWidthVp = w;
+          this.syncDiffHorizontalOffset();
+        }
+      })
+
+      ScrollBar({
+        scroller: this.diffVScroller,
+        direction: ScrollBarDirection.Vertical,
+        state: BarState.Auto
+      })
+        .height('100%')
+        .padding({
+          top: OrbitTokens.SPACE_XS,
+          bottom: this.store.keyboardHeightVp > 0
+            ? OrbitTokens.SPACE_MD
+            : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
-        .each((_ri: RepeatItem<FlatDiffRowDto>) => {
-          ListItem() {}
-        })
-        .virtualScroll({ totalCount: this.flatDiffRows.length })
+        .position({ right: 0, top: 0 })
+        .zIndex(2)
     }
     .width('100%')
     .height('100%')
-    .cachedCount(8)
-    .padding({
-      left: OrbitTokens.SPACE_MD,
-      right: OrbitTokens.SPACE_MD,
-      bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-    })
-    .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.None)
-    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -753,7 +1035,7 @@ export struct OrbitScopedGitTabView {
             ? $r('app.string.git_loading_staged_diff')
             : $r('app.string.git_loading_unstaged_diff')
         )
-          .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+          .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
         Blank()
       }
@@ -763,30 +1045,33 @@ export struct OrbitScopedGitTabView {
     } else if (this.diffModeState === 'unverified' && this.flatDiffRows.length === 0) {
       Column({ space: OrbitTokens.SPACE_SM }) {
         Blank()
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_triangle_alert'),
-          iconSize: 24,
-          iconColor: this.store.palette.statusWarning
-        })
+        SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+          .fontSize(24)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([ORBIT_COLOR.statusWarning])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .flexShrink(0)
+          .accessibilityLevel('no')
         Text(
           this.stagedMode
             ? $r('app.string.git_staged_unverified')
             : $r('app.string.git_unstaged_unverified')
         )
-          .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
+          .attributeModifier(orbitTextBody(ORBIT_COLOR.fgPrimary))
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .textAlign(TextAlign.Center)
         Text($r('app.string.git_diff_unconfirmed_notice'))
-          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .textAlign(TextAlign.Center)
           .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
         Button($r('app.string.git_refresh_diff'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(
-            orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+            orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
           )
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: 16, right: 16 })
+          .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: 6, bottom: 6 })
           .accessibilityText($r('app.string.git_refresh_diff'))
           .onClick(() => {
             this.reloadScopedGit(true, true);
@@ -799,13 +1084,16 @@ export struct OrbitScopedGitTabView {
     } else if (this.flatDiffRows.length === 0) {
       Column({ space: OrbitTokens.SPACE_SM }) {
         Blank()
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_circle_check'),
-          iconSize: 26,
-          iconColor: this.store.palette.fgMuted
-        })
+        SymbolGlyph($r('sys.symbol.checkmark_circle'))
+          .fontSize(26)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([ORBIT_COLOR.fgMuted])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .flexShrink(0)
+          .accessibilityLevel('no')
         Text($r('app.string.git_working_tree_clean_scope'))
-          .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+          .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
         Blank()
       }
@@ -823,7 +1111,8 @@ export struct OrbitScopedGitTabView {
       Row({ space: OrbitTokens.SPACE_XS }) {
         Column({ space: 2 }) {
           Text(this.branchText.length > 0 ? this.branchText : $r('app.string.git_working_tree_default'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+            .fontFeature('"tnum" 1')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(
@@ -831,7 +1120,8 @@ export struct OrbitScopedGitTabView {
               ? $r('app.string.git_header_staged_count', this.diffFiles.length)
               : $r('app.string.git_header_unstaged_count', this.diffFiles.length)
           )
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .fontFeature('"tnum" 1')
             .maxLines(1)
         }
         .alignItems(HorizontalAlign.Start)
@@ -843,14 +1133,16 @@ export struct OrbitScopedGitTabView {
         )
           .attributeModifier(
             orbitButtonMeta(
-              this.stagedMode ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-              this.stagedMode ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
+              this.stagedMode ? ORBIT_COLOR.onAccent : ORBIT_COLOR.fgPrimary,
+              this.stagedMode ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.subtleSurface
             )
           )
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+          .accessibilitySelected(this.stagedMode)
           .onClick(() => {
             this.stagedMode = !this.stagedMode;
+            this.resetDiffHorizontalScroll();
             this.store.sidePanelStore.updateTabGitStaged(
               this.effectiveScopeKey(),
               this.tab.tabId,
@@ -864,25 +1156,28 @@ export struct OrbitScopedGitTabView {
             this.allCodeCollapsed ? $r('app.string.action_expand') : $r('app.string.action_collapse'),
             { type: ButtonType.Capsule, stateEffect: true }
           )
-            .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
+            .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface))
             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
             .onClick(() => {
               this.toggleCollapseExpandAll();
             })
         }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_refresh_cw'),
-            iconSize: 16,
-            iconColor: this.store.palette.iconPrimary
-          })
+          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+            .fontSize(16)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([ORBIT_COLOR.iconPrimary])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .flexShrink(0)
+            .accessibilityLevel('no')
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
+        .backgroundColor(ORBIT_COLOR.subtleSurface)
         .accessibilityText($r('app.string.git_refresh_review_aria'))
         .onClick(() => {
           this.reloadScopedGit(true);
@@ -893,166 +1188,167 @@ export struct OrbitScopedGitTabView {
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
       .alignItems(VerticalAlign.Center)
 
-      // Action strip: Stage/Unstage All, Commit, Push, PR, Stash Save, Stash Pop (with fade mask; BUG-024)
-      Stack({ alignContent: Alignment.End }) {
-        Scroll() {
-          Row({ space: OrbitTokens.SPACE_XS }) {
+      // Action strip: Stage/Unstage All, Commit, Push, PR, Stash Save, Stash Pop (native dynamic fadingEdge)
+      Scroll(this.gitActionScroller) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Button(
+            this.stagedMode ? $r('app.string.git_unstage_all') : $r('app.string.git_stage_all'),
+            { type: ButtonType.Capsule, stateEffect: true }
+          )
+            .attributeModifier(
+              orbitButtonMeta(
+                this.totalWorkingTreeChangeCount > 0 ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted,
+                ORBIT_COLOR.listCard
+              )
+            )
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .enabled(
+              !this.writeBusy &&
+              this.totalWorkingTreeChangeCount > 0 &&
+              this.tab.hostId.length > 0 &&
+              (this.tab.cwd ?? '').length > 0
+            )
+            .onClick(() => {
+              if (this.stagedMode) {
+                void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                  this.store.gitUnstageScopedPaths(h, c, [], true)
+                );
+              } else {
+                void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                  this.store.gitStageScopedPaths(h, c, [], true)
+                );
+              }
+            })
+
+          Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(
+                this.showCommitPanel ? ORBIT_COLOR.onAccent : ORBIT_COLOR.fgPrimary,
+                this.showCommitPanel ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.listCard
+              )
+            )
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .accessibilitySelected(this.showCommitPanel)
+            .onClick(() => {
+              this.showCommitPanel = !this.showCommitPanel;
+              if (this.showCommitPanel) {
+                this.showPrPanel = false;
+                this.showPushPanel = false;
+                this.showStashListPanel = false;
+              }
+            })
+
+          Button($r('app.string.git_push'), { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(
+                this.showPushPanel ? ORBIT_COLOR.onAccent : ORBIT_COLOR.fgPrimary,
+                this.showPushPanel ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.listCard
+              )
+            )
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .accessibilitySelected(this.showPushPanel)
+            .enabled(!this.writeBusy && this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
+            .onClick(() => {
+              this.showPushPanel = !this.showPushPanel;
+              if (this.showPushPanel) {
+                this.showCommitPanel = false;
+                this.showPrPanel = false;
+                this.showStashListPanel = false;
+              }
+            })
+
+          Button($r('app.string.git_pr_section'), { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(
+                this.showPrPanel ? ORBIT_COLOR.onAccent : ORBIT_COLOR.fgPrimary,
+                this.showPrPanel ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.listCard
+              )
+            )
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .accessibilitySelected(this.showPrPanel)
+            .onClick(() => {
+              this.showPrPanel = !this.showPrPanel;
+              if (this.showPrPanel) {
+                this.showCommitPanel = false;
+                this.showPushPanel = false;
+                this.showStashListPanel = false;
+                void this.refreshCollabStatus();
+              }
+            })
+
+          Button($r('app.string.git_stash_save'), { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(
+                this.totalWorkingTreeChangeCount > 0 ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgMuted,
+                ORBIT_COLOR.listCard
+              )
+            )
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .enabled(
+              !this.writeBusy &&
+              this.totalWorkingTreeChangeCount > 0 &&
+              this.tab.hostId.length > 0 &&
+              (this.tab.cwd ?? '').length > 0
+            )
+            .onClick(() => {
+              this.requestStashWithConfirm();
+            })
+
+          if (this.collabData.stashes.length > 0) {
             Button(
-              this.stagedMode ? $r('app.string.git_unstage_all') : $r('app.string.git_stage_all'),
+              $r('app.string.git_stashes_count', this.collabData.stashes.length),
               { type: ButtonType.Capsule, stateEffect: true }
             )
               .attributeModifier(
                 orbitButtonMeta(
-                  this.totalWorkingTreeChangeCount > 0 ? this.store.palette.fgPrimary : this.store.palette.fgMuted,
-                  this.store.palette.listCard
+                  this.showStashListPanel ? ORBIT_COLOR.onAccent : ORBIT_COLOR.accentPrimary,
+                  this.showStashListPanel
+                    ? ORBIT_COLOR.accentPrimaryFill
+                    : ORBIT_COLOR.accentPrimarySoft
                 )
               )
               .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-              .enabled(
-                !this.writeBusy &&
-                this.totalWorkingTreeChangeCount > 0 &&
-                this.tab.hostId.length > 0 &&
-                (this.tab.cwd ?? '').length > 0
-              )
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+              .accessibilitySelected(this.showStashListPanel)
+              .enabled(!this.writeBusy)
               .onClick(() => {
-                if (this.stagedMode) {
-                  void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                    this.store.gitUnstageScopedPaths(h, c, [], true)
-                  );
-                } else {
-                  void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                    this.store.gitStageScopedPaths(h, c, [], true)
-                  );
-                }
-              })
-
-            Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.showCommitPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                  this.showCommitPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
-                )
-              )
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-              .onClick(() => {
-                this.showCommitPanel = !this.showCommitPanel;
-                if (this.showCommitPanel) {
-                  this.showPrPanel = false;
-                  this.showPushPanel = false;
-                  this.showStashListPanel = false;
-                }
-              })
-
-            Button($r('app.string.git_push'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.showPushPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                  this.showPushPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
-                )
-              )
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-              .enabled(!this.writeBusy && this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
-              .onClick(() => {
-                this.showPushPanel = !this.showPushPanel;
-                if (this.showPushPanel) {
+                this.showStashListPanel = !this.showStashListPanel;
+                if (this.showStashListPanel) {
                   this.showCommitPanel = false;
                   this.showPrPanel = false;
-                  this.showStashListPanel = false;
-                }
-              })
-
-            Button($r('app.string.git_pr_section'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.showPrPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                  this.showPrPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
-                )
-              )
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-              .onClick(() => {
-                this.showPrPanel = !this.showPrPanel;
-                if (this.showPrPanel) {
-                  this.showCommitPanel = false;
                   this.showPushPanel = false;
-                  this.showStashListPanel = false;
-                  void this.refreshCollabStatus();
                 }
               })
-
-            Button($r('app.string.git_stash_save'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.totalWorkingTreeChangeCount > 0 ? this.store.palette.fgSecondary : this.store.palette.fgMuted,
-                  this.store.palette.listCard
-                )
-              )
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-              .enabled(
-                !this.writeBusy &&
-                this.totalWorkingTreeChangeCount > 0 &&
-                this.tab.hostId.length > 0 &&
-                (this.tab.cwd ?? '').length > 0
-              )
-              .onClick(() => {
-                this.requestStashWithConfirm();
-              })
-
-            if (this.collabData.stashes.length > 0) {
-              Button(
-                $r('app.string.git_stashes_count', this.collabData.stashes.length),
-                { type: ButtonType.Capsule, stateEffect: true }
-              )
-                .attributeModifier(
-                  orbitButtonMeta(
-                    this.showStashListPanel ? this.store.palette.onAccent : this.store.palette.accentPrimary,
-                    this.showStashListPanel
-                      ? this.store.palette.accentPrimaryFill
-                      : this.store.palette.accentPrimarySoft
-                  )
-                )
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                .enabled(!this.writeBusy)
-                .onClick(() => {
-                  this.showStashListPanel = !this.showStashListPanel;
-                  if (this.showStashListPanel) {
-                    this.showCommitPanel = false;
-                    this.showPrPanel = false;
-                    this.showPushPanel = false;
-                  }
-                })
-            }
           }
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XL })
         }
-        .align(Alignment.Start)
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
-
-        Row()
-          .width(20)
-          .height(OrbitTokens.HIT_COMPACT)
-          .hitTestBehavior(HitTestMode.None)
-          .linearGradient({
-            direction: GradientDirection.Left,
-            colors: [
-              [this.store.palette.canvas, 0.0],
-              [$r('app.color.orbit_surface_base_transparent'), 1.0]
-            ]
-          })
+        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XL })
       }
+      .align(Alignment.Start)
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
       .width('100%')
+      .onTouch((event: TouchEvent): void => {
+        handleOrbitHorizontalScrollTouch(event, this.gitActionScroller);
+      })
+      .onWillScroll(
+        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.gitActionScroller);
+        }
+      )
+      .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+        handleOrbitHorizontalDidScroll(xOffset, scrollState);
+      })
 
       // Conflicts / Rebase Alert Strip
       if (
@@ -1061,26 +1357,40 @@ export struct OrbitScopedGitTabView {
       ) {
         Column({ space: OrbitTokens.SPACE_XS }) {
           Row({ space: OrbitTokens.SPACE_XS }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_triangle_alert'),
-              iconSize: 14,
-              iconColor: this.store.palette.statusDanger
-            })
-            Text(
-              this.collabData.conflicts.length > 0
-                ? `${this.collabData.conflicts.length} merge conflict(s)`
-                : 'Rebase in progress'
-            )
-              .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Bold))
-              .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+              .fontSize(14)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.statusDanger])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+              .accessibilityLevel('no')
+            if (this.collabData.conflicts.length > 0) {
+              Text() {
+                Span($r('app.string.git_conflicts_detected'))
+                  .font(orbitSpanMetaFont(FontWeight.Bold))
+                  .fontColor(ORBIT_COLOR.statusDanger)
+                Span(` (${this.collabData.conflicts.length})`)
+                  .font(orbitSpanMetaFont(FontWeight.Bold))
+                  .fontColor(ORBIT_COLOR.statusDanger)
+              }
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Bold))
+                .fontFeature('"tnum" 1')
+                .layoutWeight(1)
+            } else {
+              Text($r('app.string.git_rebase_in_progress'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Bold))
+                .layoutWeight(1)
+            }
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
 
           Row({ space: OrbitTokens.SPACE_XS }) {
             Button($r('app.string.git_rebase_continue'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .attributeModifier(orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
               .enabled(!this.writeBusy)
               .onClick(() => {
                 void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
@@ -1088,9 +1398,9 @@ export struct OrbitScopedGitTabView {
                 );
               })
             Button($r('app.string.git_rebase_abort'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.listCard))
-              .height(OrbitTokens.CONTROL_PILL_MD)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .attributeModifier(orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.listCard))
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
               .enabled(!this.writeBusy)
               .onClick(() => {
                 void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
@@ -1102,268 +1412,316 @@ export struct OrbitScopedGitTabView {
         }
         .padding(OrbitTokens.SPACE_SM)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .backgroundColor(this.store.palette.statusDangerSoft)
+        .backgroundColor(ORBIT_COLOR.statusDangerSoft)
         .borderRadius(OrbitTokens.RADIUS_MD)
       }
 
       // Two-Step Destructive Discard Confirmation Dialog (requires exact filename input)
       if (this.discardTargetPath.length > 0) {
-        Column({ space: OrbitTokens.SPACE_XS }) {
-          Text($r('app.string.git_discard_title'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.statusDanger, FontWeight.Bold))
-            .width('100%')
-          Text($r('app.string.git_discard_warning', this.discardTargetPath))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary))
-            .width('100%')
+        Scroll() {
+          Column({ space: OrbitTokens.SPACE_XS }) {
+            Text($r('app.string.git_discard_title'))
+              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.statusDanger, FontWeight.Bold))
+              .width('100%')
+            Text($r('app.string.git_discard_warning', this.discardTargetPath))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary))
+              .width('100%')
 
-          TextInput({
-            placeholder: $r('app.string.git_discard_input_placeholder'),
-            text: this.discardConfirmInput
-          })
-            .attributeModifier(
-              orbitInputMono(
-                this.store.palette.fgPrimary,
-                this.store.palette.fgMuted,
-                this.store.palette.recessed
+            TextInput({
+              placeholder: $r('app.string.git_discard_input_placeholder'),
+              text: this.discardConfirmInput
+            })
+              .attributeModifier(
+                orbitInputMono(
+                  ORBIT_COLOR.fgPrimary,
+                  ORBIT_COLOR.fgMuted,
+                  ORBIT_COLOR.recessed
+                )
               )
-            )
-            .height(36)
-            .borderRadius(OrbitTokens.RADIUS_MD)
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+              .borderRadius(OrbitTokens.RADIUS_MD)
+              .width('100%')
+              .onFocus(() => {
+                this.store.shellStore.setTextInputFocused(true);
+              })
+              .onBlur(() => {
+                this.store.shellStore.setTextInputFocused(false);
+              })
+              .onChange((val: string) => {
+                this.discardConfirmInput = val;
+              })
+
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              Toggle({ type: ToggleType.Switch, isOn: this.discardIncludeUntracked })
+                .selectedColor(ORBIT_COLOR.statusDanger)
+                .switchPointColor(orbitSwitchPointColor(this.discardIncludeUntracked))
+                .accessibilityText($r('app.string.git_discard_include_untracked'))
+                .onChange((on: boolean) => {
+                  this.discardIncludeUntracked = on;
+                })
+              Text($r('app.string.git_discard_include_untracked'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                .layoutWeight(1)
+                .padding({ top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.discardIncludeUntracked = !this.discardIncludeUntracked;
+                })
+            }
             .width('100%')
-            .onFocus(() => {
-              this.store.shellStore.setTextInputFocused(true);
-            })
-            .onBlur(() => {
-              this.store.shellStore.setTextInputFocused(false);
-            })
-            .onChange((val: string) => {
-              this.discardConfirmInput = val;
-            })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .alignItems(VerticalAlign.Center)
 
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Toggle({ type: ToggleType.Switch, isOn: this.discardIncludeUntracked })
-              .selectedColor(this.store.palette.statusDanger)
-              .onChange((on: boolean) => {
-                this.discardIncludeUntracked = on;
-              })
-            Text($r('app.string.git_discard_include_untracked'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-              .layoutWeight(1)
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.discardTargetPath = '';
+                  this.discardConfirmInput = '';
+                })
 
-            Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-              .height(30)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => {
-                this.discardTargetPath = '';
-                this.discardConfirmInput = '';
-              })
-
-            Button($r('app.string.git_discard_confirm_action'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
-              .height(30)
-              .padding({ left: 10, right: 10 })
-              .enabled(this.canConfirmDiscard())
-              .onClick(() => {
-                dismissHarmonyKeyboard(this.getUIContext());
-                const target = this.discardTargetPath;
-                const includeUntracked = this.discardIncludeUntracked;
-                const tv = this.targetVersion;
-                const tKey = this.currentTargetKey();
-                void this.runScopedWrite(async (h: string, c: string): Promise<boolean> => {
-                  const res = await this.store.gitDiscardScopedFiles(h, c, [target], includeUntracked);
-                  if (!this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
-                    if (res.ok && res.data !== null) {
-                      this.store.showToastResource($r('app.string.git_discard_success', res.data), false);
-                      this.store.triggerHapticPreset('warning');
-                    } else {
-                      this.store.showToastResource(
-                        res.errorDetail.length > 0
-                          ? $r('app.string.git_discard_failed_detail', res.errorDetail)
-                          : $r('app.string.git_discard_failed'),
-                        true,
-                        res.errorDetail
-                      );
+              Button($r('app.string.git_discard_confirm_action'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.statusDanger))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                .enabled(this.canConfirmDiscard())
+                .onClick(() => {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                  const target = this.discardTargetPath;
+                  const includeUntracked = this.discardIncludeUntracked;
+                  const tv = this.targetVersion;
+                  const tKey = this.currentTargetKey();
+                  void this.runScopedWrite(async (h: string, c: string): Promise<boolean> => {
+                    const res = await this.store.gitDiscardScopedFiles(h, c, [target], includeUntracked);
+                    if (!this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
+                      if (res.ok && res.data !== null) {
+                        this.store.showToastResource($r('app.string.git_discard_success', res.data), false);
+                        this.store.triggerHapticPreset('warning');
+                      } else {
+                        this.store.showToastResource(
+                          res.errorDetail.length > 0
+                            ? $r('app.string.git_discard_failed_detail', res.errorDetail)
+                            : $r('app.string.git_discard_failed'),
+                          true,
+                          res.errorDetail
+                        );
+                      }
                     }
-                  }
-                  return res.ok;
-                }).then((ok: boolean) => {
-                  if (ok && !this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
-                    this.discardTargetPath = '';
-                    this.discardConfirmInput = '';
-                    this.discardIncludeUntracked = false;
-                  }
-                });
-              })
+                    return res.ok;
+                  }).then((ok: boolean) => {
+                    if (ok && !this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
+                      this.discardTargetPath = '';
+                      this.discardConfirmInput = '';
+                      this.discardIncludeUntracked = false;
+                    }
+                  });
+                })
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.End)
+            .alignItems(VerticalAlign.Center)
           }
+          .padding(OrbitTokens.SPACE_SM)
           .width('100%')
-          .alignItems(VerticalAlign.Center)
         }
-        .padding(OrbitTokens.SPACE_SM)
+        .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 220 : 360 })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .backgroundColor(this.store.palette.statusDangerSoft)
+        .backgroundColor(ORBIT_COLOR.statusDangerSoft)
         .borderRadius(OrbitTokens.RADIUS_MD)
       }
 
       // Collapsible Push Panel
       if (this.showPushPanel) {
-        Column({ space: OrbitTokens.SPACE_XS }) {
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            TextInput({
-              placeholder: $r('app.string.git_push_remote_placeholder'),
-              text: this.pushRemoteInput
-            })
-              .attributeModifier(
-                orbitInputMono(
-                  this.store.palette.fgPrimary,
-                  this.store.palette.fgMuted,
-                  this.store.palette.recessed
+        Scroll() {
+          Column({ space: OrbitTokens.SPACE_XS }) {
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              TextInput({
+                placeholder: $r('app.string.git_push_remote_placeholder'),
+                text: this.pushRemoteInput
+              })
+                .attributeModifier(
+                  orbitInputMono(
+                    ORBIT_COLOR.fgPrimary,
+                    ORBIT_COLOR.fgMuted,
+                    ORBIT_COLOR.recessed
+                  )
                 )
-              )
-              .height(36)
-              .borderRadius(OrbitTokens.RADIUS_MD)
-              .layoutWeight(1)
-              .onFocus(() => {
-                this.store.shellStore.setTextInputFocused(true);
-              })
-              .onBlur(() => {
-                this.store.shellStore.setTextInputFocused(false);
-              })
-              .onChange((val: string) => {
-                this.pushRemoteInput = val;
-              })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .layoutWeight(1)
+                .onFocus(() => {
+                  this.store.shellStore.setTextInputFocused(true);
+                })
+                .onBlur(() => {
+                  this.store.shellStore.setTextInputFocused(false);
+                })
+                .onChange((val: string) => {
+                  this.pushRemoteInput = val;
+                })
 
-            TextInput({
-              placeholder: $r('app.string.git_push_branch_placeholder'),
-              text: this.pushBranchInput
-            })
-              .attributeModifier(
-                orbitInputMono(
-                  this.store.palette.fgPrimary,
-                  this.store.palette.fgMuted,
-                  this.store.palette.recessed
+              TextInput({
+                placeholder: $r('app.string.git_push_branch_placeholder'),
+                text: this.pushBranchInput
+              })
+                .attributeModifier(
+                  orbitInputMono(
+                    ORBIT_COLOR.fgPrimary,
+                    ORBIT_COLOR.fgMuted,
+                    ORBIT_COLOR.recessed
+                  )
                 )
-              )
-              .height(36)
-              .borderRadius(OrbitTokens.RADIUS_MD)
-              .layoutWeight(1)
-              .onFocus(() => {
-                this.store.shellStore.setTextInputFocused(true);
-              })
-              .onBlur(() => {
-                this.store.shellStore.setTextInputFocused(false);
-              })
-              .onChange((val: string) => {
-                this.pushBranchInput = val;
-              })
-          }
-          .width('100%')
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .layoutWeight(1)
+                .onFocus(() => {
+                  this.store.shellStore.setTextInputFocused(true);
+                })
+                .onBlur(() => {
+                  this.store.shellStore.setTextInputFocused(false);
+                })
+                .onChange((val: string) => {
+                  this.pushBranchInput = val;
+                })
+            }
+            .width('100%')
 
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Toggle({ type: ToggleType.Switch, isOn: this.pushSetUpstream })
-              .selectedColor(this.store.palette.accentPrimaryFill)
-              .onChange((on: boolean) => {
-                this.pushSetUpstream = on;
-              })
-            Text($r('app.string.git_push_set_upstream'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-              .layoutWeight(1)
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              Toggle({ type: ToggleType.Switch, isOn: this.pushSetUpstream })
+                .selectedColor(ORBIT_COLOR.accentPrimaryFill)
+                .switchPointColor(orbitSwitchPointColor(this.pushSetUpstream))
+                .accessibilityText($r('app.string.git_push_set_upstream'))
+                .onChange((on: boolean) => {
+                  this.pushSetUpstream = on;
+                })
+              Text($r('app.string.git_push_set_upstream'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                .layoutWeight(1)
+                .padding({ top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.pushSetUpstream = !this.pushSetUpstream;
+                })
 
-            Button($r('app.string.git_push'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .height(30)
-              .padding({ left: 12, right: 12 })
-              .enabled(!this.writeBusy)
-              .onClick(() => {
-                dismissHarmonyKeyboard(this.getUIContext());
-                const remote = this.pushRemoteInput.trim().length > 0 ? this.pushRemoteInput.trim() : null;
-                const branch = this.pushBranchInput.trim().length > 0 ? this.pushBranchInput.trim() : null;
-                const setUpstream = this.pushSetUpstream;
-                const tv = this.targetVersion;
-                const tKey = this.currentTargetKey();
-                void this.runScopedWrite(async (h: string, c: string): Promise<boolean> => {
-                  const res = await this.store.gitPushScoped(
-                    h,
-                    c,
-                    remote,
-                    branch,
-                    setUpstream
-                  );
-                  if (!this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
-                    if (res.ok && res.data !== null) {
-                      this.store.showToastResource(
-                        $r('app.string.git_push_success', res.data.branch, res.data.remote),
-                        false
-                      );
-                      this.store.triggerHapticPreset('action');
-                    } else {
-                      this.store.showToastResource(
-                        res.errorDetail.length > 0
-                          ? $r('app.string.git_push_failed_detail', res.errorDetail)
-                          : $r('app.string.git_push_failed'),
-                        true,
-                        res.errorDetail
-                      );
+              Button($r('app.string.git_push'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                .enabled(!this.writeBusy)
+                .onClick(() => {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                  const remote = this.pushRemoteInput.trim().length > 0 ? this.pushRemoteInput.trim() : null;
+                  const branch = this.pushBranchInput.trim().length > 0 ? this.pushBranchInput.trim() : null;
+                  const setUpstream = this.pushSetUpstream;
+                  const tv = this.targetVersion;
+                  const tKey = this.currentTargetKey();
+                  void this.runScopedWrite(async (h: string, c: string): Promise<boolean> => {
+                    const res = await this.store.gitPushScoped(
+                      h,
+                      c,
+                      remote,
+                      branch,
+                      setUpstream
+                    );
+                    if (!this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
+                      if (res.ok && res.data !== null) {
+                        this.store.showToastResource(
+                          $r('app.string.git_push_success', res.data.branch, res.data.remote),
+                          false
+                        );
+                        this.store.triggerHapticPreset('action');
+                      } else {
+                        this.store.showToastResource(
+                          res.errorDetail.length > 0
+                            ? $r('app.string.git_push_failed_detail', res.errorDetail)
+                            : $r('app.string.git_push_failed'),
+                          true,
+                          res.errorDetail
+                        );
+                      }
                     }
-                  }
-                  return res.ok;
-                }).then((ok: boolean) => {
-                  if (ok && !this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
-                    this.showPushPanel = false;
-                  }
-                });
-              })
+                    return res.ok;
+                  }).then((ok: boolean) => {
+                    if (ok && !this.disposed && tv === this.targetVersion && tKey === this.currentTargetKey()) {
+                      this.showPushPanel = false;
+                    }
+                  });
+                })
+            }
+            .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .alignItems(VerticalAlign.Center)
           }
+          .padding(OrbitTokens.SPACE_SM)
           .width('100%')
-          .alignItems(VerticalAlign.Center)
         }
-        .padding(OrbitTokens.SPACE_SM)
+        .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 220 : 320 })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .borderRadius(OrbitTokens.RADIUS_MD)
         .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
       }
 
-      // Collapsible Stash List Panel
+      // Collapsible Stash List Panel (bounded scroll container prevents overflow)
       if (this.showStashListPanel && this.collabData.stashes.length > 0) {
         Column({ space: OrbitTokens.SPACE_XS }) {
           Text($r('app.string.git_stash_list_title'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Bold))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Bold))
             .width('100%')
-          ForEach(
-            this.collabData.stashes,
-            (entry: GitStashEntryDto) => {
-              Row({ space: OrbitTokens.SPACE_XS }) {
-                Column({ space: 2 }) {
-                  Text(entry.stash_ref)
-                    .attributeModifier(orbitTextMono(this.store.palette.accentPrimary, FontWeight.Bold))
-                    .maxLines(1)
-                  Text(entry.message)
-                    .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
+          Scroll() {
+            Column({ space: OrbitTokens.SPACE_XS }) {
+              ForEach(
+                this.collabData.stashes,
+                (entry: GitStashEntryDto) => {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    Column({ space: 2 }) {
+                      Text(entry.stash_ref)
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.accentPrimary, FontWeight.Bold))
+                        .fontFeature('"tnum" 1')
+                        .maxLines(1)
+                      Text(entry.message)
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+                    .accessibilityGroup(true)
 
-                Button($r('app.string.git_stash_pop'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
-                  )
-                  .height(28)
-                  .padding({ left: 10, right: 10 })
-                  .enabled(!this.writeBusy)
-                  .onClick(() => {
-                    void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                      this.store.gitPopScopedStash(h, c, entry.stash_ref, entry.oid ?? null)
-                    );
-                  })
-              }
-              .width('100%')
-              .padding({ top: 4, bottom: 4 })
-              .alignItems(VerticalAlign.Center)
-            },
-            (entry: GitStashEntryDto): string => `gst_${entry.stash_ref}_${entry.oid ?? ''}`
-          )
+                    Button($r('app.string.git_stash_pop'), { type: ButtonType.Capsule, stateEffect: true })
+                      .attributeModifier(
+                        orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft)
+                      )
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                      .enabled(!this.writeBusy)
+                      .onClick(() => {
+                        void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                          this.store.gitPopScopedStash(h, c, entry.stash_ref, entry.oid ?? null)
+                        );
+                      })
+                  }
+                  .width('100%')
+                  .padding({ top: 4, bottom: 4 })
+                  .alignItems(VerticalAlign.Center)
+                },
+                (entry: GitStashEntryDto): string => `gst_${entry.stash_ref}_${entry.oid ?? ''}`
+              )
+            }
+            .width('100%')
+          }
+          .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 150 : 220 })
+          .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          .width('100%')
         }
         .padding(OrbitTokens.SPACE_SM)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
@@ -1373,105 +1731,125 @@ export struct OrbitScopedGitTabView {
 
       // Collapsible Commit Panel
       if (this.showCommitPanel) {
-        Column({ space: OrbitTokens.SPACE_XS }) {
-          TextArea({
-            placeholder: $r('app.string.git_commit_placeholder'),
-            text: this.commitMessageInput
-          })
-            .fontSize(OrbitTokens.FONT_META)
-            .fontColor(this.store.palette.fgPrimary)
-            .placeholderColor(this.store.palette.fgMuted)
-            .backgroundColor(this.store.palette.recessed)
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .padding(OrbitTokens.SPACE_SM)
-            .width('100%')
-            .constraintSize({ minHeight: 60, maxHeight: 110 })
-            .onFocus(() => {
-              this.store.shellStore.setTextInputFocused(true);
+        Scroll() {
+          Column({ space: OrbitTokens.SPACE_XS }) {
+            TextArea({
+              placeholder: $r('app.string.git_commit_placeholder'),
+              text: this.commitMessageInput
             })
-            .onBlur(() => {
-              this.store.shellStore.setTextInputFocused(false);
-            })
-            .onChange((val: string) => {
-              this.commitMessageInput = val;
-              this.commitDraftVersion += 1;
-              this.store.setGitCommitDraft(this.currentTargetKey(), val);
-            })
-
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Toggle({ type: ToggleType.Switch, isOn: this.commitAmend })
-              .selectedColor(this.store.palette.accentPrimaryFill)
-              .onChange((on: boolean) => {
-                this.commitAmend = on;
+              .fontSize(OrbitTokens.FONT_META)
+              .fontColor(ORBIT_COLOR.fgPrimary)
+              .placeholderColor(ORBIT_COLOR.fgMuted)
+              .backgroundColor(ORBIT_COLOR.recessed)
+              .borderRadius(OrbitTokens.RADIUS_MD)
+              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+              .padding(OrbitTokens.SPACE_SM)
+              .width('100%')
+              .constraintSize({ minHeight: 60, maxHeight: 110 })
+              .onFocus(() => {
+                this.store.shellStore.setTextInputFocused(true);
+              })
+              .onBlur(() => {
+                this.store.shellStore.setTextInputFocused(false);
+              })
+              .onChange((val: string) => {
+                this.commitMessageInput = val;
                 this.commitDraftVersion += 1;
+                this.store.setGitCommitDraft(this.currentTargetKey(), val);
               })
-            Text($r('app.string.git_amend'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-              .layoutWeight(1)
 
-            Button($r('app.string.git_generate_message'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .enabled(!this.writeBusy)
-              .onClick(() => {
-                const host = this.tab.hostId.trim();
-                const cwd = nonBlankPath(this.tab.cwd);
-                const targetKey = this.currentTargetKey();
-                const tv = this.targetVersion;
-                const draftVer = this.commitDraftVersion;
-                this.writeSeq += 1;
-                const wSeq = this.writeSeq;
-                this.writeBusy = true;
-                this.store.gitGenerateScopedCommitMessage(host, cwd).then((msg: string) => {
-                  if (!this.disposed && tv === this.targetVersion && wSeq === this.writeSeq && targetKey === this.currentTargetKey()) {
-                    this.writeBusy = false;
-                    // Fill generated message ONLY if the user did not edit commit text while in flight (R3-P1-7).
-                    if (msg.length > 0 && draftVer === this.commitDraftVersion) {
-                      this.commitMessageInput = msg;
-                      this.commitDraftVersion += 1;
-                      this.store.setGitCommitDraft(targetKey, msg);
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              Toggle({ type: ToggleType.Switch, isOn: this.commitAmend })
+                .selectedColor(ORBIT_COLOR.accentPrimaryFill)
+                .switchPointColor(orbitSwitchPointColor(this.commitAmend))
+                .accessibilityText($r('app.string.git_amend'))
+                .onChange((on: boolean) => {
+                  this.commitAmend = on;
+                  this.commitDraftVersion += 1;
+                })
+              Text($r('app.string.git_amend'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                .layoutWeight(1)
+                .padding({ top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.commitAmend = !this.commitAmend;
+                  this.commitDraftVersion += 1;
+                })
+            }
+            .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              Button($r('app.string.git_generate_message'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                .enabled(!this.writeBusy)
+                .onClick(() => {
+                  const host = this.tab.hostId.trim();
+                  const cwd = nonBlankPath(this.tab.cwd);
+                  const targetKey = this.currentTargetKey();
+                  const tv = this.targetVersion;
+                  const draftVer = this.commitDraftVersion;
+                  this.writeSeq += 1;
+                  const wSeq = this.writeSeq;
+                  this.writeBusy = true;
+                  this.store.gitGenerateScopedCommitMessage(host, cwd).then((msg: string) => {
+                    if (!this.disposed && tv === this.targetVersion && wSeq === this.writeSeq && targetKey === this.currentTargetKey()) {
+                      this.writeBusy = false;
+                      // Fill generated message ONLY if the user did not edit commit text while in flight (R3-P1-7).
+                      if (msg.length > 0 && draftVer === this.commitDraftVersion) {
+                        this.commitMessageInput = msg;
+                        this.commitDraftVersion += 1;
+                        this.store.setGitCommitDraft(targetKey, msg);
+                      }
                     }
-                  }
-                });
-              })
+                  });
+                })
 
-            Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .enabled(!this.writeBusy && this.commitMessageInput.trim().length > 0)
-              .onClick(() => {
-                dismissHarmonyKeyboard(this.getUIContext());
-                const msg = this.commitMessageInput;
-                const amend = this.commitAmend;
-                const targetKey = this.currentTargetKey();
-                const tv = this.targetVersion;
-                const draftVer = this.commitDraftVersion;
-                void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                  this.store.gitCommitScoped(h, c, msg, amend)
-                ).then((ok: boolean) => {
-                  if (
-                    ok &&
-                    !this.disposed &&
-                    tv === this.targetVersion &&
-                    targetKey === this.currentTargetKey() &&
-                    draftVer === this.commitDraftVersion
-                  ) {
-                    this.commitMessageInput = '';
-                    this.store.setGitCommitDraft(targetKey, '');
-                    this.commitAmend = false;
-                    this.showCommitPanel = false;
-                    this.commitDraftVersion += 1;
-                  }
-                });
-              })
+              Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                .enabled(!this.writeBusy && this.commitMessageInput.trim().length > 0)
+                .onClick(() => {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                  const msg = this.commitMessageInput;
+                  const amend = this.commitAmend;
+                  const targetKey = this.currentTargetKey();
+                  const tv = this.targetVersion;
+                  const draftVer = this.commitDraftVersion;
+                  void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                    this.store.gitCommitScoped(h, c, msg, amend)
+                  ).then((ok: boolean) => {
+                    if (
+                      ok &&
+                      !this.disposed &&
+                      tv === this.targetVersion &&
+                      targetKey === this.currentTargetKey() &&
+                      draftVer === this.commitDraftVersion
+                    ) {
+                      this.commitMessageInput = '';
+                      this.store.setGitCommitDraft(targetKey, '');
+                      this.commitAmend = false;
+                      this.showCommitPanel = false;
+                      this.commitDraftVersion += 1;
+                    }
+                  });
+                })
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.End)
+            .alignItems(VerticalAlign.Center)
           }
+          .padding(OrbitTokens.SPACE_SM)
           .width('100%')
-          .alignItems(VerticalAlign.Center)
         }
-        .padding(OrbitTokens.SPACE_SM)
+        .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 220 : 340 })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .borderRadius(OrbitTokens.RADIUS_MD)
         .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
@@ -1479,154 +1857,190 @@ export struct OrbitScopedGitTabView {
 
       // Collapsible PR Panel
       if (this.showPrPanel) {
-        Column({ space: OrbitTokens.SPACE_XS }) {
-          if (
-            this.collabData.prStatus !== null &&
-            this.collabData.prStatus.number !== undefined &&
-            this.collabData.prStatus.number !== null
-          ) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text(`#${this.collabData.prStatus.number} ${this.collabData.prStatus.title ?? ''}`)
-                .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Bold))
-                .maxLines(2)
-                .layoutWeight(1)
-              Text((this.collabData.prStatus.state ?? 'OPEN').toUpperCase())
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDirect, FontWeight.Medium))
-                .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-                .backgroundColor(this.store.palette.statusDirectSoft)
-                .borderRadius(999)
-            }
-            .width('100%')
-
-            if ((this.collabData.prStatus.url ?? '').length > 0) {
+        Scroll() {
+          Column({ space: OrbitTokens.SPACE_XS }) {
+            if (
+              this.collabData.prStatus !== null &&
+              this.collabData.prStatus.number !== undefined &&
+              this.collabData.prStatus.number !== null
+            ) {
               Row({ space: OrbitTokens.SPACE_XS }) {
-                Text(
-                  `${this.collabData.prStatus.passing_checks ?? 0} passing · ${this.collabData.prStatus.failing_checks ?? 0} failing`
-                )
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                Text(`#${this.collabData.prStatus.number} ${this.collabData.prStatus.title ?? ''}`)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+                  .fontFeature('"tnum" 1')
+                  .maxLines(2)
                   .layoutWeight(1)
-                Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface))
-                  .height(28)
-                  .padding({ left: 10, right: 10 })
-                  .onClick(() => {
-                    const prUrl = (this.collabData.prStatus?.url ?? '').trim();
-                    if (prUrl.length > 0) {
-                      openExternalLinkSmart(
-                        this.getUIContext().getHostContext(),
-                        prUrl,
-                        (url: string): void => {
-                          this.store.openExternalBrowserUrl(url);
-                        }
+                Text((this.collabData.prStatus.state ?? 'OPEN').toUpperCase())
+                  .attributeModifier(
+                    orbitTextMeta(
+                      resolvePrStateFgColor(
+                        this.collabData.prStatus.state,
+                        this.collabData.prStatus.is_draft
+                      ),
+                      FontWeight.Medium
+                    )
+                  )
+                  .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                  .backgroundColor(
+                    resolvePrStateBgColor(
+                      this.collabData.prStatus.state,
+                      this.collabData.prStatus.is_draft
+                    )
+                  )
+                  .borderRadius(999)
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              if ((this.collabData.prStatus.url ?? '').length > 0) {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  Text(
+                    `${this.collabData.prStatus.passing_checks ?? 0} passing · ${this.collabData.prStatus.failing_checks ?? 0} failing`
+                  )
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                    .fontFeature('"tnum" 1')
+                    .layoutWeight(1)
+                  Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
+                    .attributeModifier(orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface))
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                    .onClick(() => {
+                      const prUrl = (this.collabData.prStatus?.url ?? '').trim();
+                      if (prUrl.length > 0) {
+                        openExternalLinkSmart(
+                          this.getUIContext().getHostContext(),
+                          prUrl,
+                          (url: string): void => {
+                            this.store.openExternalBrowserUrl(url);
+                          }
+                        );
+                      }
+                    })
+                  Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
+                    .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                    .onClick(() => {
+                      this.store.copyToClipboard(
+                        this.collabData.prStatus?.url ?? '',
+                        $r('app.string.stage_copied_link')
                       );
-                    }
+                    })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+              }
+            } else {
+              TextInput({
+                placeholder: $r('app.string.git_pr_title_placeholder'),
+                text: this.prTitleInput
+              })
+                .attributeModifier(
+                  orbitInputSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, ORBIT_COLOR.recessed)
+                )
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .width('100%')
+                .onFocus(() => {
+                  this.store.shellStore.setTextInputFocused(true);
+                })
+                .onBlur(() => {
+                  this.store.shellStore.setTextInputFocused(false);
+                })
+                .onChange((val: string) => {
+                  this.prTitleInput = val;
+                  this.prDraftVersion += 1;
+                })
+
+              TextArea({
+                placeholder: $r('app.string.git_pr_body_placeholder'),
+                text: this.prBodyInput
+              })
+                .fontSize(OrbitTokens.FONT_META)
+                .fontColor(ORBIT_COLOR.fgPrimary)
+                .placeholderColor(ORBIT_COLOR.fgMuted)
+                .backgroundColor(ORBIT_COLOR.recessed)
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .padding(OrbitTokens.SPACE_SM)
+                .width('100%')
+                .constraintSize({ minHeight: 52, maxHeight: 96 })
+                .onFocus(() => {
+                  this.store.shellStore.setTextInputFocused(true);
+                })
+                .onBlur(() => {
+                  this.store.shellStore.setTextInputFocused(false);
+                })
+                .onChange((val: string) => {
+                  this.prBodyInput = val;
+                  this.prDraftVersion += 1;
+                })
+
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                Toggle({ type: ToggleType.Switch, isOn: this.prDraft })
+                  .selectedColor(ORBIT_COLOR.accentPrimaryFill)
+                  .switchPointColor(orbitSwitchPointColor(this.prDraft))
+                  .accessibilityText($r('app.string.git_pr_draft'))
+                  .onChange((on: boolean) => {
+                    this.prDraft = on;
+                    this.prDraftVersion += 1;
                   })
-                Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-                  .height(28)
-                  .padding({ left: 10, right: 10 })
+                Text($r('app.string.git_pr_draft'))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                  .layoutWeight(1)
+                  .padding({ top: 6, bottom: 6 })
                   .onClick(() => {
-                    this.store.copyToClipboard(this.collabData.prStatus?.url ?? '', 'Copied PR URL');
+                    this.prDraft = !this.prDraft;
+                    this.prDraftVersion += 1;
+                  })
+                Button($r('app.string.git_create_pr'), { type: ButtonType.Capsule, stateEffect: true })
+                  .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                  .enabled(!this.writeBusy && this.prTitleInput.trim().length > 0)
+                  .onClick(() => {
+                    dismissHarmonyKeyboard(this.getUIContext());
+                    const host = this.tab.hostId.trim();
+                    const cwd = nonBlankPath(this.tab.cwd);
+                    const title = this.prTitleInput;
+                    const body = this.prBodyInput;
+                    const draft = this.prDraft;
+                    const targetKey = this.currentTargetKey();
+                    const tv = this.targetVersion;
+                    const prVer = this.prDraftVersion;
+                    this.writeSeq += 1;
+                    const wSeq = this.writeSeq;
+                    this.writeBusy = true;
+                    this.store.gitCreateScopedPr(host, cwd, title, body, null, draft).then(
+                      (res: GitCreatePrResultDto | null) => {
+                        if (!this.disposed && tv === this.targetVersion && wSeq === this.writeSeq && targetKey === this.currentTargetKey()) {
+                          this.writeBusy = false;
+                          if (res !== null) {
+                            if (prVer === this.prDraftVersion) {
+                              this.prTitleInput = '';
+                              this.prBodyInput = '';
+                              this.prDraft = false;
+                              this.prDraftVersion += 1;
+                            }
+                            void this.refreshCollabStatus();
+                          }
+                        }
+                      }
+                    );
                   })
               }
               .width('100%')
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .alignItems(VerticalAlign.Center)
             }
-          } else {
-            TextInput({
-              placeholder: $r('app.string.git_pr_title_placeholder'),
-              text: this.prTitleInput
-            })
-              .attributeModifier(
-                orbitInputSubhead(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
-              )
-              .height(36)
-              .borderRadius(OrbitTokens.RADIUS_MD)
-              .width('100%')
-              .onFocus(() => {
-                this.store.shellStore.setTextInputFocused(true);
-              })
-              .onBlur(() => {
-                this.store.shellStore.setTextInputFocused(false);
-              })
-              .onChange((val: string) => {
-                this.prTitleInput = val;
-                this.prDraftVersion += 1;
-              })
-
-            TextArea({
-              placeholder: $r('app.string.git_pr_body_placeholder'),
-              text: this.prBodyInput
-            })
-              .fontSize(OrbitTokens.FONT_META)
-              .fontColor(this.store.palette.fgPrimary)
-              .placeholderColor(this.store.palette.fgMuted)
-              .backgroundColor(this.store.palette.recessed)
-              .borderRadius(OrbitTokens.RADIUS_MD)
-              .padding(OrbitTokens.SPACE_SM)
-              .width('100%')
-              .constraintSize({ minHeight: 52, maxHeight: 96 })
-              .onFocus(() => {
-                this.store.shellStore.setTextInputFocused(true);
-              })
-              .onBlur(() => {
-                this.store.shellStore.setTextInputFocused(false);
-              })
-              .onChange((val: string) => {
-                this.prBodyInput = val;
-                this.prDraftVersion += 1;
-              })
-
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Toggle({ type: ToggleType.Switch, isOn: this.prDraft })
-                .selectedColor(this.store.palette.accentPrimaryFill)
-                .onChange((on: boolean) => {
-                  this.prDraft = on;
-                  this.prDraftVersion += 1;
-                })
-              Text($r('app.string.git_pr_draft'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                .layoutWeight(1)
-              Button($r('app.string.git_create_pr'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-                .height(30)
-                .padding({ left: 12, right: 12 })
-                .enabled(!this.writeBusy && this.prTitleInput.trim().length > 0)
-                .onClick(() => {
-                  dismissHarmonyKeyboard(this.getUIContext());
-                  const host = this.tab.hostId.trim();
-                  const cwd = nonBlankPath(this.tab.cwd);
-                  const title = this.prTitleInput;
-                  const body = this.prBodyInput;
-                  const draft = this.prDraft;
-                  const targetKey = this.currentTargetKey();
-                  const tv = this.targetVersion;
-                  const prVer = this.prDraftVersion;
-                  this.writeSeq += 1;
-                  const wSeq = this.writeSeq;
-                  this.writeBusy = true;
-                  this.store.gitCreateScopedPr(host, cwd, title, body, null, draft).then(
-                    (res: GitCreatePrResultDto | null) => {
-                      if (!this.disposed && tv === this.targetVersion && wSeq === this.writeSeq && targetKey === this.currentTargetKey()) {
-                        this.writeBusy = false;
-                        if (res !== null) {
-                          if (prVer === this.prDraftVersion) {
-                            this.prTitleInput = '';
-                            this.prBodyInput = '';
-                            this.prDraft = false;
-                            this.prDraftVersion += 1;
-                          }
-                          void this.refreshCollabStatus();
-                        }
-                      }
-                    }
-                  );
-                })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
           }
+          .padding(OrbitTokens.SPACE_SM)
+          .width('100%')
         }
-        .padding(OrbitTokens.SPACE_SM)
+        .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 220 : 340 })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .borderRadius(OrbitTokens.RADIUS_MD)
         .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
@@ -1634,12 +2048,12 @@ export struct OrbitScopedGitTabView {
 
       Row() {
         Search({ value: this.filterQuery, placeholder: $r('app.string.git_filter_changed_placeholder') })
-          .attributeModifier(orbitSearchIcons(this.store.palette))
+          .attributeModifier(orbitSearchIcons(ORBIT_COLOR))
           .width('100%')
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .backgroundColor(this.store.palette.recessed)
-          .fontColor(this.store.palette.fgPrimary)
-          .placeholderColor(this.store.palette.fgMuted)
+          .backgroundColor(ORBIT_COLOR.recessed)
+          .fontColor(ORBIT_COLOR.fgPrimary)
+          .placeholderColor(ORBIT_COLOR.fgMuted)
           .textFont({ size: OrbitTokens.FONT_SUBHEAD })
           .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -1651,6 +2065,7 @@ export struct OrbitScopedGitTabView {
           })
           .onChange((val: string) => {
             this.filterQuery = val;
+            this.resetDiffHorizontalScroll();
           })
       }
       .width('100%')
@@ -1676,7 +2091,7 @@ export struct OrbitScopedGitTabView {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    .backgroundColor(ORBIT_COLOR.canvas)
   }
 }
 
@@ -1686,6 +2101,16 @@ interface OrbitFileTreeEntry {
   fullPath: string;
   isDir: boolean;
   childFileCount: number;
+  icon: Resource;
+}
+
+interface OrbitFileSearchRowVm {
+  key: string;
+  path: string;
+  basename: string;
+  displayPath: string;
+  hasSlash: boolean;
+  icon: Resource;
 }
 
 const HIDDEN_NOISE_DIRS: string[] = [
@@ -1708,24 +2133,32 @@ const HIDDEN_NOISE_DIRS: string[] = [
   '.mypy_cache'
 ];
 
+const HIDDEN_NOISE_DIR_SET: Set<string> = new Set<string>(HIDDEN_NOISE_DIRS);
+
 function isHiddenOrNoiseFilePath(relPath: string): boolean {
-  const parts = relPath.split('/');
-  for (let i = 0; i < parts.length; i++) {
-    const seg = parts[i];
-    if (seg.length === 0) {
-      continue;
+  const len = relPath.length;
+  let start = 0;
+  while (start < len) {
+    const slash = relPath.indexOf('/', start);
+    const end = slash >= 0 ? slash : len;
+    if (end > start) {
+      const seg = relPath.substring(start, end);
+      if (HIDDEN_NOISE_DIR_SET.has(seg)) {
+        return true;
+      }
+      // Hide dot-directories (e.g. `.sqlx/...`, `.github/...`) by default, while keeping
+      // root dotfiles like `.gitignore` or `.dockerignore` visible when browsing root.
+      if (slash >= 0 && relPath.charCodeAt(start) === 46) {
+        return true;
+      }
+      if (seg === '.DS_Store') {
+        return true;
+      }
     }
-    if (HIDDEN_NOISE_DIRS.indexOf(seg) >= 0) {
-      return true;
+    if (slash < 0) {
+      break;
     }
-    // Hide dot-directories (e.g. `.sqlx/...`, `.github/...`) by default, while keeping
-    // root dotfiles like `.gitignore` or `.dockerignore` visible when browsing root.
-    if (i < parts.length - 1 && seg.startsWith('.')) {
-      return true;
-    }
-    if (seg === '.DS_Store') {
-      return true;
-    }
+    start = slash + 1;
   }
   return false;
 }
@@ -1787,7 +2220,8 @@ function buildDirectoryTreeEntries(
         name: rest,
         fullPath: raw,
         isDir: false,
-        childFileCount: 0
+        childFileCount: 0,
+        icon: resolveSemanticFileSymbol(rest)
       });
     }
   }
@@ -1800,7 +2234,8 @@ function buildDirectoryTreeEntries(
       name: dirName,
       fullPath: fullDir,
       isDir: true,
-      childFileCount: count
+      childFileCount: count,
+      icon: $r('sys.symbol.folder')
     });
   });
 
@@ -1837,6 +2272,8 @@ export struct OrbitScopedFilesTabView {
   private lastOpenNonce: number = 0;
   private loadSeq: number = 0;
   private disposed: boolean = false;
+  private lastAutoScrolledBreadcrumbDir: string = '';
+  private lastBreadcrumbRowWidthVp: number = 0;
   private listScroller: Scroller = new Scroller();
   private filesBreadcrumbScroller: Scroller = new Scroller();
   @Local private store: OrbitHarmonyStore = orbitRuntime();
@@ -1909,6 +2346,8 @@ export struct OrbitScopedFilesTabView {
       this.files = [];
       this.query = this.store.getFilesSearchQuery(nextKey);
       this.currentDir = this.store.getFilesCurrentDir(nextKey);
+      this.lastAutoScrolledBreadcrumbDir = '';
+      this.lastBreadcrumbRowWidthVp = 0;
       this.setActivePreviewPath('');
       this.reloadFiles(true);
       this.registerDirBackHandler();
@@ -1978,20 +2417,29 @@ export struct OrbitScopedFilesTabView {
   }
 
   @Computed
-  get allSearchMatches(): string[] {
+  get allSearchMatchRows(): OrbitFileSearchRowVm[] {
     const q = this.query.trim().toLowerCase();
     if (q.length === 0) {
       return [];
     }
     const includeHidden = this.showHiddenFiles || q.startsWith('.');
-    const out: string[] = [];
+    const out: OrbitFileSearchRowVm[] = [];
     for (let i = 0; i < this.files.length; i++) {
       const p = this.files[i];
       if (!includeHidden && isHiddenOrNoiseFilePath(p)) {
         continue;
       }
       if (p.toLowerCase().indexOf(q) >= 0) {
-        out.push(p);
+        const base = basenameOfPath(p);
+        const hasSlash = p.indexOf('/') >= 0;
+        out.push({
+          key: `sf_search_${p}`,
+          path: p,
+          basename: base,
+          displayPath: hasSlash ? middleEllipsizePath(p, 44) : '',
+          hasSlash: hasSlash,
+          icon: resolveSemanticFileSymbol(base)
+        });
       }
     }
     return out;
@@ -2002,7 +2450,8 @@ export struct OrbitScopedFilesTabView {
     return buildDirectoryTreeEntries(this.files, this.currentDir, this.showHiddenFiles);
   }
 
-  private buildInPlacePreviewTab(): OrbitSidePanelTab {
+  @Computed
+  get inPlacePreviewTab(): OrbitSidePanelTab {
     const cwd = this.tab.cwd !== null ? this.tab.cwd : '';
     return {
       tabId: canonicalFileTabId(this.tab.hostId, cwd, this.activePreviewPath),
@@ -2026,7 +2475,7 @@ export struct OrbitScopedFilesTabView {
     if (this.activePreviewPath.length > 0) {
       Column() {
         OrbitScopedFileViewerTabView({
-          tab: this.buildInPlacePreviewTab(),
+          tab: this.inPlacePreviewTab,
           scopeKey: this.scopeKey,
           compactSheetMode: this.compactSheetMode,
           inPlaceBackMode: true,
@@ -2038,14 +2487,14 @@ export struct OrbitScopedFilesTabView {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(this.store.palette.canvas)
+      .backgroundColor(ORBIT_COLOR.canvas)
     } else {
       Column({ space: OrbitTokens.SPACE_SM }) {
         Row({ space: OrbitTokens.SPACE_XS }) {
           Column({ space: 2 }) {
             if (!this.compactSheetMode) {
               Text($r('app.string.files_panel_title'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
                 .maxLines(1)
             }
             Text(
@@ -2057,25 +2506,67 @@ export struct OrbitScopedFilesTabView {
                 )
                 : $r('app.string.files_no_directory')
             )
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .fontFeature('"tnum" 1')
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
+
+          if (this.hiddenFileCount > 0) {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Row({ space: OrbitTokens.SPACE_XS }) {
+                SymbolGlyph(this.showHiddenFiles ? $r('sys.symbol.eye') : $r('sys.symbol.eye_slash'))
+                  .fontSize(14)
+                  .minFontScale(1)
+                  .maxFontScale(1)
+                  .fontColor([
+                    this.showHiddenFiles ? ORBIT_COLOR.accentPrimary : ORBIT_COLOR.fgSecondary
+                  ])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  .flexShrink(0)
+                  .accessibilityLevel('no')
+                Text(`${this.hiddenFileCount}`)
+                  .attributeModifier(
+                    orbitTextMeta(
+                      this.showHiddenFiles ? ORBIT_COLOR.accentPrimary : ORBIT_COLOR.fgSecondary,
+                      FontWeight.Medium
+                    )
+                  )
+                  .fontFeature('"tnum" 1')
+                  .maxLines(1)
+              }
+              .alignItems(VerticalAlign.Center)
+            }
+            .backgroundColor(
+              this.showHiddenFiles ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.subtleSurface
+            )
+            .constraintSize({ minWidth: OrbitTokens.HIT_COMPACT, minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+            .accessibilityText(
+              this.showHiddenFiles
+                ? $r('app.string.files_hide_dotfiles')
+                : $r('app.string.files_show_dotfiles', this.hiddenFileCount)
+            )
+            .accessibilitySelected(this.showHiddenFiles)
+            .onClick(() => {
+              this.showHiddenFiles = !this.showHiddenFiles;
+            })
+          }
         }
         .width('100%')
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
         .alignItems(VerticalAlign.Center)
 
-        Row({ space: OrbitTokens.SPACE_XS }) {
+        Row() {
           Search({ value: this.query, placeholder: $r('app.string.files_filter_placeholder') })
-            .attributeModifier(orbitSearchIcons(this.store.palette))
-            .layoutWeight(1)
+            .attributeModifier(orbitSearchIcons(ORBIT_COLOR))
+            .width('100%')
             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .backgroundColor(this.store.palette.recessed)
-            .fontColor(this.store.palette.fgPrimary)
-            .placeholderColor(this.store.palette.fgMuted)
+            .backgroundColor(ORBIT_COLOR.recessed)
+            .fontColor(ORBIT_COLOR.fgPrimary)
+            .placeholderColor(ORBIT_COLOR.fgMuted)
             .textFont({ size: OrbitTokens.FONT_SUBHEAD })
             .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -2088,26 +2579,6 @@ export struct OrbitScopedFilesTabView {
             .onChange((val: string) => {
               this.updateQuery(val);
             })
-
-          if (this.hiddenFileCount > 0) {
-            Button(
-              this.showHiddenFiles
-                ? $r('app.string.files_hide_dotfiles')
-                : $r('app.string.files_show_dotfiles', this.hiddenFileCount),
-              { type: ButtonType.Capsule, stateEffect: true }
-            )
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.showHiddenFiles ? this.store.palette.accentPrimary : this.store.palette.fgSecondary,
-                  this.showHiddenFiles ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
-                )
-              )
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-              .onClick(() => {
-                this.showHiddenFiles = !this.showHiddenFiles;
-              })
-          }
         }
         .width('100%')
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
@@ -2115,109 +2586,125 @@ export struct OrbitScopedFilesTabView {
 
         // Minimalist inline directory breadcrumb trail in Browse Mode (parity with DirectoryBrowserSheet)
         if (!this.isSearching && (this.currentDir.length > 0 || this.files.length > 0)) {
-          Stack({ alignContent: Alignment.End }) {
-            Scroll(this.filesBreadcrumbScroller) {
-              Row({ space: 4 }) {
-                if (this.currentDir.length === 0) {
-                  Text(
-                    this.tab.cwd !== null && this.tab.cwd.length > 0
-                      ? basenameOfPath(this.tab.cwd)
-                      : $r('app.string.files_root_dir')
-                  )
-                    .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
-                    .maxLines(1)
-                    .padding({ left: 2, right: 2 })
-                } else {
-                  Button(
-                    this.tab.cwd !== null && this.tab.cwd.length > 0
-                      ? basenameOfPath(this.tab.cwd)
-                      : $r('app.string.files_root_dir'),
-                    { type: ButtonType.Normal, stateEffect: true }
-                  )
-                    .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, Color.Transparent))
-                    .height(32)
-                    .padding({ left: 4, right: 4 })
-                    .borderRadius(OrbitTokens.RADIUS_SM)
-                    .onClick(() => {
-                      this.navigateToDirectory('');
-                    })
-                }
-
-                ForEach(
-                  this.breadcrumbSegments,
-                  (seg: string, idx: number) => {
-                    Row({ space: 4 }) {
-                      Text('/')
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                        .opacity(0.55)
-                      if (idx === this.breadcrumbSegments.length - 1) {
-                        Text(seg)
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
-                          .maxLines(1)
-                          .padding({ left: 2, right: 2 })
-                      } else {
-                        Button(seg, { type: ButtonType.Normal, stateEffect: true })
-                          .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, Color.Transparent))
-                          .height(32)
-                          .padding({ left: 4, right: 4 })
-                          .borderRadius(OrbitTokens.RADIUS_SM)
-                          .onClick(() => {
-                            this.navigateToDirectory(this.breadcrumbPrefixAt(idx));
-                          })
-                      }
-                    }
-                    .alignItems(VerticalAlign.Center)
-                  },
-                  (seg: string, idx: number): string => `crumb_${idx}_${seg}`
+          Scroll(this.filesBreadcrumbScroller) {
+            Row({ space: 4 }) {
+              if (this.currentDir.length === 0) {
+                Text(
+                  this.tab.cwd !== null && this.tab.cwd.length > 0
+                    ? basenameOfPath(this.tab.cwd)
+                    : $r('app.string.files_root_dir')
                 )
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                  .maxLines(1)
+                  .padding({ left: 0, right: 2, top: 6, bottom: 6 })
+              } else {
+                Button(
+                  this.tab.cwd !== null && this.tab.cwd.length > 0
+                    ? basenameOfPath(this.tab.cwd)
+                    : $r('app.string.files_root_dir'),
+                  { type: ButtonType.Normal, stateEffect: true }
+                )
+                  .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, Color.Transparent))
+                  .constraintSize({ minWidth: 32, minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: 6, right: 6, top: 6, bottom: 6 })
+                  .margin({ left: -6 })
+                  .borderRadius(OrbitTokens.RADIUS_SM)
+                  .onClick(() => {
+                    this.navigateToDirectory('');
+                  })
               }
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_LG })
-              .alignItems(VerticalAlign.Center)
-            }
-            .align(Alignment.Start)
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
-            .width('100%')
-            .constraintSize({ minHeight: 32 })
-            .onAreaChange(() => {
-              this.filesBreadcrumbScroller.scrollEdge(Edge.End);
-            })
 
-            Row()
-              .width(16)
-              .height(32)
-              .hitTestBehavior(HitTestMode.None)
-              .linearGradient({
-                angle: 90,
-                colors: [
-                  [$r('app.color.orbit_surface_base_transparent'), 0.0],
-                  [this.store.palette.canvas, 1.0]
-                ]
-              })
+              ForEach(
+                this.breadcrumbSegments,
+                (seg: string, idx: number) => {
+                  Row({ space: 4 }) {
+                    Text('/')
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                      .opacity(0.55)
+                    if (idx === this.breadcrumbSegments.length - 1) {
+                      Text(seg)
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                        .maxLines(1)
+                        .padding({ left: 2, right: 2, top: 6, bottom: 6 })
+                    } else {
+                      Button(seg, { type: ButtonType.Normal, stateEffect: true })
+                        .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, Color.Transparent))
+                        .constraintSize({ minWidth: 32, minHeight: OrbitTokens.HIT_COMPACT })
+                        .padding({ left: 6, right: 6, top: 6, bottom: 6 })
+                        .borderRadius(OrbitTokens.RADIUS_SM)
+                        .onClick(() => {
+                          this.navigateToDirectory(this.breadcrumbPrefixAt(idx));
+                        })
+                    }
+                  }
+                  .alignItems(VerticalAlign.Center)
+                },
+                (seg: string, idx: number): string => `crumb_${idx}_${seg}`
+              )
+            }
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_LG })
+            .alignItems(VerticalAlign.Center)
+            .onAreaChange((_oldArea: Area, newArea: Area): void => {
+              const newW = Number(newArea.width);
+              if (
+                Number.isFinite(newW) &&
+                newW > 0 &&
+                (this.currentDir !== this.lastAutoScrolledBreadcrumbDir ||
+                  Math.abs(newW - this.lastBreadcrumbRowWidthVp) >= 2)
+              ) {
+                this.lastAutoScrolledBreadcrumbDir = this.currentDir;
+                this.lastBreadcrumbRowWidthVp = newW;
+                try {
+                  this.filesBreadcrumbScroller.scrollEdge(Edge.End);
+                } catch (_err) {
+                  // Ignore if breadcrumb Scroll is not mounted.
+                }
+              }
+            })
           }
+          .align(Alignment.Start)
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(16) })
           .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .onTouch((event: TouchEvent): void => {
+            handleOrbitHorizontalScrollTouch(event, this.filesBreadcrumbScroller);
+          })
+          .onWillScroll(
+            (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+              handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.filesBreadcrumbScroller);
+            }
+          )
+          .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+            handleOrbitHorizontalDidScroll(xOffset, scrollState);
+          })
         }
 
         if (this.isSearching) {
           // Search Results Mode across entire workspace
           Row({ space: OrbitTokens.SPACE_XS }) {
-            Text($r('app.string.files_search_count', this.allSearchMatches.length))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            Text($r('app.string.files_search_count', this.allSearchMatchRows.length))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .fontFeature('"tnum" 1')
               .layoutWeight(1)
           }
           .width('100%')
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
-          if (this.allSearchMatches.length === 0) {
+          if (this.allSearchMatchRows.length === 0) {
             Column({ space: OrbitTokens.SPACE_SM }) {
               Blank()
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_search'),
-                iconSize: 26,
-                iconColor: this.store.palette.fgMuted
-              })
+              SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                .fontSize(26)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.fgMuted])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+                .accessibilityLevel('no')
               Text($r('app.string.files_no_search_matches'))
-                .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+                .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
               Blank()
             }
             .width('100%')
@@ -2225,24 +2712,24 @@ export struct OrbitScopedFilesTabView {
             .alignItems(HorizontalAlign.Center)
           } else {
             List({ space: OrbitTokens.SPACE_XS, scroller: this.listScroller }) {
-              Repeat<string>(this.allSearchMatches)
-                .each((ri: RepeatItem<string>) => {
+              Repeat<OrbitFileSearchRowVm>(this.allSearchMatchRows)
+                .each((ri: RepeatItem<OrbitFileSearchRowVm>) => {
                   ListItem() {
                     Button({ type: ButtonType.Normal, stateEffect: true }) {
                       Row({ space: OrbitTokens.SPACE_SM }) {
                         OrbitIcon({
-                          icon: resolveSemanticFileSymbol(basenameOfPath(ri.item)),
+                          icon: ri.item.icon,
                           iconSize: 15,
-                          iconColor: this.store.palette.iconSecondary
+                          iconColor: ORBIT_COLOR.iconSecondary
                         })
                         Column({ space: 2 }) {
-                          Text(basenameOfPath(ri.item))
-                            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+                          Text(ri.item.basename)
+                            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          if (ri.item.indexOf('/') >= 0) {
-                            Text(middleEllipsizePath(ri.item, 44))
-                              .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                          if (ri.item.hasSlash) {
+                            Text(ri.item.displayPath)
+                              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
                           }
@@ -2257,15 +2744,16 @@ export struct OrbitScopedFilesTabView {
                     .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
                     .borderRadius(OrbitTokens.RADIUS_MD)
-                    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                    .attributeModifier(orbitSurface(ORBIT_COLOR.listCard, ORBIT_COLOR.hairline, OrbitTokens.HAIRLINE))
+                    .accessibilityGroup(true)
                     .onClick(() => {
                       dismissHarmonyKeyboard(this.getUIContext());
-                      this.setActivePreviewPath(ri.item);
+                      this.setActivePreviewPath(ri.item.path);
                     })
                   }
                 })
-                .key((p: string): string => `sf_search_${p}`)
-                .virtualScroll({ totalCount: this.allSearchMatches.length })
+                .key((row: OrbitFileSearchRowVm): string => row.key)
+                .virtualScroll({ totalCount: this.allSearchMatchRows.length })
             }
             .width('100%')
             .layoutWeight(1)
@@ -2273,27 +2761,43 @@ export struct OrbitScopedFilesTabView {
             .padding({
               left: OrbitTokens.SPACE_MD,
               right: OrbitTokens.SPACE_MD,
-              bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+              bottom: this.store.keyboardHeightVp > 0
+                ? OrbitTokens.SPACE_MD
+                : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
             })
             .scrollBar(BarState.Auto)
             .edgeEffect(EdgeEffect.None)
             .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+            .onWillScroll(
+              (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+                if (
+                  (this.store.shellStore.isTextInputFocused || this.store.keyboardHeightVp > 0) &&
+                  isUserInitiatedScrollSource(scrollSource) &&
+                  Math.abs(scrollOffset) > 1
+                ) {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                }
+              }
+            )
           }
         } else if (this.allDirectoryEntries.length === 0) {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_folder'),
-              iconSize: 26,
-              iconColor: this.store.palette.fgMuted
-            })
+            SymbolGlyph($r('sys.symbol.folder'))
+              .fontSize(26)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.fgMuted])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+              .accessibilityLevel('no')
             Text($r('app.string.files_empty_indexed'))
-              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+              .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
             if (this.currentDir.length > 0) {
               Button($r('app.string.files_up_one_level'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
+                .attributeModifier(orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft))
                 .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                 .onClick(() => {
                   this.navigateUpDirectory();
                 })
@@ -2310,13 +2814,16 @@ export struct OrbitScopedFilesTabView {
               ListItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Row({ space: OrbitTokens.SPACE_SM }) {
-                    OrbitIcon({
-                      icon: $r('app.media.ic_lucide_chevron_left'),
-                      iconSize: 15,
-                      iconColor: this.store.palette.accentPrimary
-                    })
+                    SymbolGlyph($r('sys.symbol.chevron_left'))
+                      .fontSize(15)
+                      .minFontScale(1)
+                      .maxFontScale(1)
+                      .fontColor([ORBIT_COLOR.accentPrimary])
+                      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                      .flexShrink(0)
+                      .accessibilityLevel('no')
                     Text($r('app.string.files_up_one_level'))
-                      .attributeModifier(orbitTextSubhead(this.store.palette.accentPrimary, FontWeight.Medium))
+                      .attributeModifier(orbitTextSubhead(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
                       .layoutWeight(1)
                   }
                   .width('100%')
@@ -2326,7 +2833,8 @@ export struct OrbitScopedFilesTabView {
                 .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .backgroundColor(this.store.palette.subtleSurface)
+                .backgroundColor(ORBIT_COLOR.subtleSurface)
+                .accessibilityGroup(true)
                 .onClick(() => {
                   this.navigateUpDirectory();
                 })
@@ -2338,19 +2846,26 @@ export struct OrbitScopedFilesTabView {
                 ListItem() {
                   Button({ type: ButtonType.Normal, stateEffect: true }) {
                     Row({ space: OrbitTokens.SPACE_SM }) {
-                      OrbitIcon({
-                        icon: ri.item.isDir
-                          ? $r('app.media.ic_lucide_folder')
-                          : resolveSemanticFileSymbol(ri.item.name),
-                        iconSize: 16,
-                        iconColor: ri.item.isDir
-                          ? this.store.palette.accentPrimary
-                          : this.store.palette.iconSecondary
-                      })
+                      if (ri.item.isDir) {
+                        SymbolGlyph($r('sys.symbol.folder'))
+                          .fontSize(16)
+                          .minFontScale(1)
+                          .maxFontScale(1)
+                          .fontColor([ORBIT_COLOR.accentPrimary])
+                          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                          .flexShrink(0)
+                          .accessibilityLevel('no')
+                      } else {
+                        OrbitIcon({
+                          icon: ri.item.icon,
+                          iconSize: 16,
+                          iconColor: ORBIT_COLOR.iconSecondary
+                        })
+                      }
                       Text(ri.item.name)
                         .attributeModifier(
                           orbitTextSubhead(
-                            this.store.palette.fgPrimary,
+                            ORBIT_COLOR.fgPrimary,
                             ri.item.isDir ? FontWeight.Medium : FontWeight.Normal
                           )
                         )
@@ -2359,12 +2874,16 @@ export struct OrbitScopedFilesTabView {
                         .layoutWeight(1)
                       if (ri.item.isDir) {
                         Text(`${ri.item.childFileCount}`)
-                          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                        OrbitIcon({
-                          icon: $r('app.media.ic_lucide_chevron_right'),
-                          iconSize: 14,
-                          iconColor: this.store.palette.fgMuted
-                        })
+                          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                          .fontFeature('"tnum" 1')
+                        SymbolGlyph($r('sys.symbol.chevron_right'))
+                          .fontSize(14)
+                          .minFontScale(1)
+                          .maxFontScale(1)
+                          .fontColor([ORBIT_COLOR.fgMuted])
+                          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                          .flexShrink(0)
+                          .accessibilityLevel('no')
                       }
                     }
                     .width('100%')
@@ -2374,7 +2893,8 @@ export struct OrbitScopedFilesTabView {
                   .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                   .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
                   .borderRadius(OrbitTokens.RADIUS_MD)
-                  .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                  .attributeModifier(orbitSurface(ORBIT_COLOR.listCard, ORBIT_COLOR.hairline, OrbitTokens.HAIRLINE))
+                  .accessibilityGroup(true)
                   .onClick(() => {
                     dismissHarmonyKeyboard(this.getUIContext());
                     if (ri.item.isDir) {
@@ -2394,16 +2914,29 @@ export struct OrbitScopedFilesTabView {
           .padding({
             left: OrbitTokens.SPACE_MD,
             right: OrbitTokens.SPACE_MD,
-            bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+            bottom: this.store.keyboardHeightVp > 0
+              ? OrbitTokens.SPACE_MD
+              : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
           })
           .scrollBar(BarState.Auto)
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          .onWillScroll(
+            (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+              if (
+                (this.store.shellStore.isTextInputFocused || this.store.keyboardHeightVp > 0) &&
+                isUserInitiatedScrollSource(scrollSource) &&
+                Math.abs(scrollOffset) > 1
+              ) {
+                dismissHarmonyKeyboard(this.getUIContext());
+              }
+            }
+          )
         }
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(this.store.palette.canvas)
+      .backgroundColor(ORBIT_COLOR.canvas)
     }
   }
 }
@@ -2413,23 +2946,21 @@ export struct OrbitScopedFilesTabView {
  * Because `OrbitCodeLineItem.tokens` is `@Trace`, background on-demand page highlighting upgrades
  * visible rows in-place with zero `ListItem` teardown or scroll jump.
  */
+@ReusableV2
 @ComponentV2
 struct OrbitCodeLineRow {
   @Param @Require item: OrbitCodeLineItem;
   @Param focused: boolean = false;
   @Param lineDigits: number = 4;
   @Param isDark: boolean = false;
-  @Param fgPrimary: ResourceColor = '#14161D';
-  @Param fgMuted: ResourceColor = '#6E7487';
-  @Param accentPrimary: ResourceColor = '#14161D';
-  @Param accentPrimarySoft: ResourceColor = '#EFEFF4';
 
   private tokenColor(tok: HighlightedTokenDto): ResourceColor {
     if (this.isDark) {
-      return tok.fg_hex.length > 0 ? tok.fg_hex : this.fgPrimary;
+      return tok.fg_hex.length > 0 ? tok.fg_hex : ORBIT_COLOR.fgPrimary;
     }
-    const light = tok.light_fg_hex !== undefined && tok.light_fg_hex.length > 0 ? tok.light_fg_hex : tok.fg_hex;
-    return light.length > 0 ? light : this.fgPrimary;
+    return (tok.light_fg_hex !== undefined && tok.light_fg_hex.length > 0)
+      ? tok.light_fg_hex
+      : ORBIT_COLOR.fgPrimary;
   }
 
   build() {
@@ -2437,32 +2968,41 @@ struct OrbitCodeLineRow {
       Text(this.item.lineNumber.toString().padStart(this.lineDigits, ' '))
         .attributeModifier(
           orbitTextMono(
-            this.focused ? this.accentPrimary : this.fgMuted,
+            this.focused ? ORBIT_COLOR.accentPrimary : ORBIT_COLOR.fgSecondary,
             this.focused ? FontWeight.Medium : FontWeight.Normal
           )
         )
-        .width(this.lineDigits >= 5 ? 48 : 38)
+        .fontFeature('"tnum" 1')
+        .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+        .maxLines(1)
+        .constraintSize({ minWidth: this.lineDigits >= 6 ? 56 : (this.lineDigits >= 5 ? 48 : 38) })
+        .flexShrink(0)
         .textAlign(TextAlign.End)
       Text() {
         ForEach(
           this.item.tokens,
           (tok: HighlightedTokenDto) => {
             Span(tok.text)
-              .font(orbitSpanMonoFont(tok.bold ? FontWeight.Bold : FontWeight.Normal))
+              .font(orbitSpanMonoFont(tok.bold ? FontWeight.Bold : FontWeight.Normal, tok.italic))
               .fontColor(this.tokenColor(tok))
           },
           (tok: HighlightedTokenDto, tIdx: number): string =>
-            `${this.item.lineNumber}_${this.item.highlighted ? 1 : 0}_${tIdx}_${tok.text.length}`
+            `${this.item.lineNumber}_${this.item.highlighted ? 1 : 0}_${this.isDark ? 1 : 0}_${tIdx}_${tok.text.length}`
         )
       }
       .fontFamily(OrbitTokens.FAMILY_MONO)
+      .fontSize(OrbitTokens.FONT_META)
+      .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
       .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .ellipsisMode(EllipsisMode.END)
       .copyOption(CopyOptions.LocalDevice)
       .layoutWeight(1)
     }
     .width('100%')
     .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_MD, top: 1, bottom: 1 })
-    .backgroundColor(this.focused ? this.accentPrimarySoft : Color.Transparent)
+    .backgroundColor(this.focused ? ORBIT_COLOR.accentPrimarySoft : Color.Transparent)
     .alignItems(VerticalAlign.Top)
   }
 }
@@ -2833,7 +3373,7 @@ export struct OrbitScopedFileViewerTabView {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  private resolveHeaderMetaBadge(view: WorkspaceFileViewDto): string {
+  private resolveHeaderMetaBase(view: WorkspaceFileViewDto): string {
     const sizeStr = this.formatBytes(view.size_bytes);
     if (view.content_kind === 'image') {
       const mime = (view.mime_type ?? '').trim().toLowerCase();
@@ -2852,12 +3392,18 @@ export struct OrbitScopedFileViewerTabView {
       const label = (view.mime_type ?? view.content_kind).toUpperCase();
       return `${label} · ${sizeStr}`;
     }
-    const linesSuffix = this.totalLoadedLineCount > 0 ? ` · ${this.totalLoadedLineCount} 行` : '';
-    return `${view.language} · ${sizeStr}${linesSuffix}`;
+    return `${view.language} · ${sizeStr}`;
   }
 
-  private resolveImageDataUri(view: WorkspaceFileViewDto): string {
-    if (view.content_kind !== 'image' || view.truncated || view.content.length === 0) {
+  @Computed
+  get codeLineDigits(): number {
+    return this.totalLoadedLineCount >= 100000 ? 6 : (this.totalLoadedLineCount >= 10000 ? 5 : 4);
+  }
+
+  @Computed
+  get imageDataUri(): string {
+    const view = this.fileView;
+    if (view === null || view.content_kind !== 'image' || view.truncated || view.content.length === 0) {
       return '';
     }
     const mime = (view.mime_type !== null && view.mime_type.trim().length > 0)
@@ -2904,8 +3450,16 @@ export struct OrbitScopedFileViewerTabView {
   }
 
   private computedCodeContentWidthVp(): number {
-    const needed = Math.round(this.codeMaxLineChars * 7.6 + 76);
-    return Math.max(this.codeViewportWidthVp, Math.min(2600, needed));
+    const scale = resolveActiveMonoFontScale(this.getUIContext());
+    const gutterVp = (this.codeLineDigits * 8 + 14) * scale;
+    const needed = Math.round(
+      this.codeMaxLineChars * 8.0 * scale +
+      gutterVp +
+      OrbitTokens.SPACE_SM * 2 +
+      OrbitTokens.SPACE_MD +
+      24
+    );
+    return Math.max(this.codeViewportWidthVp, Math.min(MAX_CODE_CONTENT_WIDTH_VP, needed));
   }
 
   private get canLoadNextChunk(): boolean {
@@ -3008,9 +3562,13 @@ export struct OrbitScopedFileViewerTabView {
       return;
     }
     if (this.fileView.language.toLowerCase() !== 'markdown') {
+      const prevCount = this.totalLoadedLineCount;
       const nextCount = this.codeDataSource.appendMergedContent(this.fileView.content);
       this.totalLoadedLineCount = nextCount;
       this.codeMaxLineChars = this.codeDataSource.maxLineChars;
+      if (nextCount > prevCount) {
+        this.scheduleWindowHighlight(Math.max(0, prevCount - 1), Math.min(nextCount - 1, prevCount + 80));
+      }
     }
   }
 
@@ -3020,16 +3578,19 @@ export struct OrbitScopedFileViewerTabView {
       Row({ space: OrbitTokens.SPACE_SM }) {
         if (this.inPlaceBackMode) {
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_chevron_left'),
-              iconSize: 16,
-              iconColor: this.store.palette.iconPrimary
-            })
+            SymbolGlyph($r('sys.symbol.chevron_left'))
+              .fontSize(16)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.iconPrimary])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+              .accessibilityLevel('no')
           }
           .width(OrbitTokens.HIT_COMPACT)
           .height(OrbitTokens.HIT_COMPACT)
           .padding(0)
-          .backgroundColor(this.store.palette.subtleSurface)
+          .backgroundColor(ORBIT_COLOR.subtleSurface)
           .accessibilityText($r('app.string.files_back_to_list'))
           .onClick(() => {
             this.navigateBackToFilesList();
@@ -3038,17 +3599,36 @@ export struct OrbitScopedFileViewerTabView {
 
         Column({ space: 2 }) {
           Text(this.tab.path !== null && this.tab.path.length > 0 ? basenameOfPath(this.tab.path) : this.tab.title)
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(
-            this.isTargetReady && this.fileView !== null
-              ? this.resolveHeaderMetaBadge(this.fileView)
-              : (this.tab.path !== null ? middleEllipsizePath(this.tab.path, 48) : '')
-          )
-            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.isTargetReady && this.fileView !== null) {
+            if (this.fileView.content_kind === 'text' && this.totalLoadedLineCount > 0) {
+              Text() {
+                Span(`${this.resolveHeaderMetaBase(this.fileView)} · `)
+                  .font(orbitSpanMonoFont())
+                  .fontColor(ORBIT_COLOR.fgMuted)
+                Span($r('app.string.code_block_line_count', this.totalLoadedLineCount))
+                  .font(orbitSpanMonoFont())
+                  .fontColor(ORBIT_COLOR.fgMuted)
+              }
+                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                .fontFeature('"tnum" 1')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            } else {
+              Text(this.resolveHeaderMetaBase(this.fileView))
+                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                .fontFeature('"tnum" 1')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          } else {
+            Text(this.tab.path !== null ? middleEllipsizePath(this.tab.path, 48) : '')
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -3060,7 +3640,7 @@ export struct OrbitScopedFileViewerTabView {
       // Relative directory path subtitle (only when header meta badge is shown so path is never duplicated)
       if (this.isTargetReady && this.fileView !== null && this.tab.path !== null && this.tab.path.indexOf('/') >= 0) {
         Text(middleEllipsizePath(this.tab.path, 52))
-          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
@@ -3083,7 +3663,7 @@ export struct OrbitScopedFileViewerTabView {
         Column() {
           Blank()
           Text($r('app.string.files_unavailable_scope'))
-            .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+            .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
           Blank()
         }
         .width('100%')
@@ -3092,42 +3672,49 @@ export struct OrbitScopedFileViewerTabView {
       } else if (this.fileView.content_kind === 'image') {
         // Real inline image preview + tap to open pinch-to-zoom Lightbox (BUG-008)
         Column({ space: OrbitTokens.SPACE_MD }) {
-          if (this.resolveImageDataUri(this.fileView).length > 0) {
+          if (this.imageDataUri.length > 0) {
             Column({ space: OrbitTokens.SPACE_SM }) {
-              Image(this.resolveImageDataUri(this.fileView))
+              Image(this.imageDataUri)
                 .objectFit(ImageFit.Contain)
                 .width('100%')
                 .layoutWeight(1)
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .backgroundColor(this.store.palette.recessed)
+                .backgroundColor(ORBIT_COLOR.recessed)
+                .accessibilityText($r('app.string.files_image_tap_lightbox'))
                 .onClick(() => {
-                  if (this.fileView !== null) {
-                    const uri = this.resolveImageDataUri(this.fileView);
-                    if (uri.length > 0) {
-                      this.store.openImageViewerModal(uri, basenameOfPath(this.fileView.path));
-                    }
+                  if (this.fileView !== null && this.imageDataUri.length > 0) {
+                    this.store.openImageViewerModal(this.imageDataUri, basenameOfPath(this.fileView.path));
                   }
                 })
 
               Text($r('app.string.files_image_tap_lightbox'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
             }
             .width('100%')
             .layoutWeight(1)
-            .padding(OrbitTokens.SPACE_MD)
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_MD,
+              bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+            })
             .alignItems(HorizontalAlign.Center)
           } else {
             Column({ space: OrbitTokens.SPACE_SM }) {
               Blank()
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_file_image'),
-                iconSize: 32,
-                iconColor: this.store.palette.fgMuted
-              })
+              SymbolGlyph($r('sys.symbol.picture'))
+                .fontSize(32)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.fgMuted])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+                .accessibilityLevel('no')
               Text(`${basenameOfPath(this.fileView.path)} · ${this.formatBytes(this.fileView.size_bytes)}`)
-                .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+                .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
+                .fontFeature('"tnum" 1')
               Text($r('app.string.files_image_too_large'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
               Blank()
             }
             .width('100%')
@@ -3143,10 +3730,11 @@ export struct OrbitScopedFileViewerTabView {
           OrbitIcon({
             icon: resolveSemanticFileSymbol(basenameOfPath(this.fileView.path)),
             iconSize: 28,
-            iconColor: this.store.palette.fgMuted
+            iconColor: ORBIT_COLOR.fgMuted
           })
           Text(`${basenameOfPath(this.fileView.path)} · ${this.formatBytes(this.fileView.size_bytes)}`)
-            .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+            .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
+            .fontFeature('"tnum" 1')
           Blank()
         }
         .width('100%')
@@ -3177,6 +3765,17 @@ export struct OrbitScopedFileViewerTabView {
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+        .onWillScroll(
+          (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+            if (
+              (this.store.shellStore.isTextInputFocused || this.store.keyboardHeightVp > 0) &&
+              isUserInitiatedScrollSource(scrollSource) &&
+              Math.abs(yOffset) > 1
+            ) {
+              dismissHarmonyKeyboard(this.getUIContext());
+            }
+          }
+        )
         .onScrollEdge((side: Edge) => {
           if (side === Edge.Bottom && this.canLoadNextChunk) {
             void this.loadNextFileChunk();
@@ -3186,74 +3785,112 @@ export struct OrbitScopedFileViewerTabView {
         // Full-file virtualized LazyForEach code viewer:
         // zero "Load Full" / "Load Next Chunk" chrome — viewport syntax highlighting and >2 MiB
         // tail streaming happen transparently as the user scrolls.
-        Scroll(this.hCodeScroller) {
-          List({ space: 2, scroller: this.codeScroller }) {
-            LazyForEach(
-              this.codeDataSource,
-              (lineItem: OrbitCodeLineItem) => {
-                ListItem() {
-                  OrbitCodeLineRow({
-                    item: lineItem,
-                    focused: this.isFocusedCodeLine(lineItem.lineNumber),
-                    lineDigits: this.totalLoadedLineCount >= 10000 ? 5 : 4,
-                    isDark: this.store.palette.isDark,
-                    fgPrimary: this.store.palette.fgPrimary,
-                    fgMuted: this.store.palette.fgMuted,
-                    accentPrimary: this.store.palette.accentPrimary,
-                    accentPrimarySoft: this.store.palette.accentPrimarySoft
-                  })
-                }
-              },
-              (lineItem: OrbitCodeLineItem): string => lineItem.rowKey
-            )
+        // Outer Stack pins the vertical ScrollBar to the viewport right edge regardless of wide lines.
+        Stack({ alignContent: Alignment.TopEnd }) {
+          Scroll(this.hCodeScroller) {
+            List({ space: 2, scroller: this.codeScroller }) {
+              LazyForEach(
+                this.codeDataSource,
+                (lineItem: OrbitCodeLineItem) => {
+                  ListItem() {
+                    OrbitCodeLineRow({
+                      item: lineItem,
+                      focused: this.isFocusedCodeLine(lineItem.lineNumber),
+                      lineDigits: this.codeLineDigits,
+                      isDark: this.store.palette.isDark
+                    })
+                  }
+                },
+                (lineItem: OrbitCodeLineItem): string => lineItem.rowKey
+              )
 
-            if (this.loadingChunk) {
-              ListItem() {
-                Row() {
-                  OrbitSpinner({
-                    spinnerSize: 14,
-                    tone: 'secondary'
-                  })
+              if (this.loadingChunk) {
+                ListItem() {
+                  Row() {
+                    OrbitSpinner({
+                      spinnerSize: 14,
+                      tone: 'secondary'
+                    })
+                  }
+                  .width(this.codeViewportWidthVp)
+                  .padding({ top: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
+                  .justifyContent(FlexAlign.Center)
                 }
-                .width(this.codeViewportWidthVp)
-                .padding({ top: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
-                .justifyContent(FlexAlign.Center)
               }
             }
+            .width(this.computedCodeContentWidthVp())
+            .height('100%')
+            .cachedCount(16)
+            .contentStartOffset(OrbitTokens.SPACE_SM)
+            .contentEndOffset(Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp))
+            .backgroundColor(ORBIT_COLOR.code)
+            .scrollBar(BarState.Off)
+            .edgeEffect(EdgeEffect.None)
+            .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+            .onWillScroll(
+              (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+                if (
+                  (this.store.shellStore.isTextInputFocused || this.store.keyboardHeightVp > 0) &&
+                  isUserInitiatedScrollSource(scrollSource) &&
+                  Math.abs(scrollOffset) > 1
+                ) {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                }
+              }
+            )
+            .onScrollIndex((first: number, last: number) => {
+              this.codeDataSource.pruneDistantItemCache(first, last, 320);
+              this.scheduleWindowHighlight(first - 40, last + 80);
+              if (this.canLoadNextChunk && last >= this.totalLoadedLineCount - 80) {
+                void this.loadNextFileChunk();
+              }
+            })
           }
-          .width(this.computedCodeContentWidthVp())
-          .height('100%')
-          .cachedCount(16)
-          .contentStartOffset(OrbitTokens.SPACE_SM)
-          .contentEndOffset(Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp))
-          .backgroundColor(this.store.palette.code)
+          .align(Alignment.TopStart)
+          .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.None)
-          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-          .onScrollIndex((first: number, last: number) => {
-            this.codeDataSource.pruneDistantItemCache(first, last, 320);
-            this.scheduleWindowHighlight(first - 40, last + 80);
-            if (this.canLoadNextChunk && last >= this.totalLoadedLineCount - 80) {
-              void this.loadNextFileChunk();
+          .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(16) })
+          .width('100%')
+          .height('100%')
+          .backgroundColor(ORBIT_COLOR.code)
+          .onTouch((event: TouchEvent): void => {
+            handleOrbitHorizontalScrollTouch(event, this.hCodeScroller);
+          })
+          .onWillScroll(
+            (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+              handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.hCodeScroller);
+            }
+          )
+          .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+            handleOrbitHorizontalDidScroll(xOffset, scrollState);
+          })
+          .onAreaChange((_oldArea: Area, newArea: Area): void => {
+            const w = Number(newArea.width);
+            if (Number.isFinite(w) && w > 120 && Math.abs(w - this.codeViewportWidthVp) >= 4) {
+              this.codeViewportWidthVp = w;
             }
           })
+
+          ScrollBar({
+            scroller: this.codeScroller,
+            direction: ScrollBarDirection.Vertical,
+            state: BarState.Auto
+          })
+            .height('100%')
+            .padding({
+              top: OrbitTokens.SPACE_SM,
+              bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+            })
+            .position({ right: 0, top: 0 })
+            .zIndex(2)
         }
-        .align(Alignment.TopStart)
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Auto)
         .width('100%')
         .layoutWeight(1)
-        .backgroundColor(this.store.palette.code)
-        .onAreaChange((_oldArea: Area, newArea: Area) => {
-          const w = Number(newArea.width);
-          if (w > 120 && Math.abs(w - this.codeViewportWidthVp) >= 4) {
-            this.codeViewportWidthVp = w;
-          }
-        })
+        .backgroundColor(ORBIT_COLOR.code)
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    .backgroundColor(ORBIT_COLOR.canvas)
   }
 }

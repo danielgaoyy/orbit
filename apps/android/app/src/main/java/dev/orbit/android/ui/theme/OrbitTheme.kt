@@ -1,43 +1,52 @@
 package dev.orbit.android.ui.theme
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
-import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material.icons.outlined.DataObject
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Storage
-import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,16 +67,34 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import dev.orbit.android.ui.shell.OrbitDrawerGestureArbitration
+import dev.orbit.android.ui.shell.OrbitDrawerPanLock
+import kotlin.math.abs
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
 
 enum class OrbitAppearanceMode(
@@ -212,6 +239,400 @@ object OrbitRadius {
     val composer = 20.dp
 }
 
+/**
+ * Shared floating top-bar & menu geometry aligned 0dp between main header and sidebar search row.
+ */
+object OrbitChromeTokens {
+    val TopBarHeight = 48.dp        // shared 0dp-aligned bar height (main header & sidebar search row!)
+    val TopBarVerticalPadding = 6.dp
+    val TopBarTotalHeight = 60.dp   // 48 + 6*2
+    val ChromeButtonVisualSize = 40.dp
+    val ChromeButtonHitTarget = 48.dp // Material 3 48dp touch target
+    val MenuMinRowHeight = 48.dp
+    val MenuRowVerticalPadding = 10.dp
+}
+
+/**
+ * Token-counted horizontal scroll lock coordinating nested scrollable regions
+ * (code blocks, tables, diffs, chip strips) with `ModalNavigationDrawer` gestures.
+ */
+@Stable
+class OrbitDrawerGestureLockState {
+    private var nextToken: Int = 1
+    private val activeTokens = HashSet<Int>()
+    private var locked by mutableStateOf(false)
+
+    val isLockedByHorizontalScroll: Boolean
+        get() = locked
+
+    fun acquireLock(): Int {
+        var candidate = nextToken
+        while (candidate <= 0 || activeTokens.contains(candidate)) {
+            candidate = if (candidate == Int.MAX_VALUE) 1 else candidate + 1
+        }
+        nextToken = if (candidate == Int.MAX_VALUE) 1 else candidate + 1
+        activeTokens.add(candidate)
+        if (!locked) {
+            locked = true
+        }
+        return candidate
+    }
+
+    fun releaseLock(token: Int) {
+        if (token > 0 && activeTokens.remove(token) && activeTokens.isEmpty() && locked) {
+            locked = false
+        }
+    }
+
+    fun clearAllLocks() {
+        if (activeTokens.isNotEmpty()) {
+            activeTokens.clear()
+        }
+        if (locked) {
+            locked = false
+        }
+    }
+}
+
+val LocalOrbitDrawerGestureLock = staticCompositionLocalOf<OrbitDrawerGestureLockState?> { null }
+
+/**
+ * Observes raw pointer events at [PointerEventPass.Initial] without consuming them and
+ * updates [LocalOrbitDrawerGestureLock] via [OrbitDrawerGestureArbitration] so mid-scroll
+ * pans and reversals never accidentally open or close the navigation drawer.
+ */
+fun Modifier.orbitHorizontalScrollDrawerArbitration(
+    scrollState: ScrollState,
+    isForDrawerClose: Boolean = false,
+): Modifier = this.then(
+    OrbitDrawerArbitrationElement(
+        scrollState = scrollState,
+        lazyListState = null,
+        isForDrawerClose = isForDrawerClose,
+    ),
+)
+
+/**
+ * Observes raw pointer events at [PointerEventPass.Initial] without consuming them and
+ * updates [LocalOrbitDrawerGestureLock] via [OrbitDrawerGestureArbitration] for a [LazyListState].
+ */
+fun Modifier.orbitHorizontalScrollDrawerArbitration(
+    lazyListState: LazyListState,
+    isForDrawerClose: Boolean = false,
+): Modifier = this.then(
+    OrbitDrawerArbitrationElement(
+        scrollState = null,
+        lazyListState = lazyListState,
+        isForDrawerClose = isForDrawerClose,
+    ),
+)
+
+private data class OrbitDrawerArbitrationElement(
+    val scrollState: ScrollState?,
+    val lazyListState: LazyListState?,
+    val isForDrawerClose: Boolean,
+) : ModifierNodeElement<OrbitDrawerArbitrationNode>() {
+    override fun create(): OrbitDrawerArbitrationNode = OrbitDrawerArbitrationNode(
+        scrollState = scrollState,
+        lazyListState = lazyListState,
+        isForDrawerClose = isForDrawerClose,
+    )
+
+    override fun update(node: OrbitDrawerArbitrationNode) {
+        val stateChanged = node.scrollState !== scrollState ||
+            node.lazyListState !== lazyListState ||
+            node.isForDrawerClose != isForDrawerClose
+        node.scrollState = scrollState
+        node.lazyListState = lazyListState
+        node.isForDrawerClose = isForDrawerClose
+        if (stateChanged) {
+            node.resetGesture()
+        }
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "orbitHorizontalScrollDrawerArbitration"
+        properties["isForDrawerClose"] = isForDrawerClose
+    }
+}
+
+private class OrbitDrawerArbitrationNode(
+    var scrollState: ScrollState?,
+    var lazyListState: LazyListState?,
+    var isForDrawerClose: Boolean,
+) : Modifier.Node(), PointerInputModifierNode, CompositionLocalConsumerModifierNode {
+    private var activeLockOwner: OrbitDrawerGestureLockState? = null
+    private var activeLockToken: Int = 0
+    private var trackingGesture: Boolean = false
+    private var primaryPointerId: Long = -1L
+    private var startX: Float = 0f
+    private var startY: Float = 0f
+    private var decision: OrbitDrawerPanLock = OrbitDrawerPanLock.UNDECIDED
+
+    private fun hasHorizontalScrollRange(): Boolean {
+        val s = scrollState
+        if (s != null) {
+            return s.maxValue in 1 until Int.MAX_VALUE
+        }
+        val l = lazyListState
+        if (l != null) {
+            return l.canScrollForward || l.canScrollBackward
+        }
+        return false
+    }
+
+    private fun edgeScrollOffsetPx(): Float {
+        val s = scrollState
+        if (s != null) {
+            return if (isForDrawerClose) {
+                (s.maxValue - s.value).coerceAtLeast(0).toFloat()
+            } else {
+                s.value.toFloat()
+            }
+        }
+        val l = lazyListState
+        if (l != null) {
+            return if (isForDrawerClose) {
+                if (l.canScrollForward) 100f else 0f
+            } else {
+                if (l.firstVisibleItemIndex > 0) 100f else l.firstVisibleItemScrollOffset.toFloat()
+            }
+        }
+        return 0f
+    }
+
+    private fun acquireLock(lockState: OrbitDrawerGestureLockState) {
+        if (activeLockOwner === lockState && activeLockToken > 0) return
+        releaseActiveLock()
+        activeLockOwner = lockState
+        activeLockToken = lockState.acquireLock()
+    }
+
+    private fun releaseActiveLock() {
+        val owner = activeLockOwner
+        val token = activeLockToken
+        activeLockOwner = null
+        activeLockToken = 0
+        if (owner != null && token > 0) {
+            owner.releaseLock(token)
+        }
+    }
+
+    fun resetGesture() {
+        trackingGesture = false
+        primaryPointerId = -1L
+        decision = OrbitDrawerPanLock.UNDECIDED
+        releaseActiveLock()
+    }
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (pass != PointerEventPass.Initial) return
+        val lockState = currentValueOf(LocalOrbitDrawerGestureLock)
+        if (lockState == null) {
+            if (trackingGesture || activeLockToken > 0) {
+                resetGesture()
+            }
+            return
+        }
+
+        val changes = pointerEvent.changes
+        var firstPressed: PointerInputChange? = null
+        var primaryChange: PointerInputChange? = null
+        for (i in changes.indices) {
+            val change = changes[i]
+            if (change.pressed) {
+                if (firstPressed == null) {
+                    firstPressed = change
+                }
+                if (trackingGesture && change.id.value == primaryPointerId) {
+                    primaryChange = change
+                }
+            }
+        }
+
+        if (firstPressed == null) {
+            if (trackingGesture || activeLockToken > 0) {
+                resetGesture()
+            }
+            return
+        }
+
+        if (!trackingGesture) {
+            trackingGesture = true
+            primaryPointerId = firstPressed.id.value
+            startX = firstPressed.position.x
+            startY = firstPressed.position.y
+            if (
+                hasHorizontalScrollRange() &&
+                edgeScrollOffsetPx() > OrbitDrawerGestureArbitration.LEFT_EDGE_EPSILON_PX
+            ) {
+                decision = OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL
+                acquireLock(lockState)
+            } else {
+                decision = OrbitDrawerPanLock.UNDECIDED
+            }
+            return
+        }
+
+        if (decision != OrbitDrawerPanLock.UNDECIDED) {
+            if (decision == OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL) {
+                acquireLock(lockState)
+            }
+            return
+        }
+
+        val active = primaryChange ?: firstPressed.also {
+            primaryPointerId = it.id.value
+            startX = it.position.x
+            startY = it.position.y
+        }
+        val dx = active.position.x - startX
+        val dy = active.position.y - startY
+        val slopPx = (currentValueOf(LocalViewConfiguration).touchSlop * 0.5f).coerceAtLeast(1f)
+        if (abs(dx) < slopPx && abs(dy) < slopPx) return
+
+        val isRtl = currentValueOf(LocalLayoutDirection) == LayoutDirection.Rtl
+        val currentHasRange = hasHorizontalScrollRange()
+        val currentEdgeOffset = edgeScrollOffsetPx()
+        decision = if (isForDrawerClose) {
+            OrbitDrawerGestureArbitration.evaluateCloseStart(
+                hasHorizontalScrollRange = currentHasRange,
+                trailingScrollOffsetPx = currentEdgeOffset,
+                dx = dx,
+                dy = dy,
+                isRtl = isRtl,
+            )
+        } else {
+            OrbitDrawerGestureArbitration.evaluateOpenStart(
+                hasHorizontalScrollRange = currentHasRange,
+                leadingScrollOffsetPx = currentEdgeOffset,
+                dx = dx,
+                dy = dy,
+                isRtl = isRtl,
+            )
+        }
+        if (decision == OrbitDrawerPanLock.LOCK_TO_HORIZONTAL_SCROLL) {
+            acquireLock(lockState)
+        }
+    }
+
+    override fun onCancelPointerInput() {
+        resetGesture()
+    }
+
+    override fun onDetach() {
+        resetGesture()
+    }
+}
+
+private val OrbitFloatingButtonRipple = ripple(bounded = true)
+
+/**
+ * Multi-stop canvas gradient fade veil beneath floating top-bar chrome (zero hit interception).
+ */
+@Composable
+fun OrbitHeaderFeatherVeil(
+    height: Dp = OrbitChromeTokens.TopBarTotalHeight + 14.dp,
+    modifier: Modifier = Modifier,
+) {
+    val canvas = OrbitTheme.colors.canvas
+    val veilBrush = remember(canvas) {
+        Brush.verticalGradient(
+            0.00f to canvas,
+            0.42f to canvas.copy(alpha = 0.96f),
+            0.68f to canvas.copy(alpha = 0.72f),
+            0.86f to canvas.copy(alpha = 0.28f),
+            1.00f to canvas.copy(alpha = 0.00f),
+        )
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .background(veilBrush),
+    )
+}
+
+/**
+ * Floating circular top-bar icon button (`40.dp` opaque hairline surface centered inside
+ * a full `48.dp` Material 3 touch target with bounded native circular ripple).
+ */
+@Composable
+fun OrbitFloatingHeaderIconButton(
+    onClick: () -> Unit,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+    badgeColor: Color? = null, // NEVER pass a badge dot on the ••• button for context occupancy!
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val containerColor = when {
+        active && colors.isDark -> colors.tonalContainerHigh
+        active -> colors.tonalContainer
+        else -> colors.elevated
+    }
+    val borderColor = if (active) colors.borderStrong else colors.borderDefault
+    val contentColor = if (enabled) colors.fgPrimary else colors.fgMuted.copy(alpha = 0.55f)
+    val shadowElevation = if (!enabled) 0.dp else if (colors.isDark) 1.dp else 2.dp
+
+    Box(
+        modifier = modifier
+            .size(OrbitChromeTokens.ChromeButtonHitTarget)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = contentDescription
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier.size(OrbitChromeTokens.ChromeButtonVisualSize),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                shape = CircleShape,
+                color = containerColor,
+                contentColor = contentColor,
+                border = BorderStroke(0.75.dp, borderColor),
+                shadowElevation = shadowElevation,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .indication(interactionSource, OrbitFloatingButtonRipple),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    content()
+                }
+            }
+            if (badgeColor != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 1.dp, end = 1.dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor, CircleShape)
+                        .border(1.5.dp, colors.canvas, CircleShape),
+                )
+            }
+        }
+    }
+}
+
 val LocalOrbitColors = staticCompositionLocalOf { GraphiteDarkOrbitColors }
 val LocalOrbitTypography = staticCompositionLocalOf { OrbitTypography }
 
@@ -236,6 +657,101 @@ private val OrbitMaterialTypography = Typography(
     labelSmall = OrbitTypography.meta,
 )
 
+/**
+ * Complete 36-slot Material 3 dark color scheme on the OKLCH 258° cool-slate neutral axis
+ * (zero translucent tonal containers, zero stock purple defaults, hoisted once).
+ */
+private val DarkOrbitM3ColorScheme: ColorScheme = darkColorScheme(
+    primary = GraphiteDarkOrbitColors.primary,
+    onPrimary = GraphiteDarkOrbitColors.onPrimary,
+    primaryContainer = GraphiteDarkOrbitColors.tonalContainer,
+    onPrimaryContainer = GraphiteDarkOrbitColors.fgPrimary,
+    inversePrimary = OrbitPalette.DarkInversePrimary,
+    secondary = GraphiteDarkOrbitColors.fgSecondary,
+    onSecondary = GraphiteDarkOrbitColors.onPrimary,
+    secondaryContainer = GraphiteDarkOrbitColors.tonalContainer,
+    onSecondaryContainer = GraphiteDarkOrbitColors.fgPrimary,
+    tertiary = OrbitPalette.DarkInkTertiaryAccent,
+    onTertiary = GraphiteDarkOrbitColors.onPrimary,
+    tertiaryContainer = GraphiteDarkOrbitColors.tonalContainerHigh,
+    onTertiaryContainer = GraphiteDarkOrbitColors.fgPrimary,
+    background = GraphiteDarkOrbitColors.canvas,
+    onBackground = GraphiteDarkOrbitColors.fgPrimary,
+    surface = GraphiteDarkOrbitColors.canvas,
+    onSurface = GraphiteDarkOrbitColors.fgPrimary,
+    surfaceVariant = GraphiteDarkOrbitColors.surfaceRecessed,
+    onSurfaceVariant = GraphiteDarkOrbitColors.fgSecondary,
+    surfaceTint = Color.Transparent,
+    inverseSurface = OrbitPalette.DarkInverseSurface,
+    inverseOnSurface = OrbitPalette.DarkInverseOnSurface,
+    error = GraphiteDarkOrbitColors.dangerRemoved,
+    onError = OrbitPalette.DarkOnDanger,
+    errorContainer = GraphiteDarkOrbitColors.dangerBg,
+    onErrorContainer = OrbitPalette.DarkOnDangerContainer,
+    outline = GraphiteDarkOrbitColors.borderDefault,
+    outlineVariant = GraphiteDarkOrbitColors.hairline,
+    scrim = GraphiteDarkOrbitColors.scrim,
+    surfaceDim = OrbitPalette.DarkSurfaceDim,
+    surfaceBright = OrbitPalette.DarkSurfaceBright,
+    surfaceContainerLowest = OrbitPalette.DarkSurfaceRecessed,
+    surfaceContainerLow = OrbitPalette.DarkSurfaceBase,
+    surfaceContainer = OrbitPalette.DarkSurfaceRaised,
+    surfaceContainerHigh = OrbitPalette.DarkTonalContainer,
+    surfaceContainerHighest = OrbitPalette.DarkTonalContainerHigh,
+)
+
+/**
+ * Complete 36-slot Material 3 light color scheme on the OKLCH 258° cool-slate neutral axis
+ * (monotonic Alabaster Paper tonal steps, opaque containers, zero stock purple defaults).
+ */
+private val LightOrbitM3ColorScheme: ColorScheme = lightColorScheme(
+    primary = LightOrbitColors.primary,
+    onPrimary = LightOrbitColors.onPrimary,
+    primaryContainer = LightOrbitColors.tonalContainer,
+    onPrimaryContainer = LightOrbitColors.fgPrimary,
+    inversePrimary = OrbitPalette.LightInversePrimary,
+    secondary = LightOrbitColors.fgSecondary,
+    onSecondary = LightOrbitColors.onPrimary,
+    secondaryContainer = LightOrbitColors.tonalContainer,
+    onSecondaryContainer = LightOrbitColors.fgPrimary,
+    tertiary = OrbitPalette.LightInkTertiaryAccent,
+    onTertiary = LightOrbitColors.onPrimary,
+    tertiaryContainer = LightOrbitColors.tonalContainerHigh,
+    onTertiaryContainer = LightOrbitColors.fgPrimary,
+    background = LightOrbitColors.canvas,
+    onBackground = LightOrbitColors.fgPrimary,
+    surface = LightOrbitColors.canvas,
+    onSurface = LightOrbitColors.fgPrimary,
+    surfaceVariant = LightOrbitColors.surfaceRecessed,
+    onSurfaceVariant = LightOrbitColors.fgSecondary,
+    surfaceTint = Color.Transparent,
+    inverseSurface = OrbitPalette.LightInverseSurface,
+    inverseOnSurface = OrbitPalette.LightInverseOnSurface,
+    error = LightOrbitColors.dangerRemoved,
+    onError = OrbitPalette.LightOnDanger,
+    errorContainer = LightOrbitColors.dangerBg,
+    onErrorContainer = OrbitPalette.LightOnDangerContainer,
+    outline = LightOrbitColors.borderDefault,
+    outlineVariant = LightOrbitColors.hairline,
+    scrim = LightOrbitColors.scrim,
+    surfaceDim = OrbitPalette.LightSurfaceDim,
+    surfaceBright = OrbitPalette.LightSurfaceBright,
+    surfaceContainerLowest = OrbitPalette.LightSurfaceContainerLowest,
+    surfaceContainerLow = OrbitPalette.LightSurfaceContainerLow,
+    surfaceContainer = OrbitPalette.LightSurfaceRecessed,
+    surfaceContainerHigh = OrbitPalette.LightTonalContainer,
+    surfaceContainerHighest = OrbitPalette.LightTonalContainerHigh,
+)
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> {
+        val base = baseContext
+        if (base == null || base === this) null else base.findActivity()
+    }
+    else -> null
+}
+
 @Composable
 fun OrbitTheme(
     appearanceMode: OrbitAppearanceMode,
@@ -250,76 +766,25 @@ fun OrbitTheme(
 
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val activity = view.context as? Activity ?: return@SideEffect
-            val window = activity.window
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !palette.isDark
-            controller.isAppearanceLightNavigationBars = !palette.isDark
+        DisposableEffect(view, palette.isDark) {
+            val activity = view.context.findActivity()
+            if (activity != null) {
+                val controller = WindowCompat.getInsetsController(activity.window, view)
+                controller.isAppearanceLightStatusBars = !palette.isDark
+                controller.isAppearanceLightNavigationBars = !palette.isDark
+            }
+            onDispose { }
         }
     }
 
-    val m3Scheme = if (palette.isDark) {
-        darkColorScheme(
-            primary = palette.primary,
-            onPrimary = palette.onPrimary,
-            primaryContainer = palette.subtleFill,
-            onPrimaryContainer = palette.fgPrimary,
-            secondary = palette.fgSecondary,
-            onSecondary = palette.canvas,
-            secondaryContainer = palette.subtleFill,
-            onSecondaryContainer = palette.fgPrimary,
-            tertiary = palette.fgSecondary,
-            onTertiary = palette.canvas,
-            surfaceTint = palette.fgPrimary,
-            surfaceVariant = palette.surfaceRecessed,
-            background = palette.canvas,
-            onBackground = palette.fgPrimary,
-            surface = palette.elevated,
-            surfaceContainerLowest = palette.surfaceRecessed,
-            surfaceContainerLow = palette.canvas,
-            surfaceContainer = palette.elevated,
-            surfaceContainerHigh = palette.surfaceOverlay,
-            surfaceContainerHighest = palette.surfaceOverlay,
-            onSurface = palette.fgPrimary,
-            onSurfaceVariant = palette.fgSecondary,
-            outline = palette.borderDefault,
-            outlineVariant = palette.hairline,
-            error = palette.dangerRemoved,
-        )
-    } else {
-        lightColorScheme(
-            primary = palette.primary,
-            onPrimary = palette.onPrimary,
-            primaryContainer = palette.subtleFill,
-            onPrimaryContainer = palette.fgPrimary,
-            secondary = palette.fgSecondary,
-            onSecondary = palette.canvas,
-            secondaryContainer = palette.subtleFill,
-            onSecondaryContainer = palette.fgPrimary,
-            tertiary = palette.fgSecondary,
-            onTertiary = palette.canvas,
-            surfaceTint = palette.fgPrimary,
-            surfaceVariant = palette.surfaceRecessed,
-            background = palette.canvas,
-            onBackground = palette.fgPrimary,
-            surface = palette.elevated,
-            surfaceContainerLowest = palette.surfaceRecessed,
-            surfaceContainerLow = palette.canvas,
-            surfaceContainer = palette.elevated,
-            surfaceContainerHigh = palette.surfaceOverlay,
-            surfaceContainerHighest = palette.surfaceOverlay,
-            onSurface = palette.fgPrimary,
-            onSurfaceVariant = palette.fgSecondary,
-            outline = palette.borderDefault,
-            outlineVariant = palette.hairline,
-            error = palette.dangerRemoved,
-        )
-    }
+    val motionEnv = rememberOrbitMotionEnvironment()
+    val m3Scheme = if (palette.isDark) DarkOrbitM3ColorScheme else LightOrbitM3ColorScheme
 
     CompositionLocalProvider(
         LocalOrbitColors provides palette,
         LocalOrbitTypography provides OrbitTypography,
+        LocalOrbitReducedMotion provides motionEnv.reducedMotion,
+        LocalOrbitAppInForeground provides motionEnv.appInForeground,
     ) {
         MaterialTheme(
             colorScheme = m3Scheme,
@@ -375,96 +840,6 @@ val OrbitCopyIcon: ImageVector by lazy {
     }.build()
 }
 
-/**
- * Geometric left-sidebar icon aligned with Desktop Lucide `PanelLeft` & iOS `sidebar.left`.
- */
-val OrbitSidebarIcon: ImageVector by lazy {
-    ImageVector.Builder(
-        name = "OrbitSidebar",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f,
-    ).apply {
-        path(
-            fill = null,
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 1.9f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(5f, 3f)
-            horizontalLineTo(19f)
-            curveTo(20.1f, 3f, 21f, 3.9f, 21f, 5f)
-            verticalLineTo(19f)
-            curveTo(21f, 20.1f, 20.1f, 21f, 19f, 21f)
-            horizontalLineTo(5f)
-            curveTo(3.9f, 21f, 3f, 20.1f, 3f, 19f)
-            verticalLineTo(5f)
-            curveTo(3f, 3.9f, 3.9f, 3f, 5f, 3f)
-            close()
-        }
-        path(
-            fill = null,
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 1.9f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(9f, 3f)
-            verticalLineTo(21f)
-        }
-    }.build()
-}
-
-/**
- * Geometric new-conversation compose icon aligned with Desktop Lucide `SquarePen` & iOS `square.and.pencil`.
- */
-val OrbitComposeIcon: ImageVector by lazy {
-    ImageVector.Builder(
-        name = "OrbitCompose",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f,
-    ).apply {
-        path(
-            fill = null,
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 1.9f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(12f, 3f)
-            horizontalLineTo(5f)
-            curveTo(3.9f, 3f, 3f, 3.9f, 3f, 5f)
-            verticalLineTo(19f)
-            curveTo(3f, 20.1f, 3.9f, 21f, 5f, 21f)
-            horizontalLineTo(19f)
-            curveTo(20.1f, 21f, 21f, 20.1f, 21f, 19f)
-            verticalLineTo(12f)
-        }
-        path(
-            fill = null,
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 1.9f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(18.375f, 2.625f)
-            curveTo(19.2f, 1.8f, 20.55f, 1.8f, 21.375f, 2.625f)
-            curveTo(22.2f, 3.45f, 22.2f, 4.8f, 21.375f, 5.625f)
-            lineTo(12.36f, 14.64f)
-            curveTo(12.05f, 14.95f, 11.67f, 15.17f, 11.24f, 15.27f)
-            lineTo(8.37f, 15.99f)
-            curveTo(8.11f, 16.05f, 7.95f, 15.89f, 8.01f, 15.63f)
-            lineTo(8.73f, 12.76f)
-            curveTo(8.83f, 12.33f, 9.05f, 11.95f, 9.36f, 11.64f)
-            close()
-        }
-    }.build()
-}
-
 private val OrbitLockfileNames = setOf(
     "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
     "bun.lock", "bun.lockb", "flake.lock", "poetry.lock", "uv.lock",
@@ -477,34 +852,67 @@ private val OrbitCodeExtensions = setOf(
     "scss", "less", "html", "vue", "svelte", "astro",
 )
 
-/**
- * Semantic file icon aligned with Desktop & iOS.
- */
-fun orbitSemanticFileIcon(basename: String): ImageVector {
-    val lower = basename.lowercase()
-    if (lower in OrbitLockfileNames || lower.endsWith(".lock")) {
-        return Icons.Outlined.Lock
-    }
-    if (lower == "dockerfile" || lower.startsWith("dockerfile.") ||
-        lower.startsWith(".env") || ".config." in lower
-    ) {
-        return Icons.Outlined.Settings
-    }
-    if (lower == "makefile" || lower == "justfile") {
-        return Icons.Outlined.Terminal
-    }
-    if (lower == "license" || lower.startsWith("readme") || lower.startsWith("changelog")) {
-        return Icons.Outlined.Description
-    }
-    return when (lower.substringAfterLast('.', "")) {
-        "json", "jsonc", "jsonl" -> Icons.Outlined.DataObject
-        "toml", "yaml", "yml", "ini", "conf", "plist" -> Icons.Outlined.Settings
-        "sh", "zsh", "bash", "fish", "ps1" -> Icons.Outlined.Terminal
-        "md", "mdx", "txt", "rst", "adoc" -> Icons.Outlined.Description
-        "png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "icns", "bmp", "heic" -> Icons.Outlined.Image
-        "sql", "sqlite", "db", "prisma" -> Icons.Outlined.Storage
-        in OrbitCodeExtensions -> Icons.Outlined.Code
-        else -> Icons.AutoMirrored.Outlined.InsertDriveFile
+private object OrbitProviderBrandPalette {
+    val ViewportSize = Size(24f, 24f)
+    val Center = Offset(12f, 12f)
+    val InnerDotColor = Color(0xE0FFFFFF)
+
+    val CodexBrush: Brush = Brush.verticalGradient(
+        0.0f to Color(0xFF9E94FF),
+        0.5f to Color(0xFF6B8CFF),
+        1.0f to Color(0xFF3B43FF),
+        startY = 0f,
+        endY = 24f,
+    )
+    val ClaudeColor = Color(0xFFD97757)
+    val AntigravityBaseColor = Color(0xFF3186FF)
+    val AntigravityGreenBrush: Brush = Brush.radialGradient(
+        0.0f to Color(0xFF00B95C),
+        0.58f to Color(0xD100B95C),
+        1.0f to Color(0x0000B95C),
+        center = Offset(2f, 11f),
+        radius = 14f,
+    )
+    val AntigravityRedBrush: Brush = Brush.radialGradient(
+        0.0f to Color(0xFFFC413D),
+        0.55f to Color(0xC7FC413D),
+        1.0f to Color(0x00FC413D),
+        center = Offset(20f, 6f),
+        radius = 13f,
+    )
+    val AntigravityYellowBrush: Brush = Brush.radialGradient(
+        0.0f to Color(0xFFFFE432),
+        0.55f to Color(0xE6FBBC04),
+        1.0f to Color(0x00FBBC04),
+        center = Offset(10.5f, 2f),
+        radius = 10.5f,
+    )
+
+    private val GeminiColor = Color(0xFF4285F4)
+    private val CursorColor = Color(0xFF10B981)
+    private val CopilotColor = Color(0xFF6366F1)
+    private val OpenCodeColor = Color(0xFF0EA5E9)
+    private val GooseColor = Color(0xFFF59E0B)
+    private val PiColor = Color(0xFFEC4899)
+    private val KimiColor = Color(0xFF14B8A6)
+    private val ClineColor = Color(0xFF8B5CF6)
+    private val MistralVibeColor = Color(0xFFF97316)
+    private val AugmentColor = Color(0xFF3B82F6)
+    private val DefaultColor = Color(0xFF64748B)
+
+    fun fallbackColor(provider: FfiProviderKind): Color = when (provider) {
+        FfiProviderKind.GEMINI_CLI -> GeminiColor
+        FfiProviderKind.CURSOR_AGENT -> CursorColor
+        FfiProviderKind.COPILOT -> CopilotColor
+        FfiProviderKind.OPEN_CODE -> OpenCodeColor
+        FfiProviderKind.GOOSE -> GooseColor
+        FfiProviderKind.PI -> PiColor
+        FfiProviderKind.KIMI -> KimiColor
+        FfiProviderKind.CLINE -> ClineColor
+        FfiProviderKind.MISTRAL_VIBE -> MistralVibeColor
+        FfiProviderKind.AUGMENT -> AugmentColor
+        FfiProviderKind.ACP -> DefaultColor
+        else -> DefaultColor
     }
 }
 
@@ -528,6 +936,7 @@ private val AntigravityComposePath: Path by lazy {
 
 /**
  * Vector provider brand mark aligned 1:1 with Orbit Desktop (`provider-icons.tsx`) and iOS.
+ * All paths, brushes, colors, and virtual viewport coordinates are hoisted for zero draw-pass allocation.
  */
 @Composable
 fun OrbitProviderIcon(
@@ -548,81 +957,34 @@ fun OrbitProviderIcon(
                 FfiProviderKind.CODEX -> {
                     drawPath(
                         path = CodexComposePath,
-                        brush = Brush.verticalGradient(
-                            0.0f to Color(0xFF9E94FF),
-                            0.5f to Color(0xFF6B8CFF),
-                            1.0f to Color(0xFF3B43FF),
-                            startY = 0f,
-                            endY = 24f,
-                        ),
+                        brush = OrbitProviderBrandPalette.CodexBrush,
                     )
                 }
                 FfiProviderKind.CLAUDE_CODE -> {
                     drawPath(
                         path = ClaudeComposePath,
-                        color = Color(0xFFD97757),
+                        color = OrbitProviderBrandPalette.ClaudeColor,
                     )
                 }
                 FfiProviderKind.ANTIGRAVITY -> {
                     clipPath(AntigravityComposePath) {
-                        val rectSize = Size(24f, 24f)
-                        drawRect(color = Color(0xFF3186FF), size = rectSize)
-                        drawRect(
-                            brush = Brush.radialGradient(
-                                0.0f to Color(0xFF00B95C),
-                                0.58f to Color(0xD100B95C),
-                                1.0f to Color(0x0000B95C),
-                                center = Offset(2f, 11f),
-                                radius = 14f,
-                            ),
-                            size = rectSize,
-                        )
-                        drawRect(
-                            brush = Brush.radialGradient(
-                                0.0f to Color(0xFFFC413D),
-                                0.55f to Color(0xC7FC413D),
-                                1.0f to Color(0x00FC413D),
-                                center = Offset(20f, 6f),
-                                radius = 13f,
-                            ),
-                            size = rectSize,
-                        )
-                        drawRect(
-                            brush = Brush.radialGradient(
-                                0.0f to Color(0xFFFFE432),
-                                0.55f to Color(0xE6FBBC04),
-                                1.0f to Color(0x00FBBC04),
-                                center = Offset(10.5f, 2f),
-                                radius = 10.5f,
-                            ),
-                            size = rectSize,
-                        )
+                        val rectSize = OrbitProviderBrandPalette.ViewportSize
+                        drawRect(color = OrbitProviderBrandPalette.AntigravityBaseColor, size = rectSize)
+                        drawRect(brush = OrbitProviderBrandPalette.AntigravityGreenBrush, size = rectSize)
+                        drawRect(brush = OrbitProviderBrandPalette.AntigravityRedBrush, size = rectSize)
+                        drawRect(brush = OrbitProviderBrandPalette.AntigravityYellowBrush, size = rectSize)
                     }
                 }
                 else -> {
-                    val badgeColor = when (provider) {
-                        FfiProviderKind.GEMINI_CLI -> Color(0xFF4285F4)
-                        FfiProviderKind.CURSOR_AGENT -> Color(0xFF10B981)
-                        FfiProviderKind.COPILOT -> Color(0xFF6366F1)
-                        FfiProviderKind.OPEN_CODE -> Color(0xFF0EA5E9)
-                        FfiProviderKind.GOOSE -> Color(0xFFF59E0B)
-                        FfiProviderKind.PI -> Color(0xFFEC4899)
-                        FfiProviderKind.KIMI -> Color(0xFF14B8A6)
-                        FfiProviderKind.CLINE -> Color(0xFF8B5CF6)
-                        FfiProviderKind.MISTRAL_VIBE -> Color(0xFFF97316)
-                        FfiProviderKind.AUGMENT -> Color(0xFF3B82F6)
-                        FfiProviderKind.ACP -> Color(0xFF64748B)
-                        else -> Color(0xFF64748B)
-                    }
                     drawCircle(
-                        color = badgeColor,
+                        color = OrbitProviderBrandPalette.fallbackColor(provider),
                         radius = 10f,
-                        center = Offset(12f, 12f),
+                        center = OrbitProviderBrandPalette.Center,
                     )
                     drawCircle(
-                        color = Color.White.copy(alpha = 0.88f),
+                        color = OrbitProviderBrandPalette.InnerDotColor,
                         radius = 3.5f,
-                        center = Offset(12f, 12f),
+                        center = OrbitProviderBrandPalette.Center,
                     )
                 }
             }

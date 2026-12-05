@@ -44,6 +44,7 @@ fn ohos_facade_agent_stage_project_and_lifecycle_roundtrip() {
     let offer = orbit_crypto::PairingOffer {
         host_id: "host_ohos".into(),
         hostname: "matebook-fold".into(),
+        label: None,
         daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: Vec::new(),
         relay_url: None,
@@ -131,6 +132,7 @@ fn ohos_facade_stage_delta_sidebar_prefs_catalog_and_compact_events() {
     let offer = orbit_crypto::PairingOffer {
         host_id: "host_ohos_2".into(),
         hostname: "ohos-dev".into(),
+        label: None,
         daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: Vec::new(),
         relay_url: None,
@@ -270,6 +272,7 @@ fn ohos_facade_parity_automations_board_archive_and_modes() {
     let offer = orbit_crypto::PairingOffer {
         host_id: "host_parity".into(),
         hostname: "ohos-parity".into(),
+        label: None,
         daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: Vec::new(),
         relay_url: None,
@@ -455,6 +458,7 @@ fn ohos_facade_mark_agent_read_clears_only_target_conversation() {
         let offer = orbit_crypto::PairingOffer {
             host_id: "host_ohos_read".into(),
             hostname: "read-check-host".into(),
+            label: None,
             daemon_pubkey_b64: kp.public_key_b64,
             direct_endpoints: Vec::new(),
             relay_url: None,

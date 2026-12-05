@@ -4,6 +4,7 @@ import { orbitLogWarn } from './OrbitLogger';
 import { OrbitPerfProbe } from './OrbitPerfProbe';
 
 const FALLBACK_FRAME_MS: number = 16;
+const BACKGROUND_COALESCE_MS: number = 250;
 
 class OrbitSchedulerFrameCallback extends FrameCallback {
   private readonly onTrigger: () => void;
@@ -60,14 +61,6 @@ export function isStageScopeVisibleForEvent(
     selectedAgentId === agentId;
 }
 
-function splitScopeKey(composite: string): string[] {
-  const sep = composite.indexOf('::');
-  if (sep < 0) {
-    return [composite, ''];
-  }
-  return [composite.substring(0, sep), composite.substring(sep + 2)];
-}
-
 /**
  * Single-frame event coalescer & precision dirty-bit router for Core notifications.
  * Uses `UIContext.postFrameCallback` so bursts of core events collapse into at most
@@ -84,39 +77,81 @@ export class OrbitEventFrameScheduler {
   private dirtyBriefing: boolean = false;
   private flushScheduled: boolean = false;
   private resyncPending: boolean = false;
+  private disposed: boolean = false;
 
   private readonly handler: OrbitEventFlushHandler;
   private uiContext: UIContext | null = null;
   private fallbackTimerId: number = -1;
   private backgroundMode: boolean = false;
   private flushToken: number = 0;
+  private frameCallbackToken: number = 0;
+  private readonly reusableFrameCallback: OrbitSchedulerFrameCallback;
+
+  private pooledHosts: string[] | null = [];
+  private pooledTimelines: string[] | null = [];
+  private pooledGit: string[] | null = [];
+  private pooledTerminals: string[] | null = [];
+  private pooledDrafts: string[] | null = [];
+  private activeDrainTarget: string[] | null = null;
+  private readonly pushToDrainTarget: (item: string) => void;
 
   constructor(handler: OrbitEventFlushHandler) {
     this.handler = handler;
+    this.reusableFrameCallback = new OrbitSchedulerFrameCallback((): void => {
+      if (!this.disposed && this.frameCallbackToken === this.flushToken && this.flushScheduled) {
+        this.flush();
+      }
+    });
+    this.pushToDrainTarget = (item: string): void => {
+      if (this.activeDrainTarget !== null) {
+        this.activeDrainTarget.push(item);
+      }
+    };
   }
 
   public bindUIContext(ctx: UIContext | null): void {
+    if (this.disposed) {
+      this.uiContext = null;
+      return;
+    }
+    const prev = this.uiContext;
     this.uiContext = ctx;
+    if (prev === ctx || !this.flushScheduled) {
+      return;
+    }
+    if (ctx === null) {
+      if (this.fallbackTimerId === -1) {
+        // Window destroyed while a vsync frame callback was queued; migrate to a timer so
+        // `flushScheduled` can never remain permanently stranded.
+        this.flushToken += 1;
+        this.scheduleFallbackTimer(
+          this.backgroundMode ? BACKGROUND_COALESCE_MS : FALLBACK_FRAME_MS
+        );
+      }
+    } else if (!this.backgroundMode && this.fallbackTimerId === -1) {
+      // Rebinding to a new window with a frame callback still pending on the old UIContext.
+      this.flushToken += 1;
+      this.postForegroundFrameOrFallback();
+    }
   }
 
   /**
    * Switches between foreground vsync `postFrameCallback` coalescing and background timer-driven
-   * dispatch. When entering background with events already waiting on a vsync frame that will
-   * not fire while the window is hidden, immediately migrates the pending flush to `setTimeout`.
+   * dispatch. Uses a coarse background coalesce interval to avoid 62.5Hz idle wakeups, and
+   * flushes pending background-coalesced events immediately upon returning to the foreground.
    */
   public setBackgroundMode(inBackground: boolean): void {
-    if (this.backgroundMode === inBackground) {
+    if (this.disposed || this.backgroundMode === inBackground) {
       return;
     }
     this.backgroundMode = inBackground;
-    if (inBackground && this.flushScheduled && this.fallbackTimerId === -1) {
-      const token = this.flushToken;
-      this.fallbackTimerId = setTimeout((): void => {
-        this.fallbackTimerId = -1;
-        if (token === this.flushToken && this.flushScheduled) {
-          this.flush();
-        }
-      }, FALLBACK_FRAME_MS);
+    if (inBackground) {
+      if (this.flushScheduled) {
+        this.flushToken += 1;
+        this.scheduleFallbackTimer(BACKGROUND_COALESCE_MS);
+      }
+    } else if (this.flushScheduled) {
+      this.flushNow();
     }
   }
 
@@ -125,7 +160,7 @@ export class OrbitEventFrameScheduler {
   }
 
   public enqueue(payloadJson: string): void {
-    if (payloadJson.length === 0) {
+    if (this.disposed || payloadJson.length === 0) {
       return;
     }
     try {
@@ -194,6 +229,9 @@ export class OrbitEventFrameScheduler {
   }
 
   public requestResync(): void {
+    if (this.disposed) {
+      return;
+    }
     this.resyncPending = true;
     this.dirtyFleet = true;
     this.dirtyBriefing = true;
@@ -201,6 +239,9 @@ export class OrbitEventFrameScheduler {
   }
 
   public flushNow(): void {
+    if (this.disposed) {
+      return;
+    }
     if (this.fallbackTimerId !== -1) {
       clearTimeout(this.fallbackTimerId);
       this.fallbackTimerId = -1;
@@ -209,6 +250,9 @@ export class OrbitEventFrameScheduler {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.flushToken += 1;
+    this.uiContext = null;
     if (this.fallbackTimerId !== -1) {
       clearTimeout(this.fallbackTimerId);
       this.fallbackTimerId = -1;
@@ -225,37 +269,64 @@ export class OrbitEventFrameScheduler {
     this.dirtyUiPreferences = false;
   }
 
-  private ensureScheduled(): void {
-    if (this.flushScheduled) {
-      return;
+  private scheduleFallbackTimer(delayMs: number): void {
+    if (this.fallbackTimerId !== -1) {
+      clearTimeout(this.fallbackTimerId);
+      this.fallbackTimerId = -1;
     }
-    this.flushScheduled = true;
-    this.flushToken += 1;
     const token = this.flushToken;
+    this.fallbackTimerId = setTimeout((): void => {
+      this.fallbackTimerId = -1;
+      if (!this.disposed && token === this.flushToken && this.flushScheduled) {
+        this.flush();
+      }
+    }, delayMs);
+  }
 
-    if (!this.backgroundMode && this.uiContext !== null) {
+  private postForegroundFrameOrFallback(): void {
+    if (this.uiContext !== null) {
       try {
-        const cb = new OrbitSchedulerFrameCallback((): void => {
-          if (token === this.flushToken && this.flushScheduled) {
-            this.flush();
-          }
-        });
-        this.uiContext.postFrameCallback(cb);
+        this.frameCallbackToken = this.flushToken;
+        this.uiContext.postFrameCallback(this.reusableFrameCallback);
         return;
       } catch (err) {
         orbitLogWarn('OrbitScheduler', 'postFrameCallback failed; falling back to timer', err as Object);
       }
     }
+    this.scheduleFallbackTimer(FALLBACK_FRAME_MS);
+  }
 
-    this.fallbackTimerId = setTimeout((): void => {
-      this.fallbackTimerId = -1;
-      if (token === this.flushToken && this.flushScheduled) {
-        this.flush();
-      }
-    }, FALLBACK_FRAME_MS);
+  private ensureScheduled(): void {
+    if (this.disposed || this.flushScheduled) {
+      return;
+    }
+    this.flushScheduled = true;
+    this.flushToken += 1;
+
+    if (!this.backgroundMode && this.uiContext !== null) {
+      this.postForegroundFrameOrFallback();
+      return;
+    }
+
+    this.scheduleFallbackTimer(
+      this.backgroundMode ? BACKGROUND_COALESCE_MS : FALLBACK_FRAME_MS
+    );
+  }
+
+  private drainSetInto(set: Set<string>, out: string[]): void {
+    this.activeDrainTarget = out;
+    try {
+      set.forEach(this.pushToDrainTarget);
+    } finally {
+      this.activeDrainTarget = null;
+    }
+    set.clear();
   }
 
   private flush(): void {
+    if (this.disposed) {
+      return;
+    }
     if (this.fallbackTimerId !== -1) {
       clearTimeout(this.fallbackTimerId);
       this.fallbackTimerId = -1;
@@ -267,49 +338,80 @@ export class OrbitEventFrameScheduler {
     const doFleet = this.dirtyFleet;
     const doBriefing = this.dirtyBriefing;
     const doUiPrefs = this.dirtyUiPreferences;
-    const hostsToFlush: string[] = [];
-    this.dirtyHosts.forEach((h: string): void => {
-      hostsToFlush.push(h);
-    });
-    const timelinesToFlush: string[] = [];
-    this.dirtyTimelines.forEach((t: string): void => {
-      timelinesToFlush.push(t);
-    });
-    const gitToFlush: string[] = [];
-    this.dirtyGit.forEach((g: string): void => {
-      gitToFlush.push(g);
-    });
-    const terminalsToFlush: string[] = [];
-    this.dirtyTerminals.forEach((tm: string): void => {
-      terminalsToFlush.push(tm);
-    });
-    const draftsToFlush: string[] = [];
-    this.dirtyComposerDrafts.forEach((d: string): void => {
-      draftsToFlush.push(d);
-    });
-
-    this.resyncPending = false;
-    this.dirtyFleet = false;
-    this.dirtyBriefing = false;
-    this.dirtyUiPreferences = false;
-    this.dirtyHosts.clear();
-    this.dirtyTimelines.clear();
-    this.dirtyGit.clear();
-    this.dirtyTerminals.clear();
-    this.dirtyComposerDrafts.clear();
+    const hasHosts = this.dirtyHosts.size > 0;
+    const hasTimelines = this.dirtyTimelines.size > 0;
+    const hasGit = this.dirtyGit.size > 0;
+    const hasTerminals = this.dirtyTerminals.size > 0;
+    const hasDrafts = this.dirtyComposerDrafts.size > 0;
 
     if (
       !doResync &&
       !doFleet &&
       !doBriefing &&
       !doUiPrefs &&
-      hostsToFlush.length === 0 &&
-      timelinesToFlush.length === 0 &&
-      gitToFlush.length === 0 &&
-      terminalsToFlush.length === 0 &&
-      draftsToFlush.length === 0
+      !hasHosts &&
+      !hasTimelines &&
+      !hasGit &&
+      !hasTerminals &&
+      !hasDrafts
     ) {
       return;
+    }
+
+    this.resyncPending = false;
+    this.dirtyFleet = false;
+    this.dirtyBriefing = false;
+    this.dirtyUiPreferences = false;
+
+    let hostsToFlush: string[] | null = null;
+    if (hasHosts) {
+      if (this.pooledHosts !== null) {
+        hostsToFlush = this.pooledHosts;
+        this.pooledHosts = null;
+      } else {
+        hostsToFlush = [];
+      }
+      this.drainSetInto(this.dirtyHosts, hostsToFlush);
+    }
+    let timelinesToFlush: string[] | null = null;
+    if (hasTimelines) {
+      if (this.pooledTimelines !== null) {
+        timelinesToFlush = this.pooledTimelines;
+        this.pooledTimelines = null;
+      } else {
+        timelinesToFlush = [];
+      }
+      this.drainSetInto(this.dirtyTimelines, timelinesToFlush);
+    }
+    let gitToFlush: string[] | null = null;
+    if (hasGit) {
+      if (this.pooledGit !== null) {
+        gitToFlush = this.pooledGit;
+        this.pooledGit = null;
+      } else {
+        gitToFlush = [];
+      }
+      this.drainSetInto(this.dirtyGit, gitToFlush);
+    }
+    let terminalsToFlush: string[] | null = null;
+    if (hasTerminals) {
+      if (this.pooledTerminals !== null) {
+        terminalsToFlush = this.pooledTerminals;
+        this.pooledTerminals = null;
+      } else {
+        terminalsToFlush = [];
+      }
+      this.drainSetInto(this.dirtyTerminals, terminalsToFlush);
+    }
+    let draftsToFlush: string[] | null = null;
+    if (hasDrafts) {
+      if (this.pooledDrafts !== null) {
+        draftsToFlush = this.pooledDrafts;
+        this.pooledDrafts = null;
+      } else {
+        draftsToFlush = [];
+      }
+      this.drainSetInto(this.dirtyComposerDrafts, draftsToFlush);
     }
 
     const startUs = OrbitPerfProbe.nowUs();
@@ -326,62 +428,105 @@ export class OrbitEventFrameScheduler {
         this.handler.onBriefingDirty();
       }
 
-      const selectedHostId = this.handler.getSelectedHostId();
-      for (let i = 0; i < hostsToFlush.length; i++) {
-        const hostId = hostsToFlush[i];
-        if (hostId === selectedHostId && selectedHostId.length > 0) {
-          this.handler.onSelectedHostDirty(hostId);
-        } else {
-          this.handler.onBackgroundHostDirty(hostId);
+      if (hostsToFlush !== null) {
+        const selectedHostId = this.handler.getSelectedHostId();
+        for (let i = 0; i < hostsToFlush.length; i++) {
+          const hostId = hostsToFlush[i];
+          if (hostId === selectedHostId && selectedHostId.length > 0) {
+            this.handler.onSelectedHostDirty(hostId);
+          } else {
+            this.handler.onBackgroundHostDirty(hostId);
+          }
         }
       }
 
-      for (let i = 0; i < timelinesToFlush.length; i++) {
-        const parts = splitScopeKey(timelinesToFlush[i]);
-        const hostId = parts[0];
-        const agentId = parts[1];
-        if (this.handler.isStageScopeVisible(hostId, agentId)) {
-          this.handler.onVisibleTimelineDirty(hostId, agentId);
-        } else {
-          this.handler.onBackgroundTimelineDirty(hostId, agentId);
+      if (timelinesToFlush !== null) {
+        for (let i = 0; i < timelinesToFlush.length; i++) {
+          const composite = timelinesToFlush[i];
+          const sep = composite.indexOf('::');
+          const hostId = sep < 0 ? composite : composite.substring(0, sep);
+          const agentId = sep < 0 ? '' : composite.substring(sep + 2);
+          if (this.handler.isStageScopeVisible(hostId, agentId)) {
+            this.handler.onVisibleTimelineDirty(hostId, agentId);
+          } else {
+            this.handler.onBackgroundTimelineDirty(hostId, agentId);
+          }
         }
       }
 
-      for (let i = 0; i < gitToFlush.length; i++) {
-        const parts = splitScopeKey(gitToFlush[i]);
-        const hostId = parts[0];
-        const cwd = parts[1];
-        if (this.handler.isGitScopeVisible(hostId, cwd)) {
-          this.handler.onVisibleGitDirty(hostId, cwd);
-        } else {
-          this.handler.onBackgroundGitDirty(hostId, cwd);
+      if (gitToFlush !== null) {
+        for (let i = 0; i < gitToFlush.length; i++) {
+          const composite = gitToFlush[i];
+          const sep = composite.indexOf('::');
+          const hostId = sep < 0 ? composite : composite.substring(0, sep);
+          const cwd = sep < 0 ? '' : composite.substring(sep + 2);
+          if (this.handler.isGitScopeVisible(hostId, cwd)) {
+            this.handler.onVisibleGitDirty(hostId, cwd);
+          } else {
+            this.handler.onBackgroundGitDirty(hostId, cwd);
+          }
         }
       }
 
-      for (let i = 0; i < terminalsToFlush.length; i++) {
-        const parts = splitScopeKey(terminalsToFlush[i]);
-        const hostId = parts[0];
-        const slot = Number.parseInt(parts[1], 10);
-        const normalizedSlot = Number.isFinite(slot) && slot > 0 ? slot : 1;
-        if (this.handler.isTerminalScopeVisible(hostId, normalizedSlot)) {
-          this.handler.onVisibleTerminalDirty(hostId, normalizedSlot);
+      if (terminalsToFlush !== null) {
+        for (let i = 0; i < terminalsToFlush.length; i++) {
+          const composite = terminalsToFlush[i];
+          const sep = composite.indexOf('::');
+          const hostId = sep < 0 ? composite : composite.substring(0, sep);
+          const slotStr = sep < 0 ? '' : composite.substring(sep + 2);
+          const slot = Number.parseInt(slotStr, 10);
+          const normalizedSlot = Number.isFinite(slot) && slot > 0 ? slot : 1;
+          if (this.handler.isTerminalScopeVisible(hostId, normalizedSlot)) {
+            this.handler.onVisibleTerminalDirty(hostId, normalizedSlot);
+          }
         }
       }
 
       if (doUiPrefs && this.handler.onUiPreferencesDirty !== undefined) {
         this.handler.onUiPreferencesDirty();
       }
-      if (this.handler.onComposerDraftDirty !== undefined) {
+      if (draftsToFlush !== null && this.handler.onComposerDraftDirty !== undefined) {
         for (let i = 0; i < draftsToFlush.length; i++) {
-          const parts = splitScopeKey(draftsToFlush[i]);
-          const hostId = parts[0];
-          const scopeKey = parts[1];
+          const composite = draftsToFlush[i];
+          const sep = composite.indexOf('::');
+          const hostId = sep < 0 ? composite : composite.substring(0, sep);
+          const scopeKey = sep < 0 ? '' : composite.substring(sep + 2);
           if (hostId.length > 0 && scopeKey.length > 0) {
             this.handler.onComposerDraftDirty(hostId, scopeKey);
           }
         }
       }
     } finally {
+      if (hostsToFlush !== null) {
+        hostsToFlush.length = 0;
+        if (this.pooledHosts === null) {
+          this.pooledHosts = hostsToFlush;
+        }
+      }
+      if (timelinesToFlush !== null) {
+        timelinesToFlush.length = 0;
+        if (this.pooledTimelines === null) {
+          this.pooledTimelines = timelinesToFlush;
+        }
+      }
+      if (gitToFlush !== null) {
+        gitToFlush.length = 0;
+        if (this.pooledGit === null) {
+          this.pooledGit = gitToFlush;
+        }
+      }
+      if (terminalsToFlush !== null) {
+        terminalsToFlush.length = 0;
+        if (this.pooledTerminals === null) {
+          this.pooledTerminals = terminalsToFlush;
+        }
+      }
+      if (draftsToFlush !== null) {
+        draftsToFlush.length = 0;
+        if (this.pooledDrafts === null) {
+          this.pooledDrafts = draftsToFlush;
+        }
+      }
       OrbitPerfProbe.tick('scheduler.flush', Math.max(0, OrbitPerfProbe.nowUs() - startUs));
     }
   }

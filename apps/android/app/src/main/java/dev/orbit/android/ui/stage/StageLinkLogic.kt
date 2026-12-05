@@ -79,20 +79,25 @@ private fun safeDecodeUriSegment(raw: String): String {
     return try {
         val out = ByteArrayOutputStream(raw.length)
         var i = 0
+        var runStart = 0
         while (i < raw.length) {
-            val ch = raw[i]
-            if (ch == '%' && i + 2 < raw.length) {
+            if (raw[i] == '%' && i + 2 < raw.length) {
                 val hi = Character.digit(raw[i + 1], 16)
                 val lo = Character.digit(raw[i + 2], 16)
                 if (hi >= 0 && lo >= 0) {
+                    if (i > runStart) {
+                        out.write(raw.substring(runStart, i).toByteArray(StandardCharsets.UTF_8))
+                    }
                     out.write((hi shl 4) or lo)
                     i += 3
+                    runStart = i
                     continue
                 }
             }
-            val bytes = ch.toString().toByteArray(StandardCharsets.UTF_8)
-            out.write(bytes)
             i += 1
+        }
+        if (runStart < raw.length) {
+            out.write(raw.substring(runStart).toByteArray(StandardCharsets.UTF_8))
         }
         String(out.toByteArray(), StandardCharsets.UTF_8)
     } catch (_: Throwable) {
@@ -336,18 +341,20 @@ fun resolveStageFileLinkPath(
     if (workspaceFiles.isNotEmpty()) {
         val stripped = candidate.removePrefix("./").trimStart('/')
         if (stripped.isNotEmpty()) {
-            if (workspaceFiles.any { it == stripped }) {
-                return stripped
-            }
             val suffix = "/$stripped"
             var uniqueMatch: String? = null
+            var ambiguousSuffix = false
             for (file in workspaceFiles) {
-                if (file == stripped || file.endsWith(suffix)) {
+                if (file == stripped) {
+                    return stripped
+                }
+                if (!ambiguousSuffix && file.endsWith(suffix)) {
                     if (uniqueMatch != null && uniqueMatch != file) {
                         uniqueMatch = null
-                        break
+                        ambiguousSuffix = true
+                    } else {
+                        uniqueMatch = file
                     }
-                    uniqueMatch = file
                 }
             }
             if (uniqueMatch != null) return uniqueMatch

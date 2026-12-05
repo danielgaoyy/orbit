@@ -605,7 +605,7 @@ export struct GitDiffSheet {
             Text(
               this.store.gitConflicts.length > 0
                 ? `${this.store.gitConflicts.length} merge conflict(s)`
-                : 'Rebase in progress'
+                : $r('app.string.git_rebase_in_progress')
             )
               .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Bold))
               .layoutWeight(1)

@@ -1,19 +1,52 @@
 import { PendingPlanApprovalDto, nonBlankPath, resolveScopedCwd, stripWorkspacePrefix } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitStageSession, OrbitStageStore } from '../../model/stores/OrbitStageStore';
+import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
 import {
+  ORBIT_COLOR,
+  ORBIT_SHEET_NESTED_SCROLL,
+  OrbitButtonModifier,
+  OrbitInputModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputSubhead,
-  orbitTextBody,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
+
+const PLAN_NARROW_ACTION_THRESHOLD_VP: number = 460;
+
+const PLAN_TOGGLE_BTN_MOD: OrbitButtonModifier = orbitButtonMeta(
+  ORBIT_COLOR.fgSecondary,
+  ORBIT_COLOR.subtleSurface
+);
+const PLAN_APPROVE_BTN_MOD: OrbitButtonModifier = orbitButtonSubhead(
+  ORBIT_COLOR.onAccent,
+  ORBIT_COLOR.accentPrimaryFill
+);
+const PLAN_REQUEST_CHANGES_BTN_MOD: OrbitButtonModifier = orbitButtonMeta(
+  ORBIT_COLOR.fgPrimary,
+  ORBIT_COLOR.subtleSurface
+);
+const PLAN_DISMISS_BTN_MOD: OrbitButtonModifier = orbitButtonMeta(
+  ORBIT_COLOR.fgMuted,
+  Color.Transparent
+);
+const PLAN_FEEDBACK_INPUT_MOD: OrbitInputModifier = orbitInputSubhead(
+  ORBIT_COLOR.fgPrimary,
+  ORBIT_COLOR.fgMuted,
+  ORBIT_COLOR.recessed
+);
+const PLAN_TOGGLE_HIT_REGION: Rectangle = {
+  x: 0,
+  y: -4,
+  width: '100%',
+  height: OrbitTokens.HIT_COMPACT
+};
 
 @ComponentV2
 export struct PlanReviewCard {
@@ -23,12 +56,16 @@ export struct PlanReviewCard {
   @Param scopedCwd: string = '';
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
-  @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   @Local private isEditingPlan: boolean = false;
   @Local private editedMarkdown: string = '';
   @Local private feedbackText: string = '';
   @Local private isResolving: boolean = false;
+  @Local private resolvingAction: string = '';
   @Local private activeRequestId: string = '';
+  @Local private isNarrowCardWidth: boolean = false;
+
+  private isEditorFocused: boolean = false;
+  private isFeedbackFocused: boolean = false;
 
   @Computed
   get effectivePendingPlan(): PendingPlanApprovalDto | null {
@@ -72,32 +109,62 @@ export struct PlanReviewCard {
     return `${pending.request_id}:${pending.plan_markdown.length}`;
   }
 
+  private clearEditorFocusGuard(): void {
+    if (this.isEditorFocused) {
+      this.isEditorFocused = false;
+      if (!this.isFeedbackFocused) {
+        this.store.shellStore.setTextInputFocused(false);
+      }
+    }
+  }
+
+  private clearAllFocusGuards(): void {
+    if (this.isEditorFocused || this.isFeedbackFocused) {
+      this.isEditorFocused = false;
+      this.isFeedbackFocused = false;
+      this.store.shellStore.setTextInputFocused(false);
+    }
+  }
+
   @Monitor('effectivePendingPlanKey')
   onPlanChanged(_mon: IMonitor): void {
     const pending = this.effectivePendingPlan;
     if (pending === null) {
+      this.clearAllFocusGuards();
       this.activeRequestId = '';
       this.isEditingPlan = false;
       this.editedMarkdown = '';
       this.feedbackText = '';
       this.isResolving = false;
+      this.resolvingAction = '';
       return;
     }
     if (pending.request_id !== this.activeRequestId) {
+      this.clearEditorFocusGuard();
       this.activeRequestId = pending.request_id;
       this.editedMarkdown = pending.plan_markdown;
       this.feedbackText = '';
       this.isEditingPlan = false;
       this.isResolving = false;
+      this.resolvingAction = '';
     }
   }
 
   aboutToAppear(): void {
+    this.isNarrowCardWidth =
+      this.store.shellStore.breakpoint === 'sm' ||
+      (this.scopedSession !== null &&
+        this.store.shellStore.sidePanelWidthVp < PLAN_NARROW_ACTION_THRESHOLD_VP) ||
+      this.store.shellStore.windowWidthVp < PLAN_NARROW_ACTION_THRESHOLD_VP;
     const pending = this.effectivePendingPlan;
     if (pending !== null) {
       this.activeRequestId = pending.request_id;
       this.editedMarkdown = pending.plan_markdown;
     }
+  }
+
+  aboutToDisappear(): void {
+    this.clearAllFocusGuards();
   }
 
   private async submitResolution(
@@ -108,8 +175,10 @@ export struct PlanReviewCard {
     if (this.isResolving) {
       return;
     }
+    this.clearAllFocusGuards();
     dismissHarmonyKeyboard(this.getUIContext());
     this.isResolving = true;
+    this.resolvingAction = action;
     const editedArg: string | null =
       this.editedMarkdown.trim() !== pending.plan_markdown.trim()
         ? this.editedMarkdown
@@ -128,23 +197,109 @@ export struct PlanReviewCard {
       );
     } finally {
       this.isResolving = false;
+      this.resolvingAction = '';
     }
   }
 
-  build() {
-    if (this.effectivePendingPlan !== null) {
-      Column() {
-        this.renderCard(this.effectivePendingPlan)
-      }
-      .width('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_LG,
-        top: OrbitTokens.SPACE_SM,
-        bottom: OrbitTokens.SPACE_XS
-      })
-      .alignItems(HorizontalAlign.Center)
+  private submitActiveResolution(action: string, targetMode: string | null): void {
+    const active: PendingPlanApprovalDto | null = this.effectivePendingPlan;
+    if (active === null) {
+      return;
     }
+    void this.submitResolution(active, action, targetMode);
+  }
+
+  @Builder
+  private renderApproveButton() {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        if (this.isResolving && this.resolvingAction === 'approve_and_build') {
+          OrbitSpinner({ spinnerSize: 14, tone: 'onAccent' })
+        }
+        Text($r('app.string.plan_approve_build'))
+          .attributeModifier(orbitTextSubhead(ORBIT_COLOR.onAccent, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .minFontSize(OrbitTokens.FONT_META)
+      }
+      .alignItems(VerticalAlign.Center)
+      .justifyContent(FlexAlign.Center)
+    }
+    .attributeModifier(PLAN_APPROVE_BTN_MOD)
+    .width('100%')
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_MD,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .opacity(this.isResolving ? 0.65 : 1)
+    .enabled(!this.isResolving)
+    .onClick((): void => {
+      this.submitActiveResolution('approve_and_build', null);
+    })
+  }
+
+  @Builder
+  private renderRequestChangesButton(fillContainer: boolean) {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        if (this.isResolving && this.resolvingAction === 'request_changes') {
+          OrbitSpinner({ spinnerSize: 14, tone: 'primary' })
+        }
+        Text($r('app.string.plan_request_changes'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(VerticalAlign.Center)
+      .justifyContent(FlexAlign.Center)
+    }
+    .attributeModifier(PLAN_REQUEST_CHANGES_BTN_MOD)
+    .layoutWeight(fillContainer ? 1 : 0)
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_MD,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .opacity(this.isResolving ? 0.65 : 1)
+    .enabled(!this.isResolving)
+    .onClick((): void => {
+      this.submitActiveResolution('request_changes', 'plan');
+    })
+  }
+
+  @Builder
+  private renderDismissButton() {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        if (this.isResolving && this.resolvingAction === 'dismiss') {
+          OrbitSpinner({ spinnerSize: 14, tone: 'muted' })
+        }
+        Text($r('app.string.plan_dismiss'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(VerticalAlign.Center)
+      .justifyContent(FlexAlign.Center)
+    }
+    .attributeModifier(PLAN_DISMISS_BTN_MOD)
+    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+    .padding({
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_MD,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
+    .opacity(this.isResolving ? 0.65 : 1)
+    .enabled(!this.isResolving)
+    .onClick((): void => {
+      this.submitActiveResolution('dismiss', 'plan');
+    })
   }
 
   @Builder
@@ -152,11 +307,13 @@ export struct PlanReviewCard {
     Column({ space: OrbitTokens.SPACE_SM }) {
       // Header bar: title + Preview/Edit toggle
       Row({ space: OrbitTokens.SPACE_SM }) {
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_scroll_text'),
-          iconSize: 15,
-          iconColor: this.store.palette.accentPrimary
-        })
+        SymbolGlyph($r('sys.symbol.doc_plaintext'))
+          .fontSize(15)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([ORBIT_COLOR.accentPrimary])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .flexShrink(0)
 
         Column({ space: 2 }) {
           Text(
@@ -164,7 +321,7 @@ export struct PlanReviewCard {
               ? pending.plan_title.trim()
               : (pending.title.trim().length > 0 ? pending.title.trim() : $r('app.string.plan_review_title'))
           )
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
@@ -174,7 +331,7 @@ export struct PlanReviewCard {
             pending.plan_file_path.trim().length > 0
           ) {
             Text(stripWorkspacePrefix(pending.plan_file_path, this.effectiveCwd))
-              .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -186,15 +343,27 @@ export struct PlanReviewCard {
           this.isEditingPlan ? $r('app.string.plan_preview_markdown') : $r('app.string.plan_edit_markdown'),
           { type: ButtonType.Capsule, stateEffect: true }
         )
-          .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
+          .attributeModifier(PLAN_TOGGLE_BTN_MOD)
           .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-          .onClick(() => {
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis, minFontSize: OrbitTokens.FONT_META })
+          .responseRegion(PLAN_TOGGLE_HIT_REGION)
+          .accessibilitySelected(this.isEditingPlan)
+          .onClick((): void => {
+            this.store.triggerHapticPreset('selection');
+            if (this.isEditingPlan) {
+              this.clearEditorFocusGuard();
+              dismissHarmonyKeyboard(this.getUIContext());
+            }
             OrbitTheme.animateDisclosure(
               this.getUIContext(),
               this.store.shellStore.reducedMotion,
-              () => {
+              (): void => {
                 if (!this.isEditingPlan && this.editedMarkdown.length === 0) {
                   this.editedMarkdown = pending.plan_markdown;
                 }
@@ -208,7 +377,7 @@ export struct PlanReviewCard {
 
       if (pending.summary !== undefined && pending.summary !== null && pending.summary.trim().length > 0) {
         Text(pending.summary.trim())
-          .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
           .width('100%')
           .maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -219,14 +388,24 @@ export struct PlanReviewCard {
         TextArea({ text: this.editedMarkdown })
           .fontSize(OrbitTokens.FONT_SUBHEAD)
           .fontFamily(OrbitTokens.FAMILY_MONO)
-          .fontColor(this.store.palette.fgPrimary)
-          .backgroundColor(this.store.palette.recessed)
-          .borderRadius(OrbitTokens.RADIUS_MD)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+          .fontColor(ORBIT_COLOR.fgPrimary)
+          .backgroundColor(ORBIT_COLOR.recessed)
+          .borderRadius(OrbitTokens.RADIUS_SM)
           .padding(OrbitTokens.SPACE_SM)
           .width('100%')
-          .constraintSize({ minHeight: 140, maxHeight: 260 })
-          .onChange((val: string) => {
+          .constraintSize({
+            minHeight: this.store.keyboardHeightVp > 0 ? 96 : 140,
+            maxHeight: this.store.keyboardHeightVp > 0 ? 140 : 260
+          })
+          .accessibilityText($r('app.string.plan_edit_markdown'))
+          .onFocus((): void => {
+            this.isEditorFocused = true;
+            this.store.shellStore.setTextInputFocused(true);
+          })
+          .onBlur((): void => {
+            this.clearEditorFocusGuard();
+          })
+          .onChange((val: string): void => {
             this.editedMarkdown = val;
           })
           .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
@@ -246,12 +425,12 @@ export struct PlanReviewCard {
         }
         .align(Alignment.TopStart)
         .width('100%')
-        .constraintSize({ maxHeight: 220 })
-        .backgroundColor(this.store.palette.recessed)
-        .borderRadius(OrbitTokens.RADIUS_MD)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 120 : 220 })
+        .backgroundColor(ORBIT_COLOR.recessed)
+        .borderRadius(OrbitTokens.RADIUS_SM)
         .clip(true)
         .scrollBar(BarState.Auto)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
       }
 
@@ -260,65 +439,86 @@ export struct PlanReviewCard {
         placeholder: $r('app.string.plan_feedback_placeholder'),
         text: this.feedbackText
       })
-        .attributeModifier(
-          orbitInputSubhead(
-            this.store.palette.fgPrimary,
-            this.store.palette.fgMuted,
-            this.store.palette.recessed
-          )
-        )
-        .height(OrbitTokens.HIT_COMPACT)
-        .borderRadius(OrbitTokens.RADIUS_MD)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+        .attributeModifier(PLAN_FEEDBACK_INPUT_MOD)
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .borderRadius(OrbitTokens.RADIUS_SM)
+        .padding({
+          left: OrbitTokens.SPACE_SM,
+          right: OrbitTokens.SPACE_SM,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
         .width('100%')
-        .onChange((val: string) => {
+        .onFocus((): void => {
+          this.isFeedbackFocused = true;
+          this.store.shellStore.setTextInputFocused(true);
+        })
+        .onBlur((): void => {
+          this.isFeedbackFocused = false;
+          if (!this.isEditorFocused) {
+            this.store.shellStore.setTextInputFocused(false);
+          }
+        })
+        .onChange((val: string): void => {
           this.feedbackText = val;
         })
 
       // Action buttons: Approve & Build | Request Changes | Dismiss
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Button($r('app.string.plan_approve_build'), { type: ButtonType.Capsule, stateEffect: true })
-          .attributeModifier(
-            orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-          )
-          .height(OrbitTokens.HIT_COMPACT)
+      if (this.isNarrowCardWidth) {
+        Column({ space: OrbitTokens.SPACE_SM }) {
+          this.renderApproveButton()
+
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            this.renderRequestChangesButton(true)
+            this.renderDismissButton()
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+      } else {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Row() {
+            this.renderApproveButton()
+          }
           .layoutWeight(1)
-          .enabled(!this.isResolving)
-          .onClick(() => {
-            this.submitResolution(pending, 'approve_and_build', null);
-          })
 
-        Button($r('app.string.plan_request_changes'), { type: ButtonType.Capsule, stateEffect: true })
-          .attributeModifier(
-            orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
-          )
-          .height(OrbitTokens.HIT_COMPACT)
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-          .enabled(!this.isResolving)
-          .onClick(() => {
-            this.submitResolution(pending, 'request_changes', 'plan');
-          })
-
-        Button($r('app.string.plan_dismiss'), { type: ButtonType.Capsule, stateEffect: true })
-          .attributeModifier(
-            orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent)
-          )
-          .height(OrbitTokens.HIT_COMPACT)
-          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-          .enabled(!this.isResolving)
-          .onClick(() => {
-            this.submitResolution(pending, 'dismiss', 'plan');
-          })
+          this.renderRequestChangesButton(false)
+          this.renderDismissButton()
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_XL)
-    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+    .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
+    .onAreaChange((_oldArea: Area, newArea: Area): void => {
+      const measuredW: number = typeof newArea.width === 'number' ? newArea.width : 0;
+      if (measuredW > 0) {
+        const narrow: boolean = measuredW < PLAN_NARROW_ACTION_THRESHOLD_VP;
+        if (narrow !== this.isNarrowCardWidth) {
+          this.isNarrowCardWidth = narrow;
+        }
+      }
+    })
+  }
+
+  build() {
+    if (this.effectivePendingPlan !== null) {
+      Column() {
+        this.renderCard(this.effectivePendingPlan)
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_LG,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .alignItems(HorizontalAlign.Center)
+    }
   }
 }

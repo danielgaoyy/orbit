@@ -1,4 +1,9 @@
 import {
+  CapsuleSegmentButtonV2,
+  LengthMetrics,
+  SegmentButtonV2Items
+} from '@kit.ArkUI';
+import {
   CreateWorkspaceV2RequestDto,
   basenameOfPath
 } from '../../model/OrbitTypes';
@@ -7,16 +12,18 @@ import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
-  orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputMono,
   orbitInputSubhead,
-  orbitTextMono,
-  orbitTextSheetTitle,
-  orbitTextSubhead
+  orbitSegmentSelectedBg,
+  orbitSegmentSelectedFg
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitSheetHeader,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
+} from '../common/OrbitCommonControls';
 
 /**
  * Create Workspace v2 Sheet (PR-5).
@@ -35,8 +42,43 @@ export struct CreateWorkspaceV2Sheet {
   @Local private branchInput: string = '';
   @Local private baseRefInput: string = '';
   @Local private prNumberInput: string = '';
+  @Local private isolationItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: $r('app.string.workspace_isolation_worktree') },
+    { text: $r('app.string.workspace_isolation_local') }
+  ]);
+  @Local private worktreeModeItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: $r('app.string.workspace_mode_branch_off') },
+    { text: $r('app.string.workspace_mode_checkout_branch') },
+    { text: $r('app.string.workspace_mode_checkout_pr') }
+  ]);
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  aboutToDisappear(): void {
+    this.store.shellStore.setTextInputFocused(false);
+  }
+
+  @Computed
+  get isolationIndex(): number {
+    return this.isolation === 'local' ? 1 : 0;
+  }
+
+  @Computed
+  get worktreeModeIndex(): number {
+    if (this.worktreeMode === 'checkout_branch') {
+      return 1;
+    }
+    if (this.worktreeMode === 'checkout_pr') {
+      return 2;
+    }
+    return 0;
+  }
+
+  private closeSheet(): void {
+    this.store.shellStore.setTextInputFocused(false);
+    dismissHarmonyKeyboard(this.getUIContext());
+    this.onClose();
+  }
 
   private submitCreate(): void {
     const cleanHost = this.hostId.trim();
@@ -44,6 +86,7 @@ export struct CreateWorkspaceV2Sheet {
     if (cleanHost.length === 0 || cleanCwd.trim().length === 0) {
       return;
     }
+    this.store.shellStore.setTextInputFocused(false);
     dismissHarmonyKeyboard(this.getUIContext());
     const parsedPr = this.prNumberInput.trim().length > 0 ? Number.parseInt(this.prNumberInput.trim(), 10) : NaN;
     const req: CreateWorkspaceV2RequestDto = {
@@ -69,39 +112,15 @@ export struct CreateWorkspaceV2Sheet {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_MD }) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: 2 }) {
-          Text($r('app.string.workspace_new_v2'))
-            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-          Text(this.projectTitle.length > 0 ? this.projectTitle : basenameOfPath(this.sourceCwd))
-            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+    Column({ space: 0 }) {
+      OrbitSheetHeader({
+        title: $r('app.string.workspace_new_v2'),
+        subtitle: this.projectTitle.length > 0 ? this.projectTitle : basenameOfPath(this.sourceCwd),
+        subtitleMono: true,
+        onClose: (): void => {
+          this.closeSheet();
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_close'))
-        .onClick(() => {
-          this.onClose();
-        })
-      }
-      .width('100%')
-      .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: OrbitTokens.SPACE_MD })
-      .alignItems(VerticalAlign.Center)
+      })
 
       Scroll() {
         Column({ space: OrbitTokens.SPACE_MD }) {
@@ -116,95 +135,73 @@ export struct CreateWorkspaceV2Sheet {
                 this.store.palette.recessed
               )
             )
-            .height(40)
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
             .borderRadius(OrbitTokens.RADIUS_MD)
             .width('100%')
-            .onChange((val: string) => {
+            .onFocus((): void => {
+              this.store.shellStore.setTextInputFocused(true);
+            })
+            .onBlur((): void => {
+              this.store.shellStore.setTextInputFocused(false);
+            })
+            .onChange((val: string): void => {
               this.titleInput = val;
             })
 
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Button($r('app.string.workspace_isolation_worktree'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.isolation === 'worktree' ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                  this.isolation === 'worktree'
-                    ? this.store.palette.accentPrimaryFill
-                    : this.store.palette.subtleSurface
-                )
-              )
-              .height(34)
-              .layoutWeight(1)
-              .onClick(() => {
-                this.isolation = 'worktree';
-              })
-
-            Button($r('app.string.workspace_isolation_local'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(
-                  this.isolation === 'local' ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                  this.isolation === 'local'
-                    ? this.store.palette.accentPrimaryFill
-                    : this.store.palette.subtleSurface
-                )
-              )
-              .height(34)
-              .layoutWeight(1)
-              .onClick(() => {
-                this.isolation = 'local';
-              })
-          }
-          .width('100%')
+          CapsuleSegmentButtonV2({
+            items: this.isolationItems,
+            selectedIndex: this.isolationIndex,
+            onItemClicked: (idx: number): void => {
+              const nextIsolation = idx === 1 ? 'local' : 'worktree';
+              if (this.isolation !== nextIsolation) {
+                this.isolation = nextIsolation;
+                this.store.triggerHapticPreset('selection');
+              }
+            },
+            itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+            itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+            itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+            itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT),
+            itemPadding: {
+              top: LengthMetrics.vp(4),
+              bottom: LengthMetrics.vp(4),
+              start: LengthMetrics.vp(6),
+              end: LengthMetrics.vp(6)
+            }
+          })
+            .width('100%')
 
           if (this.isolation === 'worktree') {
             Column({ space: OrbitTokens.SPACE_SM }) {
-              Row({ space: OrbitTokens.SPACE_XS }) {
-                Button($r('app.string.workspace_mode_branch_off'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(
-                      this.worktreeMode === 'branch_off' ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                      this.worktreeMode === 'branch_off'
-                        ? this.store.palette.accentPrimaryFill
-                        : this.store.palette.subtleSurface
-                    )
-                  )
-                  .height(30)
-                  .layoutWeight(1)
-                  .onClick(() => {
-                    this.worktreeMode = 'branch_off';
-                  })
-
-                Button($r('app.string.workspace_mode_checkout_branch'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(
-                      this.worktreeMode === 'checkout_branch' ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                      this.worktreeMode === 'checkout_branch'
-                        ? this.store.palette.accentPrimaryFill
-                        : this.store.palette.subtleSurface
-                    )
-                  )
-                  .height(30)
-                  .layoutWeight(1)
-                  .onClick(() => {
-                    this.worktreeMode = 'checkout_branch';
-                  })
-
-                Button($r('app.string.workspace_mode_checkout_pr'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(
-                      this.worktreeMode === 'checkout_pr' ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                      this.worktreeMode === 'checkout_pr'
-                        ? this.store.palette.accentPrimaryFill
-                        : this.store.palette.subtleSurface
-                    )
-                  )
-                  .height(30)
-                  .layoutWeight(1)
-                  .onClick(() => {
-                    this.worktreeMode = 'checkout_pr';
-                  })
-              }
-              .width('100%')
+              CapsuleSegmentButtonV2({
+                items: this.worktreeModeItems,
+                selectedIndex: this.worktreeModeIndex,
+                onItemClicked: (idx: number): void => {
+                  const nextMode = idx === 1
+                    ? 'checkout_branch'
+                    : (idx === 2 ? 'checkout_pr' : 'branch_off');
+                  if (this.worktreeMode !== nextMode) {
+                    this.worktreeMode = nextMode;
+                    this.store.triggerHapticPreset('selection');
+                  }
+                },
+                itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+                itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+                itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+                itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+                itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+                itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT),
+                itemPadding: {
+                  top: LengthMetrics.vp(4),
+                  bottom: LengthMetrics.vp(4),
+                  start: LengthMetrics.vp(4),
+                  end: LengthMetrics.vp(4)
+                }
+              })
+                .width('100%')
 
               if (this.worktreeMode === 'checkout_pr') {
                 TextInput({
@@ -219,10 +216,17 @@ export struct CreateWorkspaceV2Sheet {
                     )
                   )
                   .type(InputType.Number)
-                  .height(38)
+                  .constraintSize({ minHeight: 44 })
+                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                   .borderRadius(OrbitTokens.RADIUS_MD)
                   .width('100%')
-                  .onChange((val: string) => {
+                  .onFocus((): void => {
+                    this.store.shellStore.setTextInputFocused(true);
+                  })
+                  .onBlur((): void => {
+                    this.store.shellStore.setTextInputFocused(false);
+                  })
+                  .onChange((val: string): void => {
                     this.prNumberInput = val;
                   })
               } else {
@@ -237,10 +241,17 @@ export struct CreateWorkspaceV2Sheet {
                       this.store.palette.recessed
                     )
                   )
-                  .height(38)
+                  .constraintSize({ minHeight: 44 })
+                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                   .borderRadius(OrbitTokens.RADIUS_MD)
                   .width('100%')
-                  .onChange((val: string) => {
+                  .onFocus((): void => {
+                    this.store.shellStore.setTextInputFocused(true);
+                  })
+                  .onBlur((): void => {
+                    this.store.shellStore.setTextInputFocused(false);
+                  })
+                  .onChange((val: string): void => {
                     this.branchInput = val;
                   })
 
@@ -255,10 +266,17 @@ export struct CreateWorkspaceV2Sheet {
                       this.store.palette.recessed
                     )
                   )
-                  .height(OrbitTokens.HIT_COMPACT)
+                  .constraintSize({ minHeight: 44 })
+                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                   .borderRadius(OrbitTokens.RADIUS_MD)
                   .width('100%')
-                  .onChange((val: string) => {
+                  .onFocus((): void => {
+                    this.store.shellStore.setTextInputFocused(true);
+                  })
+                  .onBlur((): void => {
+                    this.store.shellStore.setTextInputFocused(false);
+                  })
+                  .onChange((val: string): void => {
                     this.baseRefInput = val;
                   })
               }
@@ -270,27 +288,53 @@ export struct CreateWorkspaceV2Sheet {
           }
         }
         .width('100%')
-        .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+        .padding({
+          left: OrbitTokens.SPACE_LG,
+          right: OrbitTokens.SPACE_LG,
+          top: OrbitTokens.SPACE_MD,
+          bottom: OrbitTokens.SPACE_MD
+        })
       }
       .width('100%')
       .layoutWeight(1)
       .edgeEffect(EdgeEffect.None)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .onWillScroll(
+        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
 
       Row({ space: OrbitTokens.SPACE_SM }) {
         Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonSubhead(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-          .height(OrbitTokens.HIT_MIN)
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
-          .onClick(() => {
-            this.onClose();
+          .onClick((): void => {
+            this.closeSheet();
           })
 
         Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-          .height(OrbitTokens.HIT_MIN)
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .layoutWeight(2)
-          .onClick(() => {
+          .onClick((): void => {
             this.submitCreate();
           })
       }
@@ -298,7 +342,10 @@ export struct CreateWorkspaceV2Sheet {
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
-        bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
+        top: OrbitTokens.SPACE_SM,
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_SM
+          : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
       })
     }
     .width('100%')

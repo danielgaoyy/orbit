@@ -1522,6 +1522,7 @@ async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints(
     let poisoned_offer = orbit_crypto::PairingOffer {
         host_id: b_host_id.clone(),
         hostname: "poisoned-target-b".into(),
+        label: None,
         daemon_pubkey_b64: rt_b.keypair.public_key_b64.clone(),
         direct_endpoints: poisoned_endpoints,
         relay_url: Some(relay_url.clone()),
@@ -1730,6 +1731,7 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
     let initial_offer = orbit_crypto::PairingOffer {
         host_id: host_id.clone(),
         hostname: "spark-test".into(),
+        label: None,
         daemon_pubkey_b64: rt.keypair.public_key_b64.clone(),
         direct_endpoints: vec!["ws://198.18.0.1:6868/ws".into()],
         relay_url: Some(format!("ws://{bh_addr}")),

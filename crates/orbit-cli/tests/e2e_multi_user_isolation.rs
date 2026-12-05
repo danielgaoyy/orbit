@@ -208,6 +208,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
     let offer_a = orbit_crypto::PairingOffer {
         host_id: host_id_a.clone(),
         hostname: "ec2-shared".into(),
+        label: None,
         daemon_pubkey_b64: pubkey_a,
         direct_endpoints: vec![format!("ws://{shared_addr}/ws")],
         relay_url: None,
@@ -216,6 +217,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
     let offer_b = orbit_crypto::PairingOffer {
         host_id: host_id_b.clone(),
         hostname: "ec2-shared".into(),
+        label: None,
         daemon_pubkey_b64: pubkey_b,
         direct_endpoints: vec![format!("ws://{isolated_addr_b}/ws")],
         relay_url: None,

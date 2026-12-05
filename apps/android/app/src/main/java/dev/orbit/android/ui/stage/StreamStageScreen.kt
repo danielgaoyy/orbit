@@ -24,6 +24,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,7 +43,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -53,16 +55,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,6 +77,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,6 +87,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -97,8 +104,15 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.collapse
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.expand
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -107,10 +121,13 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
@@ -120,7 +137,6 @@ import dev.orbit.android.store.PlanApprovalReducer
 import dev.orbit.android.store.StageDeltaReducer
 import dev.orbit.android.store.StagePrependOutcome
 import dev.orbit.android.store.highlightWorkspaceCode
-import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.store.isSessionInFlight
 import dev.orbit.android.store.loadOlderStagePrependParity
 import dev.orbit.android.store.readWorkspaceFileChunk
@@ -129,20 +145,25 @@ import dev.orbit.android.ui.sheets.orbitSyncedHorizontalPanContainer
 import dev.orbit.android.ui.sheets.orbitSyncedHorizontalPanViewport
 import dev.orbit.android.ui.sheets.rememberOrbitSyncedHorizontalPanState
 import dev.orbit.android.ui.shell.OrbitFoldablePosture
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
+import dev.orbit.android.ui.shell.isOrbitWorkspaceCwdUnset
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitMenuOptionRow
 import dev.orbit.android.ui.theme.OrbitMenuScrollContainer
 import dev.orbit.android.ui.theme.OrbitMenuSectionHeader
+import dev.orbit.android.ui.theme.OrbitMotion
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
+import dev.orbit.android.ui.theme.rememberAmbientMotionActive
 import dev.orbit.android.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiConditionalTimerState
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiGoalStatus
@@ -187,6 +208,20 @@ private data class PendingOlderAnchor(
     val isAwaitingRemote: Boolean,
 )
 
+/**
+ * Non-snapshot holder for scroll auto-follow, prior layout heights, and once-per-drag IME
+ * dismissal so streaming updates and drags never trigger superfluous composition passes.
+ */
+private class StageScrollFollowState {
+    var anchoredAtBottom: Boolean = true
+    var prevViewportHeightPx: Int = 0
+    var prevBottomDeckHeightPx: Int = 0
+    var lastAutoScrolledSeq: ULong = 0uL
+    var dismissedImeInCurrentDrag: Boolean = false
+}
+
+private val StagePillRipple = ripple(bounded = true)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StreamStageScreen(
@@ -211,10 +246,12 @@ fun StreamStageScreen(
     onInspectSubagent: ((SubagentInspectorTarget) -> Unit)? = null,
     onScrolledFromTopChanged: ((Boolean) -> Unit)? = null,
     isForegroundModalActive: Boolean = false,
+    topBarClearanceDp: Dp = 0.dp,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
+    val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val uriHandler = LocalUriHandler.current
     val externalLinkOpener = LocalExternalLinkOpener.current
@@ -223,6 +260,7 @@ fun StreamStageScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val density = LocalDensity.current
+    val effectiveTopClearance = topBarClearanceDp.coerceAtLeast(0.dp)
 
     // Local prepend overlay keeps fast `loadOlderStagePrependParity` results mounted immediately
     // until `ui.agentStage` catches up to or advances past the overlay revision/turn count.
@@ -372,12 +410,12 @@ fun StreamStageScreen(
     }
 
     val toolbarArgb = colors.canvas.toArgb()
+    val latestActiveCwd by rememberUpdatedState(ui.activeCwd)
+    val latestWorkspaceFiles by rememberUpdatedState(ui.workspaceFiles)
+    val latestOpenWorkspaceFile by rememberUpdatedState(openWorkspaceFileEffective)
     val stageLinkHandler: (String) -> Unit = remember(
-        ui.activeCwd,
-        ui.workspaceFiles,
         uriHandler,
         externalLinkOpener,
-        openWorkspaceFileEffective,
         context,
         colors.isDark,
         toolbarArgb,
@@ -386,10 +424,10 @@ fun StreamStageScreen(
         { rawHref ->
             openStageLink(
                 rawHref = rawHref,
-                activeCwd = ui.activeCwd,
-                workspaceFiles = ui.workspaceFiles,
+                activeCwd = latestActiveCwd,
+                workspaceFiles = latestWorkspaceFiles,
                 uriHandler = uriHandler,
-                onOpenWorkspaceFile = openWorkspaceFileEffective,
+                onOpenWorkspaceFile = latestOpenWorkspaceFile,
                 onCopyFallback = { fallback ->
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("orbit_link", fallback))
@@ -406,6 +444,11 @@ fun StreamStageScreen(
                         )
                 },
             )
+        }
+    }
+    val mathLightboxHandler: (String, String) -> Unit = remember {
+        { tex, mathMl ->
+            mathLightbox = MathLightboxRequest(tex = tex, mathMl = mathMl)
         }
     }
 
@@ -441,28 +484,47 @@ fun StreamStageScreen(
     val latestStageRows by rememberUpdatedState(stageRows)
     val latestStage by rememberUpdatedState(stage)
     val latestHasOlder by rememberUpdatedState(effectiveHasOlderHistory)
+    val latestIsLoadingOlderTurns by rememberUpdatedState(ui.isLoadingOlderTurns)
     val latestAuxRev by rememberUpdatedState(prependedOverlay?.auxRevision ?: ui.stageAuxRevision)
     val latestSelectedHostId by rememberUpdatedState(ui.selectedHostId)
     val latestSelectedAgentId by rememberUpdatedState(ui.selectedAgentId)
     val latestOldestLoadedSeq by rememberUpdatedState(ui.stageOldestLoadedSeq)
+    val latestIsForegroundModalActive by rememberUpdatedState(isForegroundModalActive)
+
+    val scrollFollow = remember(ui.selectedHostId, ui.selectedAgentId) {
+        StageScrollFollowState()
+    }
 
     val stageNestedScrollConnection = remember(
+        view,
         focusManager,
         keyboardController,
+        listState,
+        scrollFollow,
         ui.selectedHostId,
         ui.selectedAgentId,
     ) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput) {
-                    // ONLY dismiss keyboard on genuine user-initiated scroll (`H-61`) — NEVER
-                    // during programmatic scrollToItem / animateScrollToItem auto-follow!
-                    if (abs(available.y) > 2f) {
-                        focusManager.clearFocus()
-                        keyboardController?.hide()
+                    // ONLY dismiss keyboard on genuine user-initiated scroll (`H-61`), latched
+                    // once per drag and gated on IME visibility to avoid 60-120 Hz binder IPC.
+                    if (abs(available.y) > 2f && !scrollFollow.dismissedImeInCurrentDrag) {
+                        scrollFollow.dismissedImeInCurrentDrag = true
+                        val imeVisible = ViewCompat.getRootWindowInsets(view)
+                            ?.isVisible(WindowInsetsCompat.Type.ime())
+                            ?: true
+                        if (imeVisible) {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        }
                     }
                     if (available.y > 0f) {
-                        // User dragging downward (scrolling upward toward older turns)
+                        // User dragging downward (scrolling upward toward older turns):
+                        // unpin auto-follow ONLY on genuine user upward scroll when scrollable.
+                        if (listState.canScrollBackward) {
+                            scrollFollow.anchoredAtBottom = false
+                        }
                         val nowMs = SystemClock.elapsedRealtime()
                         if (nowMs >= nextPrefetchAllowedAtMs) {
                             if (!userArmedOlderPrefetch) {
@@ -476,6 +538,25 @@ fun StreamStageScreen(
                     }
                 }
                 return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    (consumed.y < 0f || available.y < 0f) &&
+                    !listState.canScrollForward
+                ) {
+                    scrollFollow.anchoredAtBottom = true
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                scrollFollow.dismissedImeInCurrentDrag = false
+                return Velocity.Zero
             }
         }
     }
@@ -501,7 +582,7 @@ fun StreamStageScreen(
         val activeStage = latestStage ?: return
         val expectedHostId = latestSelectedHostId ?: return
         val expectedAgentId = latestSelectedAgentId ?: return
-        if (isLoadingOlderLocal || ui.isLoadingOlderTurns || pendingFallbackAnchor != null || !latestHasOlder) return
+        if (isLoadingOlderLocal || latestIsLoadingOlderTurns || pendingFallbackAnchor != null || !latestHasOlder) return
         val rowsBefore = latestStageRows
         if (rowsBefore.isEmpty()) return
 
@@ -522,7 +603,8 @@ fun StreamStageScreen(
 
         val visibleItems = listState.layoutInfo.visibleItemsInfo
         val firstRowInfo = visibleItems.firstOrNull { info ->
-            rowsBefore.any { it.stableKey == info.key }
+            val idx = info.index
+            idx in rowsBefore.indices && rowsBefore[idx].stableKey == info.key
         }
         val anchorKey = (firstRowInfo?.key as? String)
             ?: rowsBefore.getOrNull(listState.firstVisibleItemIndex.coerceIn(0, rowsBefore.lastIndex))?.stableKey
@@ -661,7 +743,7 @@ fun StreamStageScreen(
 
     // Do NOT gate on `listState.canScrollForward` (`H-10`) so short initial tails still auto-prefetch
     // when `effectiveHasOlderHistory == true` and the user explicitly drags down at the top (`userArmedOlderPrefetch`).
-    val shouldTriggerAutoPrefetch by remember {
+    val shouldTriggerAutoPrefetch by remember(listState) {
         derivedStateOf {
             val visibleCount = listState.layoutInfo.visibleItemsInfo.size
             val threshold = computeOlderPrefetchThresholdRows(visibleCount)
@@ -754,8 +836,9 @@ fun StreamStageScreen(
     val hasTrailingClearance = tabletop == null
     val lastListIndex = (stageRows.size + (if (showBackgroundActivityWave) 1 else 0) + (if (hasTrailingClearance) 1 else 0) - 1)
         .coerceAtLeast(0)
+    val latestLastListIndex by rememberUpdatedState(lastListIndex)
 
-    val canScrollForward by remember {
+    val canScrollForward by remember(listState) {
         derivedStateOf { listState.canScrollForward }
     }
     val latestHasStageRows by rememberUpdatedState(stageRows.isNotEmpty())
@@ -774,69 +857,75 @@ fun StreamStageScreen(
     }
 
     var stageViewportHeightPx by remember { mutableIntStateOf(0) }
-    var prevStageViewportHeightPx by remember { mutableIntStateOf(0) }
     var bottomDeckHeightPx by remember { mutableIntStateOf(0) }
-    var prevBottomDeckHeightPx by remember { mutableIntStateOf(0) }
-    var anchoredAtBottom by remember { mutableStateOf(true) }
+    var lineageHeightPx by remember(ui.selectedHostId, ui.selectedAgentId) { mutableIntStateOf(0) }
 
-    LaunchedEffect(canScrollForward, listState.isScrollInProgress, isForegroundModalActive) {
-        if (isForegroundModalActive) return@LaunchedEffect
-        if (listState.isScrollInProgress ||
-            (stageViewportHeightPx == prevStageViewportHeightPx &&
-                bottomDeckHeightPx == prevBottomDeckHeightPx)
-        ) {
-            anchoredAtBottom = !canScrollForward
-        }
+    // Observe scroll quiescence off-composition via snapshotFlow so `listState.isScrollInProgress`
+    // never invalidates StreamStageScreen composition during streaming or programmatic scroll.
+    LaunchedEffect(listState, scrollFollow) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .distinctUntilChanged()
+            .collect { (inProgress, canForward) ->
+                if (!inProgress) {
+                    scrollFollow.dismissedImeInCurrentDrag = false
+                    if (!latestIsForegroundModalActive && !canForward) {
+                        scrollFollow.anchoredAtBottom = true
+                    }
+                }
+            }
     }
 
     LaunchedEffect(stageViewportHeightPx, activeDecisionCount, bottomDeckHeightPx, isForegroundModalActive) {
         if (isForegroundModalActive) {
             // Freeze Stage keyboard avoidance while in-window full-screen overlays own the IME (`H-61`).
-            prevStageViewportHeightPx = stageViewportHeightPx
-            prevBottomDeckHeightPx = bottomDeckHeightPx
+            scrollFollow.prevViewportHeightPx = stageViewportHeightPx
+            scrollFollow.prevBottomDeckHeightPx = bottomDeckHeightPx
             return@LaunchedEffect
         }
-        val viewportShrank = prevStageViewportHeightPx > 0 &&
-            stageViewportHeightPx in 1 until prevStageViewportHeightPx
-        val deckGrew = prevBottomDeckHeightPx > 0 &&
-            bottomDeckHeightPx > prevBottomDeckHeightPx
-        prevStageViewportHeightPx = stageViewportHeightPx
-        prevBottomDeckHeightPx = bottomDeckHeightPx
-        if (stageRows.isNotEmpty() && anchoredAtBottom && (viewportShrank || deckGrew || activeDecisionCount > 0)) {
-            listState.scrollToItem(lastListIndex, scrollOffset = 100_000)
+        val viewportShrank = scrollFollow.prevViewportHeightPx > 0 &&
+            stageViewportHeightPx in 1 until scrollFollow.prevViewportHeightPx
+        val deckGrew = scrollFollow.prevBottomDeckHeightPx > 0 &&
+            bottomDeckHeightPx > scrollFollow.prevBottomDeckHeightPx
+        scrollFollow.prevViewportHeightPx = stageViewportHeightPx
+        scrollFollow.prevBottomDeckHeightPx = bottomDeckHeightPx
+        if (latestStageRows.isNotEmpty() &&
+            scrollFollow.anchoredAtBottom &&
+            (viewportShrank || deckGrew || activeDecisionCount > 0)
+        ) {
+            listState.scrollToItem(latestLastListIndex, scrollOffset = 100_000)
         }
     }
 
     // Smart auto-scroll to bottom ONLY when stageSeq advances (never when prepending older history)
     val stageSeq = stage?.latestSeq ?: 0uL
-    var lastAutoScrolledSeq by remember(ui.selectedHostId, ui.selectedAgentId) {
-        mutableStateOf(0uL)
-    }
     LaunchedEffect(ui.selectedHostId, ui.selectedAgentId) {
-        anchoredAtBottom = true
-        lastAutoScrolledSeq = stageSeq
+        scrollFollow.anchoredAtBottom = true
+        scrollFollow.lastAutoScrolledSeq = stageSeq
+        scrollFollow.dismissedImeInCurrentDrag = false
         userArmedOlderPrefetch = false
         disarmedAtTopAfterRestore = false
-        if (stageRows.isNotEmpty()) {
-            listState.scrollToItem(lastListIndex, scrollOffset = 100_000)
+        if (latestStageRows.isNotEmpty()) {
+            listState.scrollToItem(latestLastListIndex, scrollOffset = 100_000)
         }
     }
     LaunchedEffect(ui.selectedHostId, ui.selectedAgentId, stageSeq) {
         val expectedHostId = ui.selectedHostId
         val expectedAgentId = ui.selectedAgentId
-        val prevSeq = lastAutoScrolledSeq
+        val prevSeq = scrollFollow.lastAutoScrolledSeq
         if (stageSeq > prevSeq) {
-            lastAutoScrolledSeq = stageSeq
-            if (stageRows.isNotEmpty() &&
-                !isLoadingOlder &&
+            scrollFollow.lastAutoScrolledSeq = stageSeq
+            if (latestStageRows.isNotEmpty() &&
+                !isLoadingOlderLocal &&
+                !latestIsLoadingOlderTurns &&
                 pendingFallbackAnchor == null &&
                 latestSelectedHostId == expectedHostId &&
-                latestSelectedAgentId == expectedAgentId
+                latestSelectedAgentId == expectedAgentId &&
+                scrollFollow.anchoredAtBottom
             ) {
-                if (prevSeq == 0uL && anchoredAtBottom) {
-                    listState.scrollToItem(lastListIndex, scrollOffset = 100_000)
-                } else if (!canScrollForward || anchoredAtBottom) {
-                    listState.animateScrollToItem(lastListIndex, scrollOffset = 100_000)
+                if (prevSeq == 0uL) {
+                    listState.scrollToItem(latestLastListIndex, scrollOffset = 100_000)
+                } else {
+                    listState.animateScrollToItem(latestLastListIndex, scrollOffset = 100_000)
                 }
             }
         }
@@ -848,12 +937,22 @@ fun StreamStageScreen(
         ui.composer.text.isNotEmpty() ||
         ui.composer.hasContextAttachments
 
-    val bottomDeckContent: @Composable () -> Unit = {
-        val plans = mergedPermissions.filterIsInstance<FfiTimelineItem.PermissionRequest>()
+    val plans = remember(mergedPermissions) {
+        mergedPermissions.filterIsInstance<FfiTimelineItem.PermissionRequest>()
             .mapNotNull(PlanApprovalReducer::detectPlanApproval)
-        val normalPermissions = mergedPermissions.filterNot { item ->
-            item is FfiTimelineItem.PermissionRequest && plans.any { it.requestId == item.requestId }
+    }
+    val normalPermissions = remember(mergedPermissions, plans) {
+        if (plans.isEmpty()) {
+            mergedPermissions
+        } else {
+            val planIds = plans.mapTo(HashSet(plans.size)) { it.requestId }
+            mergedPermissions.filterNot { item ->
+                item is FfiTimelineItem.PermissionRequest && item.requestId in planIds
+            }
         }
+    }
+
+    val bottomDeckContent: @Composable () -> Unit = {
         plans.firstOrNull()?.let { PlanReview(it, store) }
         if (normalPermissions.isNotEmpty() || mergedQuestions.isNotEmpty() || awaitingSubagents.isNotEmpty()) {
             StickyDecisionBar(
@@ -946,18 +1045,26 @@ fun StreamStageScreen(
     }
 
     val bottomDeckHeightDp = with(density) { bottomDeckHeightPx.toDp() }
+    val lineageHeightDp = with(density) { lineageHeightPx.toDp() }
+    val overlayTopClearance = effectiveTopClearance + lineageHeightDp
     val scrollUnderEnabled = tabletop == null && showBottomControls && !inlineTerminalOpen
 
     // Dismiss keyboard ONLY on unconsumed taps inside the Stage message canvas (`P0-1`, `H-61`),
     // NEVER on the outer Box that wraps floating `OmniComposer` / `StickyDecisionBar`!
-    val dismissKeyboardOnCanvasTap = Modifier.pointerInput(focusManager, keyboardController) {
+    val dismissKeyboardOnCanvasTap = Modifier.pointerInput(view, focusManager, keyboardController, scrollFollow) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
             if (down.isConsumed) return@awaitEachGesture
             val up = waitForUpOrCancellation(pass = PointerEventPass.Final)
+            scrollFollow.dismissedImeInCurrentDrag = false
             if (up != null && !up.isConsumed) {
                 focusManager.clearFocus()
-                keyboardController?.hide()
+                val imeVisible = ViewCompat.getRootWindowInsets(view)
+                    ?.isVisible(WindowInsetsCompat.Type.ime())
+                    ?: true
+                if (imeVisible) {
+                    keyboardController?.hide()
+                }
             }
         }
     }
@@ -967,16 +1074,28 @@ fun StreamStageScreen(
             modifier = boxModifier
                 .fillMaxWidth()
                 .onSizeChanged { size ->
-                    stageViewportHeightPx = size.height
+                    if (stageViewportHeightPx != size.height) {
+                        stageViewportHeightPx = size.height
+                    }
                 },
         ) {
             if (ui.hosts.isEmpty()) {
-                UnpairedWelcomeHero(
-                    localDaemonAvailable = ui.localDaemonUri != null,
-                    onOpenPairSheet = onOpenPairSheet,
-                    onConnectLocal = { store.discoverLocalDaemon() },
-                    modifier = Modifier.align(Alignment.Center),
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            top = effectiveTopClearance + OrbitSpacing.lg,
+                            bottom = OrbitSpacing.lg,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    UnpairedWelcomeHero(
+                        localDaemonAvailable = ui.localDaemonUri != null,
+                        onOpenPairSheet = onOpenPairSheet,
+                        onConnectLocal = { store.discoverLocalDaemon() },
+                    )
+                }
             } else {
                 PullToRefreshBox(
                     isRefreshing = ui.isRefreshingStage,
@@ -989,7 +1108,9 @@ fun StreamStageScreen(
                             isRefreshing = ui.isRefreshingStage,
                             containerColor = colors.elevated,
                             color = colors.primary,
-                            modifier = Modifier.align(Alignment.TopCenter),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = overlayTopClearance),
                         )
                     },
                 ) {
@@ -999,7 +1120,10 @@ fun StreamStageScreen(
                                 .fillMaxSize()
                                 .then(dismissKeyboardOnCanvasTap)
                                 .verticalScroll(rememberScrollState())
-                                .padding(bottom = if (scrollUnderEnabled) bottomDeckHeightDp else 0.dp),
+                                .padding(
+                                    top = overlayTopClearance,
+                                    bottom = if (scrollUnderEnabled) bottomDeckHeightDp else 0.dp,
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             NewSessionZenCanvas(
@@ -1019,7 +1143,7 @@ fun StreamStageScreen(
                             contentPadding = PaddingValues(
                                 start = OrbitSpacing.lg,
                                 end = OrbitSpacing.lg,
-                                top = OrbitSpacing.md,
+                                top = overlayTopClearance + OrbitSpacing.md,
                                 bottom = OrbitSpacing.md,
                             ),
                             verticalArrangement = Arrangement.Top,
@@ -1110,7 +1234,7 @@ fun StreamStageScreen(
                                             }
                                         },
                                         onOpenAutomations = onOpenAutomations,
-                                        modifier = Modifier.padding(top = OrbitSpacing.md),
+                                        modifier = Modifier.padding(top = OrbitSpacing.xs),
                                     )
                                 }
                             }
@@ -1136,11 +1260,11 @@ fun StreamStageScreen(
                 // Subtle top older-history loading pill (overlaid — zero index-0 layout shift!)
                 AnimatedVisibility(
                     visible = isLoadingOlder && stageRows.isNotEmpty(),
-                    enter = fadeIn(tween(140)),
-                    exit = fadeOut(tween(140)),
+                    enter = fadeIn(OrbitMotion.uiSpecCurrent<Float>()),
+                    exit = fadeOut(OrbitMotion.exitSpecCurrent<Float>()),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = OrbitSpacing.sm),
+                        .padding(top = overlayTopClearance + OrbitSpacing.sm),
                 ) {
                     val pillShape = CircleShape
                     Row(
@@ -1148,7 +1272,10 @@ fun StreamStageScreen(
                             .clip(pillShape)
                             .background(colors.elevated.copy(alpha = 0.94f), pillShape)
                             .border(OrbitSpacing.hairline, colors.borderDefault, pillShape)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = OrbitSpacing.md, vertical = 6.dp)
+                            .semantics(mergeDescendants = true) {
+                                liveRegion = LiveRegionMode.Polite
+                            },
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1166,31 +1293,23 @@ fun StreamStageScreen(
                 }
             }
 
-            // Scroll-under exact canvas-RGB feather gradient veil (`H-19`)
+            // Token-backed scroll-under canvas feather gradient veil (`H-19`)
             if (scrollUnderEnabled) {
-                val veilColors = remember(colors.isDark) {
-                    if (colors.isDark) {
-                        listOf(
-                            Color(0x0017181E),
-                            Color(0x7317181E),
-                            Color(0xE017181E),
-                            Color(0xFF17181E),
-                        )
-                    } else {
-                        listOf(
-                            Color(0x00FCFCFE),
-                            Color(0x73FCFCFE),
-                            Color(0xE0FCFCFE),
-                            Color(0xFFFCFCFE),
-                        )
-                    }
+                val canvasColor = colors.canvas
+                val bottomVeilBrush = remember(canvasColor) {
+                    Brush.verticalGradient(
+                        0.00f to canvasColor.copy(alpha = 0.00f),
+                        0.35f to canvasColor.copy(alpha = 0.45f),
+                        0.72f to canvasColor.copy(alpha = 0.88f),
+                        1.00f to canvasColor,
+                    )
                 }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .height((bottomDeckHeightDp + 34.dp).coerceAtLeast(56.dp))
-                        .background(Brush.verticalGradient(veilColors)),
+                        .background(bottomVeilBrush),
                 )
             }
 
@@ -1198,13 +1317,13 @@ fun StreamStageScreen(
             // 48dp touch target -> 32dp circle + 16dp Lucide ArrowDown + concentric 28dp rotating arc spinner
             AnimatedVisibility(
                 visible = stageRows.isNotEmpty() && canScrollForward,
-                enter = fadeIn(tween(140)),
-                exit = fadeOut(tween(140)),
+                enter = fadeIn(OrbitMotion.uiSpecCurrent<Float>()),
+                exit = fadeOut(OrbitMotion.exitSpecCurrent<Float>()),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(
                         bottom = if (scrollUnderEnabled) {
-                            bottomDeckHeightDp + 4.dp
+                            bottomDeckHeightDp + OrbitSpacing.xs
                         } else {
                             OrbitSpacing.xs
                         }
@@ -1216,13 +1335,13 @@ fun StreamStageScreen(
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         val expectedHostId = latestSelectedHostId
                         val expectedAgentId = latestSelectedAgentId
-                        anchoredAtBottom = true
+                        scrollFollow.anchoredAtBottom = true
                         scope.launch {
-                            if (stageRows.isNotEmpty() &&
+                            if (latestStageRows.isNotEmpty() &&
                                 latestSelectedHostId == expectedHostId &&
                                 latestSelectedAgentId == expectedAgentId
                             ) {
-                                listState.animateScrollToItem(lastListIndex, scrollOffset = 100_000)
+                                listState.animateScrollToItem(latestLastListIndex, scrollOffset = 100_000)
                             }
                         }
                     },
@@ -1236,7 +1355,9 @@ fun StreamStageScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .onSizeChanged { size ->
-                            bottomDeckHeightPx = size.height
+                            if (bottomDeckHeightPx != size.height) {
+                                bottomDeckHeightPx = size.height
+                            }
                         },
                 ) {
                     bottomDeckContent()
@@ -1248,9 +1369,7 @@ fun StreamStageScreen(
     var windowTop by remember { mutableStateOf(0.dp) }
     CompositionLocalProvider(
         LocalStageLinkHandler provides stageLinkHandler,
-        LocalMathLightboxHandler provides { tex, mathMl ->
-            mathLightbox = MathLightboxRequest(tex = tex, mathMl = mathMl)
-        },
+        LocalMathLightboxHandler provides mathLightboxHandler,
     ) {
         Column(
             modifier = modifier
@@ -1267,62 +1386,101 @@ fun StreamStageScreen(
                 .fillMaxSize()
                 .background(colors.canvas),
         ) {
-            Column(
-                if (tabletop == null) {
-                    Modifier.weight(1f)
+            Box(
+                modifier = if (tabletop == null) {
+                    Modifier.weight(1f).fillMaxWidth()
                 } else {
-                    Modifier.height((tabletop.upperStageHeightDp - windowTop).coerceAtLeast(0.dp))
-                }
+                    Modifier
+                        .height((tabletop.upperStageHeightDp - windowTop).coerceAtLeast(0.dp))
+                        .fillMaxWidth()
+                },
             ) {
-                StageLineage(
-                    ui = ui,
-                    store = store,
-                    onOpenDiffFile = onOpenDiffForFile,
-                    onInspectSubagent = onInspectSubagent,
-                )
+                stageStreamContent(Modifier.fillMaxSize())
 
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    stageStreamContent(Modifier.fillMaxSize())
+                // Token-backed feather backing when multi-peer lineage strip is mounted below floating top bar
+                if (lineageHeightPx > 0) {
+                    val canvasColor = colors.canvas
+                    val lineageVeilBrush = remember(canvasColor) {
+                        Brush.verticalGradient(
+                            0.00f to canvasColor.copy(alpha = 0.96f),
+                            0.78f to canvasColor.copy(alpha = 0.90f),
+                            1.00f to canvasColor.copy(alpha = 0.00f),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(top = effectiveTopClearance)
+                            .height(lineageHeightDp + 10.dp)
+                            .background(lineageVeilBrush),
+                    )
+                }
 
-                    // Floating error overlay (zero layout jump / zero scroll shift)
-                    ui.lastError?.let { err ->
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs)
-                                .clip(RoundedCornerShape(OrbitSpacing.sm))
-                                .background(colors.diffRemovedBg, RoundedCornerShape(OrbitSpacing.sm))
-                                .border(
-                                    OrbitSpacing.hairline,
-                                    colors.dangerRemoved.copy(alpha = 0.45f),
-                                    RoundedCornerShape(OrbitSpacing.sm),
-                                )
-                                .padding(start = OrbitSpacing.md),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = err,
-                                style = typography.subhead,
-                                color = colors.dangerRemoved,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(vertical = OrbitSpacing.sm),
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clickable { store.dismissError() },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                OrbitLucideIcon(
-                                    iconRes = OrbitLucideIcons.X,
-                                    contentDescription = stringResource(R.string.stage_dismiss_error),
-                                    tint = colors.dangerRemoved,
-                                    size = OrbitSpacing.iconMd,
-                                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(top = effectiveTopClearance)
+                        .onSizeChanged { size ->
+                            if (lineageHeightPx != size.height) {
+                                lineageHeightPx = size.height
                             }
+                        },
+                ) {
+                    StageLineage(
+                        ui = ui,
+                        store = store,
+                        onOpenDiffFile = onOpenDiffForFile,
+                        onInspectSubagent = onInspectSubagent,
+                    )
+                }
+
+                // Floating error overlay (zero layout jump / zero scroll shift)
+                ui.lastError?.let { err ->
+                    val errorShape = RoundedCornerShape(OrbitSpacing.sm)
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(
+                                start = OrbitSpacing.lg,
+                                end = OrbitSpacing.lg,
+                                top = overlayTopClearance + OrbitSpacing.xs,
+                                bottom = OrbitSpacing.xs,
+                            )
+                            .clip(errorShape)
+                            .background(colors.dangerBg, errorShape)
+                            .border(
+                                OrbitSpacing.hairline,
+                                colors.dangerRemoved.copy(alpha = 0.45f),
+                                errorShape,
+                            )
+                            .padding(start = OrbitSpacing.md)
+                            .semantics {
+                                liveRegion = LiveRegionMode.Polite
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = err,
+                            style = typography.subhead,
+                            color = colors.dangerRemoved,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = OrbitSpacing.sm),
+                        )
+                        IconButton(
+                            onClick = { store.dismissError() },
+                            modifier = Modifier.size(OrbitSpacing.touchTarget),
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.X,
+                                contentDescription = stringResource(R.string.stage_dismiss_error),
+                                tint = colors.dangerRemoved,
+                                size = OrbitSpacing.iconMd,
+                            )
                         }
                     }
                 }
@@ -1543,15 +1701,18 @@ internal fun OrbitJumpToBottomButton(
 ) {
     val colors = OrbitTheme.colors
     val reducedMotion = rememberReducedMotion()
+    val animateSpinner = rememberAmbientMotionActive(isVisible = isRunning)
     val a11yDesc = if (isRunning) {
         stringResource(R.string.stage_w1_scroll_latest_streaming)
     } else {
-        "Scroll to bottom"
+        stringResource(R.string.stage_scroll_bottom)
     }
 
-    val sweepStartDeg = if (isRunning && !reducedMotion) {
+    // Keep animation as State<Float> and read strictly inside graphicsLayer (compositor phase)
+    // so active streaming never triggers 60-120 Hz recompositions.
+    val rotationState: State<Float>? = if (animateSpinner) {
         val transition = rememberInfiniteTransition(label = "orbit_jump_spinner")
-        val deg by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = 360f,
             animationSpec = infiniteRepeatable(
@@ -1560,19 +1721,24 @@ internal fun OrbitJumpToBottomButton(
             ),
             label = "orbit_jump_arc_deg",
         )
-        deg
     } else {
-        -90f
+        null
     }
 
+    val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .size(OrbitSpacing.touchTarget)
             .clip(CircleShape)
-            .semantics {
+            .semantics(mergeDescendants = true) {
                 contentDescription = a11yDesc
             }
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
@@ -1584,13 +1750,21 @@ internal fun OrbitJumpToBottomButton(
             modifier = Modifier.size(32.dp),
         ) {
             Box(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .indication(interactionSource, StagePillRipple),
                 contentAlignment = Alignment.Center,
             ) {
                 if (isRunning) {
                     val primaryCol = colors.primary
                     val trackCol = colors.borderDefault.copy(alpha = 0.28f)
-                    Canvas(modifier = Modifier.size(28.dp)) {
+                    Canvas(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .graphicsLayer {
+                                rotationZ = rotationState?.value ?: 0f
+                            },
+                    ) {
                         val strokePx = 1.6.dp.toPx()
                         val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
                         drawArc(
@@ -1602,7 +1776,7 @@ internal fun OrbitJumpToBottomButton(
                         )
                         drawArc(
                             color = primaryCol,
-                            startAngle = sweepStartDeg,
+                            startAngle = -90f,
                             sweepAngle = if (reducedMotion) 360f else 95f,
                             useCenter = false,
                             style = stroke,
@@ -1631,27 +1805,19 @@ private fun StageActivityWaveRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val pillShape = CircleShape
+    val waveScrollState = rememberScrollState()
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+            .orbitHorizontalScrollDrawerArbitration(waveScrollState)
+            .horizontalScroll(waveScrollState),
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (runningSubagents.isNotEmpty()) {
             val first = runningSubagents.first()
-            Row(
-                modifier = Modifier
-                    .clip(pillShape)
-                    .background(colors.subtleFill, pillShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                    .clickable { onOpenSubagent(first) }
-                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            ActivityWavePill(onClick = { onOpenSubagent(first) }) {
                 OrbitSubagentAvatar(
                     seed = first.agent.agentId,
                     size = 16.dp,
@@ -1659,23 +1825,16 @@ private fun StageActivityWaveRow(
                 )
                 Text(
                     text = stringResource(R.string.stage_w1_activity_running_subagents, runningSubagents.size),
-                    style = typography.metaMedium,
+                    style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
         if (armedTimersCount > 0) {
-            Row(
-                modifier = Modifier
-                    .clip(pillShape)
-                    .background(colors.subtleFill, pillShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                    .clickable(onClick = onOpenAutomations)
-                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            ActivityWavePill(onClick = onOpenAutomations) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.Timer,
                     contentDescription = null,
@@ -1684,23 +1843,16 @@ private fun StageActivityWaveRow(
                 )
                 Text(
                     text = stringResource(R.string.stage_w1_activity_timers, armedTimersCount),
-                    style = typography.metaMedium,
+                    style = typography.metaMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
         if (activeGoalRunning) {
-            Row(
-                modifier = Modifier
-                    .clip(pillShape)
-                    .background(colors.subtleFill, pillShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                    .clickable(onClick = onOpenAutomations)
-                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            ActivityWavePill(onClick = onOpenAutomations) {
                 OrbitLucideIcon(
                     iconRes = OrbitLucideIcons.Target,
                     contentDescription = null,
@@ -1711,9 +1863,48 @@ private fun StageActivityWaveRow(
                     text = stringResource(R.string.stage_w1_activity_goal),
                     style = typography.metaMedium,
                     color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ActivityWavePill(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pillShape = CircleShape
+    Box(
+        modifier = modifier
+            .heightIn(min = OrbitSpacing.touchTarget)
+            .widthIn(min = OrbitSpacing.touchTarget)
+            .semantics(mergeDescendants = true) {}
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 32.dp)
+                .clip(pillShape)
+                .background(colors.subtleFill, pillShape)
+                .border(OrbitSpacing.hairline, colors.hairline, pillShape)
+                .indication(interactionSource, StagePillRipple)
+                .padding(horizontal = OrbitSpacing.md, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
+        )
     }
 }
 
@@ -1791,7 +1982,7 @@ internal fun StageFileLinkPreviewDialog(
         }
     }
 
-    val defaultCodeFg = if (colors.isDark) Color(0xFFE6E8EE) else colors.fgPrimary
+    val defaultCodeFg = colors.fgPrimary
     val lineBadge = when {
         startLine != null && endLine != null && endLine > startLine ->
             stringResource(R.string.stage_w1_file_preview_line_range, startLine, endLine)
@@ -1836,14 +2027,15 @@ internal fun StageFileLinkPreviewDialog(
                             style = typography.subheadSemiBold,
                             color = colors.fgPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = TextOverflow.MiddleEllipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
                         if (lineBadge != null) {
                             Text(
                                 text = lineBadge,
-                                style = typography.codeMedium,
+                                style = typography.codeMedium.copy(fontFeatureSettings = "tnum"),
                                 color = colors.primary,
+                                maxLines = 1,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(5.dp))
                                     .background(colors.subtleFill)
@@ -1859,36 +2051,35 @@ internal fun StageFileLinkPreviewDialog(
                         style = typography.meta,
                         color = colors.fgMuted,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        overflow = TextOverflow.MiddleEllipsis,
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(OrbitSpacing.touchTarget)
-                        .clip(CircleShape)
-                        .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("file_path", request.path))
-                            copied = true
-                        },
-                    contentAlignment = Alignment.Center,
+                val copyDesc = if (copied) {
+                    stringResource(R.string.nav_copied)
+                } else {
+                    stringResource(R.string.nav_copy_path)
+                }
+                IconButton(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("file_path", request.path))
+                        copied = true
+                    },
+                    modifier = Modifier.size(OrbitSpacing.touchTarget),
                 ) {
                     OrbitLucideIcon(
                         iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                        contentDescription = stringResource(R.string.nav_copy_path),
+                        contentDescription = copyDesc,
                         tint = if (copied) colors.directAdded else colors.fgSecondary,
                         size = 16.dp,
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(OrbitSpacing.touchTarget)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(OrbitSpacing.touchTarget),
                 ) {
                     Box(
                         modifier = Modifier
@@ -1916,10 +2107,12 @@ internal fun StageFileLinkPreviewDialog(
             ) {
                 when {
                     loading -> {
+                        val loadingDesc = stringResource(R.string.files_loading)
                         CircularProgressIndicator(
                             modifier = Modifier
                                 .size(24.dp)
-                                .align(Alignment.Center),
+                                .align(Alignment.Center)
+                                .semantics { contentDescription = loadingDesc },
                             strokeWidth = 2.dp,
                             color = colors.primary,
                         )
@@ -1931,7 +2124,8 @@ internal fun StageFileLinkPreviewDialog(
                             color = colors.dangerRemoved,
                             modifier = Modifier
                                 .align(Alignment.Center)
-                                .padding(OrbitSpacing.xl),
+                                .padding(OrbitSpacing.xl)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
                     fileState != null -> {
@@ -1952,6 +2146,13 @@ internal fun StageFileLinkPreviewDialog(
                             val highlightedLines = highlightedState?.lines.orEmpty()
                             val rawLines = remember(file.content) { file.content.split('\n') }
                             val totalCount = if (highlightedLines.isNotEmpty()) highlightedLines.size else rawLines.size
+                            val gutterDigits = remember(totalCount) {
+                                maxOf(4, totalCount.toString().length)
+                            }
+                            val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                            val gutterMinWidthDp = remember(gutterDigits, fontScale) {
+                                ((gutterDigits * 8.5f + 12f) * fontScale).dp.coerceAtLeast(42.dp)
+                            }
                             val highlightBg = colors.primary.copy(alpha = if (colors.isDark) 0.20f else 0.12f)
                             val codePanState = rememberOrbitSyncedHorizontalPanState(request)
 
@@ -1979,10 +2180,15 @@ internal fun StageFileLinkPreviewDialog(
                                             verticalAlignment = Alignment.Top,
                                         ) {
                                             Text(
-                                                text = lineNumber.toString().padStart(4),
-                                                style = typography.code,
+                                                text = lineNumber.toString(),
+                                                style = typography.code.copy(fontFeatureSettings = "tnum"),
                                                 color = if (isTargeted) colors.primary else colors.fgMuted,
-                                                modifier = Modifier.width(42.dp),
+                                                textAlign = TextAlign.End,
+                                                softWrap = false,
+                                                maxLines = 1,
+                                                modifier = Modifier
+                                                    .widthIn(min = gutterMinWidthDp)
+                                                    .padding(end = OrbitSpacing.sm),
                                             )
                                             Box(
                                                 modifier = Modifier
@@ -1990,12 +2196,16 @@ internal fun StageFileLinkPreviewDialog(
                                                     .orbitSyncedHorizontalPanViewport(codePanState),
                                             ) {
                                                 if (idx < highlightedLines.size) {
-                                                    Text(
-                                                        text = buildStagePreviewHighlightedLine(
-                                                            line = highlightedLines[idx],
+                                                    val highlightedLine = highlightedLines[idx]
+                                                    val annotatedLine = remember(highlightedLine, colors.isDark, defaultCodeFg) {
+                                                        buildStagePreviewHighlightedLine(
+                                                            line = highlightedLine,
                                                             isDark = colors.isDark,
                                                             fallbackFg = defaultCodeFg,
-                                                        ),
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = annotatedLine,
                                                         style = typography.code,
                                                         softWrap = false,
                                                         maxLines = 1,
@@ -2031,8 +2241,9 @@ private fun buildStagePreviewHighlightedLine(
     fallbackFg: Color,
 ): AnnotatedString = buildAnnotatedString {
     line.tokens.forEach { tok ->
-        val rawHex = if (!isDark && !tok.lightFgHex.isNullOrBlank()) {
-            tok.lightFgHex!!
+        val lightHex = tok.lightFgHex
+        val rawHex = if (!isDark && !lightHex.isNullOrBlank()) {
+            lightHex
         } else {
             tok.fgHex
         }
@@ -2068,14 +2279,17 @@ private fun UnpairedWelcomeHero(
         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
     ) {
         Text(
-            text = "Orbit Fleet",
+            text = stringResource(R.string.stage_unpaired_title),
             style = typography.title,
             color = colors.fgPrimary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { heading() },
         )
         Text(
-            text = "End-to-end encrypted multi-host control plane for Claude Code, Codex, and Antigravity.",
+            text = stringResource(R.string.stage_unpaired_subtitle),
             style = typography.body,
             color = colors.fgSecondary,
+            textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(OrbitSpacing.xs))
         Row(
@@ -2083,7 +2297,8 @@ private fun UnpairedWelcomeHero(
                 .heightIn(min = OrbitSpacing.touchTarget)
                 .clip(btnShape)
                 .background(colors.primary, btnShape)
-                .clickable { onOpenPairSheet() }
+                .semantics(mergeDescendants = true) {}
+                .clickable(role = Role.Button, onClick = onOpenPairSheet)
                 .padding(horizontal = OrbitSpacing.xl, vertical = OrbitSpacing.md),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
@@ -2095,7 +2310,7 @@ private fun UnpairedWelcomeHero(
                 size = OrbitSpacing.iconMd,
             )
             Text(
-                text = "Pair Host",
+                text = stringResource(R.string.nav_pair_host),
                 style = typography.bodySemiBold,
                 color = colors.onPrimary,
             )
@@ -2107,12 +2322,13 @@ private fun UnpairedWelcomeHero(
                     .clip(btnShape)
                     .background(colors.subtleFill, btnShape)
                     .border(OrbitSpacing.hairline, colors.hairline, btnShape)
-                    .clickable { onConnectLocal() }
+                    .semantics(mergeDescendants = true) {}
+                    .clickable(role = Role.Button, onClick = onConnectLocal)
                     .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.sm),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "Connect Local Daemon",
+                    text = stringResource(R.string.stage_connect_local),
                     style = typography.subheadMedium,
                     color = colors.fgPrimary,
                 )
@@ -2133,15 +2349,35 @@ private fun NewSessionZenCanvas(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = LocalHapticFeedback.current
+    val selectFolderLabel = stringResource(R.string.header_select_folder)
+    val projectsSectionLabel = stringResource(R.string.wave1_shell_sidebar_projects)
+    val noProjectsLabel = stringResource(R.string.wave1_shell_sidebar_no_projects)
+    val hostsSectionLabel = stringResource(R.string.wave1_shell_sidebar_hosts)
+    val switchHostA11y = stringResource(R.string.wave1_shell_sidebar_switch_host_a11y)
 
     val projects = remember(ui.selectedHostId, ui.sidebarView) {
         ui.launchpadProjects
     }
-    val activeProjectLabel = remember(projects, ui.activeCwd) {
-        projects.firstOrNull { OrbitFormatters.pathsEquivalent(it.path, ui.activeCwd) }?.name
-            ?: OrbitFormatters.shortPath(ui.activeCwd)
+    val isCwdUnset = remember(ui.activeCwd) { isOrbitWorkspaceCwdUnset(ui.activeCwd) }
+    val activeProjectLabel = remember(projects, ui.activeCwd, isCwdUnset, selectFolderLabel) {
+        if (isCwdUnset) {
+            selectFolderLabel
+        } else {
+            projects.firstOrNull { OrbitFormatters.pathsEquivalent(it.path, ui.activeCwd) }?.name
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: OrbitFormatters.shortPath(ui.activeCwd)
+        }
+    }
+    val compactHostLabels = remember(ui.hosts) {
+        ui.hosts.associate { host ->
+            host.hostId to formatCompactHostCardLabel(host, ui.hosts)
+        }
     }
     val activeHost = ui.selectedHost
+    val activeHostLabel = activeHost?.let { host ->
+        compactHostLabels[host.hostId] ?: formatCompactHostCardLabel(host, ui.hosts)
+    }.orEmpty()
     val isHostOnline = activeHost?.connectionState == FfiConnectionState.ONLINE_DIRECT ||
         activeHost?.connectionState == FfiConnectionState.ONLINE_RELAY
     val activeBranch = ui.activeGitBranch
@@ -2162,27 +2398,25 @@ private fun NewSessionZenCanvas(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = OrbitSpacing.lg)
-            .padding(bottom = 24.dp),
+            .padding(bottom = OrbitSpacing.xl),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = "What would you like to build?",
-            style = typography.title.copy(
-                fontSize = 23.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = (-0.35).sp,
-            ),
+            text = stringResource(R.string.stage_hero_prompt),
+            style = typography.hero.copy(fontWeight = FontWeight.Medium),
             color = colors.fgPrimary,
             textAlign = TextAlign.Center,
-            maxLines = 2,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.semantics { heading() },
         )
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(OrbitSpacing.sm))
 
         // Compact Contextual Readiness Pills: [Project ▾] [Host ▾] [Local / Worktree ▾]
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             // 1. Project Picker Pill
             Box {
@@ -2191,6 +2425,9 @@ private fun NewSessionZenCanvas(
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         projectMenuExpanded = true
                     },
+                    contentDescription = "$projectsSectionLabel: $activeProjectLabel",
+                    expanded = projectMenuExpanded,
+                    onDismiss = { projectMenuExpanded = false },
                 ) {
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.Folder,
@@ -2201,10 +2438,12 @@ private fun NewSessionZenCanvas(
                     Text(
                         text = activeProjectLabel,
                         style = typography.subheadMedium,
-                        color = colors.fgPrimary,
+                        color = if (isCwdUnset) colors.fgSecondary else colors.fgPrimary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 160.dp),
+                        overflow = TextOverflow.MiddleEllipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .widthIn(max = 200.dp),
                     )
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.ChevronDown,
@@ -2218,19 +2457,20 @@ private fun NewSessionZenCanvas(
                     expanded = projectMenuExpanded,
                     onDismissRequest = { projectMenuExpanded = false },
                     width = 252.dp,
+                    maxHeight = 280.dp,
                 ) {
-                    OrbitMenuSectionHeader(title = "Projects")
+                    OrbitMenuSectionHeader(title = projectsSectionLabel)
                     OrbitMenuScrollContainer(maxHeight = 240.dp) {
                         if (projects.isEmpty()) {
                             Text(
-                                text = "No projects",
+                                text = noProjectsLabel,
                                 style = typography.meta,
                                 color = colors.fgMuted,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                modifier = Modifier.padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.md),
                             )
                         } else {
                             projects.forEach { proj ->
-                                val isSelected = OrbitFormatters.pathsEquivalent(proj.path, ui.activeCwd)
+                                val isSelected = !isCwdUnset && OrbitFormatters.pathsEquivalent(proj.path, ui.activeCwd)
                                 OrbitMenuOptionRow(
                                     title = proj.name,
                                     lucideIconRes = OrbitLucideIcons.Folder,
@@ -2254,6 +2494,9 @@ private fun NewSessionZenCanvas(
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             hostMenuExpanded = true
                         },
+                        contentDescription = "$switchHostA11y: $activeHostLabel",
+                        expanded = hostMenuExpanded,
+                        onDismiss = { hostMenuExpanded = false },
                     ) {
                         Box(
                             modifier = Modifier
@@ -2262,12 +2505,14 @@ private fun NewSessionZenCanvas(
                                 .background(connectionDotColor(activeHost.connectionState)),
                         )
                         Text(
-                            text = activeHost.displayName,
+                            text = activeHostLabel,
                             style = typography.subheadMedium,
                             color = colors.fgPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 140.dp),
+                            overflow = TextOverflow.MiddleEllipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .widthIn(max = 180.dp),
                         )
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.ChevronDown,
@@ -2281,17 +2526,20 @@ private fun NewSessionZenCanvas(
                         expanded = hostMenuExpanded,
                         onDismissRequest = { hostMenuExpanded = false },
                         width = 264.dp,
+                        maxHeight = 264.dp,
                     ) {
-                        OrbitMenuSectionHeader(title = "Hosts")
+                        OrbitMenuSectionHeader(title = hostsSectionLabel)
                         OrbitMenuScrollContainer(maxHeight = 220.dp) {
                             ui.hosts.forEach { host ->
                                 val isSelected = host.hostId == ui.selectedHostId
+                                val hostLabel = compactHostLabels[host.hostId]
+                                    ?: formatCompactHostCardLabel(host, ui.hosts)
                                 val hostSub = buildString {
                                     append(OrbitFormatters.topBarConnectionLabel(host.connectionState, host.viaSshTunnel))
                                     host.lastPingMs?.let { append(" · ${it}ms") }
                                 }
                                 OrbitMenuOptionRow(
-                                    title = host.displayName,
+                                    title = hostLabel,
                                     subtitle = hostSub,
                                     selected = isSelected,
                                     leading = {
@@ -2312,7 +2560,7 @@ private fun NewSessionZenCanvas(
                                             ) {
                                                 Text(
                                                     text = host.pendingApprovalCount.toString(),
-                                                    style = typography.metaSemiBold,
+                                                    style = typography.metaSemiBold.copy(fontFeatureSettings = "tnum"),
                                                     color = colors.warning,
                                                 )
                                             }
@@ -2333,12 +2581,16 @@ private fun NewSessionZenCanvas(
 
             // 3. Execution Environment Pill (Local / Worktree)
             if (isDraftSession) {
+                val envLabel = if (ui.draftUseWorktree) "Worktree" else "Local"
                 Box {
                     LaunchpadPillTrigger(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             environmentMenuExpanded = true
                         },
+                        contentDescription = "Execution: $envLabel",
+                        expanded = environmentMenuExpanded,
+                        onDismiss = { environmentMenuExpanded = false },
                     ) {
                         OrbitLucideIcon(
                             iconRes = if (ui.draftUseWorktree) {
@@ -2351,10 +2603,12 @@ private fun NewSessionZenCanvas(
                             size = 14.dp,
                         )
                         Text(
-                            text = if (ui.draftUseWorktree) "Worktree" else "Local",
+                            text = envLabel,
                             style = typography.subheadMedium,
                             color = colors.fgPrimary,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.ChevronDown,
@@ -2400,9 +2654,12 @@ private fun NewSessionZenCanvas(
 
         // Quiet single-line Git branch or host connection caption
         if (activeHost != null && !isHostOnline) {
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(OrbitSpacing.xs))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    liveRegion = LiveRegionMode.Polite
+                },
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
@@ -2412,17 +2669,18 @@ private fun NewSessionZenCanvas(
                         .background(connectionDotColor(activeHost.connectionState)),
                 )
                 Text(
-                    text = "${OrbitFormatters.topBarConnectionLabel(activeHost.connectionState, activeHost.viaSshTunnel)} · ${activeHost.displayName}",
+                    text = "${OrbitFormatters.topBarConnectionLabel(activeHost.connectionState, activeHost.viaSshTunnel)} · $activeHostLabel",
                     style = typography.meta,
                     color = colors.fgMuted,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    overflow = TextOverflow.MiddleEllipsis,
                 )
             }
         } else if (!activeBranch.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(OrbitSpacing.xs))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.semantics(mergeDescendants = true) {},
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OrbitLucideIcon(
@@ -2436,7 +2694,7 @@ private fun NewSessionZenCanvas(
                     style = typography.meta,
                     color = colors.fgMuted,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    overflow = TextOverflow.MiddleEllipsis,
                 )
             }
         }
@@ -2446,19 +2704,57 @@ private fun NewSessionZenCanvas(
 @Composable
 private fun LaunchpadPillTrigger(
     onClick: () -> Unit,
-    content: @Composable () -> Unit,
+    contentDescription: String,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
 ) {
     val colors = OrbitTheme.colors
-    Row(
-        modifier = Modifier
-            .height(34.dp)
-            .clip(CircleShape)
-            .background(colors.subtleFill, CircleShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val interactionSource = remember { MutableInteractionSource() }
+    val pillShape = CircleShape
+    Box(
+        modifier = modifier
+            .heightIn(min = OrbitSpacing.touchTarget)
+            .widthIn(min = OrbitSpacing.touchTarget)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = contentDescription
+                if (expanded) {
+                    collapse {
+                        onDismiss()
+                        true
+                    }
+                } else {
+                    expand {
+                        onClick()
+                        true
+                    }
+                }
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.DropdownList,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        content()
+        Surface(
+            shape = pillShape,
+            color = colors.subtleFill,
+            border = BorderStroke(OrbitSpacing.hairline, colors.hairline),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            modifier = Modifier.heightIn(min = 36.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .indication(interactionSource, StagePillRipple)
+                    .padding(horizontal = OrbitSpacing.md, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content,
+            )
+        }
     }
 }

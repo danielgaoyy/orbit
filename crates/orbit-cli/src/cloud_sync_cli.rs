@@ -1124,6 +1124,13 @@ async fn register_synced_hosts_into_local_daemon_mesh(
         let offer = PairingOffer {
             host_id: host.host_id.clone(),
             hostname: host.hostname.clone(),
+            label: host
+                .custom_name
+                .as_deref()
+                .or(host.ssh_alias.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(host.hostname.trim()))
+                .map(ToOwned::to_owned),
             daemon_pubkey_b64: host.daemon_pubkey_b64.clone(),
             direct_endpoints: host.direct_endpoints.clone(),
             relay_url: host.relay_url.clone(),

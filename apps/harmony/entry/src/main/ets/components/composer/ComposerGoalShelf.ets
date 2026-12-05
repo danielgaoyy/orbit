@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   GoalCriterionDto,
   GoalRunRecordDto,
@@ -8,9 +9,11 @@ import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
+  orbitInteractiveRowBg,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
@@ -18,6 +21,7 @@ import {
 import { OrbitIcon, OrbitSpinner } from '../common/OrbitCommonControls';
 import {
   GOAL_SUCCEEDED_AUTO_DISMISS_MS,
+  GoalCriteriaCounts,
   GoalShelfState,
   GoalTailTurnSnapshot,
   countGoalCriteria,
@@ -269,27 +273,42 @@ export struct ComposerGoalShelf {
     }
   }
 
-  private statusDotColor(status: string): ResourceColor {
-    if (status === 'succeeded') {
-      return this.store.palette.statusDirect;
-    }
-    if (status === 'paused') {
-      return this.store.palette.statusWarning;
-    }
-    return this.store.palette.accentPrimary;
+  @Computed
+  get visibleCriteria(): GoalCriterionDto[] {
+    const goal = this.shelfState.visibleGoal;
+    return goal !== null ? goal.criteria : [];
   }
 
-  private statusLabel(status: string): string {
-    if (status === 'verifying') {
-      return 'Verifying';
+  @Computed
+  get criteriaCounts(): GoalCriteriaCounts {
+    const goal = this.shelfState.visibleGoal;
+    if (goal === null) {
+      return { passed: 0, total: 0 };
+    }
+    return countGoalCriteria(goal);
+  }
+
+  private statusDotColor(status: string): ResourceColor {
+    if (status === 'succeeded') {
+      return ORBIT_COLOR.statusDirect;
     }
     if (status === 'paused') {
-      return 'Paused';
+      return ORBIT_COLOR.statusWarning;
+    }
+    return ORBIT_COLOR.accentPrimary;
+  }
+
+  private statusLabel(status: string): ResourceStr {
+    if (status === 'verifying') {
+      return $r('app.string.automations_status_verifying');
+    }
+    if (status === 'paused') {
+      return $r('app.string.automations_status_paused');
     }
     if (status === 'succeeded') {
-      return 'Goal Complete';
+      return $r('app.string.goal_shelf_status_complete');
     }
-    return 'Goal';
+    return $r('app.string.automations_detail_goal');
   }
 
   @Builder
@@ -297,152 +316,224 @@ export struct ComposerGoalShelf {
     Column({ space: OrbitTokens.SPACE_SM }) {
       if (this.isEditingCurrentGoal(goal)) {
         Column({ space: OrbitTokens.SPACE_XS }) {
-          Text('Objective')
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-          TextInput({ text: this.editObjective, placeholder: 'Goal objective' })
+          Text($r('app.string.automations_field_objective'))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          TextInput({
+            text: this.editObjective,
+            placeholder: $r('app.string.automations_ph_goal_objective')
+          })
             .attributeModifier(
               orbitInputSubhead(
-                this.store.palette.fgPrimary,
-                this.store.palette.fgMuted,
-                this.store.palette.code
+                ORBIT_COLOR.fgPrimary,
+                ORBIT_COLOR.fgMuted,
+                ORBIT_COLOR.code
               )
             )
-            .height(OrbitTokens.CONTROL_SM)
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({
+              left: OrbitTokens.SPACE_SM,
+              right: OrbitTokens.SPACE_SM,
+              top: OrbitTokens.SPACE_SM,
+              bottom: OrbitTokens.SPACE_SM
+            })
             .borderRadius(OrbitTokens.RADIUS_SM)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onChange((val: string) => {
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .onChange((val: string): void => {
               this.editObjective = val;
             })
 
-          Text('Criteria (one per line)')
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-          TextArea({ text: this.editCriteriaText, placeholder: 'Acceptance criteria…' })
+          Text($r('app.string.goal_shelf_criteria_label'))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          TextArea({
+            text: this.editCriteriaText,
+            placeholder: $r('app.string.goal_shelf_criteria_placeholder')
+          })
             .fontSize(OrbitTokens.FONT_META)
-            .fontColor(this.store.palette.fgPrimary)
-            .backgroundColor(this.store.palette.code)
+            .fontColor(ORBIT_COLOR.fgPrimary)
+            .placeholderColor(ORBIT_COLOR.fgMuted)
+            .placeholderFont({ size: OrbitTokens.FONT_META })
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+            .backgroundColor(ORBIT_COLOR.code)
             .borderRadius(OrbitTokens.RADIUS_SM)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
             .constraintSize({ minHeight: 60, maxHeight: 112 })
             .padding(OrbitTokens.SPACE_XS)
-            .onChange((val: string) => {
+            .onChange((val: string): void => {
               this.editCriteriaText = val;
             })
 
           Row({ space: OrbitTokens.SPACE_XS }) {
             Blank()
-            Button('Cancel', { type: ButtonType.Capsule, stateEffect: true })
+            Button($r('app.string.common_cancel'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(
-                orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
+                orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
               )
-              .height(OrbitTokens.CONTROL_PILL_MD)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .onClick(() => {
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+              .responseRegion({ x: 0, y: -4, width: '100%', height: OrbitTokens.HIT_COMPACT })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
+              .onClick((): void => {
                 this.cancelEditing();
               })
-            Button(this.savingEdit ? 'Saving…' : 'Save', { type: ButtonType.Capsule, stateEffect: true })
+            Button(
+              this.savingEdit ? $r('app.string.action_saving') : $r('app.string.action_save'),
+              { type: ButtonType.Capsule, stateEffect: true }
+            )
               .attributeModifier(
-                orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
               )
-              .height(OrbitTokens.CONTROL_PILL_MD)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+              .responseRegion({ x: 0, y: -4, width: '100%', height: OrbitTokens.HIT_COMPACT })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: OrbitTokens.SPACE_XS,
+                bottom: OrbitTokens.SPACE_XS
+              })
               .enabled(!this.savingEdit && this.editObjective.trim().length > 0)
-              .onClick(() => {
+              .onClick((): void => {
                 void this.saveGoalEdits(goal);
               })
           }
           .width('100%')
+          .padding({ top: OrbitTokens.SPACE_XS })
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
       } else {
         Text(goal.objective)
-          .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+          .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
           .width('100%')
 
-        if (goal.criteria.length > 0) {
+        if (this.visibleCriteria.length > 0) {
           Column({ space: 4 }) {
-            ForEach(
-              goal.criteria,
-              (crit: GoalCriterionDto) => {
+            Repeat<GoalCriterionDto>(this.visibleCriteria)
+              .each((ri: RepeatItem<GoalCriterionDto>) => {
                 Row({ space: OrbitTokens.SPACE_XS }) {
-                  OrbitIcon({
-                    icon: crit.passed
-                      ? $r('app.media.ic_lucide_circle_check')
-                      : $r('app.media.ic_lucide_circle'),
-                    iconSize: 13,
-                    iconColor: crit.passed
-                      ? this.store.palette.statusDirect
-                      : this.store.palette.fgMuted
-                  })
-                  Text(crit.label)
+                  SymbolGlyph(
+                    ri.item.passed
+                      ? $r('sys.symbol.checkmark_circle')
+                      : $r('sys.symbol.circle')
+                  )
+                    .fontSize(13)
+                    .minFontScale(1)
+                    .maxFontScale(1)
+                    .fontColor([
+                      ri.item.passed
+                        ? ORBIT_COLOR.statusDirect
+                        : ORBIT_COLOR.fgMuted
+                    ])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                    .flexShrink(0)
+                  Text(ri.item.label)
                     .attributeModifier(
                       orbitTextMeta(
-                        crit.passed
-                          ? this.store.palette.fgMuted
-                          : this.store.palette.fgPrimary
+                        ri.item.passed
+                          ? ORBIT_COLOR.fgMuted
+                          : ORBIT_COLOR.fgPrimary
                       )
                     )
                     .layoutWeight(1)
                 }
                 .width('100%')
                 .alignItems(VerticalAlign.Center)
-              },
-              (crit: GoalCriterionDto): string => `gc_${crit.id}_${crit.passed}`
-            )
+              })
+              .key((crit: GoalCriterionDto, idx: number): string => `gc_${idx}_${crit.id}`)
           }
           .width('100%')
         }
 
         if (goal.status !== 'succeeded') {
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            if (goal.status === 'paused') {
-              Button('Resume', { type: ButtonType.Capsule, stateEffect: true })
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              space: {
+                main: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+                cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+              }
+            }) {
+              if (goal.status === 'paused') {
+                Button($r('app.string.action_resume'), { type: ButtonType.Capsule, stateEffect: true })
+                  .attributeModifier(
+                    orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
+                  )
+                  .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                  .responseRegion({ x: 0, y: -4, width: '100%', height: OrbitTokens.HIT_COMPACT })
+                  .padding({
+                    left: OrbitTokens.SPACE_MD,
+                    right: OrbitTokens.SPACE_MD,
+                    top: OrbitTokens.SPACE_XS,
+                    bottom: OrbitTokens.SPACE_XS
+                  })
+                  .onClick((): void => {
+                    void this.store.controlGoalRun(goal.goal_id, 'resume');
+                  })
+              } else {
+                Button($r('app.string.action_pause'), { type: ButtonType.Capsule, stateEffect: true })
+                  .attributeModifier(
+                    orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                  )
+                  .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                  .responseRegion({ x: 0, y: -4, width: '100%', height: OrbitTokens.HIT_COMPACT })
+                  .padding({
+                    left: OrbitTokens.SPACE_MD,
+                    right: OrbitTokens.SPACE_MD,
+                    top: OrbitTokens.SPACE_XS,
+                    bottom: OrbitTokens.SPACE_XS
+                  })
+                  .onClick((): void => {
+                    void this.store.controlGoalRun(goal.goal_id, 'pause');
+                  })
+              }
+
+              Button($r('app.string.action_stop'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
-                  orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                  orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.statusDangerSoft)
                 )
-                .height(OrbitTokens.CONTROL_PILL_MD)
-                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                .onClick(() => {
-                  void this.store.controlGoalRun(goal.goal_id, 'resume');
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                .responseRegion({ x: 0, y: -4, width: '100%', height: OrbitTokens.HIT_COMPACT })
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_MD,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
                 })
-            } else {
-              Button('Pause', { type: ButtonType.Capsule, stateEffect: true })
+                .onClick((): void => {
+                  void this.store.controlGoalRun(goal.goal_id, 'cancel');
+                })
+
+              Button($r('app.string.common_edit'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
-                  orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
+                  orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
                 )
-                .height(OrbitTokens.CONTROL_PILL_MD)
-                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                .onClick(() => {
-                  void this.store.controlGoalRun(goal.goal_id, 'pause');
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                .responseRegion({ x: 0, y: -4, width: '100%', height: OrbitTokens.HIT_COMPACT })
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_MD,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
+                .onClick((): void => {
+                  this.beginEditing(goal);
                 })
             }
-
-            Button('Stop', { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
-              )
-              .height(OrbitTokens.CONTROL_PILL_MD)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .onClick(() => {
-                void this.store.controlGoalRun(goal.goal_id, 'cancel');
-              })
-
-            Button('Edit', { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
-              )
-              .height(OrbitTokens.CONTROL_PILL_MD)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .onClick(() => {
-                this.beginEditing(goal);
-              })
-
-            Blank()
+            .layoutWeight(1)
 
             Text(`#${goal.current_iteration}/${goal.max_iterations}`)
-              .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+              .fontFeature('"tnum" 1')
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .flexShrink(0)
           }
           .width('100%')
+          .padding({ top: OrbitTokens.SPACE_XS })
           .alignItems(VerticalAlign.Center)
         }
       }
@@ -460,102 +551,139 @@ export struct ComposerGoalShelf {
   build() {
     if (this.shelfState.visibleGoal !== null) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        // Phone compact single-line capsule header
+        // Phone compact single-line capsule header: split disclosure row + sibling trailing dismiss button
         Row({ space: OrbitTokens.SPACE_XS }) {
-          if (
-            this.shelfState.visibleGoal.status === 'running' ||
-            this.shelfState.visibleGoal.status === 'verifying'
-          ) {
-            OrbitSpinner({
-              spinnerSize: 13,
-              tone: 'secondary'
-            })
-          } else if (this.shelfState.visibleGoal.status === 'paused') {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_circle_pause'),
-              iconSize: 13,
-              iconColor: this.store.palette.statusWarning
-            })
-          } else if (this.shelfState.visibleGoal.status === 'succeeded') {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_circle_check'),
-              iconSize: 13,
-              iconColor: this.store.palette.statusDirect
-            })
-          } else {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_target'),
-              iconSize: 13,
-              iconColor: this.statusDotColor(this.shelfState.visibleGoal.status)
-            })
-          }
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            if (
+              this.shelfState.visibleGoal.status === 'running' ||
+              this.shelfState.visibleGoal.status === 'verifying'
+            ) {
+              OrbitSpinner({
+                spinnerSize: 13,
+                tone: 'secondary'
+              })
+            } else if (this.shelfState.visibleGoal.status === 'paused') {
+              SymbolGlyph($r('sys.symbol.pause_circle'))
+                .fontSize(13)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.statusWarning])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+            } else if (this.shelfState.visibleGoal.status === 'succeeded') {
+              SymbolGlyph($r('sys.symbol.checkmark_circle'))
+                .fontSize(13)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.statusDirect])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .flexShrink(0)
+            } else {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_target'),
+                iconSize: 13,
+                iconColor: this.statusDotColor(this.shelfState.visibleGoal.status)
+              })
+            }
 
-          Text(this.statusLabel(this.shelfState.visibleGoal.status))
-            .attributeModifier(
-              orbitTextMeta(
-                this.shelfState.visibleGoal.status === 'succeeded'
-                  ? this.store.palette.statusDirect
-                  : this.store.palette.fgSecondary,
-                FontWeight.Medium
+            Text(this.statusLabel(this.shelfState.visibleGoal.status))
+              .attributeModifier(
+                orbitTextMeta(
+                  this.shelfState.visibleGoal.status === 'succeeded'
+                    ? ORBIT_COLOR.statusDirect
+                    : ORBIT_COLOR.fgSecondary,
+                  FontWeight.Medium
+                )
               )
-            )
+              .maxLines(1)
+              .flexShrink(0)
 
-          Text(this.shelfState.visibleGoal.objective)
-            .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+            Text(this.shelfState.visibleGoal.objective)
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
 
-          if (this.shelfState.visibleGoal.criteria.length > 0) {
+            if (this.criteriaCounts.total > 0) {
+              Text(`${this.criteriaCounts.passed}/${this.criteriaCounts.total}`)
+                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                .fontFeature('"tnum" 1')
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .maxLines(1)
+                .flexShrink(0)
+            }
+
             Text(
-              `${countGoalCriteria(this.shelfState.visibleGoal).passed}/${countGoalCriteria(this.shelfState.visibleGoal).total}`
-            )
-              .attributeModifier(orbitTextMono(this.store.palette.fgMuted, FontWeight.Medium))
-          }
-
-          Text(
-            formatGoalDuration(
-              resolveGoalElapsedSecs(
-                this.shelfState.visibleGoal,
-                this.store.liveClockSec * 1000
+              formatGoalDuration(
+                resolveGoalElapsedSecs(
+                  this.shelfState.visibleGoal,
+                  this.store.liveClockSec * 1000
+                )
               )
             )
-          )
-            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+              .fontFeature('"tnum" 1')
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .flexShrink(0)
 
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_chevron_down'),
-            iconSize: 11,
-            iconColor: this.store.palette.fgMuted
+            SymbolGlyph($r('sys.symbol.chevron_down'))
+              .fontSize(11)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.fgMuted])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+              .rotate({ angle: this.shelfState.expanded ? 180 : 0 })
+              .animation(
+                OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
+              )
+          }
+          .layoutWeight(1)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_XS,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
           })
-            .rotate({ angle: this.shelfState.expanded ? 180 : 0 })
-            .animation(
-              OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
-            )
+          .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+          .hoverEffect(HoverEffect.Highlight)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .onClick((): void => {
+            this.toggleExpanded();
+          })
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_x'),
-              iconSize: 11,
-              iconColor: this.store.palette.iconSecondary
-            })
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(11)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.iconSecondary])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           }
-          .width(OrbitTokens.CONTROL_PILL_SM)
-          .height(OrbitTokens.CONTROL_PILL_SM)
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
+          .responseRegion({
+            x: -4,
+            y: -4,
+            width: OrbitTokens.HIT_COMPACT,
+            height: OrbitTokens.HIT_COMPACT
+          })
           .padding(0)
+          .margin({ right: OrbitTokens.SPACE_XS })
           .backgroundColor(Color.Transparent)
-          .accessibilityText('Dismiss goal shelf')
-          .onClick(() => {
+          .hoverEffect(HoverEffect.Highlight)
+          .flexShrink(0)
+          .accessibilityText($r('app.string.goal_shelf_dismiss_a11y'))
+          .onClick((): void => {
             this.dismissCurrentGoal();
           })
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XS })
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
         .alignItems(VerticalAlign.Center)
-        .onClick(() => {
-          this.toggleExpanded();
-        })
 
         if (this.shelfState.expanded) {
           this.renderGoalBody(this.shelfState.visibleGoal)

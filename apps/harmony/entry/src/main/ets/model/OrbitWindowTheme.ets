@@ -1,7 +1,11 @@
 import { ConfigurationConstant, common } from '@kit.AbilityKit';
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { DARK_PALETTE, LIGHT_PALETTE } from '../theme/OrbitTokens';
+import {
+  DARK_PALETTE,
+  LIGHT_PALETTE,
+  resetOrbitSegmentColorMetricsCache
+} from '../theme/OrbitTokens';
 import { orbitLogWarn } from './OrbitLogger';
 
 let boundAppContext: common.ApplicationContext | null = null;
@@ -11,6 +15,8 @@ let testSystemBarSetter: ((props: window.SystemBarProperties) => Promise<void>) 
 let preferredThemeMode: string = 'system';
 let lastAppliedColorMode: ConfigurationConstant.ColorMode | null = null;
 let isApplyingColorMode: boolean = false;
+let cachedWindowDensityPx: number = 0;
+let cachedFallbackDensityPx: number = 0;
 
 export function orbitBindThemeApplicationContext(ctx: common.ApplicationContext | null): void {
   if (ctx === boundAppContext) {
@@ -22,6 +28,54 @@ export function orbitBindThemeApplicationContext(ctx: common.ApplicationContext 
 
 export function orbitBindThemeWindow(win: window.Window | null): void {
   boundMainWindow = win;
+  cachedWindowDensityPx = 0;
+  if (win !== null) {
+    try {
+      const px100 = win.getUIContext().vp2px(100);
+      if (Number.isFinite(px100) && px100 > 0) {
+        cachedWindowDensityPx = px100 / 100;
+      }
+    } catch (_err) {
+      cachedWindowDensityPx = 0;
+    }
+  }
+}
+
+/**
+ * Returns the cached virtual-pixel density (`px` per `1vp`) via the bound window's
+ * `UIContext.vp2px` (preferred API 18+ path), falling back to default display density or `1`
+ * in headless/unit-test environments.
+ */
+export function orbitResolveThemeDisplayDensity(): number {
+  if (cachedWindowDensityPx > 0) {
+    return cachedWindowDensityPx;
+  }
+  if (boundMainWindow !== null) {
+    try {
+      const px100 = boundMainWindow.getUIContext().vp2px(100);
+      if (Number.isFinite(px100) && px100 > 0) {
+        cachedWindowDensityPx = px100 / 100;
+        return cachedWindowDensityPx;
+      }
+    } catch (_err) {
+      // Fall through to default display density.
+    }
+  }
+  if (cachedFallbackDensityPx > 0) {
+    return cachedFallbackDensityPx;
+  }
+  try {
+    if (canIUse('SystemCapability.WindowManager.WindowManager.Core')) {
+      const d = display.getDefaultDisplaySync().densityPixels;
+      if (Number.isFinite(d) && d > 0) {
+        cachedFallbackDensityPx = d;
+        return d;
+      }
+    }
+  } catch (_err) {
+    // Headless/unit-test environments without WindowManager fall back to 1x.
+  }
+  return 1;
 }
 
 export function orbitBindThemeHandlersForTest(
@@ -35,6 +89,9 @@ export function orbitBindThemeHandlersForTest(
   lastAppliedColorMode = null;
   isApplyingColorMode = false;
   preferredThemeMode = 'system';
+  cachedWindowDensityPx = 0;
+  cachedFallbackDensityPx = 0;
+  resetOrbitSegmentColorMetricsCache();
 }
 
 export function orbitIsLegacyThemeMode(mode: string): boolean {
@@ -88,6 +145,7 @@ export function orbitApplyAppColorMode(): boolean {
     try {
       testColorModeSetter(target);
       lastAppliedColorMode = target;
+      resetOrbitSegmentColorMetricsCache();
       return true;
     } catch (err) {
       orbitLogWarn('OrbitWindowTheme', 'setColorMode failed', err as Object);
@@ -103,6 +161,7 @@ export function orbitApplyAppColorMode(): boolean {
   try {
     boundAppContext.setColorMode(target);
     lastAppliedColorMode = target;
+    resetOrbitSegmentColorMetricsCache();
     return true;
   } catch (err) {
     orbitLogWarn('OrbitWindowTheme', 'setColorMode failed', err as Object);
@@ -118,6 +177,7 @@ export function orbitApplyAppColorMode(): boolean {
  * and window initialization hooks.
  */
 export function orbitApplyWindowSystemBars(isDark: boolean): void {
+  resetOrbitSegmentColorMetricsCache();
   const contentHex = isDark
     ? DARK_PALETTE.statusBarContentHex
     : LIGHT_PALETTE.statusBarContentHex;

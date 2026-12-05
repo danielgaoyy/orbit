@@ -231,22 +231,39 @@ function sanitizeScopeDraft(
   }
 
   // Enforce per-entry 128 KB budget by dropping lowest-priority blobs if necessary.
-  if (utf8ByteLength(JSON.stringify(out)) > ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+  let entryBytes = utf8ByteLength(JSON.stringify(out));
+  if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+    return out;
+  }
+  if (out.pastedAttachments !== undefined) {
     out.pastedAttachments = undefined;
+    entryBytes = utf8ByteLength(JSON.stringify(out));
+    if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+      return out;
+    }
   }
-  if (utf8ByteLength(JSON.stringify(out)) > ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+  if (out.contextItems !== undefined) {
     out.contextItems = undefined;
+    entryBytes = utf8ByteLength(JSON.stringify(out));
+    if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+      return out;
+    }
   }
-  if (utf8ByteLength(JSON.stringify(out)) > ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+  if (out.diffQuotes !== undefined) {
     out.diffQuotes = undefined;
+    entryBytes = utf8ByteLength(JSON.stringify(out));
+    if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+      return out;
+    }
   }
-  if (utf8ByteLength(JSON.stringify(out)) > ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+  if (out.inlineMentions !== undefined) {
     out.inlineMentions = undefined;
+    entryBytes = utf8ByteLength(JSON.stringify(out));
+    if (entryBytes <= ORBIT_DRAFT_MAX_ENTRY_BYTES) {
+      return out;
+    }
   }
-  if (utf8ByteLength(JSON.stringify(out)) > ORBIT_DRAFT_MAX_ENTRY_BYTES) {
-    return null;
-  }
-  return out;
+  return null;
 }
 
 interface ScopeSortEntry {
@@ -282,6 +299,7 @@ export class OrbitComposerStore {
   private toastSink: OrbitComposerToastSink | null = null;
   private debounceTimerId: number = -1;
   private dirty: boolean = false;
+  private activeScopeDirty: boolean = false;
   private hydrated: boolean = false;
   private writeErrorToasted: boolean = false;
 
@@ -295,6 +313,7 @@ export class OrbitComposerStore {
 
   public hydrate(nowMs: number = Date.now()): void {
     this.draftsByScope.clear();
+    this.activeScopeDirty = false;
     this.hydrated = true;
     if (this.bridge === null) {
       return;
@@ -350,10 +369,15 @@ export class OrbitComposerStore {
       return;
     }
     if (this.activeScopeKey.length > 0) {
-      this.syncActiveScopeIntoMap(nowMs);
-      this.flushNow(nowMs);
+      if (this.activeScopeDirty) {
+        this.syncActiveScopeIntoMap(nowMs);
+      }
+      if (this.dirty) {
+        this.flushNow(nowMs);
+      }
     }
     this.activeScopeKey = nextScope;
+    this.activeScopeDirty = false;
     if (nextScope.length > 0) {
       this.loadScopeIntoMemory(nextScope);
     } else {
@@ -373,26 +397,32 @@ export class OrbitComposerStore {
     if (oldKey.length === 0 || newKey.length === 0 || oldKey === newKey) {
       return;
     }
+    const cleanNowMs = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Math.floor(Date.now());
     if (this.activeScopeKey === oldKey) {
-      this.syncActiveScopeIntoMap(nowMs);
+      if (this.activeScopeDirty) {
+        this.syncActiveScopeIntoMap(cleanNowMs);
+      }
       const moved = this.draftsByScope.get(oldKey);
       this.draftsByScope.delete(oldKey);
       if (moved !== undefined) {
-        moved.updatedAt = nowMs;
+        moved.updatedAt = cleanNowMs;
         this.draftsByScope.set(newKey, moved);
       }
       this.activeScopeKey = newKey;
-      this.dirty = true;
-      this.flushNow(nowMs);
+      this.activeScopeDirty = false;
+      if (moved !== undefined || this.dirty) {
+        this.dirty = true;
+        this.flushNow(cleanNowMs);
+      }
       return;
     }
     const existing = this.draftsByScope.get(oldKey);
     if (existing !== undefined) {
       this.draftsByScope.delete(oldKey);
-      existing.updatedAt = nowMs;
+      existing.updatedAt = cleanNowMs;
       this.draftsByScope.set(newKey, existing);
       this.dirty = true;
-      this.flushNow(nowMs);
+      this.flushNow(cleanNowMs);
     }
   }
 
@@ -491,8 +521,24 @@ export class OrbitComposerStore {
   }
 
   public clearActiveDraft(flushImmediately: boolean = true, nowMs: number = Date.now()): void {
+    const hadInMemory =
+      this.text.length > 0 ||
+      this.slashDirective.length > 0 ||
+      this.sideQuestionDraft.length > 0 ||
+      this.pastedAttachments.length > 0 ||
+      this.diffQuotes.length > 0 ||
+      this.contextItems.length > 0 ||
+      this.inlineMentions.length > 0;
+    const hadInMap = this.activeScopeKey.length > 0 && this.draftsByScope.has(this.activeScopeKey);
+    this.activeScopeDirty = false;
+    if (!hadInMemory && !hadInMap) {
+      if (flushImmediately && this.dirty) {
+        this.flushNow(nowMs);
+      }
+      return;
+    }
     this.resetInMemoryFields();
-    if (this.activeScopeKey.length > 0) {
+    if (hadInMap) {
       this.draftsByScope.delete(this.activeScopeKey);
     }
     this.dirty = true;
@@ -523,18 +569,24 @@ export class OrbitComposerStore {
     }
     const cleanSlash = slashDirective.trim();
     if (scopeKey === this.activeScopeKey) {
+      let mutated = false;
       if (textToMerge.length > 0) {
         if (this.text.trim().length > 0) {
           this.text = prepend ? `${textToMerge}\n${this.text}` : `${this.text}\n${textToMerge}`;
         } else {
           this.text = textToMerge;
         }
+        mutated = true;
       }
       if (cleanSlash.length > 0 && this.slashDirective.trim().length === 0) {
         this.slashDirective = cleanSlash;
+        mutated = true;
       }
-      this.markDirtyAndSchedule();
-      this.flushNow(nowMs);
+      if (mutated || this.dirty || this.activeScopeDirty) {
+        this.dirty = true;
+        this.activeScopeDirty = true;
+        this.flushNow(nowMs);
+      }
       return;
     }
     const existing = this.draftsByScope.get(scopeKey);
@@ -568,6 +620,9 @@ export class OrbitComposerStore {
   }
 
   public getDraftForScope(scopeKey: string): PersistedScopeDraftDto | null {
+    if (scopeKey === this.activeScopeKey && this.activeScopeDirty) {
+      this.syncActiveScopeIntoMap(Date.now());
+    }
     const found = this.draftsByScope.get(scopeKey);
     return found !== undefined ? found : null;
   }
@@ -578,27 +633,27 @@ export class OrbitComposerStore {
 
   public flushNow(nowMs: number = Date.now()): boolean {
     this.cancelDebounceTimer();
-    if (this.activeScopeKey.length > 0) {
-      this.syncActiveScopeIntoMap(nowMs);
-    }
     if (!this.dirty || this.bridge === null) {
       return true;
     }
+    if (this.activeScopeKey.length > 0 && this.activeScopeDirty) {
+      this.syncActiveScopeIntoMap(nowMs);
+    }
 
-    // Build budget-compliant payload (TTL 30d, per-entry 128 KB, total 512 KB).
+    // All entries in draftsByScope were already sanitized on hydrate/write; only enforce TTL here.
     const sortedEntries: ScopeSortEntry[] = [];
-    this.draftsByScope.forEach((rawDraft: PersistedScopeDraftDto, scopeKey: string): void => {
+    this.draftsByScope.forEach((draft: PersistedScopeDraftDto, scopeKey: string): void => {
       if (!isValidScopeKey(scopeKey)) {
         return;
       }
-      const clean = sanitizeScopeDraft(rawDraft, nowMs);
-      if (clean !== null) {
-        sortedEntries.push({
-          key: scopeKey,
-          updatedAt: clean.updatedAt,
-          draft: clean
-        });
+      if (nowMs - draft.updatedAt > ORBIT_DRAFT_TTL_MS) {
+        return;
       }
+      sortedEntries.push({
+        key: scopeKey,
+        updatedAt: draft.updatedAt,
+        draft: draft
+      });
     });
 
     // Sort newest first (keep active scope highest priority on tie / eviction).
@@ -612,32 +667,30 @@ export class OrbitComposerStore {
       return b.updatedAt - a.updatedAt;
     });
 
+    // Accumulate exact UTF-8 byte length incrementally in O(N) using single-pass per-entry fragments.
+    const payloadPrefix = `{"version":${ORBIT_DRAFT_SCHEMA_VERSION},"drafts":{`;
+    const payloadSuffix = '}}';
+    let totalBytes = utf8ByteLength(payloadPrefix) + utf8ByteLength(payloadSuffix);
     const keptList: ScopeSortEntry[] = [];
+    const keptFragments: string[] = [];
     let evictedAny = false;
     for (let i = 0; i < sortedEntries.length; i++) {
       const entry = sortedEntries[i];
-      const candidateDrafts: Record<string, PersistedScopeDraftDto> = {};
-      for (let j = 0; j < keptList.length; j++) {
-        candidateDrafts[keptList[j].key] = keptList[j].draft;
-      }
-      candidateDrafts[entry.key] = entry.draft;
-      const candidatePayload: PersistedDraftPayloadV1Dto = {
-        version: ORBIT_DRAFT_SCHEMA_VERSION,
-        drafts: candidateDrafts
-      };
-      const candidateBytes = utf8ByteLength(JSON.stringify(candidatePayload));
-      if (candidateBytes > ORBIT_DRAFT_MAX_TOTAL_BYTES) {
+      const fragment = `${JSON.stringify(entry.key)}:${JSON.stringify(entry.draft)}`;
+      const fragmentBytes = utf8ByteLength(fragment);
+      const commaBytes = keptFragments.length > 0 ? 1 : 0;
+      if (totalBytes + commaBytes + fragmentBytes > ORBIT_DRAFT_MAX_TOTAL_BYTES) {
         evictedAny = true;
         continue;
       }
+      totalBytes += commaBytes + fragmentBytes;
       keptList.push(entry);
+      keptFragments.push(fragment);
     }
 
-    const keptDrafts: Record<string, PersistedScopeDraftDto> = {};
     this.draftsByScope.clear();
     for (let i = 0; i < keptList.length; i++) {
       const item = keptList[i];
-      keptDrafts[item.key] = item.draft;
       this.draftsByScope.set(item.key, item.draft);
     }
 
@@ -645,15 +698,11 @@ export class OrbitComposerStore {
       if (keptList.length === 0) {
         this.bridge.deleteComposerDraft(ORBIT_DRAFTS_STORAGE_KEY);
       } else {
-        const finalPayload: PersistedDraftPayloadV1Dto = {
-          version: ORBIT_DRAFT_SCHEMA_VERSION,
-          drafts: keptDrafts
-        };
-        const serialized = JSON.stringify(finalPayload);
-        if (utf8ByteLength(serialized) > ORBIT_DRAFT_MAX_TOTAL_BYTES) {
+        if (totalBytes > ORBIT_DRAFT_MAX_TOTAL_BYTES) {
           this.notifyWriteFailureOnce('Draft exceeds 512 KB storage limit');
           return false;
         }
+        const serialized = `${payloadPrefix}${keptFragments.join(',')}${payloadSuffix}`;
         this.bridge.setComposerDraft(ORBIT_DRAFTS_STORAGE_KEY, serialized);
       }
       this.dirty = false;
@@ -677,7 +726,7 @@ export class OrbitComposerStore {
   private markDirtyAndSchedule(): void {
     this.dirty = true;
     if (this.activeScopeKey.length > 0) {
-      this.syncActiveScopeIntoMap(Date.now());
+      this.activeScopeDirty = true;
     }
     this.scheduleDebouncedFlush();
   }
@@ -698,13 +747,27 @@ export class OrbitComposerStore {
   }
 
   private resetInMemoryFields(): void {
-    this.text = '';
-    this.slashDirective = '';
-    this.sideQuestionDraft = '';
-    this.pastedAttachments = [];
-    this.diffQuotes = [];
-    this.contextItems = [];
-    this.inlineMentions = [];
+    if (this.text.length > 0) {
+      this.text = '';
+    }
+    if (this.slashDirective.length > 0) {
+      this.slashDirective = '';
+    }
+    if (this.sideQuestionDraft.length > 0) {
+      this.sideQuestionDraft = '';
+    }
+    if (this.pastedAttachments.length > 0) {
+      this.pastedAttachments = [];
+    }
+    if (this.diffQuotes.length > 0) {
+      this.diffQuotes = [];
+    }
+    if (this.contextItems.length > 0) {
+      this.contextItems = [];
+    }
+    if (this.inlineMentions.length > 0) {
+      this.inlineMentions = [];
+    }
   }
 
   private loadScopeIntoMemory(scopeKey: string): void {
@@ -716,13 +779,30 @@ export class OrbitComposerStore {
     this.text = saved.text ?? '';
     this.slashDirective = saved.slashDirective ?? '';
     this.sideQuestionDraft = saved.sideQuestionDraft ?? '';
-    this.pastedAttachments = saved.pastedAttachments !== undefined ? saved.pastedAttachments.slice() : [];
-    this.diffQuotes = saved.diffQuotes !== undefined ? saved.diffQuotes.slice() : [];
-    this.contextItems = saved.contextItems !== undefined ? saved.contextItems.slice() : [];
-    this.inlineMentions = saved.inlineMentions !== undefined ? saved.inlineMentions.slice() : [];
+    if (saved.pastedAttachments !== undefined && saved.pastedAttachments.length > 0) {
+      this.pastedAttachments = saved.pastedAttachments.slice();
+    } else if (this.pastedAttachments.length > 0) {
+      this.pastedAttachments = [];
+    }
+    if (saved.diffQuotes !== undefined && saved.diffQuotes.length > 0) {
+      this.diffQuotes = saved.diffQuotes.slice();
+    } else if (this.diffQuotes.length > 0) {
+      this.diffQuotes = [];
+    }
+    if (saved.contextItems !== undefined && saved.contextItems.length > 0) {
+      this.contextItems = saved.contextItems.slice();
+    } else if (this.contextItems.length > 0) {
+      this.contextItems = [];
+    }
+    if (saved.inlineMentions !== undefined && saved.inlineMentions.length > 0) {
+      this.inlineMentions = saved.inlineMentions.slice();
+    } else if (this.inlineMentions.length > 0) {
+      this.inlineMentions = [];
+    }
   }
 
   private syncActiveScopeIntoMap(nowMs: number): void {
+    this.activeScopeDirty = false;
     if (!isValidScopeKey(this.activeScopeKey)) {
       return;
     }

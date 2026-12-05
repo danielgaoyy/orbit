@@ -2042,10 +2042,11 @@ impl MultiHostFleet {
 
     pub fn import_pairing_uri(&self, uri: &str) -> Result<SavedHostProfile, ClientCoreError> {
         let offer = PairingOffer::from_qr_uri(uri)?;
+        let custom_name = offer.normalized_label();
         let profile = SavedHostProfile {
             host_id: offer.host_id.clone(),
             hostname: offer.hostname,
-            custom_name: None,
+            custom_name,
             ssh_alias: None,
             route_mode: HostRouteMode::Auto,
             remote_daemon_port: 6868,

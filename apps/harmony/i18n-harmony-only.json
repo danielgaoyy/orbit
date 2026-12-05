@@ -334,6 +334,11 @@
     "zh-CN": "已丢弃",
     "ja": "破棄"
   },
+  "stage_delivery_failed": {
+    "en": "Failed",
+    "zh-CN": "投递失败",
+    "ja": "配信失敗"
+  },
   "stage_interrupt_and_continue": {
     "en": "Interrupt & Continue",
     "zh-CN": "打断并继续",
@@ -539,6 +544,11 @@
     "zh-CN": "中止变基",
     "ja": "リベース中止"
   },
+  "git_rebase_in_progress": {
+    "en": "Rebase in progress",
+    "zh-CN": "正在变基",
+    "ja": "リベース進行中"
+  },
   "git_conflicts_detected": {
     "en": "Merge Conflicts Detected",
     "zh-CN": "检测到合并冲突",
@@ -654,6 +664,66 @@
     "zh-CN": "保存策略",
     "ja": "ポリシーを保存"
   },
+  "router_mesh_subtitle": {
+    "en": "%1$d host(s) · %2$d mesh link(s)",
+    "zh-CN": "%1$d 台主机 · %2$d 条互联链路",
+    "ja": "%1$d 台のホスト · %2$d 件のメッシュリンク"
+  },
+  "router_no_hosts": {
+    "en": "No eligible Personal Agent hosts discovered yet.",
+    "zh-CN": "暂未发现可用的个人代理主机。",
+    "ja": "パーソナルエージェント対応ホストがまだ見つかりません。"
+  },
+  "router_agent_ready_badge": {
+    "en": "Personal Agent",
+    "zh-CN": "个人代理",
+    "ja": "パーソナルエージェント"
+  },
+  "router_host_score_summary": {
+    "en": "Score %1$d · %2$s",
+    "zh-CN": "评分 %1$d · %2$s",
+    "ja": "スコア %1$d · %2$s"
+  },
+  "router_scope_label": {
+    "en": "Routing Scope",
+    "zh-CN": "调度范围",
+    "ja": "ルーティング範囲"
+  },
+  "router_scope_global_fleet": {
+    "en": "Global Fleet",
+    "zh-CN": "全机群",
+    "ja": "全フリート"
+  },
+  "router_scope_local_only": {
+    "en": "Local Host Only",
+    "zh-CN": "仅当前主机",
+    "ja": "ローカルホストのみ"
+  },
+  "router_prereview_label": {
+    "en": "Pre-Review Policy",
+    "zh-CN": "预审策略",
+    "ja": "事前レビューポリシー"
+  },
+  "router_prereview_off": {
+    "en": "Off",
+    "zh-CN": "关闭",
+    "ja": "オフ"
+  },
+  "router_prereview_medium_risk": {
+    "en": "Medium Risk",
+    "zh-CN": "中等风险",
+    "ja": "中リスク"
+  },
+  "router_prereview_assist": {
+    "en": "Assist",
+    "zh-CN": "辅助建议",
+    "ja": "アシスト"
+  },
+  "router_no_mesh_peers": {
+    "en": "No daemon-to-daemon mesh peers configured yet.",
+    "zh-CN": "尚未配置主机间直连节点。",
+    "ja": "デーモン間のメッシュピアはまだ設定されていません。"
+  },
   "sync_title": {
     "en": "Cloud Sync",
     "zh-CN": "云同步",
@@ -758,6 +828,11 @@
     "en": "Copy Exported Transcript",
     "zh-CN": "复制导出内容",
     "ja": "エクスポート結果をコピー"
+  },
+  "export_copied_filename": {
+    "en": "Copied %s",
+    "zh-CN": "已复制 %s",
+    "ja": "%s をコピーしました"
   },
   "settings_upgrade_daemon": {
     "en": "Upgrade Daemon Over Wire",
@@ -3394,6 +3469,36 @@
     "zh-CN": "复制图表源码",
     "ja": "図のソースをコピー"
   },
+  "diagram_block_label": {
+    "en": "Diagram",
+    "zh-CN": "图表",
+    "ja": "図"
+  },
+  "diagram_render_action": {
+    "en": "Render",
+    "zh-CN": "渲染",
+    "ja": "レンダリング"
+  },
+  "lightbox_pinch_zoom_math": {
+    "en": "Pinch to zoom formula",
+    "zh-CN": "双指捏合缩放公式",
+    "ja": "ピンチして数式を拡大・縮小"
+  },
+  "lightbox_pinch_zoom_diagram": {
+    "en": "Pinch to zoom diagram",
+    "zh-CN": "双指捏合缩放图表",
+    "ja": "ピンチして図を拡大・縮小"
+  },
+  "lightbox_prev_image_a11y": {
+    "en": "Previous image",
+    "zh-CN": "上一张图片",
+    "ja": "前の画像"
+  },
+  "lightbox_next_image_a11y": {
+    "en": "Next image",
+    "zh-CN": "下一张图片",
+    "ja": "次の画像"
+  },
   "toast_clipboard_empty": {
     "en": "Clipboard is empty",
     "zh-CN": "剪贴板为空",
@@ -3935,9 +4040,14 @@
     "ja": "アーカイブ済みセッションを検索…"
   },
   "archived_subtitle_count": {
-    "en": "%d archived on current host",
-    "zh-CN": "当前主机共 %d 条已归档",
-    "ja": "現在のホストに %d 件アーカイブ済み"
+    "en": "%d archived",
+    "zh-CN": "共 %d 条已归档",
+    "ja": "%d 件アーカイブ済み"
+  },
+  "archived_subtitle_fleet_count": {
+    "en": "%d archived across all hosts",
+    "zh-CN": "全部主机共 %d 条已归档",
+    "ja": "全ホストに %d 件アーカイブ済み"
   },
   "archived_title": {
     "en": "Archived Sessions",
@@ -4411,6 +4521,11 @@
   },
   "effort_medium": {
     "en": "Medium",
+    "zh-CN": "中",
+    "ja": "中"
+  },
+  "effort_medium_short": {
+    "en": "Med",
     "zh-CN": "中",
     "ja": "中"
   },
@@ -5833,5 +5948,125 @@
     "en": "Copied transcript",
     "zh-CN": "已复制对话记录",
     "ja": "会話記録をコピーしました"
+  },
+  "code_block_plain_text": {
+    "en": "text",
+    "zh-CN": "纯文本",
+    "ja": "テキスト"
+  },
+  "context_picker_title": {
+    "en": "Attach Context",
+    "zh-CN": "附加上下文",
+    "ja": "コンテキストを添付"
+  },
+  "context_picker_section_live": {
+    "en": "Live Context",
+    "zh-CN": "实时上下文",
+    "ja": "ライブコンテキスト"
+  },
+  "context_picker_working_diff": {
+    "en": "Working Tree Diff",
+    "zh-CN": "工作区变更 Diff",
+    "ja": "作業ツリーの差分"
+  },
+  "context_picker_staged_diff": {
+    "en": "Staged Index Diff",
+    "zh-CN": "暂存区变更 Diff",
+    "ja": "ステージ済みの差分"
+  },
+  "context_picker_terminal_output": {
+    "en": "Active PTY Terminal Output",
+    "zh-CN": "当前 PTY 终端输出",
+    "ja": "アクティブな PTY ターミナル出力"
+  },
+  "context_picker_section_worktree": {
+    "en": "Worktree Branch",
+    "zh-CN": "Worktree 分支",
+    "ja": "Worktree ブランチ"
+  },
+  "context_picker_worktree_placeholder": {
+    "en": "Optional branch (e.g. feat/auth)",
+    "zh-CN": "可选分支（如 feat/auth）",
+    "ja": "任意のブランチ（例: feat/auth）"
+  },
+  "context_picker_set_branch": {
+    "en": "Set",
+    "zh-CN": "设置",
+    "ja": "設定"
+  },
+  "context_picker_section_commands": {
+    "en": "Slash Commands",
+    "zh-CN": "斜杠命令",
+    "ja": "スラッシュコマンド"
+  },
+  "context_picker_section_files": {
+    "en": "Workspace Files (@file)",
+    "zh-CN": "工作区文件 (@file)",
+    "ja": "ワークスペースファイル (@file)"
+  },
+  "context_picker_files_empty": {
+    "en": "No matching workspace files indexed yet.",
+    "zh-CN": "暂无已索引的匹配工作区文件。",
+    "ja": "一致するワークスペースファイルはまだインデックスされていません。"
+  },
+  "context_picker_attach_action": {
+    "en": "Attach",
+    "zh-CN": "附加",
+    "ja": "添付"
+  },
+  "goal_shelf_status_complete": {
+    "en": "Goal Complete",
+    "zh-CN": "目标已完成",
+    "ja": "ゴール完了"
+  },
+  "goal_shelf_criteria_label": {
+    "en": "Criteria (one per line)",
+    "zh-CN": "验收条件（每行一条）",
+    "ja": "完了条件（1 行につき 1 件）"
+  },
+  "goal_shelf_criteria_placeholder": {
+    "en": "Acceptance criteria…",
+    "zh-CN": "输入验收条件…",
+    "ja": "完了条件を入力…"
+  },
+  "goal_shelf_dismiss_a11y": {
+    "en": "Dismiss goal shelf",
+    "zh-CN": "关闭目标栏",
+    "ja": "ゴールバーを閉じる"
+  },
+  "decision_permission_fallback_preview": {
+    "en": "Tool execution requires approval",
+    "zh-CN": "工具执行需要审批",
+    "ja": "ツールの実行には承認が必要です"
+  },
+  "decision_queue_counter": {
+    "en": "%1$d of %2$d",
+    "zh-CN": "%1$d / %2$d",
+    "ja": "%1$d / %2$d"
+  },
+  "decision_proposed_diff": {
+    "en": "Proposed Diff",
+    "zh-CN": "建议变更",
+    "ja": "提案された差分"
+  },
+  "decision_inspect_full_command": {
+    "en": "Tap to inspect full command",
+    "zh-CN": "点击查看完整命令",
+    "ja": "タップしてコマンド全文を表示"
+  },
+  "decision_question_required": {
+    "en": "Question Required",
+    "zh-CN": "需要回答问题",
+    "ja": "回答が必要です"
+  },
+  "decision_submit_selection": {
+    "en": "Submit Selection",
+    "zh-CN": "提交选择",
+    "ja": "選択を送信"
+  },
+  "decision_submit_answers": {
+    "en": "Submit Answers",
+    "zh-CN": "提交回答",
+    "ja": "回答を送信"
   }
 }

@@ -68,6 +68,7 @@ fn pr5_terminal_screen_delta_slot_json_handles_unknown_and_paired_hosts() {
     let offer = orbit_crypto::PairingOffer {
         host_id: "host_pr5_term".into(),
         hostname: "TermBox".into(),
+        label: None,
         daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: Vec::new(),
         relay_url: None,
@@ -272,6 +273,7 @@ fn pr5_start_terminal_slot_and_minified_highlight_budget_isolation() {
     let offer = orbit_crypto::PairingOffer {
         host_id: "host_pr5_slot_iso".into(),
         hostname: "SlotIsoBox".into(),
+        label: None,
         daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: Vec::new(),
         relay_url: None,

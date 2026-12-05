@@ -13,6 +13,8 @@ struct DirectoryBrowserSheet: View {
     @State private var listingGeneration: UInt64 = 0
     @State private var isSubmittingManualPath = false
     @State private var manualPathError: String?
+    @State private var browseTask: Task<Void, Never>?
+    @State private var focusPathTask: Task<Void, Never>?
     @FocusState private var isPathFieldFocused: Bool
 
     private var targetHostId: String? {
@@ -23,74 +25,58 @@ struct DirectoryBrowserSheet: View {
         return store.selectedHostId
     }
 
-    private var targetHost: FfiHostCard? {
-        guard let hid = targetHostId else { return nil }
-        return store.hosts.first(where: { $0.hostId == hid })
-    }
-
-    private var targetHostDetail: FfiHostDetail? {
-        guard let hid = targetHostId else { return nil }
-        return store.detail(forHostId: hid)
-    }
-
-    private var listing: FfiDirectoryListing? {
-        confirmedListing ?? targetHostDetail?.directoryListing
-    }
-
-    private var initialTargetCwd: String {
+    private func resolveInitialTargetCwd(listing: FfiDirectoryListing?) -> String {
         if targetHostId == store.selectedHostId {
             return store.activeCwd
         }
         return listing?.currentPath ?? "~"
     }
 
-    private var currentPath: String {
-        let raw = listing?.currentPath ?? initialTargetCwd
+    private func resolveCurrentPath(listing: FfiDirectoryListing?) -> String {
+        let raw = listing?.currentPath ?? resolveInitialTargetCwd(listing: listing)
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "~" : trimmed
     }
 
-    private var currentFolderName: String {
-        if currentPath == "~" || currentPath == "/" {
-            return currentPath
+    private func resolveFolderName(for path: String) -> String {
+        if path == "~" || path == "/" {
+            return path
         }
-        let name = OrbitFormatters.shortPath(currentPath)
-        return name.isEmpty ? currentPath : name
+        let name = OrbitFormatters.shortPath(path)
+        return name.isEmpty ? path : name
     }
 
-    private var normalizedFilter: String {
-        filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private var hiddenDirectoryCount: Int {
-        (listing?.entries ?? []).filter { $0.name.hasPrefix(".") }.count
-    }
-
-    private var filteredEntries: [FfiDirectoryEntry] {
+    private func computeFilteredEntries(
+        listing: FfiDirectoryListing?,
+        filter: String
+    ) -> [FfiDirectoryEntry] {
         let entries = listing?.entries ?? []
-        let includeHidden = showHiddenDirectories || normalizedFilter.hasPrefix(".")
+        let includeHidden = showHiddenDirectories || filter.hasPrefix(".")
         let visible = includeHidden ? entries : entries.filter { !$0.name.hasPrefix(".") }
-        guard !normalizedFilter.isEmpty else { return visible }
-        return visible.filter { $0.name.lowercased().contains(normalizedFilter) }
+        guard !filter.isEmpty else { return visible }
+        return visible.filter { $0.name.lowercased().contains(filter) }
     }
 
-    private var filteredRepos: [FfiDiscoveredProject] {
-        let repos = (targetHostDetail?.discoveredProjects ?? []).filter {
+    private func computeFilteredRepos(
+        detail: FfiHostDetail?,
+        filter: String
+    ) -> [FfiDiscoveredProject] {
+        let repos = (detail?.discoveredProjects ?? []).filter {
             !$0.path.contains("/worktrees/")
         }
-        guard !normalizedFilter.isEmpty else { return repos }
+        guard !filter.isEmpty else { return repos }
         return repos.filter {
-            $0.name.lowercased().contains(normalizedFilter)
-                || $0.path.lowercased().contains(normalizedFilter)
-                || ($0.gitBranch?.lowercased().contains(normalizedFilter) ?? false)
+            $0.name.lowercased().contains(filter)
+                || $0.path.lowercased().contains(filter)
+                || ($0.gitBranch?.lowercased().contains(filter) ?? false)
         }
     }
 
-    private var pinnedProjectForCurrentPath: FfiClientProject? {
+    private func pinnedProject(for path: String) -> FfiClientProject? {
         guard let hostId = targetHostId else { return nil }
         return store.projects.first { proj in
             proj.hostId == hostId
-                && proj.directories.contains { OrbitPathLogic.areCanonicalPathsEqual($0, currentPath) }
+                && proj.directories.contains { OrbitPathLogic.areCanonicalPathsEqual($0, path) }
         }
     }
 
@@ -101,8 +87,8 @@ struct DirectoryBrowserSheet: View {
         let isEllipsis: Bool
     }
 
-    private var breadcrumbSegments: [BreadcrumbSegment] {
-        let trimmed = currentPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func computeBreadcrumbSegments(for path: String) -> [BreadcrumbSegment] {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "~" {
             return [BreadcrumbSegment(id: "root_~", label: "~", targetPath: "~", isEllipsis: false)]
         }
@@ -152,101 +138,218 @@ struct DirectoryBrowserSheet: View {
     }
 
     var body: some View {
+        let hosts = store.hosts
+        let activeHostId = targetHostId
+        let activeHost = activeHostId.flatMap { hid in hosts.first(where: { $0.hostId == hid }) }
+        let activeHostDetail = activeHostId.flatMap { store.detail(forHostId: $0) }
+        let activeListing = confirmedListing ?? activeHostDetail?.directoryListing
+        let resolvedCurrentPath = resolveCurrentPath(listing: activeListing)
+        let resolvedFolderName = resolveFolderName(for: resolvedCurrentPath)
+        let filter = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hiddenCount = (activeListing?.entries ?? []).filter { $0.name.hasPrefix(".") }.count
+        let entries = computeFilteredEntries(listing: activeListing, filter: filter)
+        let repos = computeFilteredRepos(detail: activeHostDetail, filter: filter)
+        let crumbs = computeBreadcrumbSegments(for: resolvedCurrentPath)
+        let compactHostLabel = activeHost.map { OrbitFormatters.compactHostLabel(for: $0, in: hosts) }
+        let pinnedProj = pinnedProject(for: resolvedCurrentPath)
+        let displayedError = manualPathError ?? store.lastError
+
         NavigationStack {
             VStack(spacing: 0) {
-                topNavigationControls
+                topNavigationControls(crumbs: crumbs, currentPath: resolvedCurrentPath)
 
-                let displayedError = manualPathError ?? store.lastError
                 if let err = displayedError, !err.isEmpty {
                     HStack(spacing: OrbitSpacing.sm) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 13))
                             .foregroundStyle(palette.danger)
+                            .accessibilityHidden(true)
                         Text(err)
                             .font(OrbitTypography.meta(.medium))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(2)
-                        Spacer()
+                        Spacer(minLength: OrbitSpacing.xs)
                         Button {
+                            OrbitHaptics.trigger(.selection)
                             manualPathError = nil
                             store.clearError()
-                            submitManualPath()
+                            if isEditingPath {
+                                submitManualPath()
+                            } else {
+                                browseDirectoryScoped(resolvedCurrentPath == "~" ? nil : resolvedCurrentPath)
+                            }
                         } label: {
                             Text(OrbitL10n.tr("Retry"))
                                 .font(OrbitTypography.meta(.semibold))
                                 .foregroundStyle(palette.primary)
+                                .padding(.horizontal, OrbitSpacing.xs)
+                                .orbitHitTarget()
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, OrbitSpacing.xs + 2)
+                    .padding(.vertical, OrbitSpacing.xs)
                     .background(palette.danger.opacity(0.10))
                 }
 
                 ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: OrbitSpacing.xl) {
-                        foldersSection
+                    if !filter.isEmpty && activeListing != nil && entries.isEmpty && repos.isEmpty {
+                        noFilterMatchesView
+                            .padding(.horizontal, OrbitSpacing.lg)
+                            .padding(.top, 48)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: OrbitSpacing.xl) {
+                            foldersSection(
+                                listing: activeListing,
+                                entries: entries,
+                                hiddenCount: hiddenCount,
+                                filter: filter
+                            )
 
-                        if !filteredRepos.isEmpty {
-                            repositoriesSection
+                            if !repos.isEmpty {
+                                repositoriesSection(
+                                    repos: repos,
+                                    currentPath: resolvedCurrentPath
+                                )
+                            }
                         }
+                        .padding(.horizontal, OrbitSpacing.lg)
+                        .padding(.top, OrbitSpacing.xs)
+                        .padding(.bottom, OrbitSpacing.lg)
                     }
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.top, OrbitSpacing.xs)
-                    .padding(.bottom, OrbitSpacing.lg)
+                }
+                .refreshable {
+                    OrbitHaptics.trigger(.selection)
+                    await OrbitSettingsRefreshHelper.settle {
+                        await refreshDirectoryAsync(path: resolvedCurrentPath == "~" ? nil : resolvedCurrentPath)
+                    }
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
             .background(palette.groupedCanvas.ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                bottomActionDock
+                bottomActionDock(
+                    currentPath: resolvedCurrentPath,
+                    folderName: resolvedFolderName,
+                    pinnedProj: pinnedProj
+                )
             }
             .navigationTitle(OrbitL10n.tr("Choose Workspace"))
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $filterQuery,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: Text(OrbitL10n.tr("Filter folders or repositories…"))
+            )
             .toolbar {
-                if store.hosts.count > 1, let hostName = targetHost?.displayName, !hostName.isEmpty {
+                if hosts.count > 1, let hostLabel = compactHostLabel, !hostLabel.isEmpty {
                     ToolbarItem(placement: .topBarLeading) {
                         HStack(spacing: 5) {
-                            if let state = targetHost?.connectionState {
+                            if let state = activeHost?.connectionState {
                                 Circle()
                                     .fill(palette.connectionColor(state))
                                     .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
                             }
-                            Text(hostName)
+                            Text(hostLabel)
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgMuted)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                         }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(
+                            activeHost.map { "\(hostLabel), \(OrbitFormatters.connectionLabel($0.connectionState))" }
+                                ?? hostLabel
+                        )
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(OrbitL10n.tr("Close")) {
+                    Button(OrbitL10n.tr("Done")) {
+                        OrbitHaptics.trigger(.selection)
                         dismiss()
                     }
                     .font(OrbitTypography.subhead(.semibold))
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(palette.primary)
                 }
             }
         }
         .onAppear {
-            manualPathInput = currentPath
-            if listing == nil {
-                browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
+            let initialListing = confirmedListing ?? targetHostId.flatMap { store.detail(forHostId: $0)?.directoryListing }
+            let initialCwd = resolveInitialTargetCwd(listing: initialListing)
+            manualPathInput = resolveCurrentPath(listing: initialListing)
+            if initialListing == nil {
+                browseDirectoryScoped(initialCwd == "~" ? nil : initialCwd)
             }
         }
         .onChange(of: targetHostId) { _ in
+            browseTask?.cancel()
+            browseTask = nil
+            focusPathTask?.cancel()
+            focusPathTask = nil
             listingGeneration &+= 1
             confirmedListing = nil
             isSubmittingManualPath = false
             manualPathError = nil
             filterQuery = ""
             isEditingPath = false
-            manualPathInput = initialTargetCwd
-            browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
+            let initialListing = targetHostId.flatMap { store.detail(forHostId: $0)?.directoryListing }
+            let initialCwd = resolveInitialTargetCwd(listing: initialListing)
+            manualPathInput = initialCwd
+            browseDirectoryScoped(initialCwd == "~" ? nil : initialCwd)
         }
         .onDisappear {
+            browseTask?.cancel()
+            browseTask = nil
+            focusPathTask?.cancel()
+            focusPathTask = nil
             listingGeneration &+= 1
             isSubmittingManualPath = false
+        }
+    }
+
+    @ViewBuilder
+    private var noFilterMatchesView: some View {
+        if #available(iOS 17.0, *) {
+            ContentUnavailableView {
+                Label(OrbitL10n.tr("No matching results"), systemImage: "folder")
+            } actions: {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    filterQuery = ""
+                } label: {
+                    Text(OrbitL10n.tr("Clear filter"))
+                        .font(OrbitTypography.subhead(.semibold))
+                        .foregroundStyle(palette.primary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .orbitHitTarget()
+                }
+                .buttonStyle(.plain)
+            }
+        } else {
+            VStack(spacing: OrbitSpacing.sm) {
+                Image(systemName: "folder")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .accessibilityHidden(true)
+                Text(OrbitL10n.tr("No matching results"))
+                    .font(OrbitTypography.subhead(.medium))
+                    .foregroundStyle(palette.fgPrimary)
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    filterQuery = ""
+                } label: {
+                    Text(OrbitL10n.tr("Clear filter"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.primary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .orbitHitTarget()
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(OrbitSpacing.xl)
+            .frame(maxWidth: .infinity)
+            .orbitGroupedInsetCard(cornerRadius: 14)
         }
     }
 
@@ -292,6 +395,8 @@ struct DirectoryBrowserSheet: View {
     }
 
     private func browseDirectoryScoped(_ path: String?, manualPath: String? = nil) {
+        browseTask?.cancel()
+        browseTask = nil
         listingGeneration &+= 1
         let generation = listingGeneration
         manualPathError = nil
@@ -302,43 +407,82 @@ struct DirectoryBrowserSheet: View {
             return
         }
 
-        Task {
-            let outcome = await store.listRemoteDirectoryConfirmed(path, hostId: scope.hostId)
-            guard generation == listingGeneration else { return }
-            isSubmittingManualPath = false
-            guard !Task.isCancelled, store.isScopeCurrent(scope), targetHostId == scope.hostId else { return }
-
-            switch outcome {
-            case let .success(snapshot):
-                confirmedListing = snapshot
-                if let manualPath, !Self.isRequestedPathSatisfied(requested: manualPath, resolved: snapshot.currentPath) {
-                    manualPathError = OrbitL10n.fmt("Directory not found: %@", manualPath)
-                    isEditingPath = true
-                } else if manualPath != nil || !isEditingPath {
-                    finishManualPath(snapshot.currentPath)
-                }
-            case let .failure(error):
-                manualPathError = error
-                if manualPath != nil {
-                    isEditingPath = true
-                } else if !isEditingPath {
-                    manualPathInput = path ?? "~"
-                }
-            case .stale:
-                return
-            }
+        browseTask = Task { @MainActor in
+            await executeDirectoryFetch(
+                path: path,
+                manualPath: manualPath,
+                scope: scope,
+                generation: generation
+            )
         }
     }
 
-    // MARK: - Top Inline Breadcrumb Trail / Manual Path + Filter Controls (H-40)
+    @MainActor
+    private func refreshDirectoryAsync(path: String?) async {
+        browseTask?.cancel()
+        browseTask = nil
+        listingGeneration &+= 1
+        let generation = listingGeneration
+        manualPathError = nil
+        isSubmittingManualPath = false
+        guard let scope = store.captureHostScope(hostId: targetHostId) else {
+            manualPathError = OrbitL10n.tr("No host connected")
+            return
+        }
+        await executeDirectoryFetch(
+            path: path,
+            manualPath: nil,
+            scope: scope,
+            generation: generation
+        )
+    }
 
-    private var topNavigationControls: some View {
-        VStack(spacing: OrbitSpacing.sm) {
+    @MainActor
+    private func executeDirectoryFetch(
+        path: String?,
+        manualPath: String?,
+        scope: OrbitHostRequestScope,
+        generation: UInt64
+    ) async {
+        let outcome = await store.listRemoteDirectoryConfirmed(path, hostId: scope.hostId)
+        guard generation == listingGeneration else { return }
+        isSubmittingManualPath = false
+        guard !Task.isCancelled, store.isScopeCurrent(scope), targetHostId == scope.hostId else { return }
+
+        switch outcome {
+        case let .success(snapshot):
+            confirmedListing = snapshot
+            if let manualPath, !Self.isRequestedPathSatisfied(requested: manualPath, resolved: snapshot.currentPath) {
+                manualPathError = OrbitL10n.fmt("Directory not found: %@", manualPath)
+                isEditingPath = true
+            } else if manualPath != nil || !isEditingPath {
+                finishManualPath(snapshot.currentPath)
+            }
+        case let .failure(error):
+            manualPathError = error
+            if manualPath != nil {
+                isEditingPath = true
+            } else if !isEditingPath {
+                manualPathInput = path ?? "~"
+            }
+        case .stale:
+            return
+        }
+    }
+
+    // MARK: - Top Inline Breadcrumb Trail / Manual Path Controls (H-40)
+
+    private func topNavigationControls(crumbs: [BreadcrumbSegment], currentPath: String) -> some View {
+        let lastCrumbIndex = crumbs.count - 1
+        let lastCrumbId = crumbs.last?.id
+
+        return Group {
             if isEditingPath {
-                HStack(spacing: OrbitSpacing.sm) {
+                HStack(spacing: OrbitSpacing.xs) {
                     Image(systemName: "folder")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
 
                     TextField(OrbitL10n.tr("/path/to/workspace"), text: $manualPathInput)
                         .font(OrbitTypography.code(.regular))
@@ -350,6 +494,7 @@ struct DirectoryBrowserSheet: View {
                         .onSubmit {
                             submitManualPath()
                         }
+                        .padding(.vertical, 10)
 
                     Button {
                         submitManualPath()
@@ -360,12 +505,16 @@ struct DirectoryBrowserSheet: View {
                             .padding(.horizontal, OrbitSpacing.md)
                             .frame(height: 30)
                             .background(palette.primary, in: Capsule())
+                            .orbitHitTarget()
                     }
                     .buttonStyle(.plain)
                     .disabled(isSubmittingManualPath)
 
                     Button {
+                        OrbitHaptics.trigger(.selection)
                         if isSubmittingManualPath {
+                            browseTask?.cancel()
+                            browseTask = nil
                             listingGeneration &+= 1
                             isSubmittingManualPath = false
                         }
@@ -378,13 +527,13 @@ struct DirectoryBrowserSheet: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(palette.fgSecondary)
                             .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
+                            .orbitHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Cancel path editing"))
                 }
                 .padding(.leading, OrbitSpacing.md)
-                .padding(.trailing, OrbitSpacing.xs + 2)
+                .padding(.trailing, OrbitSpacing.xs)
                 .frame(minHeight: OrbitSpacing.hitTarget)
                 .orbitGroupedInsetCard(cornerRadius: 12)
             } else {
@@ -394,13 +543,14 @@ struct DirectoryBrowserSheet: View {
                     ZStack(alignment: .trailing) {
                         ScrollViewReader { proxy in
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 4) {
-                                    ForEach(Array(breadcrumbSegments.enumerated()), id: \.element.id) { idx, seg in
-                                        let isLast = idx == breadcrumbSegments.count - 1
-                                        if idx > 0 && breadcrumbSegments[idx - 1].label != "/" {
+                                HStack(spacing: 2) {
+                                    ForEach(Array(crumbs.enumerated()), id: \.element.id) { idx, seg in
+                                        let isLast = idx == lastCrumbIndex
+                                        if idx > 0 && crumbs[idx - 1].label != "/" {
                                             Text("/")
                                                 .font(OrbitTypography.meta(.regular))
                                                 .foregroundStyle(palette.fgMuted.opacity(0.55))
+                                                .accessibilityHidden(true)
                                         }
 
                                         if seg.isEllipsis {
@@ -409,12 +559,13 @@ struct DirectoryBrowserSheet: View {
                                                 .foregroundStyle(palette.fgMuted)
                                                 .padding(.horizontal, 2)
                                                 .id(seg.id)
+                                                .accessibilityHidden(true)
                                         } else if isLast {
                                             Text(seg.label)
                                                 .font(OrbitTypography.meta(.medium))
                                                 .foregroundStyle(palette.fgPrimary)
                                                 .lineLimit(1)
-                                                .padding(.horizontal, 2)
+                                                .padding(.horizontal, 4)
                                                 .id(seg.id)
                                         } else {
                                             Button {
@@ -426,8 +577,8 @@ struct DirectoryBrowserSheet: View {
                                                     .font(OrbitTypography.meta(.regular))
                                                     .foregroundStyle(palette.fgSecondary)
                                                     .lineLimit(1)
-                                                    .padding(.horizontal, 4)
-                                                    .frame(minHeight: 32)
+                                                    .padding(.horizontal, 6)
+                                                    .frame(minHeight: OrbitSpacing.hitTarget)
                                                     .contentShape(Rectangle())
                                             }
                                             .buttonStyle(.plain)
@@ -438,14 +589,14 @@ struct DirectoryBrowserSheet: View {
                                 .padding(.trailing, OrbitSpacing.md)
                             }
                             .onAppear {
-                                if let lastId = breadcrumbSegments.last?.id {
-                                    proxy.scrollTo(lastId, anchor: .trailing)
+                                if let lastCrumbId {
+                                    proxy.scrollTo(lastCrumbId, anchor: .trailing)
                                 }
                             }
-                            .onChange(of: currentPath) { _ in
-                                if let lastId = breadcrumbSegments.last?.id {
+                            .onChange(of: currentPath) { newPath in
+                                if let updatedLastId = computeBreadcrumbSegments(for: newPath).last?.id {
                                     OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
-                                        proxy.scrollTo(lastId, anchor: .trailing)
+                                        proxy.scrollTo(updatedLastId, anchor: .trailing)
                                     }
                                 }
                             }
@@ -456,7 +607,7 @@ struct DirectoryBrowserSheet: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: 18, height: 32)
+                        .frame(width: 18, height: OrbitSpacing.hitTarget)
                         .allowsHitTesting(false)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -465,82 +616,26 @@ struct DirectoryBrowserSheet: View {
                         OrbitHaptics.trigger(.selection)
                         manualPathInput = currentPath
                         isEditingPath = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                        focusPathTask?.cancel()
+                        focusPathTask = Task { @MainActor in
+                            do { try await Task.sleep(nanoseconds: 60_000_000) } catch { return }
+                            guard !Task.isCancelled else { return }
                             isPathFieldFocused = true
                         }
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
+                            .orbitHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Enter path manually"))
                 }
-                .frame(minHeight: 34)
-            }
-
-            // Quiet single-line search bar + optional hidden-directory toggle
-            HStack(spacing: OrbitSpacing.xs) {
-                HStack(spacing: OrbitSpacing.xs + 2) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-
-                    TextField(OrbitL10n.tr("Filter folders or repositories…"), text: $filterQuery)
-                        .font(OrbitTypography.subhead(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    if !filterQuery.isEmpty {
-                        Button {
-                            filterQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(OrbitL10n.tr("Clear filter"))
-                    }
-                }
-                .padding(.horizontal, OrbitSpacing.md)
-                .frame(height: 38)
-                .orbitGroupedInsetCard(cornerRadius: 12)
-
-                if hiddenDirectoryCount > 0 {
-                    Button {
-                        OrbitHaptics.trigger(.selection)
-                        showHiddenDirectories.toggle()
-                    } label: {
-                        Text(showHiddenDirectories ? OrbitL10n.tr("Hide .") : OrbitL10n.fmt("+.%d", hiddenDirectoryCount))
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(showHiddenDirectories ? palette.primary : palette.fgSecondary)
-                            .padding(.horizontal, OrbitSpacing.sm + 2)
-                            .frame(height: 38)
-                            .background(
-                                showHiddenDirectories ? palette.activeRowFill : palette.elevated,
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                        showHiddenDirectories
-                            ? OrbitL10n.tr("Hide hidden directories")
-                            : OrbitL10n.tr("Show hidden directories")
-                    )
-                }
+                .frame(minHeight: OrbitSpacing.hitTarget)
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.top, OrbitSpacing.sm)
-        .padding(.bottom, OrbitSpacing.sm)
+        .padding(.vertical, OrbitSpacing.xs)
         .background(palette.groupedCanvas)
     }
 
@@ -556,22 +651,54 @@ struct DirectoryBrowserSheet: View {
 
     // MARK: - Grouped Folders Section
 
-    private var foldersSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            HStack {
+    private func foldersSection(
+        listing: FfiDirectoryListing?,
+        entries: [FfiDirectoryEntry],
+        hiddenCount: Int,
+        filter: String
+    ) -> some View {
+        let lastIndex = entries.count - 1
+        return VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+            HStack(spacing: OrbitSpacing.sm) {
                 Text(OrbitL10n.tr("Folders"))
                     .font(OrbitTypography.meta(.medium))
                     .foregroundStyle(palette.fgMuted)
-                Spacer()
-                if let host = targetHost, store.hosts.count > 1 {
-                    Text(host.displayName)
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: OrbitSpacing.xs)
+                if hiddenCount > 0 {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        showHiddenDirectories.toggle()
+                    } label: {
+                        Text(showHiddenDirectories ? OrbitL10n.tr("Hide .") : OrbitL10n.fmt("+.%d", hiddenCount))
+                            .font(OrbitTypography.meta(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(showHiddenDirectories ? palette.primary : palette.fgSecondary)
+                            .padding(.horizontal, 9)
+                            .frame(height: 26)
+                            .background(
+                                showHiddenDirectories ? palette.activeRowFill : palette.elevated,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+                            )
+                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        showHiddenDirectories
+                            ? OrbitL10n.tr("Hide hidden directories")
+                            : OrbitL10n.tr("Show hidden directories")
+                    )
+                    .accessibilityAddTraits(showHiddenDirectories ? .isSelected : [])
                 }
             }
             .padding(.horizontal, OrbitSpacing.xs)
 
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 if listing == nil && manualPathError == nil {
                     HStack(spacing: OrbitSpacing.sm) {
                         OrbitSpinnerRingView(color: palette.fgSecondary, size: 14)
@@ -581,11 +708,12 @@ struct DirectoryBrowserSheet: View {
                         Spacer()
                     }
                     .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.vertical, OrbitSpacing.md)
                     .frame(minHeight: 48)
-                } else if filteredEntries.isEmpty {
+                } else if entries.isEmpty {
                     HStack {
                         Text(
-                            normalizedFilter.isEmpty
+                            filter.isEmpty
                                 ? OrbitL10n.tr("No subfolders in this directory")
                                 : OrbitL10n.tr("No matching folders")
                         )
@@ -594,9 +722,10 @@ struct DirectoryBrowserSheet: View {
                         Spacer()
                     }
                     .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.vertical, OrbitSpacing.md)
                     .frame(minHeight: 48)
                 } else {
-                    ForEach(Array(filteredEntries.enumerated()), id: \.element.path) { idx, entry in
+                    ForEach(Array(entries.enumerated()), id: \.element.path) { idx, entry in
                         Button {
                             OrbitHaptics.trigger(.selection)
                             filterQuery = ""
@@ -607,6 +736,7 @@ struct DirectoryBrowserSheet: View {
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(entry.isGitRepo ? palette.primary : palette.fgSecondary)
                                     .frame(width: 20, alignment: .center)
+                                    .accessibilityHidden(true)
 
                                 Text(entry.name)
                                     .font(OrbitTypography.subhead(.regular))
@@ -616,7 +746,7 @@ struct DirectoryBrowserSheet: View {
 
                                 if entry.isGitRepo {
                                     Text(OrbitL10n.tr("git"))
-                                        .font(.system(size: 10.5, weight: .medium))
+                                        .font(OrbitTypography.meta(.medium))
                                         .foregroundStyle(palette.fgSecondary)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1.5)
@@ -628,14 +758,16 @@ struct DirectoryBrowserSheet: View {
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
+                                    .accessibilityHidden(true)
                             }
                             .padding(.horizontal, OrbitSpacing.md)
+                            .padding(.vertical, 10)
                             .frame(minHeight: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
-                        if idx < filteredEntries.count - 1 {
+                        if idx < lastIndex {
                             OrbitHairline()
                                 .padding(.leading, 44)
                         }
@@ -648,15 +780,20 @@ struct DirectoryBrowserSheet: View {
 
     // MARK: - Grouped Discovered Repositories Section (1-Tap Direct Open)
 
-    private var repositoriesSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+    private func repositoriesSection(
+        repos: [FfiDiscoveredProject],
+        currentPath: String
+    ) -> some View {
+        let lastIndex = repos.count - 1
+        return VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
             Text(OrbitL10n.tr("Repositories"))
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, OrbitSpacing.xs)
+                .accessibilityAddTraits(.isHeader)
 
-            VStack(spacing: 0) {
-                ForEach(Array(filteredRepos.enumerated()), id: \.element.path) { idx, repo in
+            LazyVStack(spacing: 0) {
+                ForEach(Array(repos.enumerated()), id: \.element.path) { idx, repo in
                     let isCurrent = OrbitPathLogic.areCanonicalPathsEqual(repo.path, currentPath)
                     Button {
                         OrbitHaptics.trigger(.selection)
@@ -668,6 +805,7 @@ struct DirectoryBrowserSheet: View {
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(palette.primary)
                                 .frame(width: 20, alignment: .center)
+                                .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(repo.name)
@@ -689,17 +827,19 @@ struct DirectoryBrowserSheet: View {
                                     .font(OrbitTypography.meta(.regular))
                                     .foregroundStyle(palette.fgSecondary)
                                     .lineLimit(1)
+                                    .truncationMode(.middle)
                                     .frame(maxWidth: 110, alignment: .trailing)
                             }
                         }
                         .padding(.horizontal, OrbitSpacing.md)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 10)
                         .frame(minHeight: 52)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isCurrent ? .isSelected : [])
 
-                    if idx < filteredRepos.count - 1 {
+                    if idx < lastIndex {
                         OrbitHairline()
                             .padding(.leading, 44)
                     }
@@ -711,11 +851,14 @@ struct DirectoryBrowserSheet: View {
 
     // MARK: - Sticky Bottom Thumb-Zone Action Dock
 
-    private var bottomActionDock: some View {
-        let pinnedProj = pinnedProjectForCurrentPath
+    private func bottomActionDock(
+        currentPath: String,
+        folderName: String,
+        pinnedProj: FfiClientProject?
+    ) -> some View {
         let isPinned = pinnedProj != nil
 
-        return VStack(spacing: OrbitSpacing.sm) {
+        return VStack(spacing: 0) {
             OrbitHairline()
 
             VStack(spacing: OrbitSpacing.sm) {
@@ -723,6 +866,7 @@ struct DirectoryBrowserSheet: View {
                     Image(systemName: "folder")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
                     Text(OrbitFormatters.compactPath(currentPath))
                         .font(OrbitTypography.code(.regular))
                         .foregroundStyle(palette.fgSecondary)
@@ -738,7 +882,7 @@ struct DirectoryBrowserSheet: View {
                             store.unpinProject(existing.projectId)
                         } else {
                             store.pinProject(
-                                name: currentFolderName,
+                                name: folderName,
                                 directories: [currentPath],
                                 hostId: targetHostId
                             )
@@ -747,12 +891,13 @@ struct DirectoryBrowserSheet: View {
                         HStack(spacing: 5) {
                             Image(systemName: isPinned ? "pin.fill" : "pin")
                                 .font(.system(size: 13, weight: .medium))
+                                .accessibilityHidden(true)
                             Text(isPinned ? OrbitL10n.tr("Pinned") : OrbitL10n.tr("Pin"))
                                 .font(OrbitTypography.subhead(.medium))
                         }
                         .foregroundStyle(isPinned ? palette.primary : palette.fgPrimary)
                         .padding(.horizontal, OrbitSpacing.lg)
-                        .frame(height: OrbitSpacing.hitTarget)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
                         .background(isPinned ? palette.activeRowFill : palette.elevated, in: Capsule())
                         .overlay(
                             Capsule()
@@ -761,16 +906,17 @@ struct DirectoryBrowserSheet: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isPinned ? .isSelected : [])
 
                     Button {
                         OrbitHaptics.trigger(.action)
-                        if pinnedProjectForCurrentPath == nil && currentPath != "~" {
-                            store.addProjectDirectory(hostId: targetHostId, name: currentFolderName, path: currentPath)
+                        if pinnedProj == nil && currentPath != "~" {
+                            store.addProjectDirectory(hostId: targetHostId, name: folderName, path: currentPath)
                         }
                         store.startNewSessionDraft(cwd: currentPath, hostId: targetHostId)
                         dismiss()
                     } label: {
-                        Text(OrbitL10n.fmt("Open %@", currentFolderName))
+                        Text(OrbitL10n.fmt("Open %@", folderName))
                             .font(OrbitTypography.subhead(.semibold))
                             .foregroundStyle(palette.onPrimary)
                             .lineLimit(1)
@@ -784,7 +930,7 @@ struct DirectoryBrowserSheet: View {
                 }
             }
             .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.bottom, OrbitSpacing.sm)
+            .padding(.vertical, OrbitSpacing.sm)
         }
         .background(palette.drawer)
     }

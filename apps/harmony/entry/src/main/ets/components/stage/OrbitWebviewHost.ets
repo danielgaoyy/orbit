@@ -2,8 +2,12 @@ import { webview } from '@kit.ArkWeb';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton, OrbitIcon } from '../common/OrbitCommonControls';
-import { buildDiagramLightboxHtml, buildMathLightboxHtml } from './OrbitLightboxHtml';
+import { OrbitHeaderIconButton } from '../common/OrbitCommonControls';
+import {
+  buildDiagramLightboxHtml,
+  buildMathLightboxHtml,
+  extractMathMlFromLightboxHtml
+} from './OrbitLightboxHtml';
 
 export { buildDiagramLightboxHtml, buildMathLightboxHtml };
 
@@ -22,24 +26,31 @@ export struct OrbitWebviewHost {
   @Param sourceText: string = '';
   @Event onClose: () => void = () => {};
 
-  @Local private store: OrbitHarmonyStore = orbitRuntime();
-  private webCtrl: webview.WebviewController = new webview.WebviewController();
+  @Local private sourceCopied: boolean = false;
+  @Local private copySymbolTrigger: number = 0;
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+  private readonly webCtrl: webview.WebviewController = new webview.WebviewController();
   private attached: boolean = false;
   private lastLoadedHtml: string = '';
+  private copyResetTimerId: number = -1;
 
-  @Monitor('htmlContent', 'diagramSvg', 'kind', 'store.palette', 'store.themeMode', 'store.systemIsDark')
-  onContentChanged(_mon: IMonitor): void {
-    this.loadLatestHtml();
+  @Computed
+  get hasRenderableHtml(): boolean {
+    return this.diagramSvg.length > 0 || this.htmlContent.length > 0;
   }
 
-  private resolveEffectiveHtml(): string {
-    const isDark = this.store.palette.isDark;
+  @Computed
+  get effectiveHtml(): string {
+    const isDark: boolean = this.store.palette.isDark;
     if (this.diagramSvg.length > 0) {
       return buildDiagramLightboxHtml(this.diagramSvg, isDark);
     }
     if (this.kind === 'math' && this.sourceText.length > 0 && this.htmlContent.length > 0) {
-      const match = /<div class="math">([\s\S]*?)<\/div>/.exec(this.htmlContent);
-      return buildMathLightboxHtml(this.sourceText, match !== null ? match[1] : '', isDark);
+      return buildMathLightboxHtml(
+        this.sourceText,
+        extractMathMlFromLightboxHtml(this.htmlContent),
+        isDark
+      );
     }
     if (this.htmlContent.length > 0) {
       return this.htmlContent;
@@ -47,8 +58,50 @@ export struct OrbitWebviewHost {
     return '';
   }
 
+  @Monitor('effectiveHtml')
+  onContentChanged(_mon: IMonitor): void {
+    this.loadLatestHtml();
+  }
+
+  aboutToDisappear(): void {
+    this.attached = false;
+    this.lastLoadedHtml = '';
+    this.clearCopyResetTimer();
+  }
+
+  private clearCopyResetTimer(): void {
+    if (this.copyResetTimerId !== -1) {
+      clearTimeout(this.copyResetTimerId);
+      this.copyResetTimerId = -1;
+    }
+  }
+
+  private handleCopySource(): void {
+    if (this.sourceText.length === 0) {
+      return;
+    }
+    this.store.copyToClipboard(this.sourceText);
+    this.sourceCopied = true;
+    this.copySymbolTrigger += 1;
+    this.clearCopyResetTimer();
+    this.copyResetTimerId = setTimeout((): void => {
+      this.sourceCopied = false;
+      this.copySymbolTrigger += 1;
+      this.copyResetTimerId = -1;
+    }, 1600);
+  }
+
+  private resolvedTitle(): ResourceStr {
+    if (this.title.length > 0 && !(this.kind === 'math' && this.title === 'Formula')) {
+      return this.title;
+    }
+    return this.kind === 'math'
+      ? $r('app.string.math_block_label')
+      : $r('app.string.diagram_block_label');
+  }
+
   private loadLatestHtml(): void {
-    const html = this.resolveEffectiveHtml();
+    const html: string = this.effectiveHtml;
     if (!this.attached || html.length === 0 || html === this.lastLoadedHtml) {
       return;
     }
@@ -62,42 +115,57 @@ export struct OrbitWebviewHost {
 
   build() {
     Column({ space: 0 }) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: 2 }) {
-          Text(this.title.length > 0 ? this.title : (this.kind === 'math' ? 'Formula' : 'Diagram'))
+      Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
+          Text(this.resolvedTitle())
             .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.kind === 'math' ? 'Pinch to zoom formula' : 'Pinch to zoom diagram')
+          Text(
+            this.kind === 'math'
+              ? $r('app.string.lightbox_pinch_zoom_math')
+              : $r('app.string.lightbox_pinch_zoom_diagram')
+          )
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
         if (this.sourceText.length > 0) {
-          OrbitCopyIconButton({
-            content: this.sourceText,
+          OrbitHeaderIconButton({
+            symbol: this.sourceCopied
+              ? $r('sys.symbol.checkmark')
+              : $r('sys.symbol.plus_square_on_square'),
+            iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+            iconWeight: this.sourceCopied ? FontWeight.Medium : FontWeight.Normal,
+            iconColor: this.sourceCopied
+              ? this.store.palette.statusDirect
+              : this.store.palette.iconPrimary,
+            symbolTrigger: this.copySymbolTrigger,
             accessibilityLabel: this.kind === 'math'
               ? $r('app.string.action_copy')
               : $r('app.string.diagram_copy_source_a11y'),
-            buttonSize: OrbitTokens.HIT_COMPACT
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            showFallbackBorder: false,
+            onAction: (): void => {
+              this.handleCopySource();
+            }
           })
         }
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_x'),
-            iconSize: 16,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_close'))
-        .onClick(() => {
-          this.onClose();
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.xmark'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: this.store.palette.iconPrimary,
+          accessibilityLabel: $r('app.string.action_close'),
+          buttonSize: OrbitTokens.HIT_COMPACT,
+          showFallbackBorder: false,
+          onAction: (): void => {
+            this.onClose();
+          }
         })
       }
       .width('100%')
@@ -107,19 +175,21 @@ export struct OrbitWebviewHost {
         top: OrbitTokens.SPACE_SM + this.store.safeTopVp,
         bottom: OrbitTokens.SPACE_SM
       })
-      .border({
-        width: { bottom: OrbitTokens.HAIRLINE },
-        color: this.store.palette.hairline
-      })
+      .alignItems(VerticalAlign.Center)
 
-      if (this.resolveEffectiveHtml().length > 0) {
+      Divider()
+        .strokeWidth(OrbitTokens.HAIRLINE)
+        .color(this.store.palette.hairline)
+        .width('100%')
+
+      if (this.hasRenderableHtml) {
         Web({ src: '', controller: this.webCtrl })
           .javaScriptAccess(false)
           .zoomAccess(true)
           .backgroundColor(Color.Transparent)
           .layoutWeight(1)
           .width('100%')
-          .onControllerAttached(() => {
+          .onControllerAttached((): void => {
             this.attached = true;
             this.lastLoadedHtml = '';
             this.loadLatestHtml();
@@ -130,7 +200,12 @@ export struct OrbitWebviewHost {
             .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
             .copyOption(CopyOptions.LocalDevice)
             .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
+            .padding({
+              left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+              right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+              top: OrbitTokens.SPACE_LG,
+              bottom: OrbitTokens.SPACE_LG + this.store.safeBottomVp
+            })
         }
         .align(Alignment.TopStart)
         .width('100%')

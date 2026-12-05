@@ -8,6 +8,9 @@ import { OrbitTokens } from '../../theme/OrbitTokens';
 
 const CODE_STYLED_CACHE_LIMIT: number = 96;
 const RICH_STYLED_CACHE_LIMIT: number = 256;
+const CODE_STYLE_POOL_LIMIT: number = 256;
+const INLINE_STYLE_POOL_LIMIT: number = 256;
+const INLINE_DECORATION_POOL_LIMIT: number = 64;
 
 const codeStyledCache: Map<string, StyledString> = new Map<string, StyledString>();
 const richStyledCache: Map<string, StyledString> = new Map<string, StyledString>();
@@ -36,19 +39,19 @@ function getStyleDefaults(): StyledTextDefaults {
   }
   cachedStyleDefaults = {
     codeFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
-    codeLineHeight: new LineHeightStyle(LengthMetrics.vp(OrbitTokens.LINE_HEIGHT_CODE)),
-    bodyLineHeight: new LineHeightStyle(LengthMetrics.vp(OrbitTokens.LINE_HEIGHT_PROSE)),
-    headingLineHeight: new LineHeightStyle(LengthMetrics.vp(OrbitTokens.LINE_HEIGHT_HEADING)),
-    headingSmLineHeight: new LineHeightStyle(LengthMetrics.vp(OrbitTokens.LINE_HEIGHT_HEADING_SM)),
+    codeLineHeight: new LineHeightStyle(LengthMetrics.fp(OrbitTokens.LINE_HEIGHT_CODE)),
+    bodyLineHeight: new LineHeightStyle(LengthMetrics.fp(OrbitTokens.LINE_HEIGHT_PROSE)),
+    headingLineHeight: new LineHeightStyle(LengthMetrics.fp(OrbitTokens.LINE_HEIGHT_HEADING)),
+    headingSmLineHeight: new LineHeightStyle(LengthMetrics.fp(OrbitTokens.LINE_HEIGHT_HEADING_SM)),
     breakWordParagraph: new ParagraphStyle({
       wordBreak: WordBreak.BREAK_WORD
     }),
     inlineCodeBgLight: new BackgroundColorStyle({
-      color: '#EFF1F5',
+      color: '#F0F2F6',
       radius: 4
     }),
     inlineCodeBgDark: new BackgroundColorStyle({
-      color: '#282B36',
+      color: '#232630',
       radius: 4
     }),
     mathCapsuleBgLight: new BackgroundColorStyle({
@@ -76,9 +79,30 @@ function resolveTokenHexColor(tok: HighlightedTokenDto, isDark: boolean): string
   return '#E2E8F0';
 }
 
+function getMapLru<V>(cache: Map<string, V>, key: string): V | undefined {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+function putMapLru<V>(cache: Map<string, V>, key: string, value: V, limit: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= limit) {
+    const firstKey = cache.keys().next();
+    if (!firstKey.done) {
+      cache.delete(firstKey.value);
+    }
+  }
+  cache.set(key, value);
+}
+
 function getPooledCodeTextStyle(hex: string, bold: boolean, italic: boolean): TextStyle {
   const key = `${hex}|${bold ? 1 : 0}|${italic ? 1 : 0}`;
-  const hit = codeTextStylePool.get(key);
+  const hit = getMapLru<TextStyle>(codeTextStylePool, key);
   if (hit !== undefined) {
     return hit;
   }
@@ -89,9 +113,7 @@ function getPooledCodeTextStyle(hex: string, bold: boolean, italic: boolean): Te
     fontWeight: bold ? FontWeight.Bold : FontWeight.Normal,
     fontStyle: italic ? FontStyle.Italic : FontStyle.Normal
   });
-  if (codeTextStylePool.size < 256) {
-    codeTextStylePool.set(key, style);
-  }
+  putMapLru<TextStyle>(codeTextStylePool, key, style, CODE_STYLE_POOL_LIMIT);
   return style;
 }
 
@@ -103,7 +125,7 @@ function getPooledInlineTextStyle(
   mono: boolean
 ): TextStyle {
   const key = `${hex}|${sizeFp}|${weight}|${italic ? 1 : 0}|${mono ? 1 : 0}`;
-  const hit = inlineTextStylePool.get(key);
+  const hit = getMapLru<TextStyle>(inlineTextStylePool, key);
   if (hit !== undefined) {
     return hit;
   }
@@ -121,15 +143,13 @@ function getPooledInlineTextStyle(
         fontWeight: weight,
         fontStyle: italic ? FontStyle.Italic : FontStyle.Normal
       });
-  if (inlineTextStylePool.size < 256) {
-    inlineTextStylePool.set(key, style);
-  }
+  putMapLru<TextStyle>(inlineTextStylePool, key, style, INLINE_STYLE_POOL_LIMIT);
   return style;
 }
 
 function getPooledDecoration(type: TextDecorationType, hex: string): DecorationStyle {
   const key = `${type}|${hex}`;
-  const hit = inlineDecorationPool.get(key);
+  const hit = getMapLru<DecorationStyle>(inlineDecorationPool, key);
   if (hit !== undefined) {
     return hit;
   }
@@ -137,31 +157,88 @@ function getPooledDecoration(type: TextDecorationType, hex: string): DecorationS
     type: type,
     color: hex
   });
-  if (inlineDecorationPool.size < 64) {
-    inlineDecorationPool.set(key, dec);
-  }
+  putMapLru<DecorationStyle>(inlineDecorationPool, key, dec, INLINE_DECORATION_POOL_LIMIT);
   return dec;
 }
 
-function getLru(cache: Map<string, StyledString>, key: string): StyledString | undefined {
-  const hit = cache.get(key);
-  if (hit !== undefined) {
-    cache.delete(key);
-    cache.set(key, hit);
+function fnv1aMixStr(hash: number, str: string, prime: number): number {
+  let h = hash >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, prime) >>> 0;
   }
-  return hit;
+  return h;
 }
 
-function putLru(cache: Map<string, StyledString>, key: string, value: StyledString, limit: number): void {
-  if (cache.has(key)) {
-    cache.delete(key);
-  } else if (cache.size >= limit) {
-    const firstKey = cache.keys().next();
-    if (!firstKey.done) {
-      cache.delete(firstKey.value);
+function fnv1aMixInt(hash: number, val: number, prime: number): number {
+  let h = (hash ^ (val >>> 0)) >>> 0;
+  h = Math.imul(h, prime) >>> 0;
+  return h;
+}
+
+/**
+ * Computes a collision-resistant dual-32-bit content fingerprint for unkeyed code blocks so
+ * `CodeHighlightBox` hits `codeStyledCache` without returning stale text on same-length swaps.
+ */
+export function computeCodeContentFingerprint(
+  language: string,
+  rawCode: string,
+  rawCodeLines: string[],
+  lines: HighlightedLineDto[]
+): string {
+  const p1 = 16777619;
+  const p2 = 2246822519;
+  let h1 = 2166136261;
+  let h2 = 374761393;
+  h1 = fnv1aMixStr(h1, language, p1);
+  h2 = fnv1aMixStr(h2, language, p2);
+  let totalChars = 0;
+  let lineCount = 0;
+  if (lines.length > 0) {
+    lineCount = lines.length;
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      h1 = fnv1aMixInt(h1, ln.line_number, p1);
+      h2 = fnv1aMixInt(h2, ln.line_number, p2);
+      const tokens = ln.tokens;
+      for (let t = 0; t < tokens.length; t++) {
+        const tok = tokens[t];
+        totalChars += tok.text.length;
+        h1 = fnv1aMixStr(h1, tok.text, p1);
+        h2 = fnv1aMixStr(h2, tok.text, p2);
+        const flags = (tok.bold ? 1 : 0) | (tok.italic ? 2 : 0);
+        h1 = fnv1aMixInt(h1, flags, p1);
+        h1 = fnv1aMixStr(h1, tok.fg_hex, p1);
+        if (tok.light_fg_hex !== undefined) {
+          h2 = fnv1aMixStr(h2, tok.light_fg_hex, p2);
+        }
+      }
+      h1 = fnv1aMixInt(h1, 0x1e, p1);
+      h2 = fnv1aMixInt(h2, 0x1e, p2);
+    }
+  } else if (rawCodeLines.length > 0) {
+    lineCount = rawCodeLines.length;
+    for (let i = 0; i < rawCodeLines.length; i++) {
+      const lineStr = rawCodeLines[i];
+      totalChars += lineStr.length;
+      h1 = fnv1aMixStr(h1, lineStr, p1);
+      h2 = fnv1aMixStr(h2, lineStr, p2);
+      h1 = fnv1aMixInt(h1, 0x0a, p1);
+      h2 = fnv1aMixInt(h2, 0x0a, p2);
+    }
+  } else {
+    totalChars = rawCode.length;
+    lineCount = rawCode.length > 0 ? 1 : 0;
+    for (let i = 0; i < rawCode.length; i++) {
+      const ch = rawCode.charCodeAt(i);
+      if (ch === 10) {
+        lineCount += 1;
+      }
+      h1 = Math.imul((h1 ^ ch) >>> 0, p1) >>> 0;
+      h2 = Math.imul((h2 ^ ch) >>> 0, p2) >>> 0;
     }
   }
-  cache.set(key, value);
+  return `fp:${language}:${lineCount}:${totalChars}:${h1.toString(36)}_${h2.toString(36)}`;
 }
 
 /**
@@ -174,18 +251,23 @@ export function buildOrGetCodeStyledString(
   lines: HighlightedLineDto[],
   rawLines: string[],
   isDark: boolean,
-  showLineNumbers: boolean
+  showLineNumbers: boolean,
+  rawCode: string = '',
+  cacheable: boolean = true
 ): StyledString {
-  const fullKey = `${cacheKey}|${isDark ? 'd' : 'l'}|${showLineNumbers ? '1' : '0'}`;
-  if (cacheKey.length > 0) {
-    const cached = getLru(codeStyledCache, fullKey);
+  const canCache = cacheable && cacheKey.length > 0;
+  let fullKey = '';
+  if (canCache) {
+    fullKey = `${cacheKey}|${isDark ? 'd' : 'l'}|${showLineNumbers ? '1' : '0'}`;
+    const cached = getMapLru<StyledString>(codeStyledCache, fullKey);
     if (cached !== undefined) {
       return cached;
     }
   }
 
   const defaultHex = isDark ? '#E2E8F0' : '#24292F';
-  const mutedHex = isDark ? '#7B8196' : '#6E7487';
+  // `#61677A` on `#F5F6F8` (`orbit_code_bg`) = 5.21:1; `#83889C` on `#121318` = 5.27:1 (WCAG AA).
+  const mutedHex = isDark ? '#83889C' : '#61677A';
   const defaultStyle = getPooledCodeTextStyle(defaultHex, false, false);
   const mutedStyle = getPooledCodeTextStyle(mutedHex, false, false);
 
@@ -194,11 +276,22 @@ export function buildOrGetCodeStyledString(
   let offset = 0;
 
   if (lines.length > 0) {
+    let gutterWidth = 3;
+    if (showLineNumbers) {
+      let maxLineNo = lines.length;
+      for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+        const lineNo = lines[lIdx].line_number > 0 ? lines[lIdx].line_number : lIdx + 1;
+        if (lineNo > maxLineNo) {
+          maxLineNo = lineNo;
+        }
+      }
+      gutterWidth = Math.max(3, maxLineNo.toString().length);
+    }
     for (let lIdx = 0; lIdx < lines.length; lIdx++) {
       const ln = lines[lIdx];
       if (showLineNumbers) {
         const lineNo = ln.line_number > 0 ? ln.line_number : lIdx + 1;
-        const prefix = `${lineNo.toString().padStart(3, ' ')}  `;
+        const prefix = `${lineNo.toString().padStart(gutterWidth, ' ')}  `;
         chunks.push(prefix);
         styles.push({
           start: offset,
@@ -231,10 +324,11 @@ export function buildOrGetCodeStyledString(
         offset += 1;
       }
     }
-  } else {
+  } else if (rawLines.length > 0) {
+    const gutterWidth = showLineNumbers ? Math.max(3, rawLines.length.toString().length) : 3;
     for (let lIdx = 0; lIdx < rawLines.length; lIdx++) {
       if (showLineNumbers) {
-        const prefix = `${(lIdx + 1).toString().padStart(3, ' ')}  `;
+        const prefix = `${(lIdx + 1).toString().padStart(gutterWidth, ' ')}  `;
         chunks.push(prefix);
         styles.push({
           start: offset,
@@ -252,6 +346,46 @@ export function buildOrGetCodeStyledString(
       if (lIdx < rawLines.length - 1) {
         chunks.push('\n');
         offset += 1;
+      }
+    }
+  } else if (rawCode.length > 0) {
+    if (!showLineNumbers) {
+      chunks.push(rawCode);
+      offset += rawCode.length;
+    } else {
+      let totalLines = 1;
+      let scan = rawCode.indexOf('\n', 0);
+      while (scan >= 0) {
+        totalLines += 1;
+        scan = rawCode.indexOf('\n', scan + 1);
+      }
+      const gutterWidth = Math.max(3, totalLines.toString().length);
+      let pos = 0;
+      let lineIdx = 0;
+      while (true) {
+        const nlIdx = rawCode.indexOf('\n', pos);
+        const prefix = `${(lineIdx + 1).toString().padStart(gutterWidth, ' ')}  `;
+        chunks.push(prefix);
+        styles.push({
+          start: offset,
+          length: prefix.length,
+          styledKey: StyledStringKey.FONT,
+          styledValue: mutedStyle
+        });
+        offset += prefix.length;
+        const end = nlIdx >= 0 ? nlIdx : rawCode.length;
+        if (end > pos) {
+          const lineSlice = rawCode.substring(pos, end);
+          chunks.push(lineSlice);
+          offset += lineSlice.length;
+        }
+        if (nlIdx < 0) {
+          break;
+        }
+        chunks.push('\n');
+        offset += 1;
+        pos = nlIdx + 1;
+        lineIdx += 1;
       }
     }
   }
@@ -277,8 +411,8 @@ export function buildOrGetCodeStyledString(
       orderedStyles.push(styles[i]);
     }
     const built = new StyledString(fullText, orderedStyles);
-    if (cacheKey.length > 0) {
-      putLru(codeStyledCache, fullKey, built, CODE_STYLED_CACHE_LIMIT);
+    if (canCache) {
+      putMapLru<StyledString>(codeStyledCache, fullKey, built, CODE_STYLED_CACHE_LIMIT);
     }
     return built;
   }
@@ -315,20 +449,28 @@ export function buildOrGetInlineStyledString(
   isDark: boolean,
   colorKind: InlineDefaultColorKind,
   onTapLink?: (href: string) => void,
-  onTapMath?: (tex: string, mathMl: string) => void
+  onTapMath?: (tex: string, mathMl: string) => void,
+  cacheable: boolean = true
 ): StyledString {
+  const hasLinkTap = onTapLink !== undefined;
+  const hasMathTap = onTapMath !== undefined;
   let hasInteractive = false;
   for (let i = 0; i < spans.length; i++) {
     const sp = spans[i];
-    if (sp.href.length > 0 || isInlineMath(sp)) {
+    if (
+      (hasLinkTap && sp.href.length > 0) ||
+      (hasMathTap && (sp.mathComplex || sp.mathMl.length > 0))
+    ) {
       hasInteractive = true;
       break;
     }
   }
 
-  const fullKey = `${cacheKey}|h${headingLevel}|${colorKind}|${isDark ? 'd' : 'l'}`;
-  if (!hasInteractive && cacheKey.length > 0) {
-    const cached = getLru(richStyledCache, fullKey);
+  const canCache = cacheable && !hasInteractive && cacheKey.length > 0;
+  let fullKey = '';
+  if (canCache) {
+    fullKey = `${cacheKey}|h${headingLevel}|${colorKind}|${isDark ? 'd' : 'l'}`;
+    const cached = getMapLru<StyledString>(richStyledCache, fullKey);
     if (cached !== undefined) {
       return cached;
     }
@@ -337,6 +479,9 @@ export function buildOrGetInlineStyledString(
   const baseSizeFp = headingLevel > 0
     ? (headingLevel <= 2 ? OrbitTokens.FONT_SHEET_TITLE : OrbitTokens.FONT_BODY)
     : OrbitTokens.FONT_BODY;
+  const inlineCodeSizeFp = headingLevel > 0 && headingLevel <= 2
+    ? OrbitTokens.FONT_BODY
+    : OrbitTokens.FONT_META;
   const baseWeight = headingLevel > 0
     ? (headingLevel <= 3 ? FontWeight.Bold : FontWeight.Medium)
     : FontWeight.Normal;
@@ -436,7 +581,7 @@ export function buildOrGetInlineStyledString(
         styledKey: StyledStringKey.FONT,
         styledValue: getPooledInlineTextStyle(
           sp.href.length > 0 ? accentHex : codeFgHex,
-          OrbitTokens.FONT_META,
+          inlineCodeSizeFp,
           FontWeight.Medium,
           false,
           true
@@ -480,7 +625,9 @@ export function buildOrGetInlineStyledString(
           styledValue: getPooledInlineTextStyle(
             accentHex,
             baseSizeFp,
-            headingLevel > 0 ? baseWeight : FontWeight.Medium,
+            headingLevel > 0
+              ? (headingLevel > 3 && sp.bold ? FontWeight.Bold : baseWeight)
+              : (sp.bold ? FontWeight.Bold : FontWeight.Medium),
             sp.italic,
             false
           )
@@ -531,7 +678,8 @@ export function buildOrGetInlineStyledString(
       }
     } else if (sp.text.length > 0) {
       chunks.push(sp.text);
-      if (headingLevel === 0 && (sp.bold || sp.italic)) {
+      const needsBold = sp.bold && (headingLevel === 0 || headingLevel > 3);
+      if (needsBold || sp.italic) {
         overlayStyles.push({
           start: offset,
           length: sp.text.length,
@@ -539,7 +687,7 @@ export function buildOrGetInlineStyledString(
           styledValue: getPooledInlineTextStyle(
             baseHex,
             baseSizeFp,
-            sp.bold ? FontWeight.Bold : FontWeight.Normal,
+            needsBold ? FontWeight.Bold : baseWeight,
             sp.italic,
             false
           )
@@ -578,8 +726,8 @@ export function buildOrGetInlineStyledString(
     baseStyles.push(overlayStyles[i]);
   }
   const built = new StyledString(fullText, baseStyles);
-  if (!hasInteractive && cacheKey.length > 0) {
-    putLru(richStyledCache, fullKey, built, RICH_STYLED_CACHE_LIMIT);
+  if (canCache) {
+    putMapLru<StyledString>(richStyledCache, fullKey, built, RICH_STYLED_CACHE_LIMIT);
   }
   return built;
 }
@@ -587,4 +735,7 @@ export function buildOrGetInlineStyledString(
 export function clearStyledTextCaches(): void {
   codeStyledCache.clear();
   richStyledCache.clear();
+  codeTextStylePool.clear();
+  inlineTextStylePool.clear();
+  inlineDecorationPool.clear();
 }

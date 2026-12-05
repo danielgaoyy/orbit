@@ -29,6 +29,7 @@ const KEY_PA_LAST_VISIT_MAP: string = 'orbit.harmony.v2.pa_last_visit_map_json';
 const KEY_HOST_DEFAULT_AGENT_PREFS: string = 'orbit.harmony.v2.host_default_agent_prefs_json';
 const KEY_DEFAULT_PERMISSION_MODE: string = 'orbit.harmony.v2.default_permission_mode';
 const KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS: string = 'orbit.harmony.v2.default_permission_mode_updated_at_ms';
+const UNSET_STRING_SENTINEL: string = '\u0000__orbit_unset__\u0000';
 
 export interface OrbitHostDefaultAgentPrefs {
   provider: string;
@@ -85,6 +86,11 @@ function generateAnonymousDeviceId(): string {
 export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellWidthStorage {
   private prefs: preferences.Preferences | null = null;
   private testBackend: OrbitKeyValuePrefsBackend | null = null;
+  private flushScheduled: boolean = false;
+  private hasUnflushedWrite: boolean = false;
+  private flushGen: number = 0;
+  private pendingFlushLabels: string[] = [];
+  private pendingFlushFailureCallbacks: Array<() => void> = [];
 
   public init(context: common.Context): void {
     if (this.prefs !== null) {
@@ -92,6 +98,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     }
     try {
       this.prefs = preferences.getPreferencesSync(context, { name: PREFS_NAME });
+      this.hasUnflushedWrite = false;
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to initialize preferences', err as Object);
     }
@@ -101,8 +108,76 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     this.testBackend = backend;
   }
 
+  public flushNow(): void {
+    if (this.flushScheduled) {
+      this.executePendingPrefsFlush();
+    }
+  }
+
   private hasStorage(): boolean {
     return this.testBackend !== null || this.prefs !== null;
+  }
+
+  private flushTestBackend(label: string): void {
+    if (this.testBackend === null) {
+      return;
+    }
+    this.testBackend.flushAsync().catch((err: Object): void => {
+      orbitLogWarn('OrbitPrefs', `Failed to flush ${label}`, err);
+    });
+  }
+
+  private schedulePrefsFlush(label: string, onAsyncFailure?: () => void): void {
+    if (this.pendingFlushLabels.indexOf(label) < 0) {
+      this.pendingFlushLabels.push(label);
+    }
+    if (onAsyncFailure !== undefined) {
+      this.pendingFlushFailureCallbacks.push(onAsyncFailure);
+    }
+    if (!this.flushScheduled) {
+      this.flushScheduled = true;
+      Promise.resolve().then((): void => {
+        this.executePendingPrefsFlush();
+      });
+    }
+  }
+
+  private executePendingPrefsFlush(): void {
+    this.flushScheduled = false;
+    const callbacks = this.pendingFlushFailureCallbacks;
+    const labels = this.pendingFlushLabels;
+    this.pendingFlushFailureCallbacks = [];
+    this.pendingFlushLabels = [];
+    if (this.prefs === null) {
+      for (let i = 0; i < callbacks.length; i++) {
+        callbacks[i]();
+      }
+      return;
+    }
+    this.flushGen += 1;
+    const myGen = this.flushGen;
+    const summary = labels.length > 0 ? labels.join(', ') : 'preferences';
+    try {
+      this.prefs.flush()
+        .then((): void => {
+          if (myGen === this.flushGen && !this.flushScheduled) {
+            this.hasUnflushedWrite = false;
+          }
+        })
+        .catch((err: Object): void => {
+          this.hasUnflushedWrite = true;
+          orbitLogWarn('OrbitPrefs', `Failed to flush ${summary}`, err);
+          for (let i = 0; i < callbacks.length; i++) {
+            callbacks[i]();
+          }
+        });
+    } catch (err) {
+      this.hasUnflushedWrite = true;
+      orbitLogWarn('OrbitPrefs', `Failed to flush ${summary}`, err as Object);
+      for (let i = 0; i < callbacks.length; i++) {
+        callbacks[i]();
+      }
+    }
   }
 
   private readStringSync(key: string, defaultValue: string): string {
@@ -121,22 +196,78 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     }
   }
 
-  private writeStringSync(key: string, value: string, label: string): void {
+  private putStringIfChangedNoFlush(key: string, value: string, label: string): boolean {
     if (this.testBackend !== null) {
+      const existing = this.testBackend.getStringSync(key, UNSET_STRING_SENTINEL);
+      if (existing === value) {
+        return false;
+      }
       this.testBackend.putStringSync(key, value);
-      this.testBackend.flushAsync().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', `Failed to flush ${label}`, err);
-      });
+      return true;
+    }
+    if (this.prefs === null) {
+      return false;
+    }
+    try {
+      const existing = this.prefs.getSync(key, UNSET_STRING_SENTINEL);
+      if (typeof existing === 'string' && existing === value) {
+        return this.hasUnflushedWrite;
+      }
+      this.prefs.putSync(key, value);
+      this.hasUnflushedWrite = true;
+      return true;
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', `Failed to save ${label}`, err as Object);
+      return false;
+    }
+  }
+
+  private writeStringSync(key: string, value: string, label: string): void {
+    if (!this.putStringIfChangedNoFlush(key, value, label)) {
       return;
     }
+    if (this.testBackend !== null) {
+      this.flushTestBackend(label);
+    } else {
+      this.schedulePrefsFlush(label);
+    }
+  }
+
+  private writePrefsOnlyStringSync(key: string, value: string, label: string): void {
     if (this.prefs === null) {
       return;
     }
     try {
+      const existing = this.prefs.getSync(key, UNSET_STRING_SENTINEL);
+      if (typeof existing === 'string' && existing === value) {
+        if (this.hasUnflushedWrite) {
+          this.schedulePrefsFlush(label);
+        }
+        return;
+      }
       this.prefs.putSync(key, value);
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', `Failed to flush ${label}`, err);
-      });
+      this.hasUnflushedWrite = true;
+      this.schedulePrefsFlush(label);
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', `Failed to save ${label}`, err as Object);
+    }
+  }
+
+  private writePrefsOnlyPositiveNumberSync(key: string, roundedValue: number, label: string): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      const existing = this.prefs.getSync(key, -1);
+      if (typeof existing === 'number' && existing === roundedValue) {
+        if (this.hasUnflushedWrite) {
+          this.schedulePrefsFlush(label);
+        }
+        return;
+      }
+      this.prefs.putSync(key, roundedValue);
+      this.hasUnflushedWrite = true;
+      this.schedulePrefsFlush(label);
     } catch (err) {
       orbitLogWarn('OrbitPrefs', `Failed to save ${label}`, err as Object);
     }
@@ -151,9 +282,8 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
         }
         const fresh = generateAnonymousDeviceId();
         this.prefs.putSync(KEY_DEVICE_ID, fresh);
-        this.prefs.flush().catch((err: Object) => {
-          orbitLogWarn('OrbitPrefs', 'Failed to flush device id', err);
-        });
+        this.hasUnflushedWrite = true;
+        this.schedulePrefsFlush('device id');
         return fresh;
       } catch (err) {
         orbitLogWarn('OrbitPrefs', 'Failed to read/write device id', err as Object);
@@ -176,17 +306,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
   }
 
   public setPrimaryRouterHostId(hostId: string): void {
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      this.prefs.putSync(KEY_PRIMARY_ROUTER_HOST, hostId.trim());
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush primary router host', err);
-      });
-    } catch (err) {
-      orbitLogWarn('OrbitPrefs', 'Failed to save primary router host', err as Object);
-    }
+    this.writePrefsOnlyStringSync(KEY_PRIMARY_ROUTER_HOST, hostId.trim(), 'primary router host');
   }
 
   public getPushPreferencesMap(): Record<string, PushPreferencesDto> {
@@ -222,10 +342,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
         notify_timer_fired: nextPrefs.notify_timer_fired === true,
         include_message_preview: nextPrefs.include_message_preview === true
       };
-      this.prefs.putSync(KEY_PUSH_PREFS_BY_HOST, JSON.stringify(map));
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush push preferences map', err);
-      });
+      this.writePrefsOnlyStringSync(KEY_PUSH_PREFS_BY_HOST, JSON.stringify(map), 'push preferences map');
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save push preferences map', err as Object);
     }
@@ -270,11 +387,13 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     }
     try {
       const map = this.getPersonalAgentLastVisitMap();
-      map[`${h}::${a}`] = Math.floor(tsMs);
-      this.prefs.putSync(KEY_PA_LAST_VISIT_MAP, JSON.stringify(map));
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush PA last-visit map', err);
-      });
+      const stamped = Math.floor(tsMs);
+      const compositeKey = `${h}::${a}`;
+      if (map[compositeKey] === stamped && !this.hasUnflushedWrite) {
+        return;
+      }
+      map[compositeKey] = stamped;
+      this.writePrefsOnlyStringSync(KEY_PA_LAST_VISIT_MAP, JSON.stringify(map), 'PA last-visit map');
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save PA last-visit map', err as Object);
     }
@@ -301,17 +420,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
 
   public setThemeMode(mode: string): void {
     const normalized = orbitNormalizeThemeMode(mode);
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      this.prefs.putSync(KEY_THEME_MODE, normalized);
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush theme mode', err);
-      });
-    } catch (err) {
-      orbitLogWarn('OrbitPrefs', 'Failed to save theme mode', err as Object);
-    }
+    this.writePrefsOnlyStringSync(KEY_THEME_MODE, normalized, 'theme mode');
   }
 
   public getAppLanguage(): string {
@@ -331,17 +440,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
 
   public setAppLanguage(lang: string): void {
     const normalized = (lang === 'en' || lang === 'zh_CN' || lang === 'ja_JP') ? lang : 'system';
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      this.prefs.putSync(KEY_APP_LANGUAGE, normalized);
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush app language', err);
-      });
-    } catch (err) {
-      orbitLogWarn('OrbitPrefs', 'Failed to save app language', err as Object);
-    }
+    this.writePrefsOnlyStringSync(KEY_APP_LANGUAGE, normalized, 'app language');
   }
 
   public getSavedThemeMode(): string | null {
@@ -406,17 +505,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
 
   public setActiveTurnSendBehavior(behavior: string): void {
     const normalized = behavior === 'steer' ? 'steer' : 'queue';
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      this.prefs.putSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, normalized);
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush active turn send behavior', err);
-      });
-    } catch (err) {
-      orbitLogWarn('OrbitPrefs', 'Failed to save active turn send behavior', err as Object);
-    }
+    this.writePrefsOnlyStringSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, normalized, 'active turn send behavior');
   }
 
   public getDefaultPermissionMode(): string {
@@ -450,13 +539,26 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     if (clean !== 'default' && clean !== 'auto' && clean !== 'accept_edits' && clean !== 'full_access') {
       return;
     }
-    this.writeStringSync(KEY_DEFAULT_PERMISSION_MODE, clean, 'default permission mode');
+    let needsFlush = this.putStringIfChangedNoFlush(
+      KEY_DEFAULT_PERMISSION_MODE,
+      clean,
+      'default permission mode'
+    );
     if (Number.isFinite(updatedAtMs) && updatedAtMs > 0) {
-      this.writeStringSync(
+      if (this.putStringIfChangedNoFlush(
         KEY_DEFAULT_PERMISSION_MODE_UPDATED_AT_MS,
         String(Math.floor(updatedAtMs)),
         'default permission mode timestamp'
-      );
+      )) {
+        needsFlush = true;
+      }
+    }
+    if (needsFlush) {
+      if (this.testBackend !== null) {
+        this.flushTestBackend('default permission mode');
+      } else {
+        this.schedulePrefsFlush('default permission mode');
+      }
     }
   }
 
@@ -483,10 +585,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
       const bounded = ids.length > MAX_PERSISTED_DISMISSED_GOALS
         ? ids.slice(ids.length - MAX_PERSISTED_DISMISSED_GOALS)
         : ids;
-      this.prefs.putSync(KEY_DISMISSED_GOAL_IDS, JSON.stringify(bounded));
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush dismissed goal IDs', err);
-      });
+      this.writePrefsOnlyStringSync(KEY_DISMISSED_GOAL_IDS, JSON.stringify(bounded), 'dismissed goal IDs');
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save dismissed goal IDs', err as Object);
     }
@@ -508,11 +607,22 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
       return;
     }
     try {
-      this.prefs.putSync(KEY_MIGRATED_THREAD_PREFS_V1, true);
-      this.prefs.putSync(KEY_PINNED_THREADS, '');
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush thread prefs migration flag', err);
-      });
+      let changed = false;
+      if (this.prefs.getSync(KEY_MIGRATED_THREAD_PREFS_V1, false) !== true) {
+        this.prefs.putSync(KEY_MIGRATED_THREAD_PREFS_V1, true);
+        changed = true;
+      }
+      const existingPinned = this.prefs.getSync(KEY_PINNED_THREADS, UNSET_STRING_SENTINEL);
+      if (typeof existingPinned !== 'string' || existingPinned !== '') {
+        this.prefs.putSync(KEY_PINNED_THREADS, '');
+        changed = true;
+      }
+      if (changed) {
+        this.hasUnflushedWrite = true;
+        this.schedulePrefsFlush('thread prefs migration flag');
+      } else if (this.hasUnflushedWrite) {
+        this.schedulePrefsFlush('thread prefs migration flag');
+      }
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to mark thread prefs migrated', err as Object);
     }
@@ -552,10 +662,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
       return;
     }
     try {
-      this.prefs.putSync(KEY_PINNED_THREADS, JSON.stringify(keys));
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush pinned threads', err);
-      });
+      this.writePrefsOnlyStringSync(KEY_PINNED_THREADS, JSON.stringify(keys), 'pinned threads');
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save pinned threads', err as Object);
     }
@@ -676,13 +783,15 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
       return false;
     }
     try {
-      this.prefs.putSync(ORBIT_SIDE_PANEL_STORAGE_KEY, payloadJson);
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush sidePanel state', err);
-        if (onAsyncFailure !== undefined) {
-          onAsyncFailure();
-        }
-      });
+      const existing = this.prefs.getSync(ORBIT_SIDE_PANEL_STORAGE_KEY, UNSET_STRING_SENTINEL);
+      if (typeof existing === 'string' && existing === payloadJson && !this.hasUnflushedWrite) {
+        return true;
+      }
+      if (typeof existing !== 'string' || existing !== payloadJson) {
+        this.prefs.putSync(ORBIT_SIDE_PANEL_STORAGE_KEY, payloadJson);
+        this.hasUnflushedWrite = true;
+      }
+      this.schedulePrefsFlush('sidePanel state', onAsyncFailure);
       return true;
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save sidePanel state', err as Object);
@@ -707,14 +816,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     if (this.prefs === null || !Number.isFinite(widthVp) || widthVp <= 0) {
       return;
     }
-    try {
-      this.prefs.putSync(KEY_SIDEBAR_WIDTH_VP, Math.round(widthVp));
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush sidebar width', err);
-      });
-    } catch (err) {
-      orbitLogWarn('OrbitPrefs', 'Failed to save sidebar width', err as Object);
-    }
+    this.writePrefsOnlyPositiveNumberSync(KEY_SIDEBAR_WIDTH_VP, Math.round(widthVp), 'sidebar width');
   }
 
   public getSidePanelWidthVp(): number {
@@ -734,14 +836,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     if (this.prefs === null || !Number.isFinite(widthVp) || widthVp <= 0) {
       return;
     }
-    try {
-      this.prefs.putSync(KEY_SIDE_PANEL_WIDTH_VP, Math.round(widthVp));
-      this.prefs.flush().catch((err: Object) => {
-        orbitLogWarn('OrbitPrefs', 'Failed to flush side panel width', err);
-      });
-    } catch (err) {
-      orbitLogWarn('OrbitPrefs', 'Failed to save side panel width', err as Object);
-    }
+    this.writePrefsOnlyPositiveNumberSync(KEY_SIDE_PANEL_WIDTH_VP, Math.round(widthVp), 'side panel width');
   }
 
   private parseStringArray(json: string): string[] {

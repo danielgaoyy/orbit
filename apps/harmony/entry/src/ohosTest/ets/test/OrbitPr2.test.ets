@@ -156,7 +156,24 @@ import {
   selectConfirmedArchivableWorkers,
   snapshotBatchApprovalTargets
 } from '../../../main/ets/components/personal-agent/PersonalAgentBriefingModel';
-import { resolveTopBarDisplayModel } from '../../../main/ets/components/shell/TopBarDisplayModel';
+import {
+  formatCompactHeaderHostLabel,
+  formatCompactSidebarHostLabel,
+  resolveSidebarProjectRowShrink,
+  resolveTopBarDisplayModel,
+  resolveTopBarSubtitleParts
+} from '../../../main/ets/components/shell/TopBarDisplayModel';
+import {
+  OrbitDrawerCompetingRecognizerSnapshot,
+  OrbitDrawerHorizontalScrollArbiter,
+  doesPanDirectionConflictWithDrawerSwipe,
+  isHorizontalOnlyPanDirectionForDrawerSwipe,
+  isHorizontalScrollOffsetBlockingDrawerSwipe,
+  isHorizontalScrollableBlockingDrawerSwipe,
+  isUserHorizontalDragScroll,
+  shouldRejectDrawerSwipeForRecognizer,
+  shouldRejectDrawerSwipeForRecognizers
+} from '../../../main/ets/components/shell/DrawerGestureLogic';
 
 const EXPECTED_DESKTOP_AVATAR_IDS: string[] = [
   'red-fox',
@@ -2540,6 +2557,141 @@ export default function orbitPr2Test(): void {
       expect(noNet.subtitleKind).assertEqual('network_offline');
       expect(noNet.degradedTone).assertEqual('danger');
       expect(noNet.titleAction).assertEqual('reconnect');
+
+      // 7. Compact FQDN host formatting keeps friendly names & IPs intact while protecting branch visibility
+      expect(formatCompactHeaderHostLabel('ip-172-31-10-220.ap-southeast-1.compute.internal'))
+        .assertEqual('ip-172-31-10-220');
+      expect(formatCompactHeaderHostLabel('Mac Studio')).assertEqual('Mac Studio');
+      expect(formatCompactHeaderHostLabel('Jess MacBook Pro 16')).assertEqual('Jess MacBook Pro 16');
+      expect(formatCompactHeaderHostLabel('192.168.100.200')).assertEqual('192.168.100.200');
+      expect(formatCompactHeaderHostLabel('prod-hk.lan')).assertEqual('prod-hk.lan');
+
+      const wtMulti = resolveTopBarDisplayModel({
+        hasPairedHosts: true,
+        isShowingPaSetup: false,
+        isPersonalAgentSession: false,
+        isDraft: false,
+        currentAgentTitle: 'Header Polish',
+        activeCwd: '/home/ec2-user/orbit',
+        hostName: 'ip-172-31-10-220.ap-southeast-1.compute.internal',
+        hostCount: 2,
+        isConnectionHealthy: true,
+        connectionState: 'online_relay',
+        viaSshTunnel: false,
+        gitBranch: 'feat/harmony-header',
+        isWorktree: true
+      });
+      const wtParts = resolveTopBarSubtitleParts(wtMulti);
+      expect(wtParts.isSplit).assertTrue();
+      expect(wtParts.leadingText).assertEqual('ip-172-31-10-220');
+      expect(wtParts.separator).assertEqual('·');
+      expect(wtParts.trailingText).assertEqual('feat/harmony-header');
+      expect(wtParts.trailingIsSelectProject).assertFalse();
+
+      const repoBranch = resolveTopBarDisplayModel({
+        hasPairedHosts: true,
+        isShowingPaSetup: false,
+        isPersonalAgentSession: false,
+        isDraft: false,
+        currentAgentTitle: 'Single Host',
+        activeCwd: '/Users/dev/orbit',
+        hostName: 'Mac Studio',
+        hostCount: 1,
+        isConnectionHealthy: true,
+        connectionState: 'online_direct',
+        viaSshTunnel: false,
+        gitBranch: 'main',
+        isWorktree: false
+      });
+      const rbParts = resolveTopBarSubtitleParts(repoBranch);
+      expect(rbParts.isSplit).assertTrue();
+      expect(rbParts.leadingText).assertEqual('orbit');
+      expect(rbParts.separator).assertEqual('·');
+      expect(rbParts.trailingText).assertEqual('main');
+    });
+
+    it('compacts sidebar host labels with collision safety and balances project row shrink specs', 0, () => {
+      // 1. FQDN and case-insensitive `.local` mDNS compaction
+      expect(formatCompactSidebarHostLabel('ip-172-31-10-220.ap-southeast-1.compute.internal'))
+        .assertEqual('ip-172-31-10-220');
+      expect(formatCompactSidebarHostLabel('jessdeMacBookPro.local')).assertEqual('jessdeMacBookPro');
+      expect(formatCompactSidebarHostLabel('MacBook-Pro.local')).assertEqual('MacBook-Pro');
+      expect(formatCompactSidebarHostLabel('Studio.LOCAL')).assertEqual('Studio');
+      expect(formatCompactSidebarHostLabel('ab.local')).assertEqual('ab');
+      expect(formatCompactSidebarHostLabel('a.local')).assertEqual('a.local');
+      expect(formatCompactSidebarHostLabel('.local')).assertEqual('.local');
+
+      // 2. Preserves short non-`.local` domains, names with spaces, IPv4, IPv6, and blanks
+      expect(formatCompactSidebarHostLabel('prod-hk.lan')).assertEqual('prod-hk.lan');
+      expect(formatCompactSidebarHostLabel('Mac Studio')).assertEqual('Mac Studio');
+      expect(formatCompactSidebarHostLabel('my mac.local')).assertEqual('my mac.local');
+      expect(formatCompactSidebarHostLabel('192.168.100.200')).assertEqual('192.168.100.200');
+      expect(formatCompactSidebarHostLabel('fd00::1')).assertEqual('fd00::1');
+      expect(formatCompactSidebarHostLabel('  ip-172-31-10-220  ')).assertEqual('ip-172-31-10-220');
+      expect(formatCompactSidebarHostLabel('   ')).assertEqual('');
+
+      // 3. Collision guard keeps distinct multi-host labels unambiguous
+      const fqdnPeers: string[] = ['dev.us-east.internal.corp', 'dev.eu-west.internal.corp'];
+      expect(formatCompactSidebarHostLabel('dev.us-east.internal.corp', fqdnPeers))
+        .assertEqual('dev.us-east');
+      expect(formatCompactSidebarHostLabel('dev.eu-west.internal.corp', fqdnPeers))
+        .assertEqual('dev.eu-west');
+
+      const mdnsCollisionPeers: string[] = ['mac.local', 'mac'];
+      expect(formatCompactSidebarHostLabel('mac.local', mdnsCollisionPeers)).assertEqual('mac.local');
+      expect(formatCompactSidebarHostLabel('mac', mdnsCollisionPeers)).assertEqual('mac');
+
+      const threeWayPeers: string[] = [
+        'dev.us-east.internal.corp',
+        'dev.eu-west.internal.corp',
+        'dev.us-east'
+      ];
+      expect(formatCompactSidebarHostLabel('dev.us-east.internal.corp', threeWayPeers))
+        .assertEqual('dev.us-east.internal.corp');
+      expect(formatCompactSidebarHostLabel('dev.eu-west.internal.corp', threeWayPeers))
+        .assertEqual('dev.eu-west');
+
+      // Identical duplicate peer entry must not falsely self-collide
+      expect(
+        formatCompactSidebarHostLabel('MacBook-Pro.local', ['MacBook-Pro.local', 'macbook-pro.local'])
+      ).assertEqual('MacBook-Pro');
+
+      // 4. Shrink balance protects short titles, avoids fake minWidth on short labels, and prevents orphan dots
+      const singleHost = resolveSidebarProjectRowShrink('Orbit', '');
+      expect(singleHost.titleFlexShrink).assertEqual(1);
+      expect(singleHost.titleMinWidthVp).assertEqual(0);
+      expect(singleHost.hostFlexShrink).assertEqual(0);
+      expect(singleHost.hostMinWidthVp).assertEqual(0);
+
+      const shortTitleLongHost = resolveSidebarProjectRowShrink('Orbit', 'ip-172-31-10-220');
+      expect(shortTitleLongHost.titleFlexShrink).assertEqual(0);
+      expect(shortTitleLongHost.titleMinWidthVp).assertEqual(0);
+      expect(shortTitleLongHost.hostFlexShrink).assertEqual(2);
+      expect(shortTitleLongHost.hostMinWidthVp).assertEqual(44);
+
+      const shortCjkTitle = resolveSidebarProjectRowShrink('鸿蒙', 'hk');
+      expect(shortCjkTitle.titleFlexShrink).assertEqual(0);
+      expect(shortCjkTitle.titleMinWidthVp).assertEqual(0);
+      expect(shortCjkTitle.hostFlexShrink).assertEqual(1);
+      expect(shortCjkTitle.hostMinWidthVp).assertEqual(0);
+
+      const longBoth = resolveSidebarProjectRowShrink(
+        'my-very-long-monorepo-service',
+        'ip-172-31-10-220'
+      );
+      expect(longBoth.titleFlexShrink).assertEqual(1);
+      expect(longBoth.titleMinWidthVp).assertEqual(44);
+      expect(longBoth.hostFlexShrink).assertEqual(2);
+      expect(longBoth.hostMinWidthVp).assertEqual(44);
+
+      const cjkHost = resolveSidebarProjectRowShrink('Orbit', '新加坡开发机');
+      expect(cjkHost.hostFlexShrink).assertEqual(2);
+      expect(cjkHost.hostMinWidthVp).assertEqual(44);
+
+      // Surrogate pair emoji counts as one 2-unit wide glyph (total 4 <= 6, protected)
+      const emojiTitle = resolveSidebarProjectRowShrink('🚀go', 'ip-172-31-10-220');
+      expect(emojiTitle.titleFlexShrink).assertEqual(0);
+      expect(emojiTitle.titleMinWidthVp).assertEqual(0);
     });
 
     it('filters default model slugs and resolves ACP agent labels (P1-10)', 0, () => {
@@ -2877,13 +3029,18 @@ export default function orbitPr2Test(): void {
       ]);
       expect(sheetSizes.size <= 3).assertTrue();
 
-      // Compact menu dimensions remain smaller and proportional to the 280vp sidebar.
+      // Unified HarmonyOS 7 native menu dimensions remain proportional to the 280vp sidebar,
+      // with intrinsic-height section labels (zero fixed-height clipping up to 1.45x font scale).
       expect(OrbitTokens.MENU_WIDTH_COMPACT < OrbitTokens.SIDEBAR_FOLD_WIDTH).assertTrue();
       expect(OrbitTokens.MENU_WIDTH_STANDARD < OrbitTokens.SIDEBAR_FOLD_WIDTH).assertTrue();
       expect(OrbitTokens.MENU_WIDTH_COMPACT < OrbitTokens.MENU_WIDTH_STANDARD).assertTrue();
-      expect(OrbitTokens.MENU_ITEM_HEIGHT <= 40).assertTrue();
-      expect(OrbitTokens.MENU_HEADER_FIRST_HEIGHT).assertEqual(20);
-      expect(OrbitTokens.MENU_HEADER_HEIGHT).assertEqual(24);
+      expect(OrbitTokens.MENU_ITEM_HEIGHT).assertEqual(OrbitTokens.HEADER_MENU_ITEM_HEIGHT);
+      expect(OrbitTokens.MENU_CONTAINER_PADDING).assertEqual(6);
+      expect(OrbitTokens.MENU_HEADER_TOP_FIRST_VP).assertEqual(12);
+      expect(OrbitTokens.MENU_HEADER_TOP_VP).assertEqual(20);
+      expect(OrbitTokens.MENU_HEADER_BOTTOM_VP).assertEqual(4);
+      expect(OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y).assertEqual(10);
+      expect(OrbitTokens.MENU_TELEMETRY_PAD_Y).assertEqual(10);
       // Inner sheet lists/scrolls must consume backward drag while scrolled down (SELF_FIRST) and
       // seamlessly hand off downward drag to the parent bindSheet once at scroll top (never SELF_ONLY).
       expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.PARENT_FIRST);
@@ -3322,6 +3479,349 @@ export default function orbitPr2Test(): void {
       expect(shell.isExternalBrowserPresented).assertFalse();
       expect(shell.isStandardSheetPresented).assertTrue();
       expect(shell.isModalKindOpen('workspace_scripts')).assertTrue();
+    });
+
+    it('classifies competing pan directions and scrollable bounds for compact drawer gesture arbitration', 0, () => {
+      // Non-horizontal directions never conflict with open_right or close_left
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.None, 'open_right')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Vertical, 'open_right')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Up, 'open_right')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Down, 'open_right')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.None, 'close_left')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Vertical, 'close_left')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Up, 'close_left')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Down, 'close_left')).assertFalse();
+
+      // Single-axis and bidirectional horizontal / all directions
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Left, 'open_right')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Right, 'open_right')).assertTrue();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Horizontal, 'open_right')).assertTrue();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.All, 'open_right')).assertTrue();
+
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Right, 'close_left')).assertFalse();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Left, 'close_left')).assertTrue();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.Horizontal, 'close_left')).assertTrue();
+      expect(doesPanDirectionConflictWithDrawerSwipe(PanDirection.All, 'close_left')).assertTrue();
+
+      // Composite bitmask combinations (verify using runtime bitmask values)
+      const rightUp: PanDirection = (PanDirection.Right | PanDirection.Up) as PanDirection;
+      const leftDown: PanDirection = (PanDirection.Left | PanDirection.Down) as PanDirection;
+      if (rightUp !== PanDirection.Vertical && rightUp !== PanDirection.Up && rightUp !== PanDirection.Left) {
+        expect(doesPanDirectionConflictWithDrawerSwipe(rightUp, 'open_right')).assertTrue();
+        expect(doesPanDirectionConflictWithDrawerSwipe(rightUp, 'close_left')).assertFalse();
+      }
+      if (leftDown !== PanDirection.Vertical && leftDown !== PanDirection.Down && leftDown !== PanDirection.Right) {
+        expect(doesPanDirectionConflictWithDrawerSwipe(leftDown, 'close_left')).assertTrue();
+        expect(doesPanDirectionConflictWithDrawerSwipe(leftDown, 'open_right')).assertFalse();
+      }
+
+      // Strictly horizontal direction predicate excludes PanDirection.All / Vertical
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.Horizontal, 'open_right')).assertTrue();
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.Right, 'open_right')).assertTrue();
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.Left, 'open_right')).assertFalse();
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.All, 'open_right')).assertFalse();
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.Vertical, 'open_right')).assertFalse();
+
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.Horizontal, 'close_left')).assertTrue();
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.Left, 'close_left')).assertTrue();
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.Right, 'close_left')).assertFalse();
+      expect(isHorizontalOnlyPanDirectionForDrawerSwipe(PanDirection.All, 'close_left')).assertFalse();
+
+      // Directional edge bounds: open_right yields when resting at start edge (isAtBegin=true),
+      // even if content overflows to the right; close_left yields when resting at end edge.
+      expect(isHorizontalScrollableBlockingDrawerSwipe(true, true, 'open_right')).assertFalse();
+      expect(isHorizontalScrollableBlockingDrawerSwipe(true, false, 'open_right')).assertFalse();
+      expect(isHorizontalScrollableBlockingDrawerSwipe(false, false, 'open_right')).assertTrue();
+      expect(isHorizontalScrollableBlockingDrawerSwipe(false, true, 'open_right')).assertTrue();
+
+      expect(isHorizontalScrollableBlockingDrawerSwipe(true, true, 'close_left')).assertFalse();
+      expect(isHorizontalScrollableBlockingDrawerSwipe(false, true, 'close_left')).assertFalse();
+      expect(isHorizontalScrollableBlockingDrawerSwipe(true, false, 'close_left')).assertTrue();
+      expect(isHorizontalScrollableBlockingDrawerSwipe(false, false, 'close_left')).assertTrue();
+
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(0, true)).assertFalse();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(0.2, true)).assertFalse();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(-0.3, true)).assertFalse();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(0, false)).assertFalse();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(0.4, false)).assertFalse();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(10, false)).assertTrue();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(180, true)).assertTrue();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(-12, true)).assertTrue();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(-12, false)).assertTrue();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(Number.NaN, true)).assertFalse();
+      expect(isHorizontalScrollOffsetBlockingDrawerSwipe(Number.NaN, false)).assertFalse();
+
+      // User horizontal drag source gating (ignores fling / programmatic scroll)
+      expect(isUserHorizontalDragScroll(ScrollState.Scroll, ScrollSource.DRAG)).assertTrue();
+      expect(isUserHorizontalDragScroll(ScrollState.Scroll, ScrollSource.SCROLL_BAR)).assertTrue();
+      expect(isUserHorizontalDragScroll(ScrollState.Fling, ScrollSource.FLING)).assertFalse();
+      expect(isUserHorizontalDragScroll(ScrollState.Fling, ScrollSource.DRAG)).assertFalse();
+      expect(isUserHorizontalDragScroll(ScrollState.Idle, ScrollSource.DRAG)).assertFalse();
+      expect(isUserHorizontalDragScroll(ScrollState.Scroll, ScrollSource.EDGE_EFFECT)).assertFalse();
+
+      // Competing recognizer snapshots
+      const verticalListMid: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: false,
+        isHorizontalOnlyPan: false,
+        isScrollableTarget: true,
+        isAtBegin: false,
+        isAtEnd: false,
+        isActiveSuccess: false
+      };
+      const narrowTable: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: true,
+        isAtBegin: true,
+        isAtEnd: true,
+        isActiveSuccess: false
+      };
+      const wideTableLeftEdge: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: true,
+        isAtBegin: true,
+        isAtEnd: false,
+        isActiveSuccess: true
+      };
+      const wideTableRightEdge: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: true,
+        isAtBegin: false,
+        isAtEnd: true,
+        isActiveSuccess: true
+      };
+      const selfPan: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: true,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: false,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: false,
+        isAtBegin: false,
+        isAtEnd: false,
+        isActiveSuccess: true
+      };
+      const disabledWideTable: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: false,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: true,
+        isAtBegin: false,
+        isAtEnd: false,
+        isActiveSuccess: false
+      };
+      const invalidWideTable: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: false,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: true,
+        isAtBegin: false,
+        isAtEnd: false,
+        isActiveSuccess: true
+      };
+      const tapGesture: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: false,
+        isPanGesture: false,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: true,
+        isAtBegin: false,
+        isAtEnd: false,
+        isActiveSuccess: true
+      };
+      const nonScrollableTextAllPan: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: false,
+        isScrollableTarget: false,
+        isAtBegin: true,
+        isAtEnd: true,
+        isActiveSuccess: true
+      };
+      const activeHorizontalInputPan: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: false,
+        isAtBegin: true,
+        isAtEnd: true,
+        isActiveSuccess: true
+      };
+      const idleHorizontalInputPan: OrbitDrawerCompetingRecognizerSnapshot = {
+        isSelf: false,
+        isValid: true,
+        isEnabled: true,
+        isBuiltIn: true,
+        isPanGesture: true,
+        supportsTargetPan: true,
+        isHorizontalOnlyPan: true,
+        isScrollableTarget: false,
+        isAtBegin: true,
+        isAtEnd: true,
+        isActiveSuccess: false
+      };
+
+      expect(shouldRejectDrawerSwipeForRecognizer(verticalListMid)).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(narrowTable)).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(selfPan)).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(disabledWideTable)).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(invalidWideTable)).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(tapGesture)).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(nonScrollableTextAllPan)).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(idleHorizontalInputPan)).assertFalse();
+
+      expect(shouldRejectDrawerSwipeForRecognizer(wideTableLeftEdge, 'open_right')).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(wideTableLeftEdge, 'close_left')).assertTrue();
+      expect(shouldRejectDrawerSwipeForRecognizer(wideTableRightEdge, 'open_right')).assertTrue();
+      expect(shouldRejectDrawerSwipeForRecognizer(wideTableRightEdge, 'close_left')).assertFalse();
+      expect(shouldRejectDrawerSwipeForRecognizer(activeHorizontalInputPan)).assertTrue();
+
+      expect(
+        shouldRejectDrawerSwipeForRecognizers([verticalListMid, narrowTable, selfPan, nonScrollableTextAllPan])
+      ).assertFalse();
+      expect(
+        shouldRejectDrawerSwipeForRecognizers([verticalListMid, narrowTable, wideTableRightEdge], 'open_right')
+      ).assertTrue();
+      expect(
+        shouldRejectDrawerSwipeForRecognizers([verticalListMid, wideTableLeftEdge], 'open_right')
+      ).assertFalse();
+      expect(
+        shouldRejectDrawerSwipeForRecognizers([verticalListMid, wideTableLeftEdge], 'close_left')
+      ).assertTrue();
+    });
+
+    it('correlates horizontal scroll touches, drag reversals, fling isolation, nesting, and multitouch in arbiter', 0, () => {
+      const arbiter = new OrbitDrawerHorizontalScrollArbiter();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+
+      // 1. Normal bottom-up bubbling on scrolled wide table -> blocks drawer
+      arbiter.onHorizontalScrollTouchDown(1000, 120, false, true, 1);
+      arbiter.onHostTouchDown(1000, 1);
+      expect(arbiter.isActiveTouchInsideHorizontalScroll()).assertTrue();
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+
+      // 2. Fresh single-finger touch on prose (even without prior onHostTouchEnd) clears block immediately
+      arbiter.onHostTouchDown(2000, 1);
+      expect(arbiter.isActiveTouchInsideHorizontalScroll()).assertFalse();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+
+      // Decelerating fling or stray scroll event while finger is on prose MUST NOT block drawer
+      arbiter.onHorizontalScrollDidMove(-18, false);
+      arbiter.onHorizontalScrollDidMove(-18, true);
+      arbiter.onHorizontalScrollWillDrag(-18, true, true);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHostTouchEnd();
+
+      // 3. Reversed top-down touch delivery order still correlates by timestamp
+      arbiter.onHostTouchDown(3000, 1);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHorizontalScrollTouchDown(3000, 10, false, true, 1);
+      expect(arbiter.isActiveTouchInsideHorizontalScroll()).assertTrue();
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      arbiter.onHostTouchEnd();
+
+      // 4. Narrow non-overflowing table allows drawer swipe; tiny sub-threshold jitter ignored
+      arbiter.onHorizontalScrollTouchDown(4000, 0, true, true, 1);
+      arbiter.onHostTouchDown(4000, 1);
+      expect(arbiter.isActiveTouchInsideHorizontalScroll()).assertTrue();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHorizontalScrollWillDrag(0.1, true, false);
+      arbiter.onHorizontalScrollDidMove(0.2, true);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHostTouchEnd();
+
+      // 4b. Fresh touch on a wide table already resting at xOffset=0 allows opening drawer
+      //     (attempted negative pull past left edge must not latch), whereas scrolling right into
+      //     the table in the same stroke immediately latches and stays blocked on reversal.
+      arbiter.onHorizontalScrollTouchDown(4500, 0, false, true, 1);
+      arbiter.onHostTouchDown(4500, 1);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHorizontalScrollWillDrag(-16, true, false);
+      arbiter.onHorizontalScrollDidMove(0, true);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      // Now user drags right->left into the table (canScrollInDragDirection=true) then reverses
+      arbiter.onHorizontalScrollWillDrag(14, true, true);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      arbiter.onHorizontalScrollDidMove(-14, true);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      arbiter.onHostTouchEnd();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+
+      // 5. Unknown initial offset + actual user drag delta latches block for full stroke (left->right reversal)
+      arbiter.onHorizontalScrollTouchDown(5000, 0, true, false, 1);
+      arbiter.onHostTouchDown(5000, 1);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHorizontalScrollDidMove(12, true);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      // Even after reversing back past xOffset = 0 during same touch, block stays latched until touch end
+      arbiter.onHorizontalScrollDidMove(-12, true);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      arbiter.onHostTouchEnd();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+
+      // 6. Nested horizontal scrolls at same timestamp OR their blocking status (narrow inner + wide outer)
+      arbiter.onHorizontalScrollTouchDown(6000, 0, true, true, 1);
+      arbiter.onHorizontalScrollTouchDown(6000, 64, false, true, 1);
+      arbiter.onHostTouchDown(6000, 1);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+
+      // 7. Multitouch: secondary finger landing on prose MUST NOT clear primary finger's table block
+      arbiter.onHostTouchDown(6500, 2);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      arbiter.onHostTouchEnd();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+
+      // 8. Secondary finger landing on wide table while primary is on prose escalates to blocked
+      arbiter.onHostTouchDown(7000, 1);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHorizontalScrollTouchDown(7100, 40, false, true, 2);
+      arbiter.onHostTouchDown(7100, 2);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      arbiter.onHostTouchEnd();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
     });
   });
 }

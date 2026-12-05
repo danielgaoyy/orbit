@@ -150,6 +150,179 @@ struct OrbitBackgroundDecisionEntry: Sendable {
     }
 }
 
+@MainActor
+private final class OrbitDeferredPushRegistry {
+    private final class Entry {
+        weak var store: OrbitIosStore?
+        var pendingApnsToken: String?
+        var pendingLiveActivityToken: String?
+        var pendingPushActions: [OrbitDeepLinkAction] = []
+        var pendingOnlineRegistration: Bool = false
+        var readyCancellable: AnyCancellable?
+        var hostsCancellable: AnyCancellable?
+
+        init(store: OrbitIosStore) {
+            self.store = store
+        }
+
+        var hasPendingCoreWork: Bool {
+            pendingApnsToken != nil
+                || pendingLiveActivityToken != nil
+                || !pendingPushActions.isEmpty
+        }
+
+        var isEmpty: Bool {
+            !hasPendingCoreWork && !pendingOnlineRegistration
+        }
+    }
+
+    static let shared = OrbitDeferredPushRegistry()
+    private var entries: [ObjectIdentifier: Entry] = [:]
+
+    private func pruneStaleEntries() {
+        entries = entries.filter { $0.value.store != nil }
+    }
+
+    private func entry(for store: OrbitIosStore, create: Bool) -> Entry? {
+        pruneStaleEntries()
+        let id = ObjectIdentifier(store)
+        if let existing = entries[id], existing.store === store {
+            return existing
+        }
+        guard create else { return nil }
+        let created = Entry(store: store)
+        entries[id] = created
+        return created
+    }
+
+    private func cleanupIfEmpty(for id: ObjectIdentifier) {
+        guard let existing = entries[id] else { return }
+        if !existing.hasPendingCoreWork {
+            existing.readyCancellable?.cancel()
+            existing.readyCancellable = nil
+        }
+        if !existing.pendingOnlineRegistration {
+            existing.hostsCancellable?.cancel()
+            existing.hostsCancellable = nil
+        }
+        if existing.store == nil || existing.isEmpty {
+            existing.readyCancellable?.cancel()
+            existing.hostsCancellable?.cancel()
+            entries.removeValue(forKey: id)
+        }
+    }
+
+    private func observeCoreReady(for store: OrbitIosStore, entry: Entry) {
+        guard entry.readyCancellable == nil else { return }
+        entry.readyCancellable = store.$isCoreReady
+            .filter { $0 }
+            .sink { [weak self, weak store] _ in
+                Task { @MainActor [weak self, weak store] in
+                    guard let self, let store, store.core != nil else { return }
+                    self.flushCoreReady(for: store)
+                }
+            }
+    }
+
+    func enqueueApnsToken(_ token: String, for store: OrbitIosStore) {
+        guard let entry = entry(for: store, create: true) else { return }
+        entry.pendingApnsToken = token
+        observeCoreReady(for: store, entry: entry)
+    }
+
+    func clearPendingApnsToken(for store: OrbitIosStore) {
+        let id = ObjectIdentifier(store)
+        guard let entry = entry(for: store, create: false) else { return }
+        entry.pendingApnsToken = nil
+        cleanupIfEmpty(for: id)
+    }
+
+    func enqueueLiveActivityToken(_ token: String, for store: OrbitIosStore) {
+        guard let entry = entry(for: store, create: true) else { return }
+        entry.pendingLiveActivityToken = token
+        observeCoreReady(for: store, entry: entry)
+    }
+
+    func clearPendingLiveActivityToken(for store: OrbitIosStore) {
+        let id = ObjectIdentifier(store)
+        guard let entry = entry(for: store, create: false) else { return }
+        entry.pendingLiveActivityToken = nil
+        cleanupIfEmpty(for: id)
+    }
+
+    func enqueuePushAction(_ action: OrbitDeepLinkAction, for store: OrbitIosStore) {
+        guard let entry = entry(for: store, create: true) else { return }
+        if entry.pendingPushActions.last != action {
+            entry.pendingPushActions.append(action)
+        }
+        observeCoreReady(for: store, entry: entry)
+    }
+
+    func deferOnlineDeviceRegistration(for store: OrbitIosStore) {
+        guard let entry = entry(for: store, create: true) else { return }
+        entry.pendingOnlineRegistration = true
+        guard entry.hostsCancellable == nil else { return }
+        entry.hostsCancellable = store.$hosts
+            .filter { hosts in
+                hosts.contains { OrbitFormatters.isHostOnline($0.connectionState) }
+            }
+            .sink { [weak self, weak store] _ in
+                Task { @MainActor [weak self, weak store] in
+                    guard let self, let store, store.core != nil else { return }
+                    self.flushOnlineRegistration(for: store)
+                }
+            }
+    }
+
+    func clearPendingOnlineRegistration(for store: OrbitIosStore) {
+        let id = ObjectIdentifier(store)
+        guard let entry = entry(for: store, create: false) else { return }
+        entry.pendingOnlineRegistration = false
+        cleanupIfEmpty(for: id)
+    }
+
+    private func flushCoreReady(for store: OrbitIosStore) {
+        let id = ObjectIdentifier(store)
+        guard let entry = entry(for: store, create: false), store.core != nil else { return }
+        let apnsToken = entry.pendingApnsToken
+        let liveToken = entry.pendingLiveActivityToken
+        let actions = entry.pendingPushActions
+        entry.pendingApnsToken = nil
+        entry.pendingLiveActivityToken = nil
+        entry.pendingPushActions.removeAll()
+        cleanupIfEmpty(for: id)
+
+        if let apnsToken {
+            store.handleApnsDeviceToken(apnsToken)
+        }
+        if let liveToken {
+            store.handleLiveActivityPushToken(liveToken)
+        }
+        for action in actions {
+            store.dispatchPushDeepLinkAction(action)
+        }
+    }
+
+    private func flushOnlineRegistration(for store: OrbitIosStore) {
+        let id = ObjectIdentifier(store)
+        guard let entry = entry(for: store, create: false), store.core != nil else { return }
+        guard store.hosts.contains(where: { OrbitFormatters.isHostOnline($0.connectionState) }) else {
+            return
+        }
+        entry.pendingOnlineRegistration = false
+        cleanupIfEmpty(for: id)
+
+        if let deviceToken = store.apnsDeviceTokenHex, !deviceToken.isEmpty {
+            store.registerPushDeviceAcrossOnlineHosts(
+                deviceToken: deviceToken,
+                liveActivityToken: store.liveActivityTokenHex
+            )
+        } else if let liveToken = store.liveActivityTokenHex, !liveToken.isEmpty {
+            store.handleLiveActivityPushToken(liveToken)
+        }
+    }
+}
+
 // MARK: - 5.0 Parity Store Methods (Push, Live Activity, Plan/Batch Approvals, Export, Search, Router & Mesh)
 
 extension OrbitIosStore {
@@ -268,7 +441,8 @@ extension OrbitIosStore {
         let next: [OrbitGlobalPendingDecision]
         if let hostId = selectedHostId, let agentId = selectedAgentId, let stage = agentStage,
            agentStageHostId == hostId, stage.agent.map({ $0.agentId == agentId }) ?? true {
-            let hostName = hosts.first(where: { $0.hostId == hostId })?.displayName ?? hostId
+            let hostName = hosts.first(where: { $0.hostId == hostId })
+                .map { OrbitFormatters.compactHostLabel(for: $0, in: hosts) } ?? hostId
             next = Self.buildDecisionItems(
                 hostId: hostId, hostName: hostName, agentId: agentId,
                 agentTitle: activeAgent?.title ?? stage.agent?.title ?? "Agent",
@@ -295,13 +469,14 @@ extension OrbitIosStore {
     private func backgroundDecisionTargets() -> [OrbitDecisionSessionKey: OrbitDecisionTarget] {
         var targets: [OrbitDecisionSessionKey: OrbitDecisionTarget] = [:]
         for host in hosts {
+            let compactHostName = OrbitFormatters.compactHostLabel(for: host, in: hosts)
             for agent in hostDetailsByHostId[host.hostId]?.agents ?? []
                 where agent.isAwaitingPermission && agent.archivedAtRfc3339 == nil {
                 if host.hostId == selectedHostId && agent.agentId == selectedAgentId { continue }
                 let key = OrbitDecisionSessionKey(hostId: host.hostId, agentId: agent.agentId)
                 targets[key] = OrbitDecisionTarget(
                     version: .init(updatedAtRfc3339: agent.updatedAtRfc3339, isAwaitingPermission: agent.isAwaitingPermission),
-                    hostName: host.displayName, title: agent.title
+                    hostName: compactHostName, title: agent.title
                 )
             }
         }
@@ -542,11 +717,18 @@ extension OrbitIosStore {
     }
 
     public func handleApnsDeviceToken(_ tokenHex: String) {
-        apnsDeviceTokenHex = tokenHex
-        if let core {
-            coreWriteQueue.async { _ = try? core.registerPushToken(platform: "apns", token: tokenHex) }
+        let cleanToken = tokenHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return }
+        if apnsDeviceTokenHex != cleanToken {
+            apnsDeviceTokenHex = cleanToken
         }
-        registerPushDeviceAcrossOnlineHosts(deviceToken: tokenHex, liveActivityToken: liveActivityTokenHex)
+        guard let core else {
+            OrbitDeferredPushRegistry.shared.enqueueApnsToken(cleanToken, for: self)
+            return
+        }
+        OrbitDeferredPushRegistry.shared.clearPendingApnsToken(for: self)
+        coreWriteQueue.async { _ = try? core.registerPushToken(platform: "apns", token: cleanToken) }
+        registerPushDeviceAcrossOnlineHosts(deviceToken: cleanToken, liveActivityToken: liveActivityTokenHex)
     }
 
     public func handleApnsRegistrationError(_ error: Error) {
@@ -563,9 +745,21 @@ extension OrbitIosStore {
     }
 
     public func handleLiveActivityPushToken(_ tokenHex: String) {
-        liveActivityTokenHex = tokenHex
-        guard let core else { return }
+        let cleanToken = tokenHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return }
+        if liveActivityTokenHex != cleanToken {
+            liveActivityTokenHex = cleanToken
+        }
+        guard let core else {
+            OrbitDeferredPushRegistry.shared.enqueueLiveActivityToken(cleanToken, for: self)
+            return
+        }
+        OrbitDeferredPushRegistry.shared.clearPendingLiveActivityToken(for: self)
         let onlineHosts = hosts.filter { OrbitFormatters.isHostOnline($0.connectionState) }
+        guard !onlineHosts.isEmpty else {
+            OrbitDeferredPushRegistry.shared.deferOnlineDeviceRegistration(for: self)
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let deviceId = await self.resolvePushDeviceId()
@@ -575,7 +769,7 @@ extension OrbitIosStore {
                     if let next = try? core.registerLiveActivityToken(
                         hostId: host.hostId,
                         deviceId: deviceId,
-                        liveActivityToken: tokenHex
+                        liveActivityToken: cleanToken
                     ) {
                         snap = next
                     }
@@ -590,6 +784,14 @@ extension OrbitIosStore {
 
     public func handlePushNotificationTap(userInfo: [AnyHashable: Any]) {
         guard let action = OrbitPushDeepLinkLogic.parseNotificationUserInfo(userInfo) else { return }
+        guard core != nil else {
+            OrbitDeferredPushRegistry.shared.enqueuePushAction(action, for: self)
+            return
+        }
+        dispatchPushDeepLinkAction(action)
+    }
+
+    fileprivate func dispatchPushDeepLinkAction(_ action: OrbitDeepLinkAction) {
         switch action {
         case let .openSession(hostId, agentId):
             navigateToSessionFromDeepLink(hostId: hostId, agentId: agentId)
@@ -601,14 +803,24 @@ extension OrbitIosStore {
     }
 
     public func registerPushDeviceAcrossOnlineHosts(deviceToken: String, liveActivityToken: String?) {
-        guard let core else { return }
+        let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return }
+        guard let core else {
+            OrbitDeferredPushRegistry.shared.enqueueApnsToken(cleanToken, for: self)
+            return
+        }
+        let onlineHosts = hosts.filter { OrbitFormatters.isHostOnline($0.connectionState) }
+        guard !onlineHosts.isEmpty else {
+            OrbitDeferredPushRegistry.shared.deferOnlineDeviceRegistration(for: self)
+            return
+        }
+        OrbitDeferredPushRegistry.shared.clearPendingOnlineRegistration(for: self)
         let deviceName = UIDevice.current.name
         #if DEBUG
         let isSandbox = true
         #else
         let isSandbox = false
         #endif
-        let onlineHosts = hosts.filter { OrbitFormatters.isHostOnline($0.connectionState) }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let deviceId = await self.resolvePushDeviceId()
@@ -616,7 +828,7 @@ extension OrbitIosStore {
                 deviceId: deviceId,
                 platform: .apns,
                 deviceName: deviceName,
-                deviceToken: deviceToken,
+                deviceToken: cleanToken,
                 sandbox: isSandbox,
                 liveActivityToken: liveActivityToken
             )
@@ -734,7 +946,8 @@ extension OrbitIosStore {
         let isActive = target.host.hostId == selectedHostId && agent.agentId == selectedAgentId
         let pending = max(agent.isAwaitingPermission ? 1 : 0, isActive ? activePendingDecisionItems.count : 0)
         manager.submitPresentation(.session(.init(
-            hostId: target.host.hostId, hostName: target.host.displayName,
+            hostId: target.host.hostId,
+            hostName: OrbitFormatters.compactHostLabel(for: target.host, in: hosts),
             agentId: agent.agentId, agentTitle: agent.title, providerLabel: agent.providerLabel,
             statusLabel: agent.statusLabel, isRunning: agent.isForegroundRunning,
             pendingDecisionCount: pending
@@ -790,8 +1003,8 @@ extension OrbitIosStore {
     // MARK: - Context Occupancy & Host Usage Insights
 
     internal func resetActiveSessionOccupancyState(clearInsights: Bool) {
-        activeSessionUsage = nil
-        activeContextOccupancy = nil
+        if activeSessionUsage != nil { activeSessionUsage = nil }
+        if activeContextOccupancy != nil { activeContextOccupancy = nil }
         contextOccupancyFetchEpoch &+= 1
         contextOccupancyPollTask?.cancel()
         contextOccupancyPollTask = nil
@@ -799,7 +1012,7 @@ extension OrbitIosStore {
         lastOccupancyRunningState = false
         lastOccupancyFetchAtMs = 0
         if clearInsights {
-            usageInsights = nil
+            if usageInsights != nil { usageInsights = nil }
             usageInsightsFetchEpoch &+= 1
         }
     }
@@ -812,59 +1025,34 @@ extension OrbitIosStore {
         let nowRunning = isActiveAgentRunning
         let nowSeq = max(agentStage?.latestSeq ?? 0, activeAgent?.latestSeq ?? 0)
         let settledTransition = lastOccupancyRunningState && !nowRunning
-        let seqChanged = nowSeq != lastOccupancyLatestSeq
         lastOccupancyRunningState = nowRunning
         lastOccupancyLatestSeq = nowSeq
 
-        if settledTransition {
-            refreshContextOccupancy(force: true)
-            if activeSessionUsage != nil {
-                refreshActiveSessionUsage()
-            }
-        } else if seqChanged {
-            refreshContextOccupancy(force: !nowRunning)
+        if settledTransition, activeSessionUsage != nil {
+            refreshActiveSessionUsage()
         }
     }
 
+    /// Context occupancy is fetched strictly on-demand (opening the `•••` menu, viewing
+    /// `ContextOccupancyDetailSheet`, or tapping Refresh/Compact). Never run background polling loops.
     internal func syncContextOccupancyPolling() {
-        let shouldPoll = isActiveAgentRunning
-            && selectedHostId != nil
-            && (selectedAgentId?.isEmpty == false)
-            && !(selectedAgentId?.hasPrefix("opt_") ?? true)
-            && !isActiveAgentPersonalAgent
-        if shouldPoll {
-            guard contextOccupancyPollTask == nil else { return }
-            contextOccupancyPollTask = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 10_000_000_000)
-                    guard let self, !Task.isCancelled else { break }
-                    guard self.isActiveAgentRunning,
-                          let aid = self.selectedAgentId,
-                          !aid.isEmpty,
-                          !aid.hasPrefix("opt_") else {
-                        self.contextOccupancyPollTask = nil
-                        break
-                    }
-                    self.refreshContextOccupancy(force: true)
-                }
-            }
-        } else {
-            contextOccupancyPollTask?.cancel()
-            contextOccupancyPollTask = nil
-        }
+        contextOccupancyPollTask?.cancel()
+        contextOccupancyPollTask = nil
     }
 
     public func refreshContextOccupancy(force: Bool = false) {
-        guard let core,
-              let hid = selectedHostId,
+        guard let hid = selectedHostId,
+              !hid.isEmpty,
               let aid = selectedAgentId,
               !aid.isEmpty,
               !aid.hasPrefix("opt_") else {
-            if selectedAgentId == nil {
+            contextOccupancyFetchEpoch &+= 1
+            if activeContextOccupancy != nil {
                 activeContextOccupancy = nil
             }
             return
         }
+        guard let core else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if !force && (nowMs - lastOccupancyFetchAtMs) < 2_500 {
             return
@@ -872,17 +1060,31 @@ extension OrbitIosStore {
         lastOccupancyFetchAtMs = nowMs
         contextOccupancyFetchEpoch &+= 1
         let epoch = contextOccupancyFetchEpoch
+        let hostEpoch = hostSelectionEpoch
+        let selectionGen = stageSelectionGeneration
         Task { @MainActor [weak self] in
-            let breakdown: FfiContextOccupancyBreakdown? = await Task.detached(priority: .utility) {
-                try? core.getContextOccupancy(hostId: hid, agentId: aid)
-            }.value
+            let detached = Task.detached(priority: .utility) { () -> FfiContextOccupancyBreakdown? in
+                guard !Task.isCancelled else { return nil }
+                return try? core.getContextOccupancy(hostId: hid, agentId: aid)
+            }
+            let breakdown: FfiContextOccupancyBreakdown? = await withTaskCancellationHandler {
+                await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
             guard let self,
+                  !Task.isCancelled,
+                  self.core === core,
                   self.contextOccupancyFetchEpoch == epoch,
+                  self.hostSelectionEpoch == hostEpoch,
+                  self.stageSelectionGeneration == selectionGen,
                   self.selectedHostId == hid,
                   self.selectedAgentId == aid else {
                 return
             }
-            if let breakdown, self.activeContextOccupancy != breakdown {
+            if let breakdown,
+               breakdown.agentId.isEmpty || breakdown.agentId == aid,
+               self.activeContextOccupancy != breakdown {
                 self.activeContextOccupancy = breakdown
             }
         }
@@ -1286,7 +1488,9 @@ public final class OrbitSidebarState: ObservableObject {
     public init() {}
 
     func applySnapshot(_ snapshot: OrbitSidebarProjectionSnapshot) {
-        self.snapshot = snapshot
+        if self.snapshot != snapshot {
+            self.snapshot = snapshot
+        }
     }
 }
 
@@ -1357,7 +1561,11 @@ struct OrbitSidebarProjectionBuilder: Sendable {
                 normalizedDirectoryKeys: Set(project.directories.filter { !$0.isEmpty }.map { Self.pathKey(project.hostId, $0) })
             )
         }
-        let names = Dictionary(hosts.map { ($0.hostId, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        let rawNames = Dictionary(hosts.map { ($0.hostId, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        let names = Dictionary(
+            hosts.map { ($0.hostId, OrbitFormatters.compactHostLabel(for: $0, in: hosts)) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let pinnedKeys = Set((sidebar?.pinnedConversations ?? []).map { sessionKey($0) })
         let projectsByRoot = Dictionary(projects.flatMap { project in
             ([project.primaryCwd] + project.directories).map { (Self.pathKey(project.hostId, $0), project) }
@@ -1432,7 +1640,8 @@ struct OrbitSidebarProjectionBuilder: Sendable {
             func addMatch(_ conv: FfiSidebarConversation, project: FfiSidebarProjectGroup?, workspaceTitle: String?) {
                 guard isVisible(conv), OrbitSidebarLogic.matchesSearch(query: cleanQuery, fields: [
                     conv.agent.title, conv.agent.taskSummary, conv.agent.cwd, conv.agent.handle,
-                    project?.name ?? OrbitFormatters.shortPath(conv.agent.cwd), workspaceTitle, names[conv.hostId]
+                    project?.name ?? OrbitFormatters.shortPath(conv.agent.cwd), workspaceTitle,
+                    names[conv.hostId], rawNames[conv.hostId]
                 ]), seen.insert(sessionKey(conv)).inserted else { return }
                 if seen.count == 1 { append(.searchConversations, "header", .sectionHeader(count: nil)) }
                 appendSession(.searchConversations, conv, project: project)
@@ -1449,7 +1658,7 @@ struct OrbitSidebarProjectionBuilder: Sendable {
             var seenPaths = Set<String>()
             func addProject(id: String, host: String, name: String, cwd: String, branch: String?) {
                 guard !cwd.isEmpty, OrbitSidebarLogic.matchesSearch(
-                    query: cleanQuery, fields: [name, cwd, branch, names[host]]
+                    query: cleanQuery, fields: [name, cwd, branch, names[host], rawNames[host]]
                 ), seenPaths.insert(Self.pathKey(host, cwd)).inserted else { return }
                 if seenPaths.count == 1 { append(.searchProjects, "header", .sectionHeader(count: nil)) }
                 append(.searchProjects, id, .searchProjectRow(hostId: host, name: name, cwd: cwd, branch: branch, hostDisplayName: names[host]))

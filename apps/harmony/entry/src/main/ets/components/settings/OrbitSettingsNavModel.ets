@@ -440,12 +440,80 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
   }
 ];
 
-export function localizeSettingsSearchTitle(
+interface OrbitSettingsSearchIndexItem {
+  entry: OrbitSettingsSearchEntry;
+  tEn: string;
+  tZh: string;
+  tJa: string;
+  titles: string;
+  groups: string;
+  haystack: string;
+}
+
+function buildOrbitSettingsSearchIndex(
+  catalog: OrbitSettingsSearchEntry[]
+): OrbitSettingsSearchIndexItem[] {
+  const index: OrbitSettingsSearchIndexItem[] = [];
+  for (let i = 0; i < catalog.length; i++) {
+    const entry = catalog[i];
+    const tEn = entry.titleEn.toLowerCase();
+    const tZh = entry.titleZh.toLowerCase();
+    const tJa = entry.titleJa.toLowerCase();
+    const titles = `${tEn} ${tZh} ${tJa}`;
+    const groups = `${entry.groupEn} ${entry.groupZh} ${entry.groupJa}`.toLowerCase();
+    const haystack = `${titles} ${groups} ${entry.keywords.toLowerCase()} ${entry.destination}`;
+    index.push({
+      entry: entry,
+      tEn: tEn,
+      tZh: tZh,
+      tJa: tJa,
+      titles: titles,
+      groups: groups,
+      haystack: haystack
+    });
+  }
+  return index;
+}
+
+const ORBIT_SETTINGS_SEARCH_INDEX: OrbitSettingsSearchIndexItem[] =
+  buildOrbitSettingsSearchIndex(ORBIT_SETTINGS_SEARCH_CATALOG);
+
+function isSearchWhitespaceChar(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12 ||
+    code === 11 ||
+    code === 160 ||
+    code === 12288
+  );
+}
+
+function splitSearchTokens(clean: string): string[] {
+  const tokens: string[] = [];
+  let start = -1;
+  for (let i = 0; i < clean.length; i++) {
+    if (isSearchWhitespaceChar(clean.charCodeAt(i))) {
+      if (start >= 0) {
+        tokens.push(clean.substring(start, i));
+        start = -1;
+      }
+    } else if (start < 0) {
+      start = i;
+    }
+  }
+  if (start >= 0) {
+    tokens.push(clean.substring(start));
+  }
+  return tokens;
+}
+
+export function localizeSettingsSearchTitleForEffective(
   entry: OrbitSettingsSearchEntry,
-  appLanguage: string,
-  systemLanguageOverride?: string
+  effective: 'en' | 'zh_CN' | 'ja_JP'
 ): string {
-  const effective = resolveEffectiveOrbitLanguage(appLanguage, systemLanguageOverride);
   if (effective === 'zh_CN') {
     return entry.titleZh;
   }
@@ -455,12 +523,10 @@ export function localizeSettingsSearchTitle(
   return entry.titleEn;
 }
 
-export function localizeSettingsSearchGroup(
+export function localizeSettingsSearchGroupForEffective(
   entry: OrbitSettingsSearchEntry,
-  appLanguage: string,
-  systemLanguageOverride?: string
+  effective: 'en' | 'zh_CN' | 'ja_JP'
 ): string {
-  const effective = resolveEffectiveOrbitLanguage(appLanguage, systemLanguageOverride);
   if (effective === 'zh_CN') {
     return entry.groupZh;
   }
@@ -468,6 +534,24 @@ export function localizeSettingsSearchGroup(
     return entry.groupJa;
   }
   return entry.groupEn;
+}
+
+export function localizeSettingsSearchTitle(
+  entry: OrbitSettingsSearchEntry,
+  appLanguage: string,
+  systemLanguageOverride?: string
+): string {
+  const effective = resolveEffectiveOrbitLanguage(appLanguage, systemLanguageOverride);
+  return localizeSettingsSearchTitleForEffective(entry, effective);
+}
+
+export function localizeSettingsSearchGroup(
+  entry: OrbitSettingsSearchEntry,
+  appLanguage: string,
+  systemLanguageOverride?: string
+): string {
+  const effective = resolveEffectiveOrbitLanguage(appLanguage, systemLanguageOverride);
+  return localizeSettingsSearchGroupForEffective(entry, effective);
 }
 
 export function searchOrbitSettings(
@@ -479,42 +563,41 @@ export function searchOrbitSettings(
   if (clean.length === 0) {
     return [];
   }
-  const tokens = clean.split(/\s+/).filter((tok: string): boolean => tok.length > 0);
+  const tokens = splitSearchTokens(clean);
   if (tokens.length === 0) {
     return [];
   }
   const hits: OrbitSettingsSearchHit[] = [];
-  for (let i = 0; i < ORBIT_SETTINGS_SEARCH_CATALOG.length; i++) {
-    const entry = ORBIT_SETTINGS_SEARCH_CATALOG[i];
+  for (let i = 0; i < ORBIT_SETTINGS_SEARCH_INDEX.length; i++) {
+    const item = ORBIT_SETTINGS_SEARCH_INDEX[i];
+    const entry = item.entry;
     if (!hasHost && entry.requiresHost && !includeHostOnlyWhenNoHost) {
       continue;
     }
-    const tEn = entry.titleEn.toLowerCase();
-    const tZh = entry.titleZh.toLowerCase();
-    const tJa = entry.titleJa.toLowerCase();
-    const titles = `${tEn} ${tZh} ${tJa}`;
-    const groups = `${entry.groupEn} ${entry.groupZh} ${entry.groupJa}`.toLowerCase();
-    const haystack = `${titles} ${groups} ${entry.keywords.toLowerCase()} ${entry.destination}`;
     let matchedAll = true;
     let score = 0;
     for (let t = 0; t < tokens.length; t++) {
       const tok = tokens[t];
-      if (!haystack.includes(tok)) {
+      if (!item.haystack.includes(tok)) {
         matchedAll = false;
         break;
       }
-      if (titles.includes(tok)) {
+      if (item.titles.includes(tok)) {
         score += 30;
-      } else if (groups.includes(tok)) {
+      } else if (item.groups.includes(tok)) {
         score += 15;
       } else {
         score += 8;
       }
     }
     if (matchedAll) {
-      if (tEn === clean || tZh === clean || tJa === clean) {
+      if (item.tEn === clean || item.tZh === clean || item.tJa === clean) {
         score += 50;
-      } else if (tEn.startsWith(clean) || tZh.startsWith(clean) || tJa.startsWith(clean)) {
+      } else if (
+        item.tEn.startsWith(clean) ||
+        item.tZh.startsWith(clean) ||
+        item.tJa.startsWith(clean)
+      ) {
         score += 20;
       }
       hits.push({ entry: entry, score: score });

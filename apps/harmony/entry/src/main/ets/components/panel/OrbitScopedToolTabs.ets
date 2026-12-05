@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { basenameOfPath, SideQuestionStepDto } from '../../model/OrbitTypes';
 import {
   OrbitHarmonyStore,
@@ -15,7 +16,11 @@ import {
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitSpinner,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
+} from '../common/OrbitCommonControls';
 
 export {
   OrbitScopedFileViewerTabView,
@@ -47,6 +52,10 @@ export struct OrbitScopedSideQuestionTabView {
 
   aboutToAppear(): void {
     this.syncSideThreadForScope();
+  }
+
+  aboutToDisappear(): void {
+    this.store.shellStore.setTextInputFocused(false);
   }
 
   @Monitor('tab', 'scopeKey')
@@ -85,11 +94,70 @@ export struct OrbitScopedSideQuestionTabView {
     );
   }
 
+  @Computed
+  get canSubmitQuestion(): boolean {
+    return this.sideState.draft.trim().length > 0 && this.tab.hostId.trim().length > 0;
+  }
+
+  @Computed
+  get canPromoteHeaderAction(): boolean {
+    return (
+      this.sideState.entries.length > 0 &&
+      this.store.hostSupportsRichSideSessions(this.tab.hostId)
+    );
+  }
+
+  @Computed
+  get canClearHeaderAction(): boolean {
+    return (
+      this.sideState.entries.length > 0 ||
+      this.sideState.prompt.length > 0 ||
+      this.sideState.answer.length > 0 ||
+      this.sideState.error.length > 0
+    );
+  }
+
+  @Computed
+  get visibleHeaderActionCount(): number {
+    let count: number = 0;
+    if (this.sideState.streaming) {
+      count += 1;
+    }
+    if (this.canPromoteHeaderAction) {
+      count += 1;
+    }
+    if (this.canClearHeaderAction) {
+      count += 1;
+    }
+    return count;
+  }
+
+  private stepStatusSymbol(status: string): Resource {
+    if (status === 'blocked') {
+      return $r('sys.symbol.exclamationmark_triangle');
+    }
+    if (status === 'failed') {
+      return $r('sys.symbol.xmark_circle');
+    }
+    return $r('sys.symbol.smallcircle_filled_circle');
+  }
+
+  private stepStatusColor(status: string): ResourceColor {
+    if (status === 'blocked') {
+      return this.store.palette.statusWarning;
+    }
+    if (status === 'failed') {
+      return this.store.palette.statusDanger;
+    }
+    return this.store.palette.fgMuted;
+  }
+
   private submitQuestion(): void {
     const clean = this.sideState.draft.trim();
     if (clean.length === 0 || this.tab.hostId.trim().length === 0) {
       return;
     }
+    this.store.triggerHapticPreset('selection');
     dismissHarmonyKeyboard(this.getUIContext());
     this.store.submitScopedSideQuestion(
       this.effectiveScopeKey,
@@ -101,172 +169,247 @@ export struct OrbitScopedSideQuestionTabView {
     );
   }
 
+  @Builder
+  private renderHeaderActions(): void {
+    if (this.sideState.streaming) {
+      Button($r('app.string.action_stop'), { type: ButtonType.Capsule, stateEffect: true })
+        .attributeModifier(
+          orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
+        )
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .onClick((): void => {
+          this.store.cancelScopedSideQuestion(this.effectiveScopeKey);
+          this.store.triggerHapticPreset('selection');
+        })
+    }
+
+    if (this.canPromoteHeaderAction) {
+      Button($r('app.string.sideQuestion_promoteAction'), { type: ButtonType.Capsule, stateEffect: true })
+        .attributeModifier(
+          orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
+        )
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .onClick((): void => {
+          this.store.promoteScopedSideQuestionToSession(this.effectiveScopeKey, false);
+          this.store.triggerHapticPreset('selection');
+        })
+    }
+
+    if (this.canClearHeaderAction) {
+      Button($r('app.string.side_question_clear'), { type: ButtonType.Capsule, stateEffect: true })
+        .attributeModifier(
+          orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
+        )
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .onClick((): void => {
+          this.store.clearScopedSideQuestion(this.effectiveScopeKey);
+          this.store.triggerHapticPreset('selection');
+        })
+    }
+  }
+
   build() {
     Column({ space: OrbitTokens.SPACE_SM }) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: 2 }) {
-          if (!this.compactSheetMode) {
-            Text($r('app.string.side_question_title'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+      Column({ space: OrbitTokens.SPACE_SM }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Column({ space: OrbitTokens.SPACE_MICRO }) {
+            if (!this.compactSheetMode) {
+              Text($r('app.string.side_question_title'))
+                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            }
+            Text(
+              `${this.tab.cwd !== null && this.tab.cwd.length > 0 ? basenameOfPath(this.tab.cwd) : this.tab.hostId}` +
+              `${this.sideState.model !== null && this.sideState.model.length > 0 ? ` · ${this.sideState.model}` : ` · ${this.sideState.provider}`}`
+            )
+              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-          Text(
-            `${this.tab.cwd !== null && this.tab.cwd.length > 0 ? basenameOfPath(this.tab.cwd) : this.tab.hostId}` +
-            `${this.sideState.model !== null && this.sideState.model.length > 0 ? ` · ${this.sideState.model}` : ` · ${this.sideState.provider}`}`
-          )
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
 
-        if (this.sideState.streaming) {
-          Button($r('app.string.action_stop'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.store.cancelScopedSideQuestion(this.effectiveScopeKey);
-            })
+          if (this.visibleHeaderActionCount === 1) {
+            this.renderHeaderActions()
+          }
         }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
 
-        if (
-          this.sideState.entries.length > 0 &&
-          this.store.hostSupportsRichSideSessions(this.tab.hostId)
-        ) {
-          Button($r('app.string.sideQuestion_promoteAction'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.store.promoteScopedSideQuestionToSession(this.effectiveScopeKey, false);
-            })
-        }
-
-        if (
-          this.sideState.entries.length > 0 ||
-          this.sideState.prompt.length > 0 ||
-          this.sideState.answer.length > 0 ||
-          this.sideState.error.length > 0
-        ) {
-          Button($r('app.string.side_question_clear'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.store.clearScopedSideQuestion(this.effectiveScopeKey);
-            })
+        if (this.visibleHeaderActionCount >= 2) {
+          Flex({
+            wrap: FlexWrap.Wrap,
+            alignItems: ItemAlign.Center,
+            space: {
+              main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+              cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+            }
+          }) {
+            this.renderHeaderActions()
+          }
+          .width('100%')
         }
       }
       .width('100%')
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
-      .alignItems(VerticalAlign.Center)
+      .alignItems(HorizontalAlign.Start)
 
       Scroll() {
         Column({ space: OrbitTokens.SPACE_SM }) {
-          if (
-            this.sideState.entries.length === 0 &&
-            this.sideState.prompt.length === 0 &&
-            this.sideState.answer.length === 0 &&
-            this.sideState.error.length === 0 &&
-            !this.sideState.streaming
-          ) {
+          if (this.sideState.entries.length === 0 && !this.sideState.streaming) {
             Text($r('app.string.side_question_empty_hint'))
               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
               .padding(OrbitTokens.SPACE_MD)
               .backgroundColor(this.store.palette.listCard)
               .borderRadius(OrbitTokens.RADIUS_MD)
               .width('100%')
+          } else if (this.sideState.entries.length === 0 && this.sideState.streaming) {
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              OrbitSpinner({ spinnerSize: 12, tone: 'secondary' })
+              Text($r('app.string.sideQuestion_thinkingLabel'))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            }
+            .width('100%')
+            .padding(OrbitTokens.SPACE_MD)
+            .backgroundColor(this.store.palette.listCard)
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .alignItems(VerticalAlign.Center)
           } else {
-            ForEach(this.sideState.entries, (entry: OrbitSideQuestionEntryItem) => {
-              Column({ space: OrbitTokens.SPACE_XS }) {
-                Text(entry.question)
-                  .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                  .width('100%')
-                  .padding(OrbitTokens.SPACE_MD)
-                  .backgroundColor(this.store.palette.subtleSurface)
-                  .borderRadius(OrbitTokens.RADIUS_MD)
+            Repeat<OrbitSideQuestionEntryItem>(this.sideState.entries)
+              .each((ri: RepeatItem<OrbitSideQuestionEntryItem>): void => {
+                Column({ space: OrbitTokens.SPACE_XS }) {
+                  Text(ri.item.question)
+                    .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+                    .width('100%')
+                    .padding(OrbitTokens.SPACE_MD)
+                    .backgroundColor(this.store.palette.subtleSurface)
+                    .borderRadius(OrbitTokens.RADIUS_MD)
 
-                if (entry.steps.length > 0) {
-                  Column({ space: 2 }) {
-                    ForEach(entry.steps, (step: SideQuestionStepDto) => {
-                      Text(`${step.status === 'blocked' ? '! ' : step.status === 'failed' ? 'x ' : '· '}${step.label}`)
-                        .attributeModifier(
-                          orbitTextMeta(
-                            step.status === 'failed'
-                              ? this.store.palette.statusDanger
-                              : this.store.palette.fgMuted
-                          )
+                  if (ri.item.steps.length > 0) {
+                    Column({ space: OrbitTokens.SPACE_MICRO }) {
+                      Repeat<SideQuestionStepDto>(ri.item.steps)
+                        .each((stepRi: RepeatItem<SideQuestionStepDto>): void => {
+                          Row({ space: OrbitTokens.SPACE_XS }) {
+                            Stack({ alignContent: Alignment.Center }) {
+                              SymbolGlyph(this.stepStatusSymbol(stepRi.item.status))
+                                .fontSize(12)
+                                .minFontScale(1)
+                                .maxFontScale(1)
+                                .fontColor([this.stepStatusColor(stepRi.item.status)])
+                                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                            }
+                            .width(14)
+                            .height(14)
+                            .flexShrink(0)
+
+                            Text(stepRi.item.label)
+                              .attributeModifier(
+                                orbitTextMeta(this.stepStatusColor(stepRi.item.status))
+                              )
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .layoutWeight(1)
+                          }
+                          .width('100%')
+                          .alignItems(VerticalAlign.Center)
+                        })
+                        .key((step: SideQuestionStepDto, stepIndex: number): string =>
+                          step.step_id.length > 0 ? step.step_id : `step_${stepIndex}`
                         )
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .width('100%')
-                    }, (step: SideQuestionStepDto): string => `${step.step_id}:${step.status}:${step.label}`)
+                    }
+                    .width('100%')
+                    .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                   }
-                  .width('100%')
-                  .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-                }
 
-                if (entry.error.length > 0) {
-                  Text(entry.error)
-                    .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+                  if (ri.item.error.length > 0) {
+                    Text(ri.item.error)
+                      .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+                      .width('100%')
+                      .padding(OrbitTokens.SPACE_SM)
+                      .backgroundColor(this.store.palette.statusDangerSoft)
+                      .borderRadius(OrbitTokens.RADIUS_MD)
+                  }
+
+                  if (ri.item.answer.length > 0 || ri.item.streaming) {
+                    Column({ space: OrbitTokens.SPACE_XS }) {
+                      if (ri.item.streaming && ri.item.answer.length === 0) {
+                        Row({ space: OrbitTokens.SPACE_XS }) {
+                          OrbitSpinner({ spinnerSize: 12, tone: 'secondary' })
+                          Text($r('app.string.sideQuestion_thinkingLabel'))
+                            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                        }
+                      } else {
+                        Text(ri.item.answer)
+                          .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
+                          .copyOption(CopyOptions.LocalDevice)
+                          .width('100%')
+                      }
+                    }
+                    .width('100%')
+                    .padding(OrbitTokens.SPACE_MD)
+                    .backgroundColor(this.store.palette.listCard)
+                    .borderRadius(OrbitTokens.RADIUS_MD)
+                  }
+
+                  if (ri.item.writeBlocks.length > 0) {
+                    Column({ space: OrbitTokens.SPACE_SM }) {
+                      Text(ri.item.writeBlocks.join(' · '))
+                        .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
+                        .width('100%')
+                      Button($r('app.string.sideQuestion_promoteToEdit'), {
+                        type: ButtonType.Capsule,
+                        stateEffect: true
+                      })
+                        .attributeModifier(
+                          orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard)
+                        )
+                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .padding({
+                          left: OrbitTokens.SPACE_MD,
+                          right: OrbitTokens.SPACE_MD,
+                          top: OrbitTokens.SPACE_XS,
+                          bottom: OrbitTokens.SPACE_XS
+                        })
+                        .onClick((): void => {
+                          this.store.promoteScopedSideQuestionToSession(this.effectiveScopeKey, false);
+                          this.store.triggerHapticPreset('selection');
+                        })
+                    }
                     .width('100%')
                     .padding(OrbitTokens.SPACE_SM)
-                    .backgroundColor(this.store.palette.statusDangerSoft)
+                    .backgroundColor(this.store.palette.statusWarningSoft)
                     .borderRadius(OrbitTokens.RADIUS_MD)
-                }
-
-                if (entry.answer.length > 0 || entry.streaming) {
-                  Column({ space: OrbitTokens.SPACE_XS }) {
-                    if (entry.streaming && entry.answer.length === 0) {
-                      Row({ space: OrbitTokens.SPACE_XS }) {
-                        OrbitSpinner({ spinnerSize: 12, tone: 'secondary' })
-                        Text($r('app.string.sideQuestion_thinkingLabel'))
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                      }
-                    } else {
-                      Text(entry.answer)
-                        .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
-                        .copyOption(CopyOptions.LocalDevice)
-                        .width('100%')
-                    }
+                    .alignItems(HorizontalAlign.Start)
                   }
-                  .width('100%')
-                  .padding(OrbitTokens.SPACE_MD)
-                  .backgroundColor(this.store.palette.listCard)
-                  .borderRadius(OrbitTokens.RADIUS_MD)
-                }
 
-                if (entry.writeBlocks.length > 0) {
-                  Column({ space: 6 }) {
-                    Text(entry.writeBlocks.join(' · '))
-                      .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
+                  if (ri.item.cancelled) {
+                    Text($r('app.string.sideQuestion_stoppedLabel'))
+                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                       .width('100%')
-                    Button($r('app.string.sideQuestion_promoteToEdit'), { type: ButtonType.Capsule, stateEffect: true })
-                      .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard))
-                      .height(26)
-                      .padding({ left: 10, right: 10 })
-                      .onClick(() => {
-                        this.store.promoteScopedSideQuestionToSession(this.effectiveScopeKey, false);
-                      })
                   }
-                  .width('100%')
-                  .padding(OrbitTokens.SPACE_SM)
-                  .backgroundColor(this.store.palette.statusWarningSoft)
-                  .borderRadius(OrbitTokens.RADIUS_MD)
-                  .alignItems(HorizontalAlign.Start)
                 }
-
-                if (entry.cancelled) {
-                  Text($r('app.string.sideQuestion_stoppedLabel'))
-                    .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                    .width('100%')
-                }
-              }
-              .width('100%')
-            }, (entry: OrbitSideQuestionEntryItem): string =>
-              `${entry.id}:${entry.answer.length}:${entry.steps.length}:${entry.writeBlocks.length}:${entry.streaming ? 1 : 0}:${entry.cancelled ? 1 : 0}:${entry.error.length}`
-            )
+                .width('100%')
+              })
+              .key((entry: OrbitSideQuestionEntryItem, index: number): string =>
+                entry.id.length > 0 ? entry.id : `entry_${index}`
+              )
           }
         }
         .width('100%')
@@ -277,6 +420,17 @@ export struct OrbitScopedSideQuestionTabView {
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.None)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .onWillScroll(
+        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (
+            isUserInitiatedScrollSource(scrollSource) &&
+            Math.abs(yOffset) > 1 &&
+            this.store.keyboardHeightVp > 0
+          ) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
 
       Row({ space: OrbitTokens.SPACE_XS }) {
         TextInput({ placeholder: $r('app.string.side_question_input_placeholder'), text: this.sideState.draft })
@@ -311,23 +465,29 @@ export struct OrbitScopedSideQuestionTabView {
           })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_arrow_up'),
-            iconSize: 15,
-            iconColor: this.sideState.draft.trim().length > 0
-              ? this.store.palette.onAccent
-              : this.store.palette.fgMuted
-          })
+          SymbolGlyph($r('sys.symbol.arrow_up'))
+            .fontSize(OrbitTokens.MENU_SYMBOL_SIZE)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontWeight(FontWeight.Medium)
+            .fontColor([
+              this.canSubmitQuestion
+                ? this.store.palette.onAccent
+                : this.store.palette.fgMuted
+            ])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
-        .width(40)
-        .height(40)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
+        .enabled(this.canSubmitQuestion)
         .backgroundColor(
-          this.sideState.draft.trim().length > 0
+          this.canSubmitQuestion
             ? this.store.palette.accentPrimaryFill
             : this.store.palette.subtleSurface
         )
-        .onClick(() => {
+        .accessibilityText($r('app.string.action_send'))
+        .onClick((): void => {
           this.submitQuestion();
         })
       }
@@ -335,7 +495,9 @@ export struct OrbitScopedSideQuestionTabView {
       .padding({
         left: OrbitTokens.SPACE_MD,
         right: OrbitTokens.SPACE_MD,
-        bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_SM
+          : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
       })
       .alignItems(VerticalAlign.Center)
     }

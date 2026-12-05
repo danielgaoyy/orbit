@@ -3,10 +3,13 @@ import {
   formatCompactRelativeTime
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
+  OrbitSearchIconModifier,
+  OrbitSurfaceModifier,
   OrbitTokens,
-  orbitButtonMeta,
   orbitButtonSubhead,
   orbitSearchIcons,
   orbitTextBody,
@@ -14,19 +17,111 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon, OrbitSheetHeader, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitSheetHeader,
+  OrbitSpinner,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
+} from '../common/OrbitCommonControls';
+
+interface GlobalSearchHitRowVm {
+  key: string;
+  hit: ConversationSearchHitDto;
+  displayTitle: string;
+  relativeTime: string;
+  trimmedSnippet: string;
+}
+
+const LOCAL_SEARCH_DEBOUNCE_MS: number = 180;
 
 @ComponentV2
 export struct GlobalSearchSheet {
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private queryText: string = '';
+
+  private searchDebounceTimerId: number = -1;
+  private readonly searchIconsMod: OrbitSearchIconModifier = orbitSearchIcons(ORBIT_COLOR);
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToAppear(): void {
     this.queryText = this.store.globalSearchQuery;
   }
 
-  private hitKey(hit: ConversationSearchHitDto, idx: number): string {
-    return `${hit.host_id}_${hit.agent_id}_${hit.seq}_${idx}`;
+  aboutToDisappear(): void {
+    this.clearSearchDebounce();
+    this.store.shellStore.setTextInputFocused(false);
+  }
+
+  private clearSearchDebounce(): void {
+    if (this.searchDebounceTimerId !== -1) {
+      clearTimeout(this.searchDebounceTimerId);
+      this.searchDebounceTimerId = -1;
+    }
+  }
+
+  private resetRemoteSearchIndicators(): void {
+    this.store.globalSearchBusy = false;
+    this.store.globalSearchRemoteQueried = 0;
+    this.store.globalSearchRemoteFailed = 0;
+  }
+
+  private handleQueryChange(val: string): void {
+    if (val === this.queryText && val === this.store.globalSearchQuery) {
+      return;
+    }
+    this.queryText = val;
+    this.clearSearchDebounce();
+    if (val.trim().length === 0) {
+      this.store.runLocalGlobalSearch(val);
+      return;
+    }
+    if (
+      this.store.globalSearchBusy ||
+      this.store.globalSearchRemoteQueried > 0 ||
+      this.store.globalSearchRemoteFailed > 0
+    ) {
+      this.resetRemoteSearchIndicators();
+    }
+    this.searchDebounceTimerId = setTimeout((): void => {
+      this.searchDebounceTimerId = -1;
+      this.store.runLocalGlobalSearch(val);
+      this.resetRemoteSearchIndicators();
+    }, LOCAL_SEARCH_DEBOUNCE_MS);
+  }
+
+  private triggerRemoteSearch(query: string): void {
+    this.clearSearchDebounce();
+    dismissHarmonyKeyboard(this.getUIContext());
+    this.queryText = query;
+    void this.store.runRemoteGlobalSearch(query);
+  }
+
+  @Computed
+  get cardSurfaceMod(): OrbitSurfaceModifier {
+    return OrbitTheme.raisedCard(this.store.palette);
+  }
+
+  @Computed
+  get searchHitRows(): GlobalSearchHitRowVm[] {
+    const hits = this.store.globalSearchHits;
+    const seen: Map<string, number> = new Map<string, number>();
+    const out: GlobalSearchHitRowVm[] = [];
+    for (let i = 0; i < hits.length; i++) {
+      const hit = hits[i];
+      const baseKey = `${hit.host_id}:${hit.agent_id}:${hit.seq}:${hit.turn_id ?? ''}:${hit.role}`;
+      const dupCount = seen.get(baseKey) ?? 0;
+      seen.set(baseKey, dupCount + 1);
+      const trimmedTitle = hit.title.trim();
+      out.push({
+        key: dupCount === 0 ? baseKey : `${baseKey}#${dupCount}`,
+        hit: hit,
+        displayTitle: trimmedTitle.length > 0 ? trimmedTitle : hit.project_name,
+        relativeTime: hit.updated_at_rfc3339.length > 0
+          ? formatCompactRelativeTime(hit.updated_at_rfc3339)
+          : '',
+        trimmedSnippet: hit.snippet.trim()
+      });
+    }
+    return out;
   }
 
   build() {
@@ -36,30 +131,36 @@ export struct GlobalSearchSheet {
         subtitle: this.store.globalSearchRemoteQueried > 0
           ? $r('app.string.search_subtitle_hits', this.store.globalSearchHits.length, this.store.globalSearchRemoteQueried)
           : $r('app.string.search_subtitle_hosts', this.store.hosts.length),
-        onClose: () => {
+        onClose: (): void => {
+          this.clearSearchDebounce();
+          this.store.shellStore.setTextInputFocused(false);
+          dismissHarmonyKeyboard(this.getUIContext());
           this.store.showGlobalSearchSheet = false;
         }
       })
 
       Column({ space: OrbitTokens.SPACE_SM }) {
         Search({ value: this.queryText, placeholder: $r('app.string.search_placeholder') })
-          .attributeModifier(orbitSearchIcons(this.store.palette))
+          .attributeModifier(this.searchIconsMod)
           .width('100%')
-          .height(OrbitTokens.HIT_MIN)
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
           .backgroundColor(this.store.palette.listCard)
           .placeholderColor(this.store.palette.fgMuted)
           .fontColor(this.store.palette.fgPrimary)
           .textFont({ size: OrbitTokens.FONT_SUBHEAD })
           .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-          .onChange((val: string) => {
-            this.queryText = val;
-            this.store.runLocalGlobalSearch(val);
+          .onFocus((): void => {
+            this.store.shellStore.setTextInputFocused(true);
           })
-          .onSubmit((val: string) => {
-            dismissHarmonyKeyboard(this.getUIContext());
-            this.queryText = val;
-            this.store.runRemoteGlobalSearch(val);
+          .onBlur((): void => {
+            this.store.shellStore.setTextInputFocused(false);
+          })
+          .onChange((val: string): void => {
+            this.handleQueryChange(val);
+          })
+          .onSubmit((val: string): void => {
+            this.triggerRemoteSearch(val);
           })
 
         Row({ space: OrbitTokens.SPACE_SM }) {
@@ -67,12 +168,18 @@ export struct GlobalSearchSheet {
             .attributeModifier(
               orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
             )
-            .height(OrbitTokens.HIT_COMPACT)
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_SM,
+              bottom: OrbitTokens.SPACE_SM
+            })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .flexShrink(0)
             .enabled(!this.store.globalSearchBusy && this.queryText.trim().length > 0)
-            .onClick(() => {
-              dismissHarmonyKeyboard(this.getUIContext());
-              this.store.runRemoteGlobalSearch(this.queryText);
+            .onClick((): void => {
+              this.triggerRemoteSearch(this.queryText);
             })
 
           if (this.store.globalSearchBusy) {
@@ -87,91 +194,133 @@ export struct GlobalSearchSheet {
           if (this.store.globalSearchRemoteFailed > 0) {
             Text($r('app.string.search_hosts_unreachable', this.store.globalSearchRemoteFailed))
               .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
           }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
         if (this.queryText.trim().length === 0) {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Blank()
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_search'),
-              iconSize: 26,
-              iconColor: this.store.palette.fgMuted
-            })
-            Text($r('app.string.search_empty_hint'))
-              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
-              .textAlign(TextAlign.Center)
-            Blank()
+          Scroll() {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                .fontSize(28)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([this.store.palette.fgMuted])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              Text($r('app.string.search_empty_hint'))
+                .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+                .textAlign(TextAlign.Center)
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
           }
           .width('100%')
           .layoutWeight(1)
-          .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-          .alignItems(HorizontalAlign.Center)
-        } else if (this.store.globalSearchHits.length === 0 && !this.store.globalSearchBusy) {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Blank()
-            Text($r('app.string.search_no_results'))
-              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
-            Blank()
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+        } else if (this.searchHitRows.length === 0 && !this.store.globalSearchBusy) {
+          Scroll() {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                .fontSize(28)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([this.store.palette.fgMuted])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              Text($r('app.string.search_no_results'))
+                .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+                .textAlign(TextAlign.Center)
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
           }
           .width('100%')
           .layoutWeight(1)
-          .alignItems(HorizontalAlign.Center)
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         } else {
           List({ space: OrbitTokens.SPACE_SM }) {
-            ForEach(
-              this.store.globalSearchHits,
-              (hit: ConversationSearchHitDto) => {
+            Repeat<GlobalSearchHitRowVm>(this.searchHitRows)
+              .each((ri: RepeatItem<GlobalSearchHitRowVm>): void => {
                 ListItem() {
                   Button({ type: ButtonType.Normal, stateEffect: true }) {
                     Column({ space: OrbitTokens.SPACE_XS }) {
                       Row({ space: OrbitTokens.SPACE_XS }) {
-                        Text(hit.title.trim().length > 0 ? hit.title.trim() : hit.project_name)
+                        Text(ri.item.displayTitle)
                           .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
                           .layoutWeight(1)
 
-                        if (hit.updated_at_rfc3339.length > 0) {
-                          Text(formatCompactRelativeTime(hit.updated_at_rfc3339))
+                        if (ri.item.relativeTime.length > 0) {
+                          Text(ri.item.relativeTime)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .fontFeature('"tnum" 1')
+                            .maxLines(1)
+                            .flexShrink(0)
                         }
                       }
                       .width('100%')
+                      .alignItems(VerticalAlign.Center)
 
-                      Row({ space: 6 }) {
-                        Text(hit.host_name)
+                      Row({ space: OrbitTokens.SPACE_XS }) {
+                        Text(ri.item.hit.host_name)
                           .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .ellipsisMode(EllipsisMode.CENTER)
+                          .constraintSize({ maxWidth: 120 })
+                          .flexShrink(1)
                           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                           .backgroundColor(this.store.palette.subtleSurface)
                           .borderRadius(OrbitTokens.RADIUS_XS)
 
-                        if (hit.project_name.length > 0) {
-                          Text(hit.project_name)
+                        if (ri.item.hit.project_name.length > 0) {
+                          Text(ri.item.hit.project_name)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .ellipsisMode(EllipsisMode.CENTER)
+                            .layoutWeight(1)
+                        } else {
+                          Blank()
                         }
 
-                        if (hit.is_remote) {
+                        if (ri.item.hit.is_remote) {
                           Text($r('app.string.search_badge_remote'))
                             .attributeModifier(orbitTextMeta(this.store.palette.statusRelay, FontWeight.Medium))
+                            .maxLines(1)
+                            .flexShrink(0)
                             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                             .backgroundColor(this.store.palette.statusRelaySoft)
                             .borderRadius(OrbitTokens.RADIUS_XS)
                         }
 
-                        if (hit.is_unloaded) {
+                        if (ri.item.hit.is_unloaded) {
                           Text($r('app.string.search_badge_earlier_history'))
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .maxLines(1)
+                            .flexShrink(0)
                         }
                       }
                       .width('100%')
+                      .alignItems(VerticalAlign.Center)
 
-                      if (hit.snippet.trim().length > 0) {
-                        Text(hit.snippet.trim())
+                      if (ri.item.trimmedSnippet.length > 0) {
+                        Text(ri.item.trimmedSnippet)
                           .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                           .maxLines(3)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -183,22 +332,33 @@ export struct GlobalSearchSheet {
                   }
                   .width('100%')
                   .padding(OrbitTokens.SPACE_MD)
-                  .borderRadius(OrbitTokens.RADIUS_MD)
-                  .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
-                  .onClick(() => {
+                  .borderRadius(OrbitTokens.RADIUS_LG)
+                  .attributeModifier(this.cardSurfaceMod)
+                  .accessibilityGroup(true)
+                  .onClick((): void => {
+                    this.clearSearchDebounce();
+                    this.store.shellStore.setTextInputFocused(false);
                     dismissHarmonyKeyboard(this.getUIContext());
-                    this.store.jumpToSearchHit(hit);
+                    this.store.jumpToSearchHit(ri.item.hit);
                   })
                 }
-              },
-              (hit: ConversationSearchHitDto, idx: number) => this.hitKey(hit, idx)
-            )
+              })
+              .key((row: GlobalSearchHitRowVm): string => row.key)
+              .virtualScroll({ totalCount: this.searchHitRows.length })
           }
           .width('100%')
           .layoutWeight(1)
+          .cachedCount(8)
           .scrollBar(BarState.Auto)
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          .onWillScroll(
+            (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+              if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+                dismissHarmonyKeyboard(this.getUIContext());
+              }
+            }
+          )
         }
       }
       .width('100%')
@@ -207,7 +367,9 @@ export struct GlobalSearchSheet {
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_SM,
-        bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_MD
+          : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
       })
     }
     .width('100%')

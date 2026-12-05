@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Context Occupancy Thresholds & Formatting (H-29)
+// MARK: - Context Occupancy Thresholds & Formatting (H-29 / Parity-6)
 
 public enum OrbitContextOccupancyLevel: Equatable, Sendable {
     case normal
@@ -8,30 +8,21 @@ public enum OrbitContextOccupancyLevel: Equatable, Sendable {
     case critical
 
     /// Warning (amber) at >= 70%, critical (danger red) at >= 90%, evaluated on raw float percent.
-    public static let warningThreshold: Double = 70.0
-    public static let criticalThreshold: Double = 90.0
+    public static let warningThreshold: Double = OrbitContextOccupancyLogic.warningThreshold
+    public static let criticalThreshold: Double = OrbitContextOccupancyLogic.criticalThreshold
 
     public static func resolve(rawPercent: Double) -> OrbitContextOccupancyLevel {
-        guard rawPercent.isFinite else { return .normal }
-        if rawPercent >= criticalThreshold {
-            return .critical
+        switch OrbitContextOccupancyLogic.tier(forPercent: rawPercent) {
+        case .critical: return .critical
+        case .warning: return .warning
+        case .normal: return .normal
         }
-        if rawPercent >= warningThreshold {
-            return .warning
-        }
-        return .normal
     }
 }
 
 public enum OrbitContextOccupancyFormatter {
     public static func formatCompactTokens(_ tokens: UInt64) -> String {
-        if tokens >= 1_000_000 {
-            return String(format: "%.2fM", Double(tokens) / 1_000_000.0)
-        }
-        if tokens >= 1_000 {
-            return String(format: "%.1fk", Double(tokens) / 1_000.0)
-        }
-        return "\(tokens)"
+        OrbitContextOccupancyLogic.formatTokenCount(tokens)
     }
 
     public static func localizedSegmentLabel(category: String, fallbackLabel: String) -> String {
@@ -70,512 +61,846 @@ public enum OrbitContextOccupancyFormatter {
         case "tool_outputs":
             return 0.30
         case "reasoning":
-            return 0.20
+            return 0.26
         default:
-            return 0.34
+            return 0.36
         }
     }
 }
 
-// MARK: - Context Occupancy Pill & Breakdown Popover (H-29)
+// MARK: - Header More Menu Label (Parity-6 — Zero Header Badge Dot)
 
-/// Compact circular progress ring + percentage pill in the Composer bottom bar.
-/// Tapping opens a clean breakdown popover displaying `totalUsedTokens / contextWindowTokens`,
-/// per-`FfiContextSegment` bars, and a one-tap `Compact Context` CTA.
-struct ContextOccupancyPillView: View {
-    private static let runningPollIntervalNs: UInt64 = 20_000_000_000
-
-    @ObservedObject var store: OrbitIosStore
+/// Concise native `Menu` button label for the `•••` header menu's top Context Window section.
+/// Applies semantic warning/critical palette tinting solely inside the menu icon when occupancy
+/// crosses 70% / 90%; never adds a badge dot to the header `•••` trigger button.
+struct OrbitContextOccupancyMenuLabel: View {
+    let breakdown: FfiContextOccupancyBreakdown?
 
     @Environment(\.orbitPalette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var breakdown: FfiContextOccupancyBreakdown? = nil
-    @State private var breakdownHostId: String? = nil
-    @State private var breakdownAgentId: String? = nil
-    @State private var loadFailed: Bool = false
-    @State private var isPopoverPresented: Bool = false
-    @State private var isCompacting: Bool = false
-    @State private var requestGeneration: UInt64 = 0
-
-    private var activeScopeId: String {
-        guard !store.isDraftNewSession,
-              !store.isActiveAgentPersonalAgent,
-              let hid = store.selectedHostId, !hid.isEmpty,
-              let aid = store.selectedAgentId, !aid.isEmpty,
-              !aid.hasPrefix("opt_") else {
-            return ""
-        }
-        return "\(hid)::\(aid)"
-    }
-
-    private var refreshTriggerKey: String {
-        guard !activeScopeId.isEmpty else { return "" }
-        let busyFlag = store.isActiveAgentTurnBusy ? "1" : "0"
-        return "\(activeScopeId)|\(store.selectedModel ?? "")|\(busyFlag)"
-    }
-
-    private var activeBreakdown: FfiContextOccupancyBreakdown? {
-        guard let breakdown,
-              breakdownHostId == store.selectedHostId,
-              breakdownAgentId == store.selectedAgentId,
-              breakdown.contextWindowTokens > 0 else {
-            return nil
-        }
+    private var validBreakdown: FfiContextOccupancyBreakdown? {
+        guard let breakdown, breakdown.contextWindowTokens > 0 else { return nil }
         return breakdown
     }
 
-    private var clampedPercent: Double {
-        guard let occ = activeBreakdown, occ.occupancyPercent.isFinite else { return 0 }
-        return min(100.0, max(0.0, occ.occupancyPercent))
-    }
+    @ViewBuilder
+    var body: some View {
+        if let occ = validBreakdown {
+            let percent = OrbitContextOccupancyLogic.clampedPercent(occ.occupancyPercent)
+            let usedText = OrbitContextOccupancyLogic.formatTokenCount(occ.totalUsedTokens)
+            let totalText = OrbitContextOccupancyLogic.formatTokenCount(occ.contextWindowTokens)
+            let tier = OrbitContextOccupancyLogic.tier(forPercent: occ.occupancyPercent)
+            let symbol = OrbitContextOccupancyLogic.symbolName(forPercent: occ.occupancyPercent)
 
-    private var roundedPercent: Int {
-        Int(clampedPercent.rounded())
-    }
-
-    private var level: OrbitContextOccupancyLevel {
-        guard let occ = activeBreakdown else { return .normal }
-        switch occ.level {
-        case .critical: return .critical
-        case .warning: return .warning
-        case .normal: return .normal
+            Text("\(OrbitL10n.tr("Context Window")) · \(percent)%")
+                .monospacedDigit()
+            Text("\(usedText) / \(totalText)")
+                .monospacedDigit()
+            menuGaugeIcon(systemName: symbol, tier: tier)
+        } else {
+            Label(OrbitL10n.tr("Context Window"), systemImage: "gauge")
         }
     }
 
-    private var toneForeground: Color {
-        switch level {
+    @ViewBuilder
+    private func menuGaugeIcon(systemName: String, tier: OrbitOccupancyTier) -> some View {
+        switch tier {
         case .critical:
-            return palette.danger
+            Image(systemName: systemName)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(palette.danger, palette.danger)
         case .warning:
-            return palette.warning
+            Image(systemName: systemName)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(palette.warning, palette.warning)
         case .normal:
-            return isPopoverPresented ? palette.fgPrimary : palette.fgMuted
+            Image(systemName: systemName)
         }
     }
+}
 
-    private var tonePillBackground: Color {
-        switch level {
-        case .critical:
-            return palette.danger.opacity(0.14)
-        case .warning:
-            return palette.warning.opacity(0.14)
-        case .normal:
-            return isPopoverPresented ? palette.activeRowFill : palette.subtleFill
+// MARK: - Native Context Occupancy Detail Sheet (Parity-6 — Strictly On-Demand, Zero Polling)
+
+private struct IndexedContextSegment: Identifiable {
+    let id: String
+    let category: String
+    let label: String
+    let tokens: UInt64
+    let safePercent: Double
+    let isFree: Bool
+}
+
+/// Native `.insetGrouped` detail sheet displaying context window occupancy, model name,
+/// per-category token breakdown (including Free space), and one-tap Compact Context.
+/// Fetches strictly on-demand (sheet open, pull-to-refresh, Refresh button, post-compact)
+/// with zero background polling timers and automatic task cancellation on dismiss.
+struct ContextOccupancyDetailSheet: View {
+    @ObservedObject var store: OrbitIosStore
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var localBreakdown: FfiContextOccupancyBreakdown? = nil
+    @State private var localScopeKey: String = ""
+    @State private var isLoading: Bool = false
+    @State private var loadError: String? = nil
+    @State private var isCompacting: Bool = false
+    @State private var requestGeneration: UInt64 = 0
+    @State private var compactGeneration: UInt64 = 0
+    @State private var manualFetchTask: Task<Void, Never>? = nil
+    @State private var compactTask: Task<Void, Never>? = nil
+
+    private var activeScope: (hostId: String, agentId: String)? {
+        guard !store.isDraftNewSession,
+              !store.isActiveAgentPersonalAgent,
+              let hid = store.selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !hid.isEmpty,
+              let aid = store.selectedAgentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !aid.isEmpty,
+              !aid.hasPrefix("opt_") else {
+            return nil
         }
+        return (hid, aid)
+    }
+
+    private var scopeKey: String {
+        guard let scope = activeScope else { return "" }
+        return "\(scope.hostId)::\(scope.agentId)"
+    }
+
+    private var activeBreakdown: FfiContextOccupancyBreakdown? {
+        guard let scope = activeScope else { return nil }
+        if let local = localBreakdown,
+           localScopeKey == scopeKey,
+           local.contextWindowTokens > 0,
+           local.agentId.isEmpty || local.agentId == scope.agentId {
+            return local
+        }
+        if let cached = store.activeContextOccupancy,
+           cached.contextWindowTokens > 0,
+           cached.agentId.isEmpty || cached.agentId == scope.agentId {
+            return cached
+        }
+        return nil
     }
 
     var body: some View {
-        Group {
-            if !activeScopeId.isEmpty {
+        NavigationStack {
+            List {
                 if let occ = activeBreakdown {
-                    occupancyPillButton(for: occ)
-                } else if loadFailed {
-                    loadFailedButton
+                    summarySection(for: occ)
+                    breakdownSection(for: occ)
+                    actionsSection(for: occ)
+                } else {
+                    emptyOrLoadingSection
                 }
             }
-        }
-        .onChange(of: activeScopeId) { nextScope in
-            if nextScope.isEmpty {
-                requestGeneration &+= 1
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(palette.groupedCanvas.ignoresSafeArea())
+            .refreshable {
+                guard let scope = activeScope else { return }
+                await performFetch(
+                    hostId: scope.hostId,
+                    agentId: scope.agentId,
+                    showToastOnError: true
+                )
             }
-            breakdown = nil
-            breakdownHostId = nil
-            breakdownAgentId = nil
-            loadFailed = false
-            isPopoverPresented = false
-            isCompacting = false
-        }
-        .task(id: refreshTriggerKey) {
-            guard !refreshTriggerKey.isEmpty else { return }
-            await performFetch()
-        }
-        .task(id: (store.isActiveAgentTurnBusy && !activeScopeId.isEmpty) ? activeScopeId : "") {
-            guard store.isActiveAgentTurnBusy, !activeScopeId.isEmpty else { return }
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(nanoseconds: Self.runningPollIntervalNs)
-                } catch {
-                    break
-                }
-                guard !Task.isCancelled, store.isActiveAgentTurnBusy, !activeScopeId.isEmpty else {
-                    break
-                }
-                await performFetch()
-            }
-        }
-    }
-
-    // MARK: - Trigger Pill (32pt visual height inside 44pt touch target)
-
-    private func occupancyPillButton(for occ: FfiContextOccupancyBreakdown) -> some View {
-        let fraction = CGFloat(clampedPercent / 100.0)
-        return Button {
-            store.composerState.requestBlur()
-            store.hapticLight()
-            isPopoverPresented.toggle()
-            if isPopoverPresented {
-                triggerFetch()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                ZStack {
-                    Circle()
-                        .stroke(toneForeground.opacity(0.22), lineWidth: 1.75)
-                    Circle()
-                        .trim(from: 0, to: max(0.02, fraction))
-                        .stroke(
-                            toneForeground,
-                            style: StrokeStyle(lineWidth: 1.75, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(-90))
-                        .animation(reduceMotion ? nil : OrbitMotion.ui, value: fraction)
-                }
-                .frame(width: 13.5, height: 13.5)
-
-                Text("\(roundedPercent)%")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(toneForeground)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 32)
-            .background(tonePillBackground, in: Capsule())
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(OrbitL10n.fmt("Context window %d%% used", roundedPercent))
-        .orbitCompactPopover(
-            isPresented: $isPopoverPresented,
-            arrowEdge: .bottom,
-            palette: palette
-        ) {
-            breakdownPopoverContent(for: occ)
-        }
-    }
-
-    private var loadFailedButton: some View {
-        Button {
-            store.composerState.requestBlur()
-            store.hapticLight()
-            isPopoverPresented.toggle()
-            if isPopoverPresented {
-                triggerFetch()
-            }
-        } label: {
-            Image(systemName: "exclamationmark.circle")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(palette.fgMuted)
-                .frame(width: 32, height: 32)
-                .frame(width: 40, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(OrbitL10n.tr("Couldn't load context usage"))
-        .orbitCompactPopover(
-            isPresented: $isPopoverPresented,
-            arrowEdge: .bottom,
-            palette: palette
-        ) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                Text(OrbitL10n.tr("Couldn't load context usage"))
-                    .font(OrbitTypography.subhead(.regular))
-                    .foregroundStyle(palette.fgSecondary)
-
-                Button {
-                    loadFailed = false
-                    triggerFetch()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(OrbitL10n.tr("Retry"))
-                            .font(OrbitTypography.meta(.semibold))
+            .navigationTitle(OrbitL10n.tr("Context Window"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        triggerManualRefresh()
+                    } label: {
+                        if isLoading {
+                            OrbitSpinnerRingView(color: palette.fgSecondary, size: 15)
+                                .frame(width: 20, height: 20)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
                     .foregroundStyle(palette.fgPrimary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 32)
-                    .background(palette.subtleFill, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.75))
+                    .disabled(activeScope == nil || isLoading || isCompacting)
+                    .accessibilityLabel(OrbitL10n.tr("Refresh"))
                 }
-                .buttonStyle(.plain)
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(OrbitL10n.tr("Done")) {
+                        dismiss()
+                    }
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.primary)
+                }
             }
-            .padding(OrbitSpacing.md)
-            .frame(width: 228)
+        }
+        .environment(\.orbitPalette, palette)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .onDisappear {
+            cancelInFlightTasks()
+            isLoading = false
+            isCompacting = false
+        }
+        .task(id: scopeKey) {
+            cancelInFlightTasks()
+            isCompacting = false
+            loadError = nil
+            guard let scope = activeScope else {
+                localBreakdown = nil
+                localScopeKey = ""
+                isLoading = false
+                return
+            }
+            if localScopeKey != scopeKey {
+                localBreakdown = nil
+                localScopeKey = ""
+            }
+            // Strictly one-shot on-demand fetch; auto-cancelled on sheet dismiss or scope change.
+            await performFetch(
+                hostId: scope.hostId,
+                agentId: scope.agentId,
+                showToastOnError: false
+            )
         }
     }
 
-    // MARK: - Breakdown Popover Content
+    // MARK: - Summary Section
 
-    private func breakdownPopoverContent(for occ: FfiContextOccupancyBreakdown) -> some View {
-        let visibleSegments = occ.segments.filter { $0.category != "free" && $0.tokens > 0 }
+    private func summarySection(for occ: FfiContextOccupancyBreakdown) -> some View {
+        let tier = OrbitContextOccupancyLogic.tier(forPercent: occ.occupancyPercent)
+        let safePercent = Self.sanitizePercent(occ.occupancyPercent)
+        let roundedPercent = OrbitContextOccupancyLogic.clampedPercent(occ.occupancyPercent)
+        let usedSegments = Self.buildUsedSegments(from: occ.segments)
         let remainingTokens = occ.contextWindowTokens > occ.totalUsedTokens
             ? (occ.contextWindowTokens - occ.totalUsedTokens)
             : 0
         let formattedPercent: String = {
-            if clampedPercent >= 10 || clampedPercent == 0 {
-                return "\(roundedPercent)%"
+            if safePercent > 0 && safePercent < 10 {
+                return String(format: "%.1f%%", locale: Self.posixLocale, safePercent)
             }
-            return String(format: "%.1f%%", clampedPercent)
+            return "\(roundedPercent)%"
         }()
-        let headerPercentColor: Color = {
-            switch level {
-            case .critical: return palette.danger
-            case .warning: return palette.warning
-            case .normal: return palette.fgPrimary
-            }
-        }()
+        let modelName = resolvedModelName(for: occ)
+        let usedText = OrbitContextOccupancyLogic.formatTokenCount(occ.totalUsedTokens)
+        let totalText = OrbitContextOccupancyLogic.formatTokenCount(occ.contextWindowTokens)
+        let remainingText = OrbitContextOccupancyLogic.formatTokenCount(remainingTokens)
 
-        return VStack(alignment: .leading, spacing: OrbitSpacing.sm + 2) {
-            // Header row
-            HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.sm) {
-                Text(OrbitL10n.tr("Context window"))
-                    .font(OrbitTypography.subhead(.semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(1)
+        return Section {
+            VStack(alignment: .leading, spacing: OrbitSpacing.md) {
+                HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.sm) {
+                    Text(formattedPercent)
+                        .font(.system(size: 28, weight: .semibold, design: .default).monospacedDigit())
+                        .foregroundStyle(headlineColor(for: tier))
+                        .lineLimit(1)
+                        .fixedSize()
 
-                Spacer(minLength: 4)
+                    Spacer(minLength: OrbitSpacing.sm)
 
-                Text(formattedPercent)
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(headerPercentColor)
-                    .fixedSize()
-            }
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("\(usedText) / \(totalText)")
+                            .font(OrbitTypography.code(.medium).monospacedDigit())
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .fixedSize()
 
-            // Stacked multi-segment progress bar + token scale
-            VStack(alignment: .leading, spacing: 5) {
-                GeometryReader { geo in
-                    let totalWidth = max(1, geo.size.width)
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(palette.recessed)
-
-                        if !visibleSegments.isEmpty {
-                            HStack(spacing: 1.5) {
-                                ForEach(visibleSegments, id: \.self) { seg in
-                                    let segFraction = max(0.01, min(1.0, seg.percent / 100.0))
-                                    Rectangle()
-                                        .fill(segmentTint(for: seg.category))
-                                        .frame(width: max(2, totalWidth * CGFloat(segFraction)))
-                                }
-                            }
-                            .frame(maxWidth: totalWidth, alignment: .leading)
-                            .clipShape(Capsule())
-                        } else {
-                            Capsule()
-                                .fill(headerPercentColor)
-                                .frame(width: max(2, totalWidth * CGFloat(clampedPercent / 100.0)))
-                        }
+                        Text(OrbitL10n.fmt("%@ left", remainingText))
+                            .font(OrbitTypography.meta(.regular).monospacedDigit())
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                 }
-                .frame(height: 5)
 
-                HStack(spacing: OrbitSpacing.xs) {
-                    Text("\(OrbitContextOccupancyFormatter.formatCompactTokens(occ.totalUsedTokens)) / \(OrbitContextOccupancyFormatter.formatCompactTokens(occ.contextWindowTokens))")
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced).monospacedDigit())
+                stackedProgressBar(
+                    segments: usedSegments,
+                    totalSafePercent: safePercent,
+                    tier: tier
+                )
+            }
+            .padding(.vertical, OrbitSpacing.sm)
+            .listRowBackground(palette.elevated)
+            .listRowSeparatorTint(palette.hairline)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(OrbitL10n.fmt("Context window %d%% used", roundedPercent))
+            .accessibilityValue("\(usedText) / \(totalText), \(OrbitL10n.fmt("%@ left", remainingText))")
+
+            if !modelName.isEmpty {
+                HStack(spacing: OrbitSpacing.md) {
+                    Text(OrbitL10n.tr("Model"))
+                        .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.fgMuted)
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: OrbitSpacing.sm)
 
-                    Text(OrbitL10n.fmt("%@ left", OrbitContextOccupancyFormatter.formatCompactTokens(remainingTokens)))
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(palette.fgMuted)
+                    Text(modelName)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
+                .padding(.vertical, OrbitSpacing.xs)
+                .listRowBackground(palette.elevated)
+                .listRowSeparatorTint(palette.hairline)
+                .accessibilityElement(children: .combine)
             }
-
-            // Per-segment breakdown list with proportional mini-bars
-            if !visibleSegments.isEmpty {
-                OrbitHairline()
-
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(visibleSegments, id: \.self) { seg in
-                        segmentRow(for: seg)
-                    }
-                }
+        } footer: {
+            if let hint = statusHint(for: tier) {
+                Text(hint)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(tier == .critical ? palette.danger : palette.warning)
+                    .padding(.top, OrbitSpacing.xs)
             }
-
-            OrbitHairline()
-
-            // One-tap Compact Context CTA
-            compactContextButton
         }
-        .padding(OrbitSpacing.md)
-        .frame(width: 268)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(OrbitL10n.tr("Context window usage"))
     }
 
-    private func segmentRow(for seg: FfiContextSegment) -> some View {
-        let segPctLabel = seg.percent >= 1.0 ? "\(Int(seg.percent.rounded()))%" : "<1%"
-        let clampedSegFraction = CGFloat(min(1.0, max(0.0, seg.percent / 100.0)))
+    private func stackedProgressBar(
+        segments: [IndexedContextSegment],
+        totalSafePercent: Double,
+        tier: OrbitOccupancyTier
+    ) -> some View {
+        let barSegments = segments.filter { $0.tokens > 0 && $0.safePercent > 0 }
+        let gap: CGFloat = 1.5
 
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(segmentTint(for: seg.category))
-                    .frame(width: 6, height: 6)
+        return GeometryReader { geo in
+            let totalWidth = max(1, geo.size.width)
+            let widths = Self.normalizedSegmentWidths(
+                percents: barSegments.map(\.safePercent),
+                totalWidth: totalWidth,
+                gap: gap
+            )
 
-                Text(OrbitContextOccupancyFormatter.localizedSegmentLabel(category: seg.category, fallbackLabel: seg.label))
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.fgSecondary)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(palette.recessed)
+
+                if !barSegments.isEmpty, widths.count == barSegments.count {
+                    HStack(spacing: gap) {
+                        ForEach(Array(barSegments.enumerated()), id: \.element.id) { index, seg in
+                            let width = widths[index]
+                            if width > 0 {
+                                Rectangle()
+                                    .fill(segmentTint(for: seg.category, tier: tier))
+                                    .frame(width: width)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: totalWidth, alignment: .leading)
+                    .clipShape(Capsule())
+                    .animation(
+                        OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                        value: totalSafePercent
+                    )
+                } else if totalSafePercent > 0 {
+                    Capsule()
+                        .fill(barTint(for: tier))
+                        .frame(width: min(totalWidth, max(2, totalWidth * CGFloat(totalSafePercent / 100.0))))
+                        .animation(
+                            OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                            value: totalSafePercent
+                        )
+                }
+            }
+        }
+        .frame(height: 6)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Breakdown Section
+
+    @ViewBuilder
+    private func breakdownSection(for occ: FfiContextOccupancyBreakdown) -> some View {
+        let tier = OrbitContextOccupancyLogic.tier(forPercent: occ.occupancyPercent)
+        let rows = Self.buildDisplaySegments(for: occ)
+
+        if !rows.isEmpty {
+            Section {
+                ForEach(rows) { seg in
+                    segmentRow(for: seg, tier: tier)
+                        .listRowBackground(palette.elevated)
+                        .listRowSeparatorTint(palette.hairline)
+                }
+            } header: {
+                Text(OrbitL10n.tr("Breakdown"))
+            }
+        }
+    }
+
+    private func segmentRow(for seg: IndexedContextSegment, tier: OrbitOccupancyTier) -> some View {
+        let segPctLabel: String = {
+            if seg.tokens == 0 && seg.safePercent <= 0 {
+                return "0%"
+            }
+            if seg.safePercent >= 1.0 {
+                return "\(Int(seg.safePercent.rounded()))%"
+            }
+            return "<1%"
+        }()
+        let clampedFraction = CGFloat(min(1.0, max(0.0, seg.safePercent / 100.0)))
+        let localizedLabel = OrbitContextOccupancyFormatter.localizedSegmentLabel(
+            category: seg.category,
+            fallbackLabel: seg.label
+        )
+        let tokenText = OrbitContextOccupancyLogic.formatTokenCount(seg.tokens)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: OrbitSpacing.sm) {
+                if seg.isFree {
+                    Circle()
+                        .fill(palette.recessed)
+                        .overlay(Circle().strokeBorder(palette.borderStrong, lineWidth: 1))
+                        .frame(width: 8, height: 8)
+                } else {
+                    Circle()
+                        .fill(segmentTint(for: seg.category, tier: tier))
+                        .frame(width: 8, height: 8)
+                }
+
+                Text(localizedLabel)
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundStyle(seg.isFree ? palette.fgSecondary : palette.fgPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: OrbitSpacing.xs)
 
-                Text(OrbitContextOccupancyFormatter.formatCompactTokens(seg.tokens))
-                    .font(.system(size: 11, weight: .regular, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(palette.fgMuted)
+                Text(tokenText)
+                    .font(OrbitTypography.code(.regular).monospacedDigit())
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
 
                 Text(segPctLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(palette.fgFaint)
-                    .frame(width: 30, alignment: .trailing)
+                    .font(OrbitTypography.code(.medium).monospacedDigit())
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+                    .frame(minWidth: 38, alignment: .trailing)
             }
 
             GeometryReader { geo in
+                let totalWidth = max(1, geo.size.width)
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(palette.recessed)
-                    Capsule()
-                        .fill(segmentTint(for: seg.category))
-                        .frame(width: max(2, geo.size.width * clampedSegFraction))
+
+                    if clampedFraction > 0 {
+                        Capsule()
+                            .fill(seg.isFree ? palette.borderDefault : segmentTint(for: seg.category, tier: tier))
+                            .frame(width: min(totalWidth, max(2, totalWidth * clampedFraction)))
+                    }
                 }
             }
-            .frame(height: 2.5)
+            .frame(height: 3)
+            .accessibilityHidden(true)
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(localizedLabel)
+        .accessibilityValue("\(tokenText), \(segPctLabel)")
+    }
+
+    // MARK: - Actions Section
+
+    private func actionsSection(for occ: FfiContextOccupancyBreakdown) -> some View {
+        let tier = OrbitContextOccupancyLogic.tier(forPercent: occ.occupancyPercent)
+        let actionColor = barTint(for: tier)
+        let isDisabled = isCompacting || activeScope == nil
+
+        return Section {
+            Button {
+                triggerCompactContext()
+            } label: {
+                HStack(spacing: OrbitSpacing.sm) {
+                    if isCompacting {
+                        OrbitSpinnerRingView(color: actionColor, size: 14)
+                    } else {
+                        Image(systemName: "rectangle.compress.vertical")
+                            .font(OrbitTypography.iconSmall)
+                    }
+
+                    Text(isCompacting ? OrbitL10n.tr("Compacting…") : OrbitL10n.tr("Compact Context"))
+                        .font(OrbitTypography.body(.medium))
+
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(actionColor)
+                .opacity(isDisabled && !isCompacting ? 0.5 : 1.0)
+                .padding(.vertical, 6)
+                .frame(minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
+            }
+            .disabled(isDisabled)
+            .listRowInsets(EdgeInsets(top: 0, leading: OrbitSpacing.lg, bottom: 0, trailing: OrbitSpacing.lg))
+            .listRowBackground(palette.elevated)
+            .listRowSeparatorTint(palette.hairline)
         }
     }
 
-    private var compactContextButton: some View {
-        let bgColor: Color = {
-            switch level {
-            case .critical: return palette.danger
-            case .warning: return palette.warning.opacity(0.16)
-            case .normal: return palette.subtleFill
-            }
-        }()
-        let fgColor: Color = {
-            switch level {
-            case .critical: return Color.white
-            case .warning: return palette.warning
-            case .normal: return palette.fgPrimary
-            }
-        }()
+    // MARK: - Empty / Loading / Error State
 
-        return Button {
-            triggerCompactContext()
-        } label: {
-            HStack(spacing: 6) {
-                if isCompacting {
-                    OrbitSpinnerRingView(color: fgColor, size: 12)
-                } else {
-                    Image(systemName: "rectangle.compress.vertical")
-                        .font(.system(size: 12, weight: .semibold))
+    private var emptyOrLoadingSection: some View {
+        Section {
+            if activeScope == nil {
+                VStack(spacing: OrbitSpacing.sm) {
+                    Image(systemName: "gauge")
+                        .font(.system(size: 24, weight: .regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
+
+                    Text(OrbitL10n.tr("No active session"))
+                        .font(OrbitTypography.body(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+
+                    Text(OrbitL10n.tr("Select an active session to inspect context window usage."))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .multilineTextAlignment(.center)
                 }
-                Text(isCompacting ? OrbitL10n.tr("Compacting…") : OrbitL10n.tr("Compact Context"))
-                    .font(OrbitTypography.meta(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, OrbitSpacing.xl)
+                .listRowBackground(palette.elevated)
+            } else if isLoading {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Spacer(minLength: 0)
+                    ProgressView()
+                    Text(OrbitL10n.tr("Loading…"))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, OrbitSpacing.xl)
+                .listRowBackground(palette.elevated)
+            } else if let loadError {
+                VStack(spacing: OrbitSpacing.sm) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 24, weight: .regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
+
+                    Text(OrbitL10n.tr("Couldn't load context usage"))
+                        .font(OrbitTypography.body(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .multilineTextAlignment(.center)
+
+                    if !loadError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(loadError)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, OrbitSpacing.lg)
+                .listRowBackground(palette.elevated)
+                .listRowSeparatorTint(palette.hairline)
+
+                Button {
+                    triggerManualRefresh()
+                } label: {
+                    HStack(spacing: OrbitSpacing.sm) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(OrbitTypography.iconSmall)
+                        Text(OrbitL10n.tr("Retry"))
+                            .font(OrbitTypography.body(.medium))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(palette.primary)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+                }
+                .listRowInsets(EdgeInsets(top: 0, leading: OrbitSpacing.lg, bottom: 0, trailing: OrbitSpacing.lg))
+                .listRowBackground(palette.elevated)
+            } else {
+                VStack(spacing: OrbitSpacing.sm) {
+                    Image(systemName: "gauge")
+                        .font(.system(size: 24, weight: .regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .accessibilityHidden(true)
+
+                    Text(OrbitL10n.tr("No context window data available"))
+                        .font(OrbitTypography.body(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, OrbitSpacing.lg)
+                .listRowBackground(palette.elevated)
+                .listRowSeparatorTint(palette.hairline)
+
+                Button {
+                    triggerManualRefresh()
+                } label: {
+                    HStack(spacing: OrbitSpacing.sm) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(OrbitTypography.iconSmall)
+                        Text(OrbitL10n.tr("Refresh"))
+                            .font(OrbitTypography.body(.medium))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(palette.primary)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+                }
+                .listRowInsets(EdgeInsets(top: 0, leading: OrbitSpacing.lg, bottom: 0, trailing: OrbitSpacing.lg))
+                .listRowBackground(palette.elevated)
             }
-            .foregroundStyle(fgColor)
-            .frame(maxWidth: .infinity)
-            .frame(height: 34)
-            .background(bgColor, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        level == .critical ? Color.clear : palette.hairline,
-                        lineWidth: 0.75
-                    )
-            )
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .disabled(isCompacting)
     }
 
-    private func segmentTint(for category: String) -> Color {
+    // MARK: - Semantic Tones & Copy
+
+    private func barTint(for tier: OrbitOccupancyTier) -> Color {
+        switch tier {
+        case .critical: return palette.danger
+        case .warning: return palette.warning
+        case .normal: return palette.primary
+        }
+    }
+
+    private func headlineColor(for tier: OrbitOccupancyTier) -> Color {
+        switch tier {
+        case .critical: return palette.danger
+        case .warning: return palette.warning
+        case .normal: return palette.fgPrimary
+        }
+    }
+
+    private func segmentTint(for category: String, tier: OrbitOccupancyTier) -> Color {
         let baseOpacity = OrbitContextOccupancyFormatter.segmentOpacity(for: category)
-        switch level {
+        switch tier {
         case .critical:
-            return palette.danger.opacity(max(0.28, baseOpacity))
+            return palette.danger.opacity(max(0.32, baseOpacity))
         case .warning:
-            return palette.warning.opacity(max(0.28, baseOpacity))
+            return palette.warning.opacity(max(0.32, baseOpacity))
         case .normal:
-            return palette.fgPrimary.opacity(baseOpacity)
+            return palette.primary.opacity(baseOpacity)
         }
     }
 
-    // MARK: - Scoped Async Bridge Calls
-
-    private func triggerFetch() {
-        Task { @MainActor in
-            await performFetch()
+    private func statusHint(for tier: OrbitOccupancyTier) -> String? {
+        switch tier {
+        case .critical:
+            return OrbitL10n.tr("Context window is nearly full. Compact context to continue smoothly.")
+        case .warning:
+            return OrbitL10n.tr("Context window is getting full. Consider compacting to keep responses focused.")
+        case .normal:
+            return nil
         }
     }
 
-    private func performFetch() async {
-        guard !store.isDraftNewSession,
-              !store.isActiveAgentPersonalAgent,
-              let hid = store.selectedHostId, !hid.isEmpty,
-              let aid = store.selectedAgentId, !aid.isEmpty,
-              !aid.hasPrefix("opt_") else {
-            return
+    private func resolvedModelName(for occ: FfiContextOccupancyBreakdown) -> String {
+        let fromBreakdown = occ.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fromBreakdown.isEmpty {
+            return fromBreakdown
         }
+        return (store.selectedModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Segment Sanitization & Overflow-Safe Bar Geometry
+
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    private static func sanitizePercent(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return 0 }
+        return min(100.0, value)
+    }
+
+    private static func buildUsedSegments(from segments: [FfiContextSegment]) -> [IndexedContextSegment] {
+        segments.enumerated().compactMap { offset, seg in
+            guard seg.category != "free", seg.tokens > 0 else { return nil }
+            return IndexedContextSegment(
+                id: "\(offset)_\(seg.category)_\(seg.label)",
+                category: seg.category,
+                label: seg.label,
+                tokens: seg.tokens,
+                safePercent: sanitizePercent(seg.percent),
+                isFree: false
+            )
+        }
+    }
+
+    private static func buildDisplaySegments(for occ: FfiContextOccupancyBreakdown) -> [IndexedContextSegment] {
+        var rows = buildUsedSegments(from: occ.segments)
+        guard !rows.isEmpty else { return [] }
+
+        let windowTokens = occ.contextWindowTokens
+        let remainingTokens = windowTokens > occ.totalUsedTokens ? (windowTokens - occ.totalUsedTokens) : 0
+        if let explicitFree = occ.segments.enumerated().first(where: { $0.element.category == "free" }) {
+            let freeSeg = explicitFree.element
+            let rawPct = sanitizePercent(freeSeg.percent)
+            let resolvedPct: Double = {
+                if rawPct > 0 || freeSeg.tokens == 0 || windowTokens == 0 {
+                    return rawPct
+                }
+                return sanitizePercent((Double(freeSeg.tokens) / Double(windowTokens)) * 100.0)
+            }()
+            rows.append(
+                IndexedContextSegment(
+                    id: "\(explicitFree.offset)_free_\(freeSeg.label)",
+                    category: "free",
+                    label: freeSeg.label,
+                    tokens: freeSeg.tokens,
+                    safePercent: resolvedPct,
+                    isFree: true
+                )
+            )
+        } else if windowTokens > 0 {
+            let freePct = sanitizePercent((Double(remainingTokens) / Double(windowTokens)) * 100.0)
+            rows.append(
+                IndexedContextSegment(
+                    id: "free_remaining",
+                    category: "free",
+                    label: "Free",
+                    tokens: remainingTokens,
+                    safePercent: freePct,
+                    isFree: true
+                )
+            )
+        }
+        return rows
+    }
+
+    /// Computes non-overflowing segment widths accounting for inter-segment gap spacing,
+    /// non-finite percentages (`NaN`/`inf`), over-reported totals (>100%), and `2pt` minimum slivers.
+    private static func normalizedSegmentWidths(
+        percents: [Double],
+        totalWidth: CGFloat,
+        gap: CGFloat
+    ) -> [CGFloat] {
+        guard !percents.isEmpty else { return [] }
+        let safeTotal = max(1, totalWidth)
+        let gapTotal = CGFloat(max(0, percents.count - 1)) * gap
+        let available = max(1, safeTotal - gapTotal)
+        let sanitized = percents.map { sanitizePercent($0) }
+        let sumPercent = sanitized.reduce(0, +)
+        guard sumPercent > 0 else { return Array(repeating: 0, count: percents.count) }
+
+        let scaleDivisor = max(100.0, sumPercent)
+        var widths = sanitized.map { pct -> CGFloat in
+            guard pct > 0 else { return 0 }
+            return max(2.0, available * CGFloat(pct / scaleDivisor))
+        }
+        let usedSum = widths.reduce(0, +)
+        if usedSum > available, usedSum > 0 {
+            let shrink = available / usedSum
+            widths = widths.map { $0 * shrink }
+        }
+        return widths
+    }
+
+    // MARK: - On-Demand Scoped Async Calls
+
+    private func cancelInFlightTasks() {
+        requestGeneration &+= 1
+        compactGeneration &+= 1
+        manualFetchTask?.cancel()
+        manualFetchTask = nil
+        compactTask?.cancel()
+        compactTask = nil
+    }
+
+    private func triggerManualRefresh() {
+        guard let scope = activeScope, !isLoading, !isCompacting else { return }
+        OrbitHaptics.trigger(.selection)
+        manualFetchTask?.cancel()
+        manualFetchTask = Task { @MainActor in
+            await performFetch(
+                hostId: scope.hostId,
+                agentId: scope.agentId,
+                showToastOnError: true
+            )
+        }
+    }
+
+    private func performFetch(
+        hostId: String,
+        agentId: String,
+        showToastOnError: Bool
+    ) async {
+        let expectedScope = "\(hostId)::\(agentId)"
         requestGeneration &+= 1
         let capturedGen = requestGeneration
+        isLoading = true
+        loadError = nil
 
-        let outcome = await store.fetchContextOccupancy(hostId: hid, agentId: aid)
+        defer {
+            if requestGeneration == capturedGen {
+                isLoading = false
+            }
+        }
+
+        let outcome = await store.fetchContextOccupancy(hostId: hostId, agentId: agentId)
         guard !Task.isCancelled,
               requestGeneration == capturedGen,
-              store.selectedHostId == hid,
-              store.selectedAgentId == aid else {
+              scopeKey == expectedScope else {
             return
         }
+
         switch outcome {
         case let .success(next):
-            guard next.agentId == aid else { return }
-            breakdown = next
-            breakdownHostId = hid
-            breakdownAgentId = aid
-            loadFailed = false
+            guard next.agentId.isEmpty || next.agentId == agentId else { return }
+            localBreakdown = next
+            localScopeKey = expectedScope
+            loadError = nil
         case .stale:
             break
-        case .failure:
-            if breakdown == nil {
-                loadFailed = true
+        case let .failure(message):
+            if activeBreakdown == nil {
+                loadError = message
+            } else if showToastOnError {
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
             }
         }
     }
 
     private func triggerCompactContext() {
-        guard !isCompacting,
-              let hid = store.selectedHostId, !hid.isEmpty,
-              let aid = store.selectedAgentId, !aid.isEmpty else {
-            return
-        }
-        isCompacting = true
-        store.hapticMedium()
+        guard !isCompacting, let scope = activeScope else { return }
+        let targetHostId = scope.hostId
+        let targetAgentId = scope.agentId
+        let expectedScope = "\(targetHostId)::\(targetAgentId)"
 
-        Task { @MainActor in
-            let outcome = await store.compactAgentContextScoped(hostId: hid, agentId: aid)
-            guard store.selectedHostId == hid && store.selectedAgentId == aid else {
-                isCompacting = false
+        compactGeneration &+= 1
+        let capturedGen = compactGeneration
+        isCompacting = true
+        OrbitHaptics.trigger(.action)
+
+        compactTask?.cancel()
+        compactTask = Task { @MainActor in
+            defer {
+                if compactGeneration == capturedGen {
+                    isCompacting = false
+                }
+            }
+
+            let outcome = await store.compactAgentContextScoped(
+                hostId: targetHostId,
+                agentId: targetAgentId
+            )
+            guard !Task.isCancelled,
+                  compactGeneration == capturedGen,
+                  scopeKey == expectedScope else {
                 return
             }
-            isCompacting = false
+
             switch outcome {
             case .success:
-                isPopoverPresented = false
-                store.hapticSuccess()
+                OrbitHaptics.trigger(.success)
                 store.showToast(OrbitL10n.tr("Compacting context…"))
-                store.reloadAgentStage(hostId: hid, agentId: aid)
-                triggerFetch()
+                store.reloadAgentStage(hostId: targetHostId, agentId: targetAgentId)
+                await performFetch(
+                    hostId: targetHostId,
+                    agentId: targetAgentId,
+                    showToastOnError: false
+                )
             case .stale:
                 break
-            case let .failure(msg):
-                store.hapticWarning()
-                store.showToast(msg, isWarning: true)
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
             }
         }
     }

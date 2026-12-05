@@ -1,5 +1,16 @@
 import SwiftUI
 
+private func localizedDecisionLabel(_ raw: String) -> String {
+    let base = OrbitDecisionLogic.decisionLabel(raw)
+    switch base {
+    case "Approve", "Accept", "Allow", "Allow Once", "Allow for Session",
+         "Always Allow", "Deny", "Reject", "Decline", "Cancel", "Submit":
+        return OrbitL10n.tr(base)
+    default:
+        return base
+    }
+}
+
 private enum StickyDecisionQueueEntry: Identifiable {
     case permission(FfiTimelineItem)
     case question(FfiTimelineItem)
@@ -52,10 +63,15 @@ struct StickyDecisionDock: View {
     @Binding var isPlanEditorPresented: Bool
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var focusedIndex: Int = 0
     @State private var submittingRequestIds: Set<String> = []
-    @State private var transitionGuardUntil: CFTimeInterval = 0
-    @State private var lastFrontRequestId: String? = nil
+    @State private var isTransitionGuarded: Bool = false
+    @State private var transitionGuardTask: Task<Void, Never>? = nil
+    @State private var safetyUnlockTasks: [String: Task<Void, Never>] = [:]
+
+    private static let transitionGuardNanoseconds: UInt64 = 350_000_000
+    private static let safetyUnlockNanoseconds: UInt64 = 4_000_000_000
 
     init(
         store: OrbitIosStore, availableHeight: CGFloat, isPlanEditorPresented: Binding<Bool>
@@ -106,66 +122,41 @@ struct StickyDecisionDock: View {
         } || store.conditionalTimers.contains { $0.agentId == agentId && $0.state == .armed }
     }
 
-    private var managedSubagents: [FfiAgentCard] {
-        store.visibleManagedSubagents
-    }
-
-    private var providerSubagents: [FfiProviderSubagentDescriptor] {
-        store.visibleProviderSubagents
-    }
-
-    private var totalSubagentCount: Int {
-        managedSubagents.count + providerSubagents.count
-    }
-
-    private var runningSubagentCount: Int {
-        managedSubagents.filter { $0.isSessionInFlight && !$0.isAwaitingPermission }.count
-            + providerSubagents.filter { $0.status == .running }.count
-    }
-
-    private var activeBackgroundTaskCount: Int {
-        stageState.agentStage?.insights.backgroundTasks.count ?? 0
-    }
-
-    private var activeGoalCount: Int {
-        guard let aid = store.selectedAgentId else { return 0 }
-        return store.goalRuns.filter {
-            $0.agentId == aid && ($0.status == .running || $0.status == .verifying)
-        }.count
-    }
-
-    private var armedTimerCount: Int {
-        guard let aid = store.selectedAgentId else { return 0 }
-        return store.conditionalTimers.filter {
-            $0.agentId == aid && $0.state == .armed
-        }.count
-    }
-
-    private var combinedQueue: [StickyDecisionQueueEntry] {
+    private func buildCombinedQueue(
+        permissions: [FfiTimelineItem],
+        questions: [FfiTimelineItem],
+        pendingPlan: FfiPendingPlanApproval?
+    ) -> [StickyDecisionQueueEntry] {
         var entries: [StickyDecisionQueueEntry] = []
+        entries.reserveCapacity(permissions.count + questions.count + (pendingPlan == nil ? 0 : 1))
         var existingPermissionRequestIds: Set<String> = []
 
-        for item in pendingPermissions {
+        for item in permissions {
             if case let .permissionRequest(_, rid, _, _, _, _, _, _, _, _, _) = item {
                 existingPermissionRequestIds.insert(rid)
             }
             entries.append(.permission(item))
         }
-        for item in pendingQuestions {
+        for item in questions {
             entries.append(.question(item))
         }
-        if let plan = stageState.pendingPlanApproval,
+        if let plan = pendingPlan,
            !existingPermissionRequestIds.contains(plan.requestId) {
             entries.append(.planApproval(plan))
         }
-        return entries.sorted { $0.seq < $1.seq }
+        if entries.count > 1 {
+            entries.sort { $0.seq < $1.seq }
+        }
+        return entries
     }
 
-    private var safeBatchCandidateDecisions: [OrbitGlobalPendingDecision] {
-        guard let hid = store.selectedHostId, let aid = store.selectedAgentId else { return [] }
-        let hostName = store.activeHost?.displayName ?? hid
-        let agentTitle = store.activeAgent?.title ?? "Agent"
-        return pendingPermissions.compactMap { item -> OrbitGlobalPendingDecision? in
+    private func buildSafeBatchCandidates(permissions: [FfiTimelineItem]) -> [OrbitGlobalPendingDecision] {
+        guard permissions.count >= 2,
+              let hid = store.selectedHostId,
+              let aid = store.selectedAgentId else { return [] }
+        let hostName = store.activeHost.map { OrbitFormatters.compactHostLabel(for: $0, in: store.hosts) } ?? hid
+        let agentTitle = store.activeAgent?.title ?? OrbitL10n.tr("Agent")
+        return permissions.compactMap { item -> OrbitGlobalPendingDecision? in
             guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _, planApproval, _, _) = item else { return nil }
             let (toolName, argsJson): (String?, String?) = {
                 if case let .generic(tn, args) = detail { return (tn, args) }
@@ -199,23 +190,52 @@ struct StickyDecisionDock: View {
     }
 
     var body: some View {
-        let hasPendingApprovals = !pendingSubagentApprovals.isEmpty
-        let queue = combinedQueue
+        let permissions = pendingPermissions
+        let questions = pendingQuestions
+        let subagentApprovals = pendingSubagentApprovals
+        let hasPendingApprovals = !subagentApprovals.isEmpty
+        let queue = buildCombinedQueue(
+            permissions: permissions,
+            questions: questions,
+            pendingPlan: stageState.pendingPlanApproval
+        )
+        let queueIds = queue.map(\.id)
         let hasDecisionQueue = !queue.isEmpty
         let hasBackgroundWaves = Self.hasBackgroundWaves(store: store)
         let hostId = store.selectedHostId
         let agentId = store.selectedAgentId
+        let scopeKey = "\(hostId ?? "")::\(agentId ?? "")"
         let heightBudget = availableHeight
+
         return VStack(spacing: 0) {
             if hasPendingApprovals || hasBackgroundWaves || hasDecisionQueue {
+                let batchCandidates = hasDecisionQueue ? buildSafeBatchCandidates(permissions: permissions) : []
+                let showBatchApprove = batchCandidates.count >= 2
+
                 OrbitBoundedDockScroll(maxHeight: heightBudget) {
                     VStack(spacing: OrbitSpacing.xs) {
                         // 1. ALWAYS surface awaiting-permission subagents immediately (even while foreground streams, H-20)
                         if hasPendingApprovals {
                             OrbitBoundedDockScroll(maxHeight: hasDecisionQueue ? heightBudget * 0.30 : heightBudget) {
                                 AwaitingSubagentPermissionsStrip(
-                                    store: store,
-                                    pendingChildren: pendingSubagentApprovals
+                                    pendingChildren: subagentApprovals,
+                                    onInspect: { child in
+                                        OrbitHaptics.trigger(.light)
+                                        let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
+                                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
+                                            hostId: childHostId,
+                                            parentHostId: store.selectedHostId,
+                                            parentAgentId: store.selectedAgentId ?? "",
+                                            childAgentId: child.agentId,
+                                            title: child.title.isEmpty ? OrbitL10n.tr("Subagent") : child.title
+                                        )
+                                    },
+                                    onOpen: { child in
+                                        OrbitHaptics.trigger(.light)
+                                        if let hid = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId {
+                                            store.selectAgent(hostId: hid, agentId: child.agentId)
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -234,31 +254,38 @@ struct StickyDecisionDock: View {
                                 0,
                                 heightBudget
                                     - OrbitSpacing.xs
+                                    - OrbitDockMetrics.cardShadowClearanceBottom
                                     - (hasPendingApprovals ? heightBudget * 0.30 + OrbitSpacing.xs : 0)
-                                    - (hasBackgroundWaves ? 30 + OrbitSpacing.xs : 0)
-                                    - (safeBatchCandidateDecisions.count >= 2 ? 28 + OrbitSpacing.xs : 0)
+                                    - (hasBackgroundWaves ? OrbitSpacing.hitTarget + OrbitSpacing.xs : 0)
+                                    - (showBatchApprove ? OrbitSpacing.hitTarget + OrbitSpacing.xs : 0)
                             )
 
                             VStack(spacing: OrbitSpacing.xs) {
-                                let batchCandidates = safeBatchCandidateDecisions
-                                if batchCandidates.count >= 2 {
+                                if showBatchApprove {
                                     HStack {
                                         Spacer()
                                         Button {
+                                            OrbitHaptics.trigger(.action)
                                             store.approveLowRiskBatch(decisions: batchCandidates)
                                         } label: {
                                             HStack(spacing: 5) {
                                                 Image(systemName: "checkmark.shield")
                                                     .font(.system(size: 11, weight: .semibold))
+                                                    .accessibilityHidden(true)
                                                 Text(OrbitL10n.fmt("Approve %d Low-Risk", batchCandidates.count))
                                                     .font(OrbitTypography.meta(.semibold))
+                                                    .monospacedDigit()
                                             }
                                             .foregroundStyle(palette.onPrimary)
                                             .padding(.horizontal, 12)
-                                            .frame(height: 28)
+                                            .frame(height: 30)
                                             .background(palette.primary, in: Capsule())
+                                            .frame(minHeight: OrbitSpacing.hitTarget)
+                                            .contentShape(Rectangle())
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(OrbitDockPressableButtonStyle())
+                                        .disabled(isTransitionGuarded)
+                                        .opacity(isTransitionGuarded ? 0.65 : 1.0)
                                     }
                                 }
 
@@ -280,17 +307,14 @@ struct StickyDecisionDock: View {
                                         plan: parsedPlan,
                                         queuePosition: currentIdx + 1,
                                         totalQueued: totalCount,
-                                        isSubmitting: submittingRequestIds.contains(plan.requestId),
+                                        isSubmitting: submittingRequestIds.contains(plan.requestId) || isTransitionGuarded,
                                         viewportBudget: cardViewportBudget,
                                         isEditorPresented: $isPlanEditorPresented,
                                         onStepQueue: { delta in
                                             stepQueue(by: delta, total: totalCount)
                                         },
                                         onResolvePlan: { action, editedMd, feedback, mode in
-                                            guard !submittingRequestIds.contains(plan.requestId) else { return }
-                                            submittingRequestIds.insert(plan.requestId)
-                                            scheduleSafetyUnlock(requestId: plan.requestId)
-                                            store.resolvePlanApproval(
+                                            submitPlanApproval(
                                                 hostId: hostId,
                                                 agentId: agentId,
                                                 requestId: plan.requestId,
@@ -333,17 +357,14 @@ struct StickyDecisionDock: View {
                                                 plan: parsedPlan,
                                                 queuePosition: currentIdx + 1,
                                                 totalQueued: totalCount,
-                                                isSubmitting: submittingRequestIds.contains(requestId),
+                                                isSubmitting: submittingRequestIds.contains(requestId) || isTransitionGuarded,
                                                 viewportBudget: cardViewportBudget,
                                                 isEditorPresented: $isPlanEditorPresented,
                                                 onStepQueue: { delta in
                                                     stepQueue(by: delta, total: totalCount)
                                                 },
                                                 onResolvePlan: { action, editedMd, feedback, mode in
-                                                    guard !submittingRequestIds.contains(requestId) else { return }
-                                                    submittingRequestIds.insert(requestId)
-                                                    scheduleSafetyUnlock(requestId: requestId)
-                                                    store.resolvePlanApproval(
+                                                    submitPlanApproval(
                                                         hostId: hostId,
                                                         agentId: agentId,
                                                         requestId: requestId,
@@ -356,7 +377,6 @@ struct StickyDecisionDock: View {
                                             )
                                         } else {
                                             PermissionApprovalCard(
-                                                store: store,
                                                 requestId: requestId,
                                                 title: title,
                                                 commandOrPath: commandOrPath,
@@ -364,15 +384,13 @@ struct StickyDecisionDock: View {
                                                 allowedDecisions: allowedDecisions,
                                                 queuePosition: currentIdx + 1,
                                                 totalQueued: totalCount,
-                                                isSubmitting: submittingRequestIds.contains(requestId)
-                                                    || CFAbsoluteTimeGetCurrent() < transitionGuardUntil,
+                                                isSubmitting: submittingRequestIds.contains(requestId) || isTransitionGuarded,
                                                 onResolve: { decision in
-                                                    guard CFAbsoluteTimeGetCurrent() >= transitionGuardUntil else { return }
+                                                    guard !isTransitionGuarded else { return }
                                                     guard !submittingRequestIds.contains(requestId) else { return }
-                                                    submittingRequestIds.insert(requestId)
-                                                    scheduleSafetyUnlock(requestId: requestId)
+                                                    beginSubmission(requestId: requestId)
                                                     store.resolvePermission(requestId: requestId, decision: decision) { _, errMsg in
-                                                        submittingRequestIds.remove(requestId)
+                                                        clearSubmission(requestId: requestId)
                                                         if let errMsg, !errMsg.isEmpty {
                                                             store.showToast(OrbitErrorFormatter.humanize(errMsg))
                                                         }
@@ -395,7 +413,7 @@ struct StickyDecisionDock: View {
                                             queuePosition: currentIdx + 1,
                                             totalQueued: totalCount,
                                             onDidSubmit: {
-                                                transitionGuardUntil = CFAbsoluteTimeGetCurrent() + 0.35
+                                                activateTransitionGuard()
                                             },
                                             onStepQueue: { delta in
                                                 stepQueue(by: delta, total: totalCount)
@@ -406,155 +424,288 @@ struct StickyDecisionDock: View {
                             }
                         }
                     }
-                    .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.horizontal, OrbitDockMetrics.horizontalInset)
                     .padding(.top, OrbitSpacing.xs)
+                    .padding(.bottom, OrbitDockMetrics.cardShadowClearanceBottom)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .onChange(of: combinedQueue.count) { newCount in
-            if focusedIndex >= newCount {
-                focusedIndex = max(0, newCount - 1)
+        .onChange(of: queueIds) { nextIds in
+            if focusedIndex >= nextIds.count {
+                focusedIndex = max(0, nextIds.count - 1)
             }
-            let activeIds = Set(combinedQueue.compactMap(\.requestId))
-            submittingRequestIds = submittingRequestIds.intersection(activeIds)
+            let activeIds = Set(
+                buildCombinedQueue(
+                    permissions: pendingPermissions,
+                    questions: pendingQuestions,
+                    pendingPlan: stageState.pendingPlanApproval
+                ).compactMap(\.requestId)
+            )
+            let staleIds = submittingRequestIds.subtracting(activeIds)
+            for staleId in staleIds {
+                clearSubmission(requestId: staleId)
+            }
+            for trackedId in Array(safetyUnlockTasks.keys) where !activeIds.contains(trackedId) {
+                safetyUnlockTasks[trackedId]?.cancel()
+                safetyUnlockTasks.removeValue(forKey: trackedId)
+            }
+            if nextIds.isEmpty {
+                clearTransitionGuard()
+            }
+        }
+        .onChange(of: scopeKey) { _ in
+            focusedIndex = 0
+            cancelAllTimers()
+        }
+        .onDisappear {
+            cancelAllTimers()
         }
     }
 
     @ViewBuilder
     private var backgroundActivityWaveStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: OrbitSpacing.xs + 2) {
-                if totalSubagentCount > 0 {
-                    let avatarSeeds: [String] = {
-                        let managedSeeds = managedSubagents.map(\.agentId)
-                        let nativeSeeds = providerSubagents.map(\.subagentId)
-                        return Array((managedSeeds + nativeSeeds).prefix(3))
-                    }()
+        let managed = store.visibleManagedSubagents
+        let provider = store.visibleProviderSubagents
+        let totalSubagents = managed.count + provider.count
+        let runningSubagents = managed.filter { $0.isSessionInFlight && !$0.isAwaitingPermission }.count
+            + provider.filter { $0.status == .running }.count
+        let bgTaskCount = stageState.agentStage?.insights.backgroundTasks.count ?? 0
+        let activeAid = store.selectedAgentId
+        let goalCount: Int = {
+            guard let aid = activeAid else { return 0 }
+            return store.goalRuns.filter {
+                $0.agentId == aid && ($0.status == .running || $0.status == .verifying)
+            }.count
+        }()
+        let timerCount: Int = {
+            guard let aid = activeAid else { return 0 }
+            return store.conditionalTimers.filter {
+                $0.agentId == aid && $0.state == .armed
+            }.count
+        }()
 
-                    Button {
-                        store.hapticLight()
-                        store.presentSheetSafely(.subagentsList)
-                    } label: {
-                        HStack(spacing: 6) {
-                            HStack(spacing: -6) {
-                                ForEach(avatarSeeds, id: \.self) { seed in
-                                    CachedSubagentAvatarView(
-                                        seed: seed,
-                                        size: 20
-                                    )
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(palette.elevated, lineWidth: 1.5)
-                                    )
+        OrbitDockHorizontalScrollView {
+            OrbitGlassContainer(spacing: OrbitSpacing.xs + 2) {
+                HStack(spacing: OrbitSpacing.xs + 2) {
+                    if totalSubagents > 0 {
+                        let avatarSeeds = Array((managed.map(\.agentId) + provider.map(\.subagentId)).prefix(3))
+
+                        Button {
+                            OrbitHaptics.trigger(.light)
+                            store.presentSheetSafely(.subagentsList)
+                        } label: {
+                            HStack(spacing: 6) {
+                                HStack(spacing: -6) {
+                                    ForEach(avatarSeeds, id: \.self) { seed in
+                                        CachedSubagentAvatarView(
+                                            seed: seed,
+                                            size: 20
+                                        )
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(palette.elevated, lineWidth: 1.5)
+                                        )
+                                    }
                                 }
+                                .accessibilityHidden(true)
+
+                                Text(OrbitL10n.fmt("Subagents · %d", totalSubagents))
+                                    .font(OrbitTypography.meta(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.fgPrimary)
+
+                                if runningSubagents > 0 {
+                                    Text(OrbitL10n.fmt("%d running", runningSubagents))
+                                        .font(OrbitTypography.meta(.medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.primary)
+                                }
+
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .accessibilityHidden(true)
                             }
-
-                            Text(OrbitL10n.fmt("Subagents · %d", totalSubagentCount))
-                                .font(OrbitTypography.meta(.semibold))
-                                .foregroundStyle(palette.fgPrimary)
-
-                            if runningSubagentCount > 0 {
-                                Text(OrbitL10n.fmt("%d running", runningSubagentCount))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.primary)
-                            }
-
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.elevated, in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
-                        )
-                        .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.06), radius: 6, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if activeBackgroundTaskCount > 0 {
-                    Button {
-                        store.hapticLight()
-                        store.presentSheetSafely(.sessionOverview)
-                    } label: {
-                        HStack(spacing: 5) {
-                            OrbitSpinnerRingView(color: palette.primary, size: 11)
-                            Text(
-                                activeBackgroundTaskCount == 1
-                                    ? OrbitL10n.tr("1 background task")
-                                    : OrbitL10n.fmt("%d background tasks", activeBackgroundTaskCount)
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .orbitGlassSurface(
+                                in: Capsule(),
+                                interactive: true,
+                                fallbackFill: palette.elevated,
+                                fallbackBorder: palette.borderDefault,
+                                fallbackShadowOpacity: palette.isDark ? 0.16 : 0.05
                             )
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgSecondary)
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.elevated, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
+                        .buttonStyle(OrbitDockPressableButtonStyle(usesNativeGlass: true))
+                        .accessibilityElement(children: .combine)
                     }
-                    .buttonStyle(.plain)
-                }
 
-                if activeGoalCount > 0 || armedTimerCount > 0 {
-                    Button {
-                        store.hapticLight()
-                        store.presentSheetSafely(.automations)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: activeGoalCount > 0 ? "target" : "timer")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.accentViolet)
-                            let label: String = {
-                                var parts: [String] = []
-                                if activeGoalCount > 0 {
-                                    parts.append(activeGoalCount == 1
-                                        ? OrbitL10n.tr("1 goal")
-                                        : OrbitL10n.fmt("%d goals", activeGoalCount))
-                                }
-                                if armedTimerCount > 0 {
-                                    parts.append(armedTimerCount == 1
-                                        ? OrbitL10n.tr("1 timer")
-                                        : OrbitL10n.fmt("%d timers", armedTimerCount))
-                                }
-                                return parts.joined(separator: " · ")
-                            }()
-                            Text(label)
+                    if bgTaskCount > 0 {
+                        Button {
+                            OrbitHaptics.trigger(.light)
+                            store.presentSheetSafely(.sessionOverview)
+                        } label: {
+                            HStack(spacing: 5) {
+                                OrbitSpinnerRingView(color: palette.primary, size: 11)
+                                Text(
+                                    bgTaskCount == 1
+                                        ? OrbitL10n.tr("1 background task")
+                                        : OrbitL10n.fmt("%d background tasks", bgTaskCount)
+                                )
                                 .font(OrbitTypography.meta(.medium))
+                                .monospacedDigit()
                                 .foregroundStyle(palette.fgSecondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .orbitGlassSurface(
+                                in: Capsule(),
+                                interactive: true,
+                                fallbackFill: palette.elevated,
+                                fallbackBorder: palette.borderDefault,
+                                fallbackShadowOpacity: palette.isDark ? 0.14 : 0.04
+                            )
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.elevated, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
+                        .buttonStyle(OrbitDockPressableButtonStyle(usesNativeGlass: true))
+                        .accessibilityElement(children: .combine)
                     }
-                    .buttonStyle(.plain)
+
+                    if goalCount > 0 || timerCount > 0 {
+                        let label: String = {
+                            var parts: [String] = []
+                            if goalCount > 0 {
+                                parts.append(goalCount == 1
+                                    ? OrbitL10n.tr("1 goal")
+                                    : OrbitL10n.fmt("%d goals", goalCount))
+                            }
+                            if timerCount > 0 {
+                                parts.append(timerCount == 1
+                                    ? OrbitL10n.tr("1 timer")
+                                    : OrbitL10n.fmt("%d timers", timerCount))
+                            }
+                            return parts.joined(separator: " · ")
+                        }()
+
+                        Button {
+                            OrbitHaptics.trigger(.light)
+                            store.presentSheetSafely(.automations)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: goalCount > 0 ? "target" : "timer")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.accentViolet)
+                                    .accessibilityHidden(true)
+
+                                Text(label)
+                                    .font(OrbitTypography.meta(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.fgSecondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .orbitGlassSurface(
+                                in: Capsule(),
+                                interactive: true,
+                                fallbackFill: palette.elevated,
+                                fallbackBorder: palette.borderDefault,
+                                fallbackShadowOpacity: palette.isDark ? 0.14 : 0.04
+                            )
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(OrbitDockPressableButtonStyle(usesNativeGlass: true))
+                        .accessibilityElement(children: .combine)
+                    }
                 }
+                .padding(.horizontal, 1)
             }
-            .padding(.horizontal, 2)
         }
     }
 
-    private func scheduleSafetyUnlock(requestId: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-            submittingRequestIds.remove(requestId)
+    private func submitPlanApproval(
+        hostId: String?,
+        agentId: String?,
+        requestId: String,
+        action: PlanApprovalAction,
+        editedPlanMarkdown: String?,
+        feedback: String?,
+        targetMode: FfiSessionMode?
+    ) {
+        guard !isTransitionGuarded else { return }
+        guard !submittingRequestIds.contains(requestId) else { return }
+        beginSubmission(requestId: requestId)
+        store.resolvePlanApproval(
+            hostId: hostId,
+            agentId: agentId,
+            requestId: requestId,
+            action: action,
+            editedPlanMarkdown: editedPlanMarkdown,
+            feedback: feedback,
+            targetMode: targetMode
+        ) { _, _ in
+            clearSubmission(requestId: requestId)
         }
+    }
+
+    private func activateTransitionGuard() {
+        transitionGuardTask?.cancel()
+        isTransitionGuarded = true
+        transitionGuardTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: Self.transitionGuardNanoseconds)
+            guard !Task.isCancelled else { return }
+            isTransitionGuarded = false
+            transitionGuardTask = nil
+        }
+    }
+
+    private func clearTransitionGuard() {
+        transitionGuardTask?.cancel()
+        transitionGuardTask = nil
+        isTransitionGuarded = false
+    }
+
+    private func beginSubmission(requestId: String) {
+        submittingRequestIds.insert(requestId)
+        safetyUnlockTasks[requestId]?.cancel()
+        safetyUnlockTasks[requestId] = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: Self.safetyUnlockNanoseconds)
+            guard !Task.isCancelled else { return }
+            submittingRequestIds.remove(requestId)
+            safetyUnlockTasks.removeValue(forKey: requestId)
+        }
+    }
+
+    private func clearSubmission(requestId: String) {
+        safetyUnlockTasks[requestId]?.cancel()
+        safetyUnlockTasks.removeValue(forKey: requestId)
+        submittingRequestIds.remove(requestId)
+    }
+
+    private func cancelAllTimers() {
+        clearTransitionGuard()
+        for task in safetyUnlockTasks.values {
+            task.cancel()
+        }
+        safetyUnlockTasks.removeAll()
+        submittingRequestIds.removeAll()
     }
 
     private func stepQueue(by delta: Int, total: Int) {
         guard total > 1 else { return }
-        store.hapticLight()
-        withAnimation(.easeInOut(duration: 0.18)) {
+        OrbitHaptics.trigger(.light)
+        withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
             let current = min(max(focusedIndex, 0), total - 1)
             focusedIndex = (current + delta + total) % total
         }
     }
 }
 
-// MARK: - Queue Stepper Pill (`< 1 of N >`)
+// MARK: - Queue Stepper Pill (`< 1/N >`, unclipped 44×44pt chevron targets)
 
 struct DecisionQueueStepperPill: View {
     let position: Int
@@ -575,12 +726,15 @@ struct DecisionQueueStepperPill: View {
                     .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Previous Pending Decision")
+            .buttonStyle(OrbitDockPressableButtonStyle())
+            .accessibilityLabel(OrbitL10n.tr("Previous Pending Decision"))
 
-            Text("\(position) of \(total)")
+            Text("\(position)/\(total)")
                 .font(OrbitTypography.meta(.semibold))
+                .monospacedDigit()
                 .foregroundStyle(accent)
+                .fixedSize()
+                .accessibilityLabel(OrbitL10n.fmt("%d of %d", position, total))
 
             Button {
                 onStep(1)
@@ -591,23 +745,26 @@ struct DecisionQueueStepperPill: View {
                     .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Next Pending Decision")
+            .buttonStyle(OrbitDockPressableButtonStyle())
+            .accessibilityLabel(OrbitL10n.tr("Next Pending Decision"))
         }
-        .frame(height: 28)
-        .background(accent.opacity(0.12))
-        .clipShape(Capsule())
-        .overlay(
+        .background {
             Capsule()
-                .strokeBorder(accent.opacity(0.28), lineWidth: 0.5)
-        )
+                .fill(accent.opacity(palette.isDark ? 0.14 : 0.10))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(accent.opacity(palette.isDark ? 0.28 : 0.22), lineWidth: 0.5)
+                )
+                .frame(height: 28)
+                .padding(.horizontal, 6)
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
 // MARK: - 1-Tap Permission Approval Card
 
 struct PermissionApprovalCard: View {
-    @ObservedObject var store: OrbitIosStore
     let requestId: String
     let title: String
     let commandOrPath: String
@@ -620,9 +777,50 @@ struct PermissionApprovalCard: View {
     let onStepQueue: (Int) -> Void
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showDetails: Bool = false
+    @State private var cachedInspectPayload: (detail: FfiToolCallDetail, payload: OrbitInspectableDecisionPayload)? = nil
 
-    private var decisions: [String] {
+    /// `store` is accepted (and ignored) solely for source compatibility with callers;
+    /// omitting `@ObservedObject` prevents unrelated store ticks from re-rendering the card.
+    init(
+        store: OrbitIosStore? = nil,
+        requestId: String,
+        title: String,
+        commandOrPath: String,
+        detail: FfiToolCallDetail,
+        allowedDecisions: [String],
+        queuePosition: Int,
+        totalQueued: Int,
+        isSubmitting: Bool,
+        onResolve: @escaping (String) -> Void,
+        onStepQueue: @escaping (Int) -> Void
+    ) {
+        _ = store
+        self.requestId = requestId
+        self.title = title
+        self.commandOrPath = commandOrPath
+        self.detail = detail
+        self.allowedDecisions = allowedDecisions
+        self.queuePosition = queuePosition
+        self.totalQueued = totalQueued
+        self.isSubmitting = isSubmitting
+        self.onResolve = onResolve
+        self.onStepQueue = onStepQueue
+    }
+
+    private func computeTargetPreview() -> String {
+        switch detail {
+        case let .shell(command, _, _, _):
+            return "$ \(command)"
+        case let .fileEdit(path, _), let .fileRead(path, _, _):
+            return path
+        default:
+            return commandOrPath
+        }
+    }
+
+    private func computeDecisions(targetPreview: String) -> [String] {
         let base = allowedDecisions.isEmpty ? ["deny", "allow_always", "allow"] : allowedDecisions
         let (toolName, argsJson): (String?, String?) = {
             if case let .generic(tn, args) = detail { return (tn, args) }
@@ -650,12 +848,48 @@ struct PermissionApprovalCard: View {
         }
     }
 
-    private var inspectPayload: OrbitInspectableDecisionPayload {
+    /// Cheap O(n) check without invoking `JSONSerialization` while details remain collapsed.
+    /// Avoids surfacing a no-op `Inspect` button for short single-line commands or paths with no extra detail.
+    private func canInspectDetail(targetPreview: String) -> Bool {
+        let isLongTarget = targetPreview.contains("\n") || targetPreview.count > 90
+        switch detail {
+        case let .shell(_, cwd, exitCode, outputPreview):
+            return isLongTarget
+                || !(cwd?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || exitCode != nil
+                || !(outputPreview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        case let .fileEdit(_, unifiedDiff):
+            return isLongTarget
+                || !(unifiedDiff?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        case .fileRead:
+            return isLongTarget
+        case let .generic(_, argumentsJson):
+            let compact = argumentsJson.filter { !$0.isWhitespace }
+            return isLongTarget || (!compact.isEmpty && compact != "{}" && compact != "[]")
+        case let .search(query, scope):
+            let trimmedTarget = targetPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasExtraQuery = !trimmedQuery.isEmpty && trimmedQuery != trimmedTarget
+            let hasExtraScope = !(scope?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                && scope?.trimmingCharacters(in: .whitespacesAndNewlines) != trimmedTarget
+            return isLongTarget || hasExtraQuery || hasExtraScope
+        case let .subagent(_, _, promptPreview):
+            let trimmedTarget = targetPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPrompt = promptPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            return isLongTarget || (!trimmedPrompt.isEmpty && trimmedPrompt != trimmedTarget)
+        }
+    }
+
+    private static func buildInspectPayload(for detail: FfiToolCallDetail) -> OrbitInspectableDecisionPayload {
         switch detail {
         case let .shell(command, cwd, exitCode, outputPreview):
             var meta: [String] = []
-            if let cwd, !cwd.isEmpty { meta.append("cwd: \(cwd)") }
-            if let exitCode { meta.append("exit: \(exitCode)") }
+            if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                meta.append(OrbitL10n.fmt("cwd: %@", cwd))
+            }
+            if let exitCode {
+                meta.append(OrbitL10n.fmt("exit: %d", exitCode))
+            }
             let body = [meta.joined(separator: "  ·  "), outputPreview ?? ""]
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .joined(separator: "\n\n")
@@ -663,7 +897,7 @@ struct PermissionApprovalCard: View {
                 rawArgsJson: nil,
                 command: command,
                 diff: body.isEmpty ? nil : body,
-                path: cwd
+                path: nil
             )
         case let .fileEdit(path, unifiedDiff):
             return OrbitDecisionLogic.inspectablePayload(rawArgsJson: nil, command: nil, diff: unifiedDiff, path: path)
@@ -678,46 +912,57 @@ struct PermissionApprovalCard: View {
         }
     }
 
-    private var targetPreview: String {
-        switch detail {
-        case let .shell(command, _, _, _):
-            return "$ \(command)"
-        case let .fileEdit(path, _), let .fileRead(path, _, _):
-            return path
-        default:
-            return commandOrPath
-        }
-    }
-
     var body: some View {
+        let resolvedTarget = computeTargetPreview()
+        let resolvedDecisions = computeDecisions(targetPreview: resolvedTarget)
+        let resolvedTitle = title.isEmpty ? OrbitL10n.tr("Approval Required") : title
+
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            HStack(spacing: OrbitSpacing.xs) {
+            HStack(alignment: .center, spacing: OrbitSpacing.xs) {
                 Image(systemName: "exclamationmark.shield.fill")
                     .font(OrbitTypography.iconSmall)
                     .foregroundStyle(palette.warning)
+                    .frame(width: 18, height: 18)
+                    .accessibilityHidden(true)
 
-                Text(title.isEmpty ? "Approval Required" : title)
+                Text(resolvedTitle)
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: OrbitSpacing.xs)
 
-                if inspectPayload.hasInspectableContent {
+                if showDetails || canInspectDetail(targetPreview: resolvedTarget) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showDetails.toggle()
+                        OrbitHaptics.trigger(.light)
+                        let nextShow = !showDetails
+                        if nextShow, cachedInspectPayload?.detail != detail {
+                            cachedInspectPayload = (detail, Self.buildInspectPayload(for: detail))
+                        }
+                        withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                            showDetails = nextShow
                         }
                     } label: {
                         HStack(spacing: 3) {
-                            Text(showDetails ? "Hide Details" : "Inspect")
+                            Text(showDetails ? OrbitL10n.tr("Hide Details") : OrbitL10n.tr("Inspect"))
                                 .font(OrbitTypography.meta(.medium))
                             Image(systemName: showDetails ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
+                                .accessibilityHidden(true)
                         }
                         .foregroundStyle(palette.fgSecondary)
+                        .padding(.horizontal, OrbitSpacing.sm)
+                        .frame(height: 28)
+                        .background(palette.subtleFill, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(palette.hairline, lineWidth: 0.5)
+                        )
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitDockPressableButtonStyle())
+                    .accessibilityLabel(showDetails ? OrbitL10n.tr("Hide Details") : OrbitL10n.tr("Inspect"))
                 }
 
                 if totalQueued > 1 {
@@ -730,132 +975,219 @@ struct PermissionApprovalCard: View {
                 }
             }
 
-            if !targetPreview.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(targetPreview)
+            if !resolvedTarget.isEmpty {
+                OrbitDockHorizontalScrollView {
+                    Text(resolvedTarget)
                         .orbitCodeStyle()
                         .foregroundStyle(palette.fgPrimary)
+                        .textSelection(.enabled)
                         .lineLimit(showDetails ? nil : 3)
                         .padding(.horizontal, OrbitSpacing.sm + 2)
                         .padding(.vertical, OrbitSpacing.sm)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.code)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous)
                         .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
             }
 
             if showDetails {
-                inspectDetailBox
+                let payload = cachedInspectPayload?.detail == detail
+                    ? cachedInspectPayload?.payload ?? Self.buildInspectPayload(for: detail)
+                    : Self.buildInspectPayload(for: detail)
+                inspectDetailBox(payload: payload, displayedTarget: resolvedTarget)
             }
 
-            HStack(spacing: OrbitSpacing.sm) {
-                ForEach(decisions, id: \.self) { dec in
-                    decisionButton(dec)
-                }
-            }
-            .disabled(isSubmitting)
-            .opacity(isSubmitting ? 0.65 : 1.0)
+            decisionButtonsLayout(resolvedDecisions)
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.65 : 1.0)
         }
-        .padding(OrbitSpacing.md)
+        .padding(OrbitDockMetrics.cardPadding)
         .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardOuterRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(palette.warning.opacity(0.4), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: OrbitDockMetrics.cardOuterRadius, style: .continuous)
+                .strokeBorder(
+                    palette.borderDefault,
+                    lineWidth: OrbitDockMetrics.cardBorderWidth(isDark: palette.isDark)
+                )
         )
-        .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.08), radius: 10, y: 2)
+        .shadow(
+            color: OrbitDockMetrics.cardShadowColor(palette: palette),
+            radius: OrbitDockMetrics.cardShadowRadius,
+            y: OrbitDockMetrics.cardShadowY
+        )
+        .onChange(of: requestId) { _ in
+            showDetails = false
+            cachedInspectPayload = nil
+        }
+        .onChange(of: detail) { newDetail in
+            if showDetails {
+                cachedInspectPayload = (newDetail, Self.buildInspectPayload(for: newDetail))
+            } else {
+                cachedInspectPayload = nil
+            }
+        }
     }
 
     @ViewBuilder
-    private var inspectDetailBox: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 6) {
-                if !targetPreview.isEmpty {
-                    Text(targetPreview)
-                        .font(OrbitTypography.code(.semibold))
-                        .foregroundStyle(palette.fgPrimary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+    private func inspectDetailBox(
+        payload: OrbitInspectableDecisionPayload,
+        displayedTarget: String
+    ) -> some View {
+        let trimmedTarget = displayedTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extraCommand: String? = {
+            guard let cmd = payload.command, !cmd.isEmpty else { return nil }
+            if cmd == trimmedTarget || "$ \(cmd)" == trimmedTarget { return nil }
+            return cmd
+        }()
+        let extraPath: String? = {
+            guard let path = payload.path, !path.isEmpty else { return nil }
+            if path == trimmedTarget { return nil }
+            return path
+        }()
+        let extraDiff = (payload.diff?.isEmpty == false) ? payload.diff : nil
+        let extraJson = (payload.formattedArgsJson?.isEmpty == false) ? payload.formattedArgsJson : nil
+        let hasExtraContent = extraCommand != nil || extraPath != nil || extraDiff != nil || extraJson != nil
+
+        if hasExtraContent {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let extraCommand {
+                        Text(extraCommand)
+                            .font(OrbitTypography.code(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let extraPath {
+                        Text(OrbitL10n.fmt("Path: %@", extraPath))
+                            .font(OrbitTypography.code(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let extraDiff {
+                        Text(extraDiff)
+                            .orbitCodeStyle()
+                            .foregroundStyle(palette.fgPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let extraJson {
+                        Text(extraJson)
+                            .orbitCodeStyle()
+                            .foregroundStyle(palette.fgSecondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let path = inspectPayload.path, !path.isEmpty {
-                    Text("Path: \(path)")
-                        .font(OrbitTypography.code(.medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let diff = inspectPayload.diff, !diff.isEmpty {
-                    Text(diff)
-                        .orbitCodeStyle()
-                        .foregroundStyle(palette.fgPrimary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let json = inspectPayload.formattedArgsJson, !json.isEmpty {
-                    Text(json)
-                        .orbitCodeStyle()
-                        .foregroundStyle(palette.fgSecondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(OrbitSpacing.sm + 2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(OrbitSpacing.sm)
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .scrollDismissesKeyboard(.interactively)
+            .frame(maxHeight: 160)
+            .background(palette.code)
+            .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous)
+                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+            )
         }
-        .frame(maxHeight: 160)
-        .background(palette.code)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
     }
 
-    private func decisionButton(_ decision: String) -> some View {
+    @ViewBuilder
+    private func decisionButtonsLayout(_ decisions: [String]) -> some View {
+        let primaryDecisions = decisions.filter { OrbitDecisionLogic.classify($0) == .allowOnce }
+        let secondaryDecisions = decisions.filter { OrbitDecisionLogic.classify($0) != .allowOnce }
+
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: OrbitSpacing.sm) {
+                ForEach(decisions, id: \.self) { dec in
+                    decisionButton(dec, singleLine: true)
+                }
+            }
+
+            if !primaryDecisions.isEmpty && !secondaryDecisions.isEmpty {
+                VStack(spacing: OrbitSpacing.sm) {
+                    if secondaryDecisions.count <= 2 {
+                        HStack(spacing: OrbitSpacing.sm) {
+                            ForEach(secondaryDecisions, id: \.self) { dec in
+                                decisionButton(dec, singleLine: false)
+                            }
+                        }
+                    } else {
+                        ForEach(secondaryDecisions, id: \.self) { dec in
+                            decisionButton(dec, singleLine: false)
+                        }
+                    }
+                    ForEach(primaryDecisions, id: \.self) { dec in
+                        decisionButton(dec, singleLine: false)
+                    }
+                }
+            } else {
+                VStack(spacing: OrbitSpacing.sm) {
+                    ForEach(decisions, id: \.self) { dec in
+                        decisionButton(dec, singleLine: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func decisionButton(_ decision: String, singleLine: Bool) -> some View {
         let kind = OrbitDecisionLogic.classify(decision)
         let isDeny = (kind == .decline || kind == .cancel)
         let isAlways = (kind == .allowAlways || kind == .allowSession)
         let isPrimaryAllow = (kind == .allowOnce)
+        let label = localizedDecisionLabel(decision)
 
         return Button {
             onResolve(decision)
         } label: {
-            Text(OrbitDecisionLogic.decisionLabel(decision))
-                .font(OrbitTypography.subhead(.semibold))
+            Text(label)
+                .font(OrbitTypography.subhead(isPrimaryAllow ? .semibold : .medium))
                 .foregroundStyle(
                     isDeny ? palette.danger :
                     isPrimaryAllow ? palette.onPrimary :
                     palette.fgPrimary
                 )
+                .lineLimit(singleLine ? 1 : 2)
+                .fixedSize(horizontal: singleLine, vertical: false)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 10)
+                .padding(.vertical, OrbitSpacing.sm)
                 .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
                 .background(
-                    isDeny ? palette.danger.opacity(0.12) :
+                    isDeny ? palette.danger.opacity(palette.isDark ? 0.16 : 0.10) :
                     isPrimaryAllow ? palette.primary :
                     palette.subtleFill
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous)
                         .strokeBorder(
-                            isDeny ? palette.danger.opacity(0.3) :
-                            (isAlways || kind == .custom) ? palette.hairline :
+                            isDeny ? palette.danger.opacity(0.28) :
+                            (isAlways || kind == .custom) ? palette.borderDefault :
                             Color.clear,
                             lineWidth: 0.5
                         )
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitDockPressableButtonStyle())
+        .accessibilityLabel(label)
     }
 }
 
-// MARK: - Single / Multi-Select & Custom Answer Question Card (Unclipped Natural Height)
+// MARK: - Single / Multi-Select & Custom Answer Question Card
 
 struct QuestionDecisionCard: View {
-    @ObservedObject var store: OrbitIosStore
+    let store: OrbitIosStore
     let requestId: String
     let questions: [FfiQuestionItem]
     let viewportBudget: CGFloat
@@ -866,19 +1198,24 @@ struct QuestionDecisionCard: View {
     var onSubmitAnswers: (([[String]]) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
+    @FocusState private var focusedQuestionId: String?
     @State private var selectedByQuestion: [String: Set<String>] = [:]
     @State private var customInputByQuestion: [String: String] = [:]
+    @State private var isSubmittingAnswer: Bool = false
+    @State private var submitUnlockTask: Task<Void, Never>? = nil
 
-    private var totalOptionCount: Int {
-        questions.reduce(0) { $0 + $1.options.count }
-    }
+    private static let leadingIconSlotSize: CGFloat = 18
+    private static let submitUnlockNanoseconds: UInt64 = 3_500_000_000
 
-    private var requiresScrolling: Bool {
-        questions.count > 1 || totalOptionCount > 6
+    private var questionsMaxHeight: CGFloat {
+        // Reserve vertical room for the anchored header row, submit CTA, and card padding/spacing.
+        let chromeReserve: CGFloat = OrbitSpacing.hitTarget + OrbitSpacing.hitTarget + OrbitSpacing.md * 4
+        guard viewportBudget > 0 else { return 180 }
+        return max(84, viewportBudget - chromeReserve)
     }
 
     private var canSubmit: Bool {
-        guard !questions.isEmpty else { return false }
+        guard !isSubmittingAnswer, !questions.isEmpty else { return false }
         return questions.allSatisfy { q in
             let selected = selectedByQuestion[q.id] ?? []
             let custom = (customInputByQuestion[q.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -887,15 +1224,20 @@ struct QuestionDecisionCard: View {
     }
 
     var body: some View {
+        let submitEnabled = canSubmit
+
         VStack(alignment: .leading, spacing: OrbitSpacing.md) {
-            HStack(spacing: OrbitSpacing.xs) {
+            HStack(alignment: .center, spacing: OrbitSpacing.xs) {
                 Image(systemName: "questionmark.bubble.fill")
                     .font(OrbitTypography.iconSmall)
                     .foregroundStyle(palette.primary)
+                    .frame(width: 18, height: 18)
+                    .accessibilityHidden(true)
 
-                Text("Input Requested")
+                Text(OrbitL10n.tr("Input Requested"))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
 
                 Spacer(minLength: OrbitSpacing.xs)
 
@@ -904,61 +1246,83 @@ struct QuestionDecisionCard: View {
                         position: queuePosition,
                         total: totalQueued,
                         accent: palette.primary,
-                        onStep: onStepQueue
+                        onStep: { delta in
+                            focusedQuestionId = nil
+                            onStepQueue(delta)
+                        }
                     )
                 }
             }
-            .padding(.horizontal, OrbitSpacing.md)
+            .frame(minHeight: OrbitSpacing.hitTarget)
+            .padding(.horizontal, OrbitDockMetrics.cardPadding)
 
-            if requiresScrolling {
-                OrbitBoundedDockScroll(maxHeight: min(160, viewportBudget * 0.50)) {
-                    questionsListContent
-                }
-            } else {
+            OrbitBoundedDockScroll(maxHeight: questionsMaxHeight) {
                 questionsListContent
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Button {
                 submitAnswers()
             } label: {
-                Text("Submit Answer")
+                Text(OrbitL10n.tr("Submit Answer"))
                     .font(OrbitTypography.subhead(.semibold))
-                    .foregroundStyle(canSubmit ? palette.onPrimary : palette.fgMuted)
+                    .foregroundStyle(submitEnabled ? palette.onPrimary : palette.fgMuted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, OrbitSpacing.sm)
                     .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                    .background(canSubmit ? palette.primary : palette.subtleFill)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(submitEnabled ? palette.primary : palette.subtleFill)
+                    .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous)
+                            .strokeBorder(submitEnabled ? Color.clear : palette.hairline, lineWidth: 0.5)
+                    )
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .disabled(!canSubmit)
-            .padding(.horizontal, OrbitSpacing.md)
+            .buttonStyle(OrbitDockPressableButtonStyle())
+            .disabled(!submitEnabled)
+            .opacity(isSubmittingAnswer ? 0.65 : 1.0)
+            .padding(.horizontal, OrbitDockMetrics.cardPadding)
         }
-        .padding(.vertical, OrbitSpacing.md)
+        .padding(.vertical, OrbitDockMetrics.cardPadding)
         .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardOuterRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(palette.primary.opacity(0.35), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: OrbitDockMetrics.cardOuterRadius, style: .continuous)
+                .strokeBorder(
+                    palette.borderDefault,
+                    lineWidth: OrbitDockMetrics.cardBorderWidth(isDark: palette.isDark)
+                )
         )
-        .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.08), radius: 10, y: 2)
+        .shadow(
+            color: OrbitDockMetrics.cardShadowColor(palette: palette),
+            radius: OrbitDockMetrics.cardShadowRadius,
+            y: OrbitDockMetrics.cardShadowY
+        )
         .onChange(of: requestId) { _ in
+            focusedQuestionId = nil
             selectedByQuestion = [:]
             customInputByQuestion = [:]
+            clearSubmitState()
+        }
+        .onDisappear {
+            focusedQuestionId = nil
+            clearSubmitState()
         }
     }
 
     private var questionsListContent: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.md) {
-            ForEach(questions, id: \.id) { q in
-                questionBlock(q)
+            ForEach(Array(questions.enumerated()), id: \.element.id) { index, q in
+                let nextQuestionId = (index + 1 < questions.count) ? questions[index + 1].id : nil
+                questionBlock(q, nextQuestionId: nextQuestionId)
             }
         }
-        .padding(.horizontal, OrbitSpacing.md)
+        .padding(.horizontal, OrbitDockMetrics.cardPadding)
     }
 
-    private func questionBlock(_ q: FfiQuestionItem) -> some View {
+    private func questionBlock(_ q: FfiQuestionItem, nextQuestionId: String?) -> some View {
         let selected = selectedByQuestion[q.id] ?? []
+        let isFieldFocused = focusedQuestionId == q.id
 
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             if let header = q.header, !header.isEmpty {
@@ -973,7 +1337,7 @@ struct QuestionDecisionCard: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if q.isMultiSelect {
-                Text("Select all that apply")
+                Text(OrbitL10n.tr("Select all that apply"))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
             }
@@ -985,7 +1349,7 @@ struct QuestionDecisionCard: View {
                         Button {
                             toggleOption(question: q, option: option)
                         } label: {
-                            HStack(spacing: OrbitSpacing.sm) {
+                            HStack(alignment: .top, spacing: OrbitSpacing.sm) {
                                 Image(
                                     systemName: q.isMultiSelect
                                         ? (isChosen ? "checkmark.square.fill" : "square")
@@ -993,6 +1357,8 @@ struct QuestionDecisionCard: View {
                                 )
                                 .font(OrbitTypography.iconSmall)
                                 .foregroundStyle(isChosen ? palette.primary : palette.fgMuted)
+                                .frame(width: Self.leadingIconSlotSize, height: Self.leadingIconSlotSize)
+                                .accessibilityHidden(true)
 
                                 Text(option)
                                     .font(OrbitTypography.subhead(isChosen ? .medium : .regular))
@@ -1006,25 +1372,32 @@ struct QuestionDecisionCard: View {
                             .padding(.vertical, OrbitSpacing.sm)
                             .frame(minHeight: OrbitSpacing.hitTarget)
                             .background(isChosen ? palette.activeRowFill : palette.subtleFill)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(isChosen ? palette.primary.opacity(0.5) : palette.hairline, lineWidth: 0.5)
+                                RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous)
+                                    .strokeBorder(
+                                        isChosen ? palette.borderStrong : palette.hairline,
+                                        lineWidth: isChosen ? 0.75 : 0.5
+                                    )
                             )
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitDockPressableButtonStyle(pressedScale: 0.985, pressedOpacity: 0.85))
+                        .accessibilityLabel(option)
+                        .accessibilityAddTraits(isChosen ? .isSelected : [])
                     }
                 }
             }
 
-            HStack(spacing: OrbitSpacing.sm) {
+            HStack(alignment: .center, spacing: OrbitSpacing.sm) {
                 Image(systemName: "pencil")
                     .font(OrbitTypography.iconMicro)
-                    .foregroundStyle(palette.fgMuted)
+                    .foregroundStyle(isFieldFocused ? palette.primary : palette.fgMuted)
+                    .frame(width: Self.leadingIconSlotSize, height: Self.leadingIconSlotSize)
+                    .accessibilityHidden(true)
 
                 TextField(
-                    "Custom answer…",
+                    OrbitL10n.tr("Custom answer…"),
                     text: Binding(
                         get: { customInputByQuestion[q.id] ?? "" },
                         set: { val in
@@ -1035,22 +1408,32 @@ struct QuestionDecisionCard: View {
                         }
                     )
                 )
+                .focused($focusedQuestionId, equals: q.id)
+                .submitLabel(nextQuestionId == nil ? .done : .next)
+                .onSubmit {
+                    focusedQuestionId = nextQuestionId
+                }
                 .font(OrbitTypography.subhead(.regular))
                 .foregroundStyle(palette.fgPrimary)
             }
             .padding(.horizontal, OrbitSpacing.md)
+            .padding(.vertical, OrbitSpacing.sm)
             .frame(minHeight: OrbitSpacing.hitTarget)
             .background(palette.code)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: OrbitDockMetrics.cardInnerRadius, style: .continuous)
+                    .strokeBorder(
+                        isFieldFocused ? palette.borderStrong : palette.hairline,
+                        lineWidth: isFieldFocused ? 1.0 : 0.5
+                    )
             )
         }
     }
 
     private func toggleOption(question: FfiQuestionItem, option: String) {
-        store.hapticLight()
+        focusedQuestionId = nil
+        OrbitHaptics.trigger(.light)
         var current = selectedByQuestion[question.id] ?? []
         if question.isMultiSelect {
             if current.contains(option) {
@@ -1070,6 +1453,17 @@ struct QuestionDecisionCard: View {
     }
 
     private func submitAnswers() {
+        guard !isSubmittingAnswer else { return }
+        focusedQuestionId = nil
+        isSubmittingAnswer = true
+        submitUnlockTask?.cancel()
+        submitUnlockTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: Self.submitUnlockNanoseconds)
+            guard !Task.isCancelled else { return }
+            isSubmittingAnswer = false
+            submitUnlockTask = nil
+        }
+
         let payload: [[String]] = questions.map { q in
             var list = Array(selectedByQuestion[q.id] ?? [])
             let custom = (customInputByQuestion[q.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1082,86 +1476,121 @@ struct QuestionDecisionCard: View {
         if let onSubmitAnswers {
             onSubmitAnswers(payload)
         } else {
-            store.answerQuestion(requestId: requestId, answers: payload)
+            store.answerQuestion(requestId: requestId, answers: payload) { _, errMsg in
+                clearSubmitState()
+                if let errMsg, !errMsg.isEmpty {
+                    store.showToast(OrbitErrorFormatter.humanize(errMsg))
+                }
+            }
         }
+    }
+
+    private func clearSubmitState() {
+        submitUnlockTask?.cancel()
+        submitUnlockTask = nil
+        isSubmittingAnswer = false
     }
 }
 
 // MARK: - Always-Visible Awaiting-Permission Subagents Strip (H-20)
 
 private struct AwaitingSubagentPermissionsStrip: View {
-    @ObservedObject var store: OrbitIosStore
     let pendingChildren: [FfiAgentCard]
+    let onInspect: (FfiAgentCard) -> Void
+    let onOpen: (FfiAgentCard) -> Void
 
     @Environment(\.orbitPalette) private var palette
 
     var body: some View {
         VStack(spacing: 6) {
             ForEach(pendingChildren, id: \.agentId) { child in
-                HStack(spacing: OrbitSpacing.sm) {
+                let displayTitle = child.title.isEmpty
+                    ? OrbitL10n.tr("Subagent awaiting approval")
+                    : child.title
+                let a11yName = child.title.isEmpty ? OrbitL10n.tr("Subagent") : child.title
+
+                HStack(alignment: .center, spacing: OrbitSpacing.sm) {
                     CachedSubagentAvatarView(
                         seed: child.agentId,
                         size: 28,
                         statusDotColor: palette.warning
                     )
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(child.title.isEmpty ? OrbitL10n.tr("Subagent awaiting approval") : child.title)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(displayTitle)
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                         Text(OrbitL10n.fmt("%@ · Needs permission", child.providerLabel))
-                            .font(.system(size: 11, weight: .regular))
+                            .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.warning)
                             .lineLimit(1)
                     }
+                    .accessibilityElement(children: .combine)
 
                     Spacer(minLength: 4)
 
-                    Button {
-                        store.hapticLight()
-                        let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
-                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                            hostId: childHostId,
-                            parentHostId: store.selectedHostId,
-                            parentAgentId: store.selectedAgentId ?? "",
-                            childAgentId: child.agentId,
-                            title: child.title.isEmpty ? OrbitL10n.tr("Subagent") : child.title
-                        )
-                    } label: {
-                        Text(OrbitL10n.tr("Inspect"))
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.fgPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(palette.subtleFill, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        store.hapticLight()
-                        if let hid = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId {
-                            store.selectAgent(hostId: hid, agentId: child.agentId)
+                    HStack(spacing: 0) {
+                        Button {
+                            onInspect(child)
+                        } label: {
+                            Text(OrbitL10n.tr("Inspect"))
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(palette.subtleFill, in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                )
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        Text(OrbitL10n.tr("Open"))
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.warning)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(palette.warning.opacity(0.14), in: Capsule())
+                        .buttonStyle(OrbitDockPressableButtonStyle())
+                        .accessibilityLabel(OrbitL10n.fmt("Inspect %@", a11yName))
+
+                        Button {
+                            onOpen(child)
+                        } label: {
+                            Text(OrbitL10n.tr("Open"))
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.warning)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(
+                                    palette.warning.opacity(palette.isDark ? 0.16 : 0.12),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(palette.warning.opacity(0.26), lineWidth: 0.5)
+                                )
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(OrbitDockPressableButtonStyle())
+                        .accessibilityLabel(OrbitL10n.fmt("Open %@", a11yName))
                     }
-                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, OrbitSpacing.md)
-                .padding(.vertical, 8)
+                .padding(.vertical, OrbitSpacing.xs)
+                .frame(minHeight: OrbitSpacing.hitTarget + OrbitSpacing.sm)
                 .background(palette.elevated)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: OrbitDockMetrics.compactCardOuterRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(palette.warning.opacity(0.45), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: OrbitDockMetrics.compactCardOuterRadius, style: .continuous)
+                        .strokeBorder(
+                            palette.borderDefault,
+                            lineWidth: OrbitDockMetrics.cardBorderWidth(isDark: palette.isDark)
+                        )
                 )
-                .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.08), radius: 8, y: 2)
+                .shadow(
+                    color: OrbitDockMetrics.cardShadowColor(palette: palette),
+                    radius: OrbitDockMetrics.cardShadowRadius,
+                    y: OrbitDockMetrics.cardShadowY
+                )
             }
         }
     }

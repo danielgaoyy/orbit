@@ -3,32 +3,38 @@ import {
   ContextOccupancySegmentDto
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
-import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
+import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
+  ORBIT_COLOR,
+  ORBIT_SHEET_NESTED_SCROLL,
+  OrbitThemePalette,
   OrbitTokens,
-  orbitButtonMeta,
+  orbitButtonSubhead,
   orbitTextMeta,
   orbitTextMono,
+  orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitIcon } from '../common/OrbitCommonControls';
+import { OrbitSheetHeader, OrbitSpinner } from '../common/OrbitCommonControls';
 import {
   ContextOccupancyLevel,
   resolveContextOccupancyLevel
 } from './ComposerDispatchLogic';
 
-function formatCompactTokens(tokens: number): string {
+export function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return '0';
+  }
   if (tokens >= 1_000_000) {
     return `${(tokens / 1_000_000).toFixed(1)}M`;
   }
   if (tokens >= 1_000) {
     return `${(tokens / 1_000).toFixed(1)}k`;
   }
-  return `${tokens}`;
+  return `${Math.round(tokens)}`;
 }
 
-function resolveOccupancySegmentLabel(seg: ContextOccupancySegmentDto): ResourceStr {
+export function resolveOccupancySegmentLabel(seg: ContextOccupancySegmentDto): ResourceStr {
   switch (seg.category) {
     case 'system_tools':
       return $r('app.string.context_seg_system_tools');
@@ -47,207 +53,268 @@ function resolveOccupancySegmentLabel(seg: ContextOccupancySegmentDto): Resource
     case 'free':
       return $r('app.string.context_seg_free');
     default:
-      return seg.label;
+      return seg.label.trim().length > 0 ? seg.label : seg.category;
   }
 }
 
+export function resolveOccupancySegmentOpacity(category: string): number {
+  switch (category) {
+    case 'system_tools':
+    case 'instructions':
+      return 0.82;
+    case 'rules':
+      return 0.68;
+    case 'skills':
+      return 0.54;
+    case 'history':
+      return 0.44;
+    case 'tool_outputs':
+      return 0.30;
+    case 'reasoning':
+      return 0.20;
+    case 'free':
+      return 0.12;
+    default:
+      return 0.34;
+  }
+}
+
+export function resolveActiveContextOccupancy(
+  store: OrbitHarmonyStore,
+  expectedHostId?: string,
+  expectedAgentId?: string
+): ContextOccupancyBreakdownDto | null {
+  if (store.isNewSessionDraft) {
+    return null;
+  }
+  const targetHostId =
+    expectedHostId !== undefined && expectedHostId.length > 0
+      ? expectedHostId
+      : store.selectedHostId;
+  const targetAgentId =
+    expectedAgentId !== undefined && expectedAgentId.length > 0
+      ? expectedAgentId
+      : store.selectedAgentId;
+  if (targetHostId.length === 0 || targetAgentId.length === 0) {
+    return null;
+  }
+  const occ = store.contextOccupancy;
+  if (
+    occ === null ||
+    occ.context_window_tokens <= 0 ||
+    store.contextOccupancyHostId !== targetHostId ||
+    store.contextOccupancyAgentId !== targetAgentId
+  ) {
+    return null;
+  }
+  return occ;
+}
+
+export function resolveOccupancyPercent(occ: ContextOccupancyBreakdownDto | null): number {
+  if (occ === null || !Number.isFinite(occ.occupancy_percent)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, Math.round(occ.occupancy_percent)));
+}
+
+export function resolveOccupancyLevel(
+  occ: ContextOccupancyBreakdownDto | null
+): ContextOccupancyLevel {
+  if (occ === null) {
+    return 'normal';
+  }
+  const coreLevel = occ.level;
+  if (coreLevel === 'normal' || coreLevel === 'warning' || coreLevel === 'critical') {
+    return coreLevel;
+  }
+  // Fallback for older daemons: evaluate against RAW float percentage (69.9 -> normal, 89.5 -> warning).
+  return resolveContextOccupancyLevel(occ.occupancy_percent);
+}
+
+export function resolveOccupancyVisibleSegments(
+  occ: ContextOccupancyBreakdownDto | null
+): ContextOccupancySegmentDto[] {
+  if (occ === null) {
+    return [];
+  }
+  const out: ContextOccupancySegmentDto[] = [];
+  const list = occ.segments;
+  for (let i = 0; i < list.length; i++) {
+    const seg = list[i];
+    if (seg.category !== 'free' && seg.tokens > 0) {
+      out.push(seg);
+    }
+  }
+  return out;
+}
+
+export function resolveOccupancyFreeTokens(occ: ContextOccupancyBreakdownDto | null): number {
+  if (occ === null || occ.context_window_tokens <= 0) {
+    return 0;
+  }
+  return Math.max(0, occ.context_window_tokens - occ.total_used_tokens);
+}
+
+export function resolveOccupancyToneColor(
+  level: ContextOccupancyLevel,
+  palette: OrbitThemePalette
+): ResourceColor {
+  if (level === 'critical') {
+    return palette.statusDanger;
+  }
+  if (level === 'warning') {
+    return palette.statusWarning;
+  }
+  return palette.fgSecondary;
+}
+
+export function resolveCompactActionLabel(
+  occ: ContextOccupancyBreakdownDto | null,
+  busy: boolean
+): Resource {
+  if (busy) {
+    return $r('app.string.context_occupancy_compacting');
+  }
+  if (resolveOccupancyLevel(occ) === 'critical') {
+    return $r('app.string.context_occupancy_compact_now');
+  }
+  return $r('app.string.context_occupancy_compact');
+}
+
+export function resolveCompactActionIconColor(
+  occ: ContextOccupancyBreakdownDto | null,
+  palette: OrbitThemePalette
+): ResourceColor {
+  const level = resolveOccupancyLevel(occ);
+  if (level === 'critical') {
+    return palette.statusDanger;
+  }
+  if (level === 'warning') {
+    return palette.statusWarning;
+  }
+  return palette.iconPrimary;
+}
+
+export function resolveCompactActionLabelColor(
+  occ: ContextOccupancyBreakdownDto | null,
+  palette: OrbitThemePalette
+): ResourceColor {
+  if (resolveOccupancyLevel(occ) === 'critical') {
+    return palette.statusDanger;
+  }
+  return palette.fgPrimary;
+}
+
+/**
+ * Quiet, zero-polling HarmonyOS 7 native telemetry header for conversation menus (`•••` / Title menu).
+ * Reads `OrbitHarmonyStore`'s event-driven `@Trace contextOccupancy` directly; callers trigger an
+ * on-demand `store.refreshContextOccupancy()` only when opening the host menu.
+ */
 @ComponentV2
-export struct ContextOccupancyPill {
-  @Local private showBreakdownPopup: boolean = false;
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
-  @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
-  @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
+export struct ContextOccupancyMenuSection {
+  @Param showChevron: boolean = true;
+  @Param showBreakdownInline: boolean = false;
 
-  private pollTimerId: number = -1;
-  private wasActiveRunning: boolean = false;
-  private lastSessionKey: string = '';
-  private lastModel: string = '';
-  private lastSettledSeq: number = -1;
-
-  aboutToAppear(): void {
-    const hostId = this.store.selectedHostId;
-    const agentId = this.store.isNewSessionDraft ? '' : this.store.selectedAgentId;
-    const hasSession = !this.store.isNewSessionDraft && hostId.length > 0 && agentId.length > 0;
-    const running = hasSession && this.store.isActiveAgentRunning();
-    this.lastSessionKey = `${hostId}::${agentId}`;
-    this.lastModel = this.store.composerModel;
-    this.lastSettledSeq = this.store.currentAgent?.latest_seq ?? -1;
-    this.wasActiveRunning = running;
-    this.syncPollTimerForState(running);
-    if (hasSession) {
-      void this.store.refreshContextOccupancy();
-    }
-  }
-
-  aboutToDisappear(): void {
-    this.clearPollTimer();
-  }
-
-  @Monitor(
-    'fleetStore.selectedHostId',
-    'store.selectedAgentId',
-    'store.isNewSessionDraft',
-    'store.composerModel',
-    'stageStore.activeRevision',
-    'store.currentAgent'
-  )
-  onSessionContextChanged(_mon: IMonitor): void {
-    const hostId = this.store.selectedHostId;
-    const agentId = this.store.isNewSessionDraft ? '' : this.store.selectedAgentId;
-    const nextSessionKey = `${hostId}::${agentId}`;
-    const hasSession = !this.store.isNewSessionDraft && hostId.length > 0 && agentId.length > 0;
-    const running = hasSession && this.store.isActiveAgentRunning();
-    const currentSeq = this.store.currentAgent?.latest_seq ?? -1;
-    const currentModel = this.store.composerModel;
-
-    if (nextSessionKey !== this.lastSessionKey) {
-      this.lastSessionKey = nextSessionKey;
-      this.showBreakdownPopup = false;
-      this.wasActiveRunning = running;
-      this.lastModel = currentModel;
-      this.lastSettledSeq = currentSeq;
-      this.syncPollTimerForState(running);
-      if (hasSession) {
-        void this.store.refreshContextOccupancy();
-      }
-      return;
-    }
-
-    const justSettled = this.wasActiveRunning && !running;
-    this.wasActiveRunning = running;
-    this.syncPollTimerForState(running);
-
-    if (!hasSession) {
-      this.showBreakdownPopup = false;
-      this.lastModel = currentModel;
-      this.lastSettledSeq = currentSeq;
-      return;
-    }
-
-    const modelChanged = currentModel !== this.lastModel;
-    const settledAdvanced = !running && (justSettled || currentSeq !== this.lastSettledSeq);
-    this.lastModel = currentModel;
-    if (!running) {
-      this.lastSettledSeq = currentSeq;
-    }
-    if (modelChanged || settledAdvanced) {
-      void this.store.refreshContextOccupancy();
-    }
-  }
-
-  private clearPollTimer(): void {
-    if (this.pollTimerId !== -1) {
-      clearInterval(this.pollTimerId);
-      this.pollTimerId = -1;
-    }
-  }
-
-  private syncPollTimerForState(running: boolean): void {
-    if (running) {
-      if (this.pollTimerId === -1) {
-        this.pollTimerId = setInterval(() => {
-          if (this.store.isActiveAgentRunning()) {
-            void this.store.refreshContextOccupancy();
-          }
-        }, 10_000);
-      }
-    } else {
-      this.clearPollTimer();
-    }
-  }
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   @Computed
   get occupancy(): ContextOccupancyBreakdownDto | null {
-    const occ = this.store.contextOccupancy;
-    if (
-      occ === null ||
-      this.store.contextOccupancyHostId !== this.store.selectedHostId ||
-      this.store.contextOccupancyAgentId !== this.store.selectedAgentId
-    ) {
-      return null;
-    }
-    return occ;
-  }
-
-  @Computed
-  get visibleSegments(): ContextOccupancySegmentDto[] {
-    if (this.occupancy === null) {
-      return [];
-    }
-    const out: ContextOccupancySegmentDto[] = [];
-    const list = this.occupancy.segments;
-    for (let i = 0; i < list.length; i++) {
-      const seg = list[i];
-      if (seg.category !== 'free' && seg.tokens > 0) {
-        out.push(seg);
-      }
-    }
-    return out;
+    return resolveActiveContextOccupancy(this.store);
   }
 
   @Computed
   get roundedPercent(): number {
-    if (this.occupancy === null) {
-      return 0;
-    }
-    return Math.max(0, Math.min(100, Math.round(this.occupancy.occupancy_percent)));
+    return resolveOccupancyPercent(this.occupancy);
   }
 
   @Computed
-  get level(): ContextOccupancyLevel {
-    if (this.occupancy === null) {
-      return 'normal';
-    }
-    const coreLevel = this.occupancy.level;
-    if (coreLevel === 'normal' || coreLevel === 'warning' || coreLevel === 'critical') {
-      return coreLevel;
-    }
-    // Fallback for older daemons: evaluate against RAW float percentage (69.9 -> normal, 89.5 -> warning).
-    return resolveContextOccupancyLevel(this.occupancy.occupancy_percent);
+  get occupancyLevel(): ContextOccupancyLevel {
+    return resolveOccupancyLevel(this.occupancy);
   }
 
-  private pillFgColor(): ResourceColor {
-    if (this.level === 'critical') {
-      return this.store.palette.statusDanger;
-    }
-    if (this.level === 'warning') {
-      return this.store.palette.statusWarning;
-    }
-    return this.store.palette.fgMuted;
+  @Computed
+  get barColor(): ResourceColor {
+    return resolveOccupancyToneColor(this.occupancyLevel, ORBIT_COLOR);
   }
 
-  private pillBgColor(): ResourceColor {
-    if (this.level === 'critical') {
-      return this.store.palette.statusDangerSoft;
+  @Computed
+  get percentTextColor(): ResourceColor {
+    if (this.occupancyLevel === 'critical') {
+      return ORBIT_COLOR.statusDanger;
     }
-    if (this.level === 'warning') {
-      return this.store.palette.statusWarningSoft;
+    if (this.occupancyLevel === 'warning') {
+      return ORBIT_COLOR.statusWarning;
     }
-    return this.store.palette.subtleSurface;
+    return ORBIT_COLOR.fgMuted;
   }
 
-  @Builder
-  private buildBreakdownPopover() {
+  @Computed
+  get visibleSegments(): ContextOccupancySegmentDto[] {
+    if (!this.showBreakdownInline) {
+      return [];
+    }
+    return resolveOccupancyVisibleSegments(this.occupancy);
+  }
+
+  build() {
     if (this.occupancy !== null) {
-      Column({ space: OrbitTokens.SPACE_SM }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
+      Column({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          if (this.occupancyLevel === 'critical') {
+            SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+              .fontSize(13)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontWeight(FontWeight.Medium)
+              .fontColor([ORBIT_COLOR.statusDanger])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+          }
+
           Text($r('app.string.context_occupancy_title'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+
           Text(`${this.roundedPercent}%`)
-            .attributeModifier(orbitTextMono(this.pillFgColor(), FontWeight.Bold))
+            .attributeModifier(
+              orbitTextMono(
+                this.percentTextColor,
+                this.occupancyLevel === 'normal' ? FontWeight.Medium : FontWeight.Bold
+              )
+            )
+            .fontFeature('"tnum" 1')
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+            .maxLines(1)
+            .flexShrink(0)
+
+          if (this.showChevron) {
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(12)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontWeight(FontWeight.Medium)
+              .fontColor([ORBIT_COLOR.fgFaint])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+          }
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         Progress({
           value: this.roundedPercent,
           total: 100,
           type: ProgressType.Linear
         })
-          .color(this.pillFgColor())
-          .backgroundColor(this.store.palette.subtleSurface)
           .width('100%')
-          .height(6)
+          .color(this.barColor)
+          .backgroundColor(ORBIT_COLOR.hairline)
+          .style({
+            strokeWidth: 4,
+            enableSmoothEffect: !this.store.shellStore.reducedMotion
+          })
 
         Text(
           $r(
@@ -256,125 +323,460 @@ export struct ContextOccupancyPill {
             formatCompactTokens(this.occupancy.context_window_tokens)
           )
         )
-          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+          .fontFeature('"tnum" 1')
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
 
-        if (this.visibleSegments.length > 0) {
-          Column({ space: 4 }) {
-            ForEach(
-              this.visibleSegments,
-              (seg: ContextOccupancySegmentDto) => {
+        if (this.showBreakdownInline && this.visibleSegments.length > 0) {
+          Column({ space: OrbitTokens.SPACE_XS }) {
+            Repeat<ContextOccupancySegmentDto>(this.visibleSegments)
+              .each((ri: RepeatItem<ContextOccupancySegmentDto>) => {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  Text(resolveOccupancySegmentLabel(seg))
-                    .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                    .layoutWeight(1)
+                  Row()
+                    .width(6)
+                    .height(6)
+                    .borderRadius(3)
+                    .backgroundColor(this.barColor)
+                    .opacity(resolveOccupancySegmentOpacity(ri.item.category))
+                    .flexShrink(0)
+
+                  Text(resolveOccupancySegmentLabel(ri.item))
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(`${formatCompactTokens(seg.tokens)} (${Math.round(seg.percent)}%)`)
-                    .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                    .layoutWeight(1)
+
+                  Text(`${formatCompactTokens(ri.item.tokens)} (${Math.round(ri.item.percent)}%)`)
+                    .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                    .fontFeature('"tnum" 1')
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .maxLines(1)
+                    .flexShrink(0)
                 }
                 .width('100%')
-              },
-              (seg: ContextOccupancySegmentDto): string => `occ_${seg.category}_${seg.label}`
-            )
+                .alignItems(VerticalAlign.Center)
+              })
+              .key((seg: ContextOccupancySegmentDto, idx: number): string =>
+                `occ_menu_${idx}_${seg.category}_${seg.label}`
+              )
           }
           .width('100%')
-        }
-
-        if (this.level === 'critical') {
-          Button(
-            this.store.compactContextBusy
-              ? $r('app.string.context_occupancy_compacting')
-              : $r('app.string.context_occupancy_compact_now'),
-            { type: ButtonType.Capsule, stateEffect: true }
-          )
-            .attributeModifier(
-              orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger)
-            )
-            .width('100%')
-            .height(OrbitTokens.CONTROL_SM)
-            .onClick(() => {
-              this.showBreakdownPopup = false;
-              void this.store.compactActiveAgentContext(
-                this.store.selectedHostId,
-                this.store.selectedAgentId
-              );
-            })
-        } else if (this.level === 'warning') {
-          Button(
-            this.store.compactContextBusy
-              ? $r('app.string.context_occupancy_compacting')
-              : $r('app.string.context_occupancy_compact'),
-            { type: ButtonType.Capsule, stateEffect: true }
-          )
-            .attributeModifier(
-              orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
-            )
-            .width('100%')
-            .height(OrbitTokens.CONTROL_PILL_MD)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.showBreakdownPopup = false;
-              void this.store.compactActiveAgentContext(
-                this.store.selectedHostId,
-                this.store.selectedAgentId
-              );
-            })
+          .padding({ top: OrbitTokens.SPACE_XS })
         }
       }
-      .width(228)
-      .padding(OrbitTokens.SPACE_MD)
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.MENU_TELEMETRY_PAD_Y,
+        bottom: OrbitTokens.MENU_TELEMETRY_PAD_Y
+      })
       .alignItems(HorizontalAlign.Start)
+      .accessibilityGroup(true)
+      .accessibilityText($r('app.string.a11y_context_occupancy', this.roundedPercent))
+    }
+  }
+}
+
+/**
+ * Native HarmonyOS 7 bottom sheet (`OrbitModalContentRouter` single-modal host) displaying exact
+ * context window usage, linear gauge, tonal category segment breakdown, remaining free space, and
+ * one-tap manual `/compact`. Refreshes strictly on-demand when opened (zero polling timers).
+ */
+@ComponentV2
+export struct ContextOccupancyDetailSheet {
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Event onClose: () => void = () => {};
+
+  private isAlive: boolean = true;
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  aboutToAppear(): void {
+    this.isAlive = true;
+    if (this.matchesSelectedSession) {
+      void this.store.refreshContextOccupancy();
     }
   }
 
-  build() {
-    if (
+  aboutToDisappear(): void {
+    this.isAlive = false;
+  }
+
+  private get effectiveHostId(): string {
+    return this.hostId.length > 0 ? this.hostId : this.store.selectedHostId;
+  }
+
+  private get effectiveAgentId(): string {
+    return this.agentId.length > 0 ? this.agentId : this.store.selectedAgentId;
+  }
+
+  @Computed
+  get matchesSelectedSession(): boolean {
+    const hid = this.effectiveHostId;
+    const aid = this.effectiveAgentId;
+    return (
       !this.store.isNewSessionDraft &&
-      this.store.selectedAgentId.length > 0 &&
-      this.occupancy !== null &&
-      this.occupancy.context_window_tokens > 0
-    ) {
-      Button({ type: ButtonType.Capsule, stateEffect: true }) {
-        Row({ space: 4 }) {
-          if (this.level === 'critical') {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_triangle_alert'),
-              iconSize: 11,
-              iconColor: this.store.palette.statusDanger
-            })
-          }
-          Text(`${this.roundedPercent}%`)
-            .attributeModifier(orbitTextMono(this.pillFgColor(), FontWeight.Medium))
-        }
-        .alignItems(VerticalAlign.Center)
+      hid.length > 0 &&
+      aid.length > 0 &&
+      hid === this.store.selectedHostId &&
+      aid === this.store.selectedAgentId
+    );
+  }
+
+  @Computed
+  get occupancy(): ContextOccupancyBreakdownDto | null {
+    return resolveActiveContextOccupancy(
+      this.store,
+      this.effectiveHostId,
+      this.effectiveAgentId
+    );
+  }
+
+  @Computed
+  get roundedPercent(): number {
+    return resolveOccupancyPercent(this.occupancy);
+  }
+
+  @Computed
+  get occupancyLevel(): ContextOccupancyLevel {
+    return resolveOccupancyLevel(this.occupancy);
+  }
+
+  @Computed
+  get barColor(): ResourceColor {
+    return resolveOccupancyToneColor(this.occupancyLevel, ORBIT_COLOR);
+  }
+
+  @Computed
+  get heroPercentColor(): ResourceColor {
+    if (this.occupancyLevel === 'critical') {
+      return ORBIT_COLOR.statusDanger;
+    }
+    if (this.occupancyLevel === 'warning') {
+      return ORBIT_COLOR.statusWarning;
+    }
+    return ORBIT_COLOR.fgPrimary;
+  }
+
+  @Computed
+  get visibleSegments(): ContextOccupancySegmentDto[] {
+    return resolveOccupancyVisibleSegments(this.occupancy);
+  }
+
+  @Computed
+  get freeTokens(): number {
+    return resolveOccupancyFreeTokens(this.occupancy);
+  }
+
+  @Computed
+  get freePercent(): number {
+    return Math.max(0, 100 - this.roundedPercent);
+  }
+
+  @Computed
+  get sheetSubtitle(): string {
+    if (this.occupancy !== null && this.occupancy.model.trim().length > 0) {
+      return this.occupancy.model.trim();
+    }
+    return '';
+  }
+
+  private compactButtonFg(): ResourceColor {
+    if (this.occupancyLevel === 'critical') {
+      return ORBIT_COLOR.onAccent;
+    }
+    if (this.occupancyLevel === 'warning') {
+      return ORBIT_COLOR.statusWarning;
+    }
+    return ORBIT_COLOR.fgPrimary;
+  }
+
+  private compactButtonBg(): ResourceColor {
+    if (this.occupancyLevel === 'critical') {
+      return ORBIT_COLOR.statusDanger;
+    }
+    if (this.occupancyLevel === 'warning') {
+      return ORBIT_COLOR.statusWarningSoft;
+    }
+    return ORBIT_COLOR.listCard;
+  }
+
+  private triggerCompact(): void {
+    const targetHostId = this.effectiveHostId;
+    const targetAgentId = this.effectiveAgentId;
+    if (targetHostId.length === 0 || targetAgentId.length === 0 || this.store.compactContextBusy) {
+      return;
+    }
+    void this.store.compactActiveAgentContext(targetHostId, targetAgentId).then((ok: boolean): void => {
+      if (ok && this.isAlive) {
+        this.onClose();
       }
-      .height(24)
-      .padding({ left: 7, right: 7 })
-      .backgroundColor(this.pillBgColor())
-      .accessibilityText($r('app.string.a11y_context_occupancy', this.roundedPercent))
-      .bindPopup(this.showBreakdownPopup, {
-        builder: this.buildBreakdownPopover(),
-        placement: Placement.Top,
-        enableArrow: true,
-        targetSpace: OrbitTokens.SPACE_SM,
-        radius: 12,
-        shadow: ShadowStyle.OUTER_DEFAULT_MD,
-        popupColor: this.store.palette.listCard,
-        autoCancel: true,
-        onStateChange: (ev) => {
-          if (!ev.isVisible) {
-            this.showBreakdownPopup = false;
-          }
+    });
+  }
+
+  build() {
+    Column({ space: 0 }) {
+      OrbitSheetHeader({
+        title: $r('app.string.context_occupancy_title'),
+        subtitle: this.sheetSubtitle,
+        subtitleMono: true,
+        onClose: () => {
+          this.onClose();
         }
       })
-      .onClick(() => {
-        this.showBreakdownPopup = !this.showBreakdownPopup;
-        if (this.showBreakdownPopup) {
-          void this.store.refreshContextOccupancy();
+
+      Scroll() {
+        Column({ space: OrbitTokens.SPACE_MD }) {
+          if (this.occupancy !== null) {
+            // Hero Occupancy Summary Card
+            Column({ space: OrbitTokens.SPACE_MD }) {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  if (this.occupancyLevel === 'critical') {
+                    SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+                      .fontSize(15)
+                      .minFontScale(1)
+                      .maxFontScale(1)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor([ORBIT_COLOR.statusDanger])
+                      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                      .flexShrink(0)
+                  }
+
+                  Text(`${this.roundedPercent}%`)
+                    .attributeModifier(orbitTextSheetTitle(this.heroPercentColor, FontWeight.Bold))
+                    .fontFamily(OrbitTokens.FAMILY_MONO)
+                    .fontFeature('"tnum" 1')
+                    .maxLines(1)
+
+                  if (this.store.contextOccupancyBusy) {
+                    OrbitSpinner({
+                      spinnerSize: 12,
+                      tone: 'muted'
+                    })
+                  }
+                }
+                .alignItems(VerticalAlign.Center)
+                .layoutWeight(1)
+
+                Text(
+                  $r(
+                    'app.string.context_occupancy_tokens_ratio',
+                    formatCompactTokens(this.occupancy.total_used_tokens),
+                    formatCompactTokens(this.occupancy.context_window_tokens)
+                  )
+                )
+                  .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                  .fontFeature('"tnum" 1')
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .maxLines(1)
+                  .flexShrink(0)
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              Progress({
+                value: this.roundedPercent,
+                total: 100,
+                type: ProgressType.Linear
+              })
+                .width('100%')
+                .color(this.barColor)
+                .backgroundColor(ORBIT_COLOR.hairline)
+                .style({
+                  strokeWidth: 6,
+                  enableSmoothEffect: !this.store.shellStore.reducedMotion
+                })
+            }
+            .width('100%')
+            .padding(OrbitTokens.SPACE_LG)
+            .backgroundColor(ORBIT_COLOR.listCard)
+            .borderRadius(OrbitTokens.RADIUS_LG)
+            .accessibilityGroup(true)
+            .accessibilityText($r('app.string.a11y_context_occupancy', this.roundedPercent))
+
+            // Category Segment Breakdown Card
+            if (this.visibleSegments.length > 0 || this.freeTokens > 0) {
+              Column({ space: OrbitTokens.SPACE_MD }) {
+                Repeat<ContextOccupancySegmentDto>(this.visibleSegments)
+                  .each((ri: RepeatItem<ContextOccupancySegmentDto>) => {
+                    Row({ space: OrbitTokens.SPACE_SM }) {
+                      Row()
+                        .width(OrbitTokens.DOT_SIZE_LG)
+                        .height(OrbitTokens.DOT_SIZE_LG)
+                        .borderRadius(OrbitTokens.DOT_SIZE_LG / 2)
+                        .backgroundColor(this.barColor)
+                        .opacity(resolveOccupancySegmentOpacity(ri.item.category))
+                        .flexShrink(0)
+
+                      Text(resolveOccupancySegmentLabel(ri.item))
+                        .attributeModifier(
+                          orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Normal)
+                        )
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+
+                      Text(`${formatCompactTokens(ri.item.tokens)} (${Math.round(ri.item.percent)}%)`)
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                        .fontFeature('"tnum" 1')
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .flexShrink(0)
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+                  })
+                  .key((seg: ContextOccupancySegmentDto, idx: number): string =>
+                    `occ_${idx}_${seg.category}_${seg.label}`
+                  )
+
+                if (this.freeTokens > 0) {
+                  if (this.visibleSegments.length > 0) {
+                    Divider()
+                      .strokeWidth(OrbitTokens.HAIRLINE)
+                      .color(ORBIT_COLOR.hairline)
+                      .width('100%')
+                  }
+
+                  Row({ space: OrbitTokens.SPACE_SM }) {
+                    Row()
+                      .width(OrbitTokens.DOT_SIZE_LG)
+                      .height(OrbitTokens.DOT_SIZE_LG)
+                      .borderRadius(OrbitTokens.DOT_SIZE_LG / 2)
+                      .backgroundColor(ORBIT_COLOR.hairline)
+                      .border({
+                        width: OrbitTokens.HAIRLINE,
+                        color: ORBIT_COLOR.borderDefault
+                      })
+                      .flexShrink(0)
+
+                    Text($r('app.string.context_seg_free'))
+                      .attributeModifier(
+                        orbitTextSubhead(ORBIT_COLOR.fgSecondary, FontWeight.Normal)
+                      )
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+
+                    Text(`${formatCompactTokens(this.freeTokens)} (${this.freePercent}%)`)
+                      .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                      .fontFeature('"tnum" 1')
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                      .flexShrink(0)
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+                }
+              }
+              .width('100%')
+              .padding(OrbitTokens.SPACE_LG)
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else if (this.store.contextOccupancyBusy) {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              OrbitSpinner({
+                spinnerSize: 20,
+                tone: 'secondary'
+              })
+              Text($r('app.string.common_loading'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxLines(1)
+            }
+            .width('100%')
+            .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_XL })
+            .backgroundColor(ORBIT_COLOR.listCard)
+            .borderRadius(OrbitTokens.RADIUS_LG)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+          } else {
+            Column({ space: OrbitTokens.SPACE_MD }) {
+              Button($r('app.string.common_retry'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                )
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({
+                  left: OrbitTokens.SPACE_LG,
+                  right: OrbitTokens.SPACE_LG,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+                .enabled(this.matchesSelectedSession)
+                .onClick((): void => {
+                  this.store.triggerHapticPreset('selection');
+                  void this.store.refreshContextOccupancy();
+                })
+            }
+            .width('100%')
+            .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_XL })
+            .backgroundColor(ORBIT_COLOR.listCard)
+            .borderRadius(OrbitTokens.RADIUS_LG)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+          }
         }
-        this.store.triggerHapticPreset('selection');
+        .width('100%')
+        .padding({
+          left: OrbitTokens.SPACE_LG,
+          right: OrbitTokens.SPACE_LG,
+          top: OrbitTokens.SPACE_MD,
+          bottom: OrbitTokens.SPACE_MD
+        })
+      }
+      .align(Alignment.TopStart)
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+
+      // Pinned manual Compact CTA (always available for active sessions; emphasized at warning/critical)
+      Column() {
+        Button(
+          resolveCompactActionLabel(this.occupancy, this.store.compactContextBusy),
+          { type: ButtonType.Capsule, stateEffect: true }
+        )
+          .attributeModifier(
+            orbitButtonSubhead(this.compactButtonFg(), this.compactButtonBg())
+          )
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.HEADER_MENU_ITEM_HEIGHT })
+          .padding({
+            left: OrbitTokens.SPACE_LG,
+            right: OrbitTokens.SPACE_LG,
+            top: OrbitTokens.SPACE_SM,
+            bottom: OrbitTokens.SPACE_SM
+          })
+          .border({
+            width: this.occupancyLevel === 'critical' ? 0 : OrbitTokens.HAIRLINE,
+            color:
+              this.occupancyLevel === 'critical'
+                ? Color.Transparent
+                : ORBIT_COLOR.hairline
+          })
+          .enabled(!this.store.compactContextBusy && this.matchesSelectedSession)
+          .opacity(this.store.compactContextBusy || !this.matchesSelectedSession ? 0.6 : 1)
+          .onClick((): void => {
+            this.triggerCompact();
+          })
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_LG,
+        top: OrbitTokens.SPACE_SM,
+        bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
       })
     }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
   }
 }

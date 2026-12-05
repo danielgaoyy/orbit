@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,18 +19,22 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -43,15 +48,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
 import dev.orbit.android.store.OrbitFormatters
+import dev.orbit.android.ui.shell.formatCompactHostCardLabel
+import dev.orbit.android.ui.shell.formatCompactHostLabel
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitGroupedSectionHeader
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -63,6 +79,7 @@ import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import uniffi.orbit_ffi_uniffi.FfiClientProject
 import uniffi.orbit_ffi_uniffi.FfiDirectoryListing
 import uniffi.orbit_ffi_uniffi.FfiDiscoveredProject
+import uniffi.orbit_ffi_uniffi.FfiHostCard
 
 private data class WorkspaceBreadcrumb(
     val id: String,
@@ -129,14 +146,32 @@ fun DirectoryBrowserSheet(
     onPinProject: (name: String, directory: String) -> Unit,
     onUnpinProject: (projectId: String) -> Unit,
     onDismiss: () -> Unit,
+    host: FfiHostCard? = null,
+    allHosts: List<FfiHostCard> = emptyList(),
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = rememberOrbitHaptics()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val pathFocusRequester = remember { FocusRequester() }
+    val pathInteraction = remember { MutableInteractionSource() }
+    val filterFocusRequester = remember { FocusRequester() }
+    val filterInteraction = remember { MutableInteractionSource() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    val resolvedHostLabel = remember(host, allHosts, hostDisplayName) {
+        when {
+            host != null -> formatCompactHostCardLabel(host, allHosts)
+            !hostDisplayName.isNullOrBlank() -> formatCompactHostLabel(hostDisplayName)
+            else -> null
+        }
+    }
+
     val currentPath = (listing?.currentPath ?: initialPath).ifBlank { "~" }
-    val currentFolderName = OrbitFormatters.shortPath(currentPath)
+    val currentFolderName = remember(currentPath) {
+        OrbitFormatters.shortPath(currentPath).ifBlank { currentPath }
+    }
+    val currentCompactPath = remember(currentPath) { OrbitFormatters.compactPath(currentPath) }
 
     var isEditingPath by remember { mutableStateOf(false) }
     var manualPathInput by remember(currentPath) { mutableStateOf(currentPath) }
@@ -152,7 +187,7 @@ fun DirectoryBrowserSheet(
     }
 
     val filteredEntries = remember(listing, normalizedFilter, showHiddenDirs) {
-        val all = listing?.entries.orEmpty()
+        val all = listing?.entries.orEmpty().distinctBy { it.path }
         val includeHidden = showHiddenDirs || normalizedFilter.startsWith(".")
         all.filter { entry ->
             val hiddenAllowed = includeHidden || !entry.name.startsWith(".")
@@ -163,7 +198,9 @@ fun DirectoryBrowserSheet(
     }
 
     val filteredRepos = remember(discoveredProjects, normalizedFilter) {
-        val base = discoveredProjects.filter { !it.path.contains("/worktrees/") }
+        val base = discoveredProjects
+            .filter { !it.path.contains("/worktrees/") }
+            .distinctBy { it.path }
         if (normalizedFilter.isEmpty()) base
         else base.filter {
             it.name.lowercase().contains(normalizedFilter) ||
@@ -188,6 +225,7 @@ fun DirectoryBrowserSheet(
 
     fun submitManualPath() {
         val trimmed = manualPathInput.trim()
+        keyboardController?.hide()
         haptics.perform(OrbitHapticTier.SELECTION)
         filterQuery = ""
         onBrowsePath(trimmed.ifEmpty { null })
@@ -223,34 +261,17 @@ fun DirectoryBrowserSheet(
                         color = colors.fgPrimary,
                         maxLines = 1,
                     )
-                    if (isMultiHost && !hostDisplayName.isNullOrBlank()) {
+                    if (isMultiHost && !resolvedHostLabel.isNullOrBlank()) {
                         Text(
-                            text = hostDisplayName,
+                            text = resolvedHostLabel,
                             style = typography.meta,
                             color = colors.fgMuted,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = TextOverflow.MiddleEllipsis,
                         )
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(colors.subtleFill, CircleShape)
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onDismiss()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.nav_close),
-                        tint = colors.fgSecondary,
-                        size = 16.dp,
-                    )
-                }
+                OrbitSheetCloseButton(onClick = onDismiss)
             }
 
             // Minimalist Inline Breadcrumb Trail (NO top-left back button!) or Manual Path Input + Filter
@@ -266,13 +287,19 @@ fun DirectoryBrowserSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(40.dp)
+                            .heightIn(min = OrbitSpacing.touchTarget)
                             .clip(fieldShape)
                             .background(colors.elevated, fieldShape)
                             .border(OrbitSpacing.hairline, colors.hairline, fieldShape)
-                            .padding(horizontal = OrbitSpacing.md),
+                            .clickable(
+                                interactionSource = pathInteraction,
+                                indication = null,
+                            ) {
+                                pathFocusRequester.requestFocus()
+                            }
+                            .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     ) {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.Folder,
@@ -280,13 +307,19 @@ fun DirectoryBrowserSheet(
                             tint = colors.fgMuted,
                             size = 15.dp,
                         )
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = OrbitSpacing.xs, vertical = 6.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
                             if (manualPathInput.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.w2_tools_dir_path_placeholder),
                                     style = typography.code,
                                     color = colors.fgMuted,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             BasicTextField(
@@ -295,33 +328,40 @@ fun DirectoryBrowserSheet(
                                 singleLine = true,
                                 textStyle = typography.code.copy(color = colors.fgPrimary),
                                 cursorBrush = SolidColor(colors.primary),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardOptions = KeyboardOptions(
+                                    autoCorrectEnabled = false,
+                                    imeAction = ImeAction.Go,
+                                ),
                                 keyboardActions = KeyboardActions(onGo = { submitManualPath() }),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(pathFocusRequester),
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(colors.primary, CircleShape)
-                                .clickable { submitManualPath() }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        Button(
+                            onClick = { submitManualPath() },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.primary,
+                                contentColor = colors.onPrimary,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.heightIn(min = 36.dp),
                         ) {
                             Text(
                                 text = stringResource(R.string.w2_tools_dir_go),
                                 style = typography.metaSemiBold,
                                 color = colors.onPrimary,
+                                maxLines = 1,
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    isEditingPath = false
-                                    manualPathInput = currentPath
-                                },
-                            contentAlignment = Alignment.Center,
+                        IconButton(
+                            onClick = {
+                                keyboardController?.hide()
+                                isEditingPath = false
+                                manualPathInput = currentPath
+                            },
+                            modifier = Modifier.size(40.dp),
                         ) {
                             OrbitLucideIcon(
                                 iconRes = OrbitLucideIcons.X,
@@ -332,14 +372,33 @@ fun DirectoryBrowserSheet(
                         }
                     }
                 } else {
+                    val groupedCanvas = colors.groupedCanvas
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 34.dp),
+                            .heightIn(min = OrbitSpacing.touchTarget),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     ) {
-                        Box(modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .drawWithContent {
+                                    drawContent()
+                                    val fadeWidth = 18.dp.toPx().coerceAtMost(size.width)
+                                    if (fadeWidth > 0f) {
+                                        drawRect(
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(Color.Transparent, groupedCanvas),
+                                                startX = size.width - fadeWidth,
+                                                endX = size.width,
+                                            ),
+                                            topLeft = Offset(size.width - fadeWidth, 0f),
+                                            size = Size(fadeWidth, size.height),
+                                        )
+                                    }
+                                },
+                        ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -355,7 +414,9 @@ fun DirectoryBrowserSheet(
                                             text = "/",
                                             style = typography.meta,
                                             color = colors.fgMuted.copy(alpha = 0.6f),
-                                            modifier = Modifier.padding(horizontal = 2.dp),
+                                            modifier = Modifier
+                                                .clearAndSetSemantics {}
+                                                .padding(horizontal = 2.dp),
                                         )
                                     }
                                     if (isLast) {
@@ -365,19 +426,19 @@ fun DirectoryBrowserSheet(
                                             style = typography.metaSemiBold,
                                             color = colors.fgPrimary,
                                             maxLines = 1,
-                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
                                         )
                                     } else {
                                         Box(
                                             modifier = Modifier
-                                                .heightIn(min = 32.dp)
+                                                .heightIn(min = OrbitSpacing.touchTarget)
                                                 .clip(RoundedCornerShape(6.dp))
-                                                .clickable {
+                                                .clickable(role = Role.Button) {
                                                     haptics.perform(OrbitHapticTier.SELECTION)
                                                     filterQuery = ""
                                                     onBrowsePath(seg.targetPath)
                                                 }
-                                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                                                .padding(horizontal = 6.dp, vertical = 8.dp),
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             Text(
@@ -390,29 +451,14 @@ fun DirectoryBrowserSheet(
                                     }
                                 }
                             }
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .width(18.dp)
-                                    .height(32.dp)
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            colors = listOf(Color.Transparent, colors.groupedCanvas),
-                                        ),
-                                    ),
-                            )
                         }
 
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                    manualPathInput = currentPath
-                                    isEditingPath = true
-                                },
-                            contentAlignment = Alignment.Center,
+                        IconButton(
+                            onClick = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                manualPathInput = currentPath
+                                isEditingPath = true
+                            },
                         ) {
                             OrbitLucideIcon(
                                 iconRes = OrbitLucideIcons.Pencil,
@@ -434,11 +480,17 @@ fun DirectoryBrowserSheet(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(38.dp)
+                            .heightIn(min = OrbitSpacing.touchTarget)
                             .clip(filterShape)
                             .background(colors.elevated, filterShape)
                             .border(OrbitSpacing.hairline, colors.hairline, filterShape)
-                            .padding(horizontal = OrbitSpacing.md),
+                            .clickable(
+                                interactionSource = filterInteraction,
+                                indication = null,
+                            ) {
+                                filterFocusRequester.requestFocus()
+                            }
+                            .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                     ) {
@@ -448,7 +500,12 @@ fun DirectoryBrowserSheet(
                             tint = colors.fgMuted,
                             size = 15.dp,
                         )
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
                             if (filterQuery.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.w2_tools_dir_filter_placeholder),
@@ -464,16 +521,19 @@ fun DirectoryBrowserSheet(
                                 singleLine = true,
                                 textStyle = typography.subhead.copy(color = colors.fgPrimary),
                                 cursorBrush = SolidColor(colors.primary),
-                                modifier = Modifier.fillMaxWidth(),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = { keyboardController?.hide() },
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(filterFocusRequester),
                             )
                         }
                         if (filterQuery.isNotEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .size(24.dp)
-                                    .clip(CircleShape)
-                                    .clickable { filterQuery = "" },
-                                contentAlignment = Alignment.Center,
+                            IconButton(
+                                onClick = { filterQuery = "" },
+                                modifier = Modifier.size(40.dp),
                             ) {
                                 OrbitLucideIcon(
                                     iconRes = OrbitLucideIcons.X,
@@ -482,24 +542,30 @@ fun DirectoryBrowserSheet(
                                     size = 13.dp,
                                 )
                             }
+                        } else {
+                            Spacer(modifier = Modifier.size(OrbitSpacing.sm))
                         }
                     }
 
                     if (hiddenDotDirCount > 0) {
                         Box(
                             modifier = Modifier
-                                .height(38.dp)
+                                .heightIn(min = OrbitSpacing.touchTarget)
                                 .clip(CircleShape)
                                 .background(
                                     if (showHiddenDirs) colors.primary else colors.elevated,
                                     CircleShape,
                                 )
                                 .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                                .clickable {
-                                    haptics.perform(OrbitHapticTier.SELECTION)
-                                    showHiddenDirs = !showHiddenDirs
-                                }
-                                .padding(horizontal = OrbitSpacing.md),
+                                .toggleable(
+                                    value = showHiddenDirs,
+                                    role = Role.Switch,
+                                    onValueChange = { next ->
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        showHiddenDirs = next
+                                    },
+                                )
+                                .padding(horizontal = OrbitSpacing.md, vertical = 8.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -525,123 +591,140 @@ fun DirectoryBrowserSheet(
                     .weight(1f)
                     .fillMaxWidth(),
                 contentPadding = PaddingValues(OrbitSpacing.lg),
-                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xl),
+                verticalArrangement = Arrangement.Top,
             ) {
                 // Section 1: Folders
-                item(key = "folders_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
-                        OrbitGroupedSectionHeader(
-                            title = stringResource(R.string.w2_tools_dir_folders_section),
-                        )
+                item(key = "folders_header", contentType = "section_header") {
+                    OrbitGroupedSectionHeader(
+                        title = stringResource(R.string.w2_tools_dir_folders_section),
+                        modifier = Modifier.padding(bottom = OrbitSpacing.xs + 2.dp),
+                    )
+                }
+
+                if (listing == null) {
+                    item(key = "folders_loading", contentType = "status_card") {
                         OrbitGroupedInsetCard {
-                            if (listing == null) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = OrbitSpacing.touchTarget)
-                                        .padding(horizontal = OrbitSpacing.md),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = colors.fgSecondary,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.w2_tools_dir_loading),
-                                        style = typography.subhead,
-                                        color = colors.fgSecondary,
-                                    )
-                                }
-                            } else if (filteredEntries.isEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.fgSecondary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.w2_tools_dir_loading),
+                                    style = typography.subhead,
+                                    color = colors.fgSecondary,
+                                )
+                            }
+                        }
+                    }
+                } else if (filteredEntries.isEmpty()) {
+                    item(key = "folders_empty", contentType = "status_card") {
+                        OrbitGroupedInsetCard {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        if (normalizedFilter.isEmpty()) {
+                                            R.string.w2_tools_dir_no_subfolders
+                                        } else {
+                                            R.string.w2_tools_dir_no_matching_folders
+                                        },
+                                    ),
+                                    style = typography.subhead,
+                                    color = colors.fgMuted,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    itemsIndexed(
+                        items = filteredEntries,
+                        key = { _, entry -> "dir:${entry.path}" },
+                        contentType = { _, _ -> "folder_row" },
+                    ) { idx, entry ->
+                        OrbitSegmentedCardSlot(
+                            isFirst = idx == 0,
+                            isLast = idx == filteredEntries.lastIndex,
+                            dividerStartPadding = 42.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                    .semantics(mergeDescendants = true) {}
+                                    .clickable(role = Role.Button) {
+                                        keyboardController?.hide()
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        filterQuery = ""
+                                        onBrowsePath(entry.path)
+                                    }
+                                    .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
                                 Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = OrbitSpacing.touchTarget)
-                                        .padding(horizontal = OrbitSpacing.md),
-                                    contentAlignment = Alignment.CenterStart,
+                                    modifier = Modifier.size(20.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        text = stringResource(
-                                            if (normalizedFilter.isEmpty()) {
-                                                R.string.w2_tools_dir_no_subfolders
-                                            } else {
-                                                R.string.w2_tools_dir_no_matching_folders
-                                            },
-                                        ),
-                                        style = typography.subhead,
-                                        color = colors.fgMuted,
+                                    OrbitLucideIcon(
+                                        iconRes = if (entry.isGitRepo) {
+                                            OrbitLucideIcons.FolderGit2
+                                        } else {
+                                            OrbitLucideIcons.Folder
+                                        },
+                                        contentDescription = null,
+                                        tint = if (entry.isGitRepo) colors.primary else colors.fgSecondary,
+                                        size = 16.dp,
                                     )
                                 }
-                            } else {
-                                filteredEntries.forEachIndexed { idx, entry ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = OrbitSpacing.touchTarget)
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.SELECTION)
-                                                filterQuery = ""
-                                                onBrowsePath(entry.path)
-                                            }
-                                            .padding(horizontal = OrbitSpacing.md, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = entry.name,
+                                        style = typography.subheadMedium,
+                                        color = colors.fgPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (entry.isGitRepo) {
                                         Box(
-                                            modifier = Modifier.size(20.dp),
-                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(colors.subtleFill, CircleShape)
+                                                .padding(horizontal = 6.dp, vertical = 1.dp),
                                         ) {
-                                            OrbitLucideIcon(
-                                                iconRes = if (entry.isGitRepo) {
-                                                    OrbitLucideIcons.FolderGit2
-                                                } else {
-                                                    OrbitLucideIcons.Folder
-                                                },
-                                                contentDescription = null,
-                                                tint = if (entry.isGitRepo) colors.primary else colors.fgSecondary,
-                                                size = 16.dp,
+                                            Text(
+                                                text = stringResource(R.string.w2_tools_dir_git_badge),
+                                                style = typography.meta,
+                                                color = colors.fgSecondary,
+                                                maxLines = 1,
                                             )
                                         }
-                                        Text(
-                                            text = entry.name,
-                                            style = typography.subheadMedium,
-                                            color = colors.fgPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        if (entry.isGitRepo) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(CircleShape)
-                                                    .background(colors.subtleFill, CircleShape)
-                                                    .padding(horizontal = 6.dp, vertical = 1.dp),
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.w2_tools_dir_git_badge),
-                                                    style = typography.meta,
-                                                    color = colors.fgSecondary,
-                                                )
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.weight(1f))
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.ChevronRight,
-                                            contentDescription = null,
-                                            tint = colors.fgMuted,
-                                            size = 14.dp,
-                                        )
-                                    }
-                                    if (idx < filteredEntries.lastIndex) {
-                                        HorizontalDivider(
-                                            thickness = OrbitSpacing.hairline,
-                                            color = colors.hairline,
-                                            modifier = Modifier.padding(start = 42.dp),
-                                        )
                                     }
                                 }
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = colors.fgMuted,
+                                    size = 14.dp,
+                                )
                             }
                         }
                     }
@@ -649,75 +732,85 @@ fun DirectoryBrowserSheet(
 
                 // Section 2: Discovered Repositories (1-Tap Direct Open)
                 if (filteredRepos.isNotEmpty()) {
-                    item(key = "repos_section") {
-                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
-                            OrbitGroupedSectionHeader(
-                                title = stringResource(R.string.w2_tools_dir_repos_section),
-                            )
-                            OrbitGroupedInsetCard {
-                                filteredRepos.forEachIndexed { idx, repo ->
-                                    val isCurrent = OrbitFormatters.pathsEquivalent(repo.path, currentPath)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 52.dp)
-                                            .clickable {
-                                                haptics.perform(OrbitHapticTier.ACTION)
-                                                onSelectDirectory(repo.path)
-                                                onDismiss()
-                                            }
-                                            .padding(horizontal = OrbitSpacing.md, vertical = 9.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.size(20.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            OrbitLucideIcon(
-                                                iconRes = OrbitLucideIcons.FolderGit2,
-                                                contentDescription = null,
-                                                tint = colors.primary,
-                                                size = 16.dp,
-                                            )
-                                        }
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(1.dp),
-                                        ) {
-                                            Text(
-                                                text = repo.name,
-                                                style = if (isCurrent) typography.subheadSemiBold else typography.subheadMedium,
-                                                color = colors.fgPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = OrbitFormatters.compactPath(repo.path),
-                                                style = typography.code,
-                                                color = colors.fgMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        repo.gitBranch?.takeIf { it.isNotBlank() }?.let { branch ->
-                                            Text(
-                                                text = branch,
-                                                style = typography.meta,
-                                                color = colors.fgSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.widthIn(max = 104.dp),
-                                            )
-                                        }
+                    item(key = "repos_spacer", contentType = "section_spacer") {
+                        Spacer(modifier = Modifier.height(OrbitSpacing.xl))
+                    }
+                    item(key = "repos_header", contentType = "section_header") {
+                        OrbitGroupedSectionHeader(
+                            title = stringResource(R.string.w2_tools_dir_repos_section),
+                            modifier = Modifier.padding(bottom = OrbitSpacing.xs + 2.dp),
+                        )
+                    }
+                    itemsIndexed(
+                        items = filteredRepos,
+                        key = { _, repo -> "repo:${repo.path}" },
+                        contentType = { _, _ -> "repo_row" },
+                    ) { idx, repo ->
+                        val isCurrent = remember(repo.path, currentPath) {
+                            OrbitFormatters.pathsEquivalent(repo.path, currentPath)
+                        }
+                        val compactRepoPath = remember(repo.path) {
+                            OrbitFormatters.compactPath(repo.path)
+                        }
+                        OrbitSegmentedCardSlot(
+                            isFirst = idx == 0,
+                            isLast = idx == filteredRepos.lastIndex,
+                            dividerStartPadding = 42.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
+                                    .semantics(mergeDescendants = true) {}
+                                    .clickable(role = Role.Button) {
+                                        keyboardController?.hide()
+                                        haptics.perform(OrbitHapticTier.ACTION)
+                                        onSelectDirectory(repo.path)
+                                        onDismiss()
                                     }
-                                    if (idx < filteredRepos.lastIndex) {
-                                        HorizontalDivider(
-                                            thickness = OrbitSpacing.hairline,
-                                            color = colors.hairline,
-                                            modifier = Modifier.padding(start = 42.dp),
-                                        )
-                                    }
+                                    .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(20.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.FolderGit2,
+                                        contentDescription = null,
+                                        tint = colors.primary,
+                                        size = 16.dp,
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                                ) {
+                                    Text(
+                                        text = repo.name,
+                                        style = if (isCurrent) typography.subheadSemiBold else typography.subheadMedium,
+                                        color = colors.fgPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = compactRepoPath,
+                                        style = typography.code,
+                                        color = colors.fgMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis,
+                                    )
+                                }
+                                repo.gitBranch?.takeIf { it.isNotBlank() }?.let { branch ->
+                                    Text(
+                                        text = branch,
+                                        style = typography.meta,
+                                        color = colors.fgSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 104.dp),
+                                    )
                                 }
                             }
                         }
@@ -745,11 +838,11 @@ fun DirectoryBrowserSheet(
                         size = 13.dp,
                     )
                     Text(
-                        text = OrbitFormatters.compactPath(currentPath),
+                        text = currentCompactPath,
                         style = typography.code,
                         color = colors.fgSecondary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        overflow = TextOverflow.MiddleEllipsis,
                     )
                 }
 
@@ -762,11 +855,12 @@ fun DirectoryBrowserSheet(
 
                     Row(
                         modifier = Modifier
-                            .height(OrbitSpacing.touchTarget)
+                            .heightIn(min = OrbitSpacing.touchTarget)
                             .clip(btnShape)
                             .background(colors.elevated, btnShape)
                             .border(OrbitSpacing.hairline, colors.hairline, btnShape)
-                            .clickable {
+                            .semantics(mergeDescendants = true) {}
+                            .clickable(role = Role.Button) {
                                 haptics.perform(OrbitHapticTier.ACTION)
                                 if (pinnedMatch != null) {
                                     onUnpinProject(pinnedMatch.projectId)
@@ -774,7 +868,7 @@ fun DirectoryBrowserSheet(
                                     onPinProject(currentFolderName, currentPath)
                                 }
                             }
-                            .padding(horizontal = OrbitSpacing.lg),
+                            .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -790,21 +884,22 @@ fun DirectoryBrowserSheet(
                             ),
                             style = typography.subheadMedium,
                             color = if (isPinned) colors.primary else colors.fgPrimary,
+                            maxLines = 1,
                         )
                     }
 
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(OrbitSpacing.touchTarget)
+                            .heightIn(min = OrbitSpacing.touchTarget)
                             .clip(btnShape)
                             .background(colors.primary, btnShape)
-                            .clickable {
+                            .clickable(role = Role.Button) {
                                 haptics.perform(OrbitHapticTier.ACTION)
                                 onSelectDirectory(currentPath)
                                 onDismiss()
                             }
-                            .padding(horizontal = OrbitSpacing.md),
+                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -812,7 +907,7 @@ fun DirectoryBrowserSheet(
                             style = typography.subheadSemiBold,
                             color = colors.onPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = TextOverflow.MiddleEllipsis,
                         )
                     }
                 }

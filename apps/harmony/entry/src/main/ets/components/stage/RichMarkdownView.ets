@@ -20,17 +20,55 @@ import { parseStageLinkTarget, resolveStageFileLinkPath } from './StageLinkLogic
 import {
   ORBIT_COLOR,
   OrbitTokens,
-  orbitTextBody,
   orbitTextMeta,
   orbitTextMono
 } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton, OrbitIcon } from '../common/OrbitCommonControls';
+import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import {
+  handleOrbitHorizontalDidScroll,
+  handleOrbitHorizontalScrollTouch,
+  handleOrbitHorizontalWillScroll
+} from '../shell/DrawerGestureLogic';
 import { DiagramBlockView } from './DiagramBlockView';
 import {
   InlineDefaultColorKind,
   buildOrGetCodeStyledString,
-  buildOrGetInlineStyledString
+  buildOrGetInlineStyledString,
+  computeCodeContentFingerprint
 } from './OrbitStyledTextCache';
+
+const EMPTY_INLINE_SPANS: InlineSpanDto[] = [];
+const UNKEYED_CODE_CACHE_MAX_CHARS: number = 65536;
+
+function estimateDisplayUnits(text: string): number {
+  let units = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        units += 1.8;
+        i += 1;
+        continue;
+      }
+    }
+    units += code >= 0x2E80 ? 1.7 : 1.0;
+  }
+  return units;
+}
+
+function hashTableSpanKey(cIdx: number, sIdx: number, sp: InlineSpanDto): string {
+  let h = 2166136261;
+  for (let i = 0; i < sp.text.length; i++) {
+    h = Math.imul((h ^ sp.text.charCodeAt(i)) >>> 0, 16777619) >>> 0;
+  }
+  const flags =
+    (sp.bold ? 1 : 0) |
+    (sp.italic ? 2 : 0) |
+    (sp.strikethrough ? 4 : 0) |
+    (sp.inline_code ? 8 : 0);
+  return `tc_${cIdx}_${sIdx}_${flags}_${sp.text.length}_${h.toString(36)}_${sp.link_url ?? ''}`;
+}
 
 const QUOTE_MENU_ID: string = 'orbit_quote';
 const QUOTE_MENU_ITEM_ID: TextMenuItemId = TextMenuItemId.of(QUOTE_MENU_ID);
@@ -256,6 +294,7 @@ export struct OrbitQuotableSpanText {
   }
 
   private handleMarkdownLinkTap(href: string): void {
+    this.store.triggerHapticPreset('selection');
     openStageMarkdownLink(
       this.store,
       this.getUIContext().getHostContext(),
@@ -281,7 +320,8 @@ export struct OrbitQuotableSpanText {
       (href: string) => {
         this.handleMarkdownLinkTap(href);
       },
-      (tex: string, mathMl: string) => {
+      (tex: string, mathMl: string): void => {
+        this.store.triggerHapticPreset('selection');
         this.store.openMathLightbox(tex, mathMl, this.store.palette.isDark);
       }
     );
@@ -329,13 +369,20 @@ struct MarkdownTableRowView {
   }
 
   private cellSpansAt(cIdx: number): InlineSpanDto[] {
-    return cIdx < this.rowModel.cellSpans.length ? this.rowModel.cellSpans[cIdx] : [];
+    return cIdx < this.rowModel.cellSpans.length ? this.rowModel.cellSpans[cIdx] : EMPTY_INLINE_SPANS;
   }
 
-  private cellHasLink(cIdx: number): boolean {
+  private cellHasRichFormatting(cIdx: number): boolean {
     const spans = this.cellSpansAt(cIdx);
     for (let i = 0; i < spans.length; i++) {
-      if (spans[i].link_url !== null && spans[i].link_url!.length > 0) {
+      const sp = spans[i];
+      if (
+        (sp.link_url !== null && sp.link_url.length > 0) ||
+        sp.bold ||
+        sp.italic ||
+        sp.strikethrough ||
+        sp.inline_code
+      ) {
         return true;
       }
     }
@@ -348,23 +395,29 @@ struct MarkdownTableRowView {
         this.colIndices,
         (cIdx: number) => {
           Row() {
-            if (this.cellHasLink(cIdx)) {
+            if (this.cellHasRichFormatting(cIdx)) {
               Text() {
                 ForEach(
                   this.cellSpansAt(cIdx),
                   (sp: InlineSpanDto) => {
                     if (sp.link_url !== null && sp.link_url.length > 0) {
-                      Span(sp.text)
+                      Span(sp.inline_code ? `\u202F${sp.text}\u202F` : sp.text)
                         .fontSize(OrbitTokens.FONT_META)
-                        .fontWeight(FontWeight.Medium)
+                        .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Medium)
+                        .fontStyle(sp.italic ? FontStyle.Italic : FontStyle.Normal)
                         .fontColor(ORBIT_COLOR.fgPrimary)
                         .fontFamily(sp.inline_code ? OrbitTokens.FAMILY_MONO : undefined)
+                        .textBackgroundStyle({
+                          color: sp.inline_code ? ORBIT_COLOR.subtleSurface : Color.Transparent,
+                          radius: sp.inline_code ? 4 : 0
+                        })
                         .decoration({
                           type: TextDecorationType.Underline,
                           color: ORBIT_COLOR.fgPrimary
                         })
-                        .onClick(() => {
+                        .onClick((): void => {
                           if (sp.link_url !== null) {
+                            this.store.triggerHapticPreset('selection');
                             openStageMarkdownLink(
                               this.store,
                               this.getUIContext().getHostContext(),
@@ -374,28 +427,51 @@ struct MarkdownTableRowView {
                             );
                           }
                         })
+                    } else if (sp.inline_code) {
+                      Span(`\u202F${sp.text}\u202F`)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(ORBIT_COLOR.fgPrimary)
+                        .fontFamily(OrbitTokens.FAMILY_MONO)
+                        .textBackgroundStyle({ color: ORBIT_COLOR.subtleSurface, radius: 4 })
+                    } else if (sp.strikethrough) {
+                      Span(sp.text)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Normal)
+                        .fontStyle(sp.italic ? FontStyle.Italic : FontStyle.Normal)
+                        .fontColor(ORBIT_COLOR.fgMuted)
+                        .decoration({
+                          type: TextDecorationType.LineThrough,
+                          color: ORBIT_COLOR.fgMuted
+                        })
                     } else {
                       Span(sp.text)
                         .fontSize(OrbitTokens.FONT_META)
-                        .fontWeight(sp.bold ? FontWeight.Medium : FontWeight.Normal)
+                        .fontWeight(sp.bold ? FontWeight.Bold : FontWeight.Normal)
+                        .fontStyle(sp.italic ? FontStyle.Italic : FontStyle.Normal)
                         .fontColor(ORBIT_COLOR.fgPrimary)
-                        .fontFamily(sp.inline_code ? OrbitTokens.FAMILY_MONO : undefined)
                     }
                   },
-                  (sp: InlineSpanDto, sIdx: number): string =>
-                    `tc_${cIdx}_${sIdx}_${sp.text.length}_${sp.link_url ?? ''}`
+                  (sp: InlineSpanDto, sIdx: number): string => hashTableSpanKey(cIdx, sIdx, sp)
                 )
               }
+              .width('100%')
               .lineHeight(OrbitTokens.LINE_HEIGHT_META)
               .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+              .wordBreak(WordBreak.BREAK_WORD)
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+              .copyOption(CopyOptions.LocalDevice)
             } else {
               Text(cIdx < this.rowModel.cells.length ? this.rowModel.cells[cIdx] : '')
-                .attributeModifier(
-                  orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Normal)
-                )
+                .width('100%')
+                .fontSize(OrbitTokens.FONT_META)
+                .fontWeight(FontWeight.Normal)
+                .fontColor(ORBIT_COLOR.fgPrimary)
                 .lineHeight(OrbitTokens.LINE_HEIGHT_META)
                 .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+                .wordBreak(WordBreak.BREAK_WORD)
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                .copyOption(CopyOptions.LocalDevice)
             }
           }
           .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
@@ -405,18 +481,14 @@ struct MarkdownTableRowView {
             top: OrbitTokens.SPACE_SM,
             bottom: OrbitTokens.SPACE_SM
           })
-          .border({
-            width: {
-              right: cIdx < this.colIndices.length - 1 ? OrbitTokens.HAIRLINE : 0
-            },
-            color: ORBIT_COLOR.hairline
-          })
           .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
           .alignItems(VerticalAlign.Top)
         },
         (cIdx: number): string => `td_${cIdx}`
       )
     }
+    .constraintSize({ minWidth: '100%' })
+    .alignItems(VerticalAlign.Top)
     .backgroundColor(
       this.rowIndex % 2 === 1 ? ORBIT_COLOR.listCard : ORBIT_COLOR.canvas
     )
@@ -429,6 +501,7 @@ struct MarkdownTableRowView {
 
 @ComponentV2
 export struct MarkdownTableBox {
+  @Param blockId: string = '';
   @Param headers: string[] = [];
   @Param rows: string[][] = [];
   @Param rowModels: OrbitTableRowModel[] = [];
@@ -436,6 +509,17 @@ export struct MarkdownTableBox {
   @Param alignments: string[] = [];
   @Param hostId: string = '';
   @Param cwd: string = '';
+  @Local private viewportWidthVp: number = 0;
+  private readonly tableHScroller: Scroller = new Scroller();
+
+  @Monitor('blockId')
+  onTableBlockIdChanged(_mon: IMonitor): void {
+    try {
+      this.tableHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+    } catch (_err) {
+      // Ignore when scroller is detached during recycle.
+    }
+  }
 
   @Computed
   get effectiveRowModels(): OrbitTableRowModel[] {
@@ -476,30 +560,36 @@ export struct MarkdownTableBox {
   get colWidths(): number[] {
     const widths: number[] = [];
     const rows = this.effectiveRowModels;
+    let totalNatural = 0;
     for (let c = 0; c < this.colCount; c++) {
-      let maxChars = c < this.headers.length ? this.headers[c].length : 4;
+      let maxUnits = c < this.headers.length ? estimateDisplayUnits(this.headers[c]) : 4;
       for (let r = 0; r < rows.length; r++) {
-        if (c < rows[r].cells.length && rows[r].cells[c].length > maxChars) {
-          maxChars = rows[r].cells[c].length;
+        if (c < rows[r].cells.length) {
+          const cellUnits = estimateDisplayUnits(rows[r].cells[c]);
+          if (cellUnits > maxUnits) {
+            maxUnits = cellUnits;
+          }
         }
       }
-      const rawVp = Math.ceil((maxChars * 7.8 + 28) / 4) * 4;
-      widths.push(Math.min(264, Math.max(96, rawVp)));
+      const rawVp = Math.ceil((maxUnits * 7.8 + 28) / 4) * 4;
+      const clamped = Math.min(264, Math.max(96, rawVp));
+      widths.push(clamped);
+      totalNatural += clamped;
+    }
+    const targetVp = Math.floor(this.viewportWidthVp);
+    if (widths.length > 0 && targetVp > totalNatural && totalNatural > 0) {
+      let assigned = 0;
+      for (let c = 0; c < widths.length; c++) {
+        if (c === widths.length - 1) {
+          widths[c] = Math.max(widths[c], targetVp - assigned);
+        } else {
+          const expanded = Math.floor((widths[c] * targetVp) / totalNatural);
+          widths[c] = expanded;
+          assigned += expanded;
+        }
+      }
     }
     return widths;
-  }
-
-  @Computed
-  get copyableTsv(): string {
-    const lines: string[] = [];
-    if (this.headers.length > 0) {
-      lines.push(this.headers.join('\t'));
-    }
-    const rows = this.effectiveRowModels;
-    for (let r = 0; r < rows.length; r++) {
-      lines.push(rows[r].cells.join('\t'));
-    }
-    return lines.join('\n');
   }
 
   private colAlignAt(cIdx: number): string {
@@ -512,7 +602,7 @@ export struct MarkdownTableBox {
       // Stack alongside a `height('100%')` sibling, which expands the ListItem to viewport height
       // and leaves large vertical whitespace above & below the table). Use native `fadingEdge`
       // for wide-table horizontal scroll cues with zero extra layout nodes.
-      Scroll() {
+      Scroll(this.tableHScroller) {
         Column() {
           if (this.headers.length > 0) {
             Row() {
@@ -521,11 +611,15 @@ export struct MarkdownTableBox {
                 (cIdx: number) => {
                   Row() {
                     Text(cIdx < this.headers.length ? this.headers[cIdx] : '')
-                      .attributeModifier(
-                        orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Bold)
-                      )
+                      .width('100%')
+                      .fontSize(OrbitTokens.FONT_META)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(ORBIT_COLOR.fgPrimary)
                       .lineHeight(OrbitTokens.LINE_HEIGHT_META)
                       .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+                      .wordBreak(WordBreak.BREAK_WORD)
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                      .copyOption(CopyOptions.LocalDevice)
                   }
                   .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
                   .padding({
@@ -534,18 +628,14 @@ export struct MarkdownTableBox {
                     top: OrbitTokens.SPACE_SM,
                     bottom: OrbitTokens.SPACE_SM
                   })
-                  .border({
-                    width: {
-                      right: cIdx < this.colCount - 1 ? OrbitTokens.HAIRLINE : 0
-                    },
-                    color: ORBIT_COLOR.hairline
-                  })
                   .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
-                  .alignItems(VerticalAlign.Center)
+                  .alignItems(VerticalAlign.Top)
                 },
                 (cIdx: number): string => `th_${cIdx}`
               )
             }
+            .constraintSize({ minWidth: '100%' })
+            .alignItems(VerticalAlign.Top)
             .backgroundColor(ORBIT_COLOR.subtleSurface)
             .border({
               width: { bottom: this.effectiveRowModels.length > 0 ? 1 : 0 },
@@ -571,14 +661,34 @@ export struct MarkdownTableBox {
               (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
             )
           }
+          .constraintSize({ minWidth: '100%' })
           .alignItems(HorizontalAlign.Start)
         }
+        .constraintSize({ minWidth: '100%' })
         .alignItems(HorizontalAlign.Start)
       }
       .align(Alignment.TopStart)
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Auto)
       .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
+      .onAreaChange((_oldArea: Area, newArea: Area): void => {
+        if (typeof newArea.width === 'number' && Number.isFinite(newArea.width) && newArea.width > 0) {
+          if (Math.abs(newArea.width - this.viewportWidthVp) >= 1) {
+            this.viewportWidthVp = newArea.width;
+          }
+        }
+      })
+      .onTouch((event: TouchEvent): void => {
+        handleOrbitHorizontalScrollTouch(event, this.tableHScroller);
+      })
+      .onWillScroll(
+        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.tableHScroller);
+        }
+      )
+      .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+        handleOrbitHorizontalDidScroll(xOffset, scrollState);
+      })
       .width('100%')
     }
     .width('100%')
@@ -604,11 +714,17 @@ export struct CodeHighlightBox {
   @Param lines: HighlightedLineDto[] = [];
   @Param contentKey: string = '';
   @Param blockVersion: number = 0;
+  @Param embedded: boolean = false;
+  @Param showLineNumbersOverride: number = -1; // -1 = self-managed, 0 = hidden, 1 = shown
 
   @Local showLineNumbers: boolean = true;
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly textController: TextController = new TextController();
+  private readonly codeHScroller: Scroller = new Scroller();
   private lastAppliedSig: string = '';
+  private lastAppliedRawCode: string = '';
+  private lastAppliedLines: HighlightedLineDto[] | null = null;
+  private lastAppliedRawCodeLines: string[] | null = null;
   private isTextAttached: boolean = false;
 
   @Monitor('blockId')
@@ -616,16 +732,44 @@ export struct CodeHighlightBox {
     if (!this.showLineNumbers) {
       this.showLineNumbers = true;
     }
+    try {
+      this.codeHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+    } catch (_err) {
+      // Ignore when scroller is detached during recycle.
+    }
     if (this.isTextAttached) {
       this.applyCodeStyledString(false);
     }
   }
 
-  @Monitor('contentKey', 'blockVersion', 'rawCode', 'lines', 'showLineNumbers', 'store.palette')
+  @Monitor(
+    'contentKey',
+    'blockVersion',
+    'language',
+    'rawCode',
+    'rawCodeLines',
+    'lines',
+    'showLineNumbers',
+    'showLineNumbersOverride',
+    'store.palette'
+  )
   onCodeInputChanged(_mon: IMonitor): void {
     if (this.isTextAttached) {
       this.applyCodeStyledString(false);
     }
+  }
+
+  @Computed
+  get normalizedLanguage(): ResourceStr {
+    const trimmed = this.language.trim();
+    return trimmed.length > 0 ? trimmed : $r('app.string.code_block_plain_text');
+  }
+
+  @Computed
+  get effectiveShowLineNumbers(): boolean {
+    return this.showLineNumbersOverride >= 0
+      ? this.showLineNumbersOverride > 0
+      : this.showLineNumbers;
   }
 
   @Computed
@@ -650,25 +794,52 @@ export struct CodeHighlightBox {
 
   private applyCodeStyledString(force: boolean): void {
     const isDark = this.store.palette.isDark;
-    const effectiveKey = this.contentKey.length > 0
-      ? this.contentKey
-      : `${this.language}:${this.rawCode.length}:${this.lines.length}:${this.blockVersion}`;
-    const sig = `${effectiveKey}|${isDark ? 1 : 0}|${this.showLineNumbers ? 1 : 0}`;
-    if (!force && sig === this.lastAppliedSig) {
-      return;
+    const showNums = this.effectiveShowLineNumbers;
+    const modeSuffix = `${isDark ? 1 : 0}|${showNums ? 1 : 0}`;
+    let effectiveKey = '';
+    let canCache = true;
+    if (this.contentKey.length > 0) {
+      effectiveKey = this.contentKey;
+      const sig = `k:${effectiveKey}|${modeSuffix}`;
+      if (!force && sig === this.lastAppliedSig) {
+        return;
+      }
+      this.lastAppliedSig = sig;
+    } else {
+      const sameRefs =
+        this.rawCode === this.lastAppliedRawCode &&
+        this.lines === this.lastAppliedLines &&
+        this.rawCodeLines === this.lastAppliedRawCodeLines;
+      const refSig = `u:${this.language}|${this.blockVersion}|${modeSuffix}`;
+      if (!force && sameRefs && refSig === this.lastAppliedSig) {
+        return;
+      }
+      if (this.rawCode.length <= UNKEYED_CODE_CACHE_MAX_CHARS) {
+        effectiveKey = computeCodeContentFingerprint(
+          this.language,
+          this.rawCode,
+          this.rawCodeLines,
+          this.lines
+        );
+      } else {
+        canCache = false;
+      }
+      this.lastAppliedSig = refSig;
+      this.lastAppliedRawCode = this.rawCode;
+      this.lastAppliedLines = this.lines;
+      this.lastAppliedRawCodeLines = this.rawCodeLines;
     }
-    this.lastAppliedSig = sig;
-    const rawLines = this.lines.length > 0
-      ? []
-      : (this.rawCodeLines.length > 0
-          ? this.rawCodeLines
-          : (this.rawCode.length > 0 ? this.rawCode.split('\n') : []));
+
+    const useRawLines = this.lines.length === 0 && this.rawCodeLines.length > 0;
+    const useDirectRawCode = this.lines.length === 0 && this.rawCodeLines.length === 0;
     const styled = buildOrGetCodeStyledString(
-      this.contentKey,
+      effectiveKey,
       this.lines,
-      rawLines,
+      useRawLines ? this.rawCodeLines : [],
       isDark,
-      this.showLineNumbers
+      showNums,
+      useDirectRawCode ? this.rawCode : '',
+      canCache
     );
     try {
       this.textController.setStyledString(styled);
@@ -679,71 +850,96 @@ export struct CodeHighlightBox {
 
   build() {
     Column() {
-      Row({ space: OrbitTokens.SPACE_XS }) {
-        Text(this.language.trim().length > 0 ? this.language.trim() : 'text')
-          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+      if (!this.embedded) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Text(this.normalizedLanguage)
+              .fontSize(OrbitTokens.FONT_META)
+              .fontFamily(OrbitTokens.FAMILY_MONO)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ORBIT_COLOR.fgMuted)
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
 
-        if (this.displayedLineCount >= 8) {
-          Text($r('app.string.code_block_line_count', this.displayedLineCount))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-        }
+            if (this.displayedLineCount >= 8) {
+              Text($r('app.string.code_block_line_count', this.displayedLineCount))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .fontFeature('"tnum" 1')
+                .maxLines(1)
+                .flexShrink(0)
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(VerticalAlign.Center)
 
-        Blank()
-
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Text('#')
-            .attributeModifier(
-              orbitTextMono(
-                this.showLineNumbers
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            SymbolGlyph($r('sys.symbol.list_number'))
+              .fontSize(16)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([
+                this.effectiveShowLineNumbers
                   ? ORBIT_COLOR.fgPrimary
-                  : ORBIT_COLOR.fgMuted,
-                FontWeight.Medium
-              )
-            )
-        }
-        .width(OrbitTokens.CONTROL_PILL_MD)
-        .height(OrbitTokens.CONTROL_PILL_MD)
-        .borderRadius(OrbitTokens.RADIUS_XS)
-        .backgroundColor(
-          this.showLineNumbers ? ORBIT_COLOR.subtleSurface : Color.Transparent
-        )
-        .accessibilityText(
-          this.showLineNumbers
-            ? $r('app.string.a11y_hide_line_numbers')
-            : $r('app.string.a11y_show_line_numbers')
-        )
-        .onClick(() => {
-          this.showLineNumbers = !this.showLineNumbers;
-          this.store.triggerHapticPreset('selection');
-        })
+                  : ORBIT_COLOR.fgMuted
+              ])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          }
+          .width(OrbitTokens.HIT_COMPACT)
+          .height(OrbitTokens.HIT_COMPACT)
+          .padding(0)
+          .backgroundColor(
+            this.effectiveShowLineNumbers ? ORBIT_COLOR.subtleSurface : Color.Transparent
+          )
+          .accessibilitySelected(this.effectiveShowLineNumbers)
+          .accessibilityText(
+            this.effectiveShowLineNumbers
+              ? $r('app.string.a11y_hide_line_numbers')
+              : $r('app.string.a11y_show_line_numbers')
+          )
+          .onClick((): void => {
+            this.showLineNumbers = !this.showLineNumbers;
+            this.store.triggerHapticPreset('selection');
+          })
 
-        OrbitCopyIconButton({
-          content: this.rawCode,
-          accessibilityLabel: $r('app.string.action_copy'),
-          buttonSize: OrbitTokens.CONTROL_PILL_MD
+          OrbitCopyIconButton({
+            content: this.rawCode,
+            accessibilityLabel: $r('app.string.action_copy'),
+            buttonSize: OrbitTokens.HIT_COMPACT
+          })
+        }
+        .width('100%')
+        .constraintSize({ minHeight: 44 })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_XS,
+          top: OrbitTokens.SPACE_MICRO,
+          bottom: OrbitTokens.SPACE_MICRO
+        })
+        .alignItems(VerticalAlign.Center)
+        .border({
+          width: { bottom: OrbitTokens.HAIRLINE },
+          color: ORBIT_COLOR.hairline
         })
       }
-      .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XS })
-      .alignItems(VerticalAlign.Center)
-      .border({
-        width: { bottom: OrbitTokens.HAIRLINE },
-        color: ORBIT_COLOR.hairline
-      })
 
-      Scroll() {
+      Scroll(this.codeHScroller) {
         Column() {
           Text(undefined, { controller: this.textController })
+            .fontFeature('"tnum" 1')
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
             .copyOption(CopyOptions.LocalDevice)
-            .onAppear(() => {
+            .onAppear((): void => {
               this.isTextAttached = true;
               this.applyCodeStyledString(false);
             })
-            .onDisAppear(() => {
+            .onDisAppear((): void => {
               this.isTextAttached = false;
               this.lastAppliedSig = '';
+              this.lastAppliedRawCode = '';
+              this.lastAppliedLines = null;
+              this.lastAppliedRawCodeLines = null;
             })
         }
         .alignItems(HorizontalAlign.Start)
@@ -752,16 +948,32 @@ export struct CodeHighlightBox {
       .align(Alignment.TopStart)
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Auto)
+      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
+      .onTouch((event: TouchEvent): void => {
+        handleOrbitHorizontalScrollTouch(event, this.codeHScroller);
+      })
+      .onWillScroll(
+        (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.codeHScroller);
+        }
+      )
+      .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+        handleOrbitHorizontalDidScroll(xOffset, scrollState);
+      })
       .width('100%')
     }
     .width('100%')
-    .backgroundColor(ORBIT_COLOR.code)
-    .borderRadius(OrbitTokens.RADIUS_MD)
-    .border({
-      width: OrbitTokens.HAIRLINE,
-      color: ORBIT_COLOR.hairline
-    })
-    .clip(true)
+    .backgroundColor(this.embedded ? Color.Transparent : ORBIT_COLOR.code)
+    .borderRadius(this.embedded ? 0 : OrbitTokens.RADIUS_MD)
+    .border(
+      this.embedded
+        ? { width: 0 }
+        : {
+            width: OrbitTokens.HAIRLINE,
+            color: ORBIT_COLOR.hairline
+          }
+    )
+    .clip(!this.embedded)
   }
 }
 
@@ -773,10 +985,29 @@ export struct OrbitMathBlockCard {
   @Param @Require block: OrbitRichBlockModel;
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly mathHScroller: Scroller = new Scroller();
+  private lastBlockKey: string = '';
+
+  aboutToAppear(): void {
+    this.lastBlockKey = this.block.blockKey;
+  }
+
+  @Monitor('block')
+  onMathBlockChanged(_mon: IMonitor): void {
+    const nextKey = this.block.blockKey;
+    if (nextKey !== this.lastBlockKey) {
+      this.lastBlockKey = nextKey;
+      try {
+        this.mathHScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+      } catch (_err) {
+        // Ignore when scroller is detached during recycle.
+      }
+    }
+  }
 
   build() {
     if (this.block.mathUnicode.length > 0) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
+      Column() {
         Row({ space: OrbitTokens.SPACE_XS }) {
           Text($r('app.string.math_block_label'))
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
@@ -785,18 +1016,26 @@ export struct OrbitMathBlockCard {
             Row({ space: 4 }) {
               Text($r('app.string.action_expand'))
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_maximize_2'),
-                iconSize: 11,
-                iconColor: ORBIT_COLOR.accentPrimary
-              })
+              SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+                .fontSize(12)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([ORBIT_COLOR.accentPrimary])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             }
             .alignItems(VerticalAlign.Center)
           }
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+          .padding({
+            left: OrbitTokens.SPACE_SM,
+            right: OrbitTokens.SPACE_SM,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
           .backgroundColor(ORBIT_COLOR.subtleSurface)
-          .onClick(() => {
+          .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
+          .onClick((): void => {
+            this.store.triggerHapticPreset('selection');
             this.store.openMathLightbox(
               this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText,
               this.block.mathMl,
@@ -805,19 +1044,42 @@ export struct OrbitMathBlockCard {
           })
         }
         .width('100%')
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
+        .constraintSize({ minHeight: 44 })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_XS,
+          top: OrbitTokens.SPACE_MICRO,
+          bottom: OrbitTokens.SPACE_MICRO
+        })
         .alignItems(VerticalAlign.Center)
+        .border({
+          width: { bottom: OrbitTokens.HAIRLINE },
+          color: ORBIT_COLOR.hairline
+        })
 
-        Scroll() {
+        Scroll(this.mathHScroller) {
           Text(this.block.mathUnicode)
             .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
+            .fontFeature('"tnum" 1')
             .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: OrbitTokens.SPACE_MD })
+            .padding(OrbitTokens.SPACE_MD)
             .copyOption(CopyOptions.LocalDevice)
         }
         .align(Alignment.TopStart)
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Auto)
+        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
+        .onTouch((event: TouchEvent): void => {
+          handleOrbitHorizontalScrollTouch(event, this.mathHScroller);
+        })
+        .onWillScroll(
+          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
+            handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.mathHScroller);
+          }
+        )
+        .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+          handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        })
         .width('100%')
       }
       .width('100%')
@@ -845,16 +1107,22 @@ export struct OrbitMathBlockCard {
               ? this.block.mathTex
               : $r('app.string.math_complex_formula')
           )
-            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
+            .fontSize(OrbitTokens.FONT_META)
+            .fontFamily(OrbitTokens.FAMILY_MONO)
+            .fontWeight(FontWeight.Normal)
+            .fontColor(ORBIT_COLOR.fgSecondary)
+            .fontFeature('"tnum" 1')
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
 
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_maximize_2'),
-            iconSize: 13,
-            iconColor: ORBIT_COLOR.accentPrimary
-          })
+          SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+            .fontSize(14)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([ORBIT_COLOR.accentPrimary])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -866,7 +1134,8 @@ export struct OrbitMathBlockCard {
       .borderRadius(OrbitTokens.RADIUS_MD)
       .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
-      .onClick(() => {
+      .onClick((): void => {
+        this.store.triggerHapticPreset('selection');
         this.store.openMathLightbox(
           this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText,
           this.block.mathMl,
@@ -972,15 +1241,21 @@ export struct RichMarkdownView {
             } else if (blk.kind === 'list_item') {
               if (blk.checked !== null) {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  OrbitIcon({
-                    icon: blk.checked === true
-                      ? $r('app.media.ic_lucide_square_check')
-                      : $r('app.media.ic_lucide_square'),
-                    iconSize: 15,
-                    iconColor: blk.checked === true
-                      ? ORBIT_COLOR.statusDirect
-                      : ORBIT_COLOR.fgMuted
-                  })
+                  SymbolGlyph(
+                    blk.checked === true
+                      ? $r('sys.symbol.checkmark_square_fill')
+                      : $r('sys.symbol.square')
+                  )
+                    .fontSize(16)
+                    .minFontScale(1)
+                    .maxFontScale(1)
+                    .fontColor([
+                      blk.checked === true
+                        ? ORBIT_COLOR.statusDirect
+                        : ORBIT_COLOR.fgMuted
+                    ])
+                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                    .accessibilityLevel('no')
                     .margin({ top: 4 })
 
                   Column() {
@@ -993,12 +1268,14 @@ export struct RichMarkdownView {
                 .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
                 .padding({ left: Math.min(4, Math.max(0, blk.depth)) * OrbitTokens.SPACE_LG })
                 .alignItems(VerticalAlign.Top)
+                .accessibilityChecked(blk.checked === true)
               } else if (blk.ordered) {
                 Row({ space: 6 }) {
                   Text(`${blk.listIndex}.`)
                     .fontSize(OrbitTokens.FONT_BODY)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(ORBIT_COLOR.fgMuted)
+                    .fontFeature('"tnum" 1')
                     .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
                     .constraintSize({ minWidth: 18 })
@@ -1026,6 +1303,7 @@ export struct RichMarkdownView {
                     .width(12)
                     .textAlign(TextAlign.Center)
                     .flexShrink(0)
+                    .accessibilityLevel('no')
 
                   Column() {
                     this.renderInlineBlockContent(blk, 'primary', 0)
@@ -1057,11 +1335,13 @@ export struct RichMarkdownView {
                   diagramSource: blk.rawCode,
                   diagramRawCodeLines: blk.rawCodeLines,
                   diagramLines: blk.codeLines,
-                  diagramContentKey: blk.contentSig
+                  diagramContentKey: blk.contentSig,
+                  diagramBlockId: blk.blockKey
                 })
                   .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
               } else {
                 CodeHighlightBox({
+                  blockId: blk.blockKey,
                   language: blk.language,
                   rawCode: blk.rawCode,
                   rawCodeLines: blk.rawCodeLines,
@@ -1073,6 +1353,7 @@ export struct RichMarkdownView {
               }
             } else if (blk.kind === 'table') {
               MarkdownTableBox({
+                blockId: blk.blockKey,
                 headers: blk.tableHeaderTexts,
                 rows: blk.tableRowTexts,
                 rowModels: blk.tableRowModels,

@@ -5,10 +5,17 @@ import {
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
   orbitTextMono
 } from '../../theme/OrbitTokens';
-import { OrbitIcon } from '../common/OrbitCommonControls';
+
+const MINI_DOCK_HIT_REGION: Rectangle = {
+  x: 0,
+  y: -4,
+  width: '100%',
+  height: OrbitTokens.HIT_COMPACT
+};
 
 /**
  * TopBar Crew MiniDock capsule aligned with Desktop's SubagentCrewMiniDock.
@@ -38,12 +45,19 @@ export struct SubagentCrewMiniDock {
 
   @Computed
   get crewEntries(): SessionSubagentEntryDto[] {
+    if (this.hostId.length === 0 || this.rootAgentId.length === 0) {
+      return [];
+    }
+    const sess = this.store.stageStore.getSession(this.hostId, this.rootAgentId);
+    const sessAuxRev = sess !== null ? sess.auxRevision : 0;
+    const sessTurnKey = sess !== null ? sess.activeTurnKey : '';
     const _rev =
-      this.store.stageRevision +
+      sessAuxRev +
+      this.store.stageStore.activeAuxRevision +
       this.store.panelDataRevision +
       this.store.fleetStore.hostDetailRevision +
       this.store.archivedSubagentKeys.length;
-    if (_rev < 0 || this.hostId.length === 0 || this.rootAgentId.length === 0) {
+    if (_rev < 0 || sessTurnKey === '\u0000') {
       return [];
     }
     return this.store.getScopedSubagentsForSession(this.hostId, this.rootAgentId);
@@ -65,7 +79,7 @@ export struct SubagentCrewMiniDock {
   get hasAwaitingApproval(): boolean {
     const list = this.crewEntries;
     for (let i = 0; i < list.length; i++) {
-      if (list[i].status.toLowerCase() === 'awaiting_permission') {
+      if (list[i].status.trim().toLowerCase() === 'awaiting_permission') {
         return true;
       }
     }
@@ -75,12 +89,12 @@ export struct SubagentCrewMiniDock {
   @Computed
   get statusDotColor(): ResourceColor {
     if (this.hasAwaitingApproval) {
-      return this.store.palette.statusWarning;
+      return ORBIT_COLOR.statusWarning;
     }
     if (this.activeCount > 0) {
-      return this.store.palette.accentPrimary;
+      return ORBIT_COLOR.accentPrimary;
     }
-    return this.store.palette.statusDirect;
+    return ORBIT_COLOR.statusDirect;
   }
 
   @Computed
@@ -101,34 +115,48 @@ export struct SubagentCrewMiniDock {
             .height(OrbitTokens.DOT_SIZE)
             .borderRadius(3)
             .backgroundColor(this.statusDotColor)
+            .flexShrink(0)
 
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_users'),
-            iconSize: 13,
-            iconColor: this.store.palette.iconPrimary
-          })
+          SymbolGlyph($r('sys.symbol.person_2'))
+            .fontSize(14)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontWeight(FontWeight.Normal)
+            .fontColor([ORBIT_COLOR.iconPrimary])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .flexShrink(0)
+            .accessibilityLevel('no')
 
           Text(this.badgeText)
-            .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
+            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+            .fontFeature('"tnum" 1')
             .maxLines(1)
         }
         .alignItems(VerticalAlign.Center)
       }
-      .height(OrbitTokens.CONTROL_PILL_MD)
-      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+      .padding({
+        left: OrbitTokens.SPACE_SM,
+        right: OrbitTokens.SPACE_SM,
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .responseRegion(MINI_DOCK_HIT_REGION)
       .backgroundColor(
         this.hasAwaitingApproval
-          ? this.store.palette.statusWarningSoft
-          : this.store.palette.subtleSurface
+          ? ORBIT_COLOR.statusWarningSoft
+          : ORBIT_COLOR.subtleSurface
       )
       .border({
         width: OrbitTokens.HAIRLINE,
         color: this.hasAwaitingApproval
-          ? this.store.palette.statusWarning
-          : this.store.palette.hairline
+          ? ORBIT_COLOR.statusWarning
+          : ORBIT_COLOR.hairline
       })
-      .accessibilityText(`Subagent crew: ${this.activeCount} active of ${this.crewEntries.length}`)
-      .onClick(() => {
+      .hoverEffect(HoverEffect.Highlight)
+      .accessibilityText($r('app.string.subagent_crew_counts', this.activeCount, this.crewEntries.length))
+      .onClick((): void => {
         this.store.openSubagentCrewPanel(this.hostId, this.rootAgentId);
       })
     }

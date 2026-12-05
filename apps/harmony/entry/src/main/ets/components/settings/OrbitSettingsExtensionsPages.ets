@@ -8,8 +8,10 @@ import {
   nonBlankPath
 } from '../../model/OrbitTypes';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
   orbitButtonMeta,
+  orbitSwitchPointColor,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
@@ -105,6 +107,16 @@ function resolveHostScopedExtensionCwd(
   );
 }
 
+function mcpScopeLabel(scope: string): ResourceStr {
+  if (scope === 'project') {
+    return $r('app.string.settings_rule_scope_project');
+  }
+  if (scope === 'host') {
+    return $r('app.string.settings_rule_scope_host');
+  }
+  return scope;
+}
+
 @ComponentV2
 export struct OrbitSettingsMcpPage {
   @Param hostId: string = '';
@@ -124,6 +136,7 @@ export struct OrbitSettingsMcpPage {
   @Local private loadedHostId: string = '';
   @Local private loadedScopeKey: string = '';
   @Local private visibleEpoch: number = 1;
+  @Local private isPageActive: boolean = false;
   private nextLoadSeq: number = 0;
   private mutationEpoch: number = 0;
   private hasHiddenSinceAppear: boolean = false;
@@ -132,6 +145,71 @@ export struct OrbitSettingsMcpPage {
 
   private resolvedHostId(): string {
     return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId.trim();
+  }
+
+  @Computed
+  get hostProjectCwds(): string[] {
+    const _rev =
+      this.store.projects.length +
+      this.store.fleetStore.hostDetailRevision +
+      this.store.fleetStore.fleetRevision;
+    const _activeCwdLen = this.store.activeCwd.length;
+    if (_rev < 0 || _activeCwdLen < 0) {
+      return [];
+    }
+    return collectHostProjectCwds(this.store, this.resolvedHostId());
+  }
+
+  @Computed
+  get memoizedProjectCwd(): string | null {
+    const target = this.resolvedHostId();
+    return resolveHostScopedExtensionCwdPure(
+      target,
+      target,
+      this.store.getActiveCwdForHost(target),
+      this.hostProjectCwds,
+      this.includeProjectScope,
+      this.selectedProjectCwd
+    );
+  }
+
+  @Computed
+  get memoizedScopeKey(): string {
+    return this.memoizedProjectCwd ?? '__host__';
+  }
+
+  @Computed
+  get mcpScopeBindings(): OrbitSettingsControlBinding[] {
+    return [
+      createSettingsControlBinding(
+        this.resolvedHostId(),
+        this.store.hostSelectionEpoch,
+        this.rootEpoch,
+        this.visibleEpoch,
+        'mcp_scope'
+      )
+    ];
+  }
+
+  @Computed
+  get togglingIdSet(): Set<string> {
+    const out: Set<string> = new Set<string>();
+    for (let i = 0; i < this.togglingIds.length; i++) {
+      out.add(this.togglingIds[i]);
+    }
+    return out;
+  }
+
+  @Computed
+  get isLoadedBatchActionable(): boolean {
+    return (
+      this.isPageActive &&
+      this.visibleEpoch > 0 &&
+      this.loadedListSeq > 0 &&
+      this.loadedHostId.length > 0 &&
+      this.loadedHostId === this.resolvedHostId() &&
+      this.loadedScopeKey === this.memoizedScopeKey
+    );
   }
 
   private resolvedProjectCwd(): string | null {
@@ -189,6 +267,7 @@ export struct OrbitSettingsMcpPage {
   aboutToAppear(): void {
     this.pageMounted = true;
     this.pageVisible = true;
+    this.isPageActive = true;
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
@@ -198,6 +277,7 @@ export struct OrbitSettingsMcpPage {
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
+    this.isPageActive = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
     this.pullRefreshCtrl.unmount();
@@ -373,18 +453,6 @@ export struct OrbitSettingsMcpPage {
     return server.transport.url ?? server.transport.kind;
   }
 
-  private mcpControlBindings(scopeKey: string): OrbitSettingsControlBinding[] {
-    return [
-      createSettingsControlBinding(
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        this.visibleEpoch,
-        scopeKey
-      )
-    ];
-  }
-
   private isMcpControlActive(binding: OrbitSettingsControlBinding): boolean {
     return isSettingsControlBindingActive(
       binding,
@@ -411,193 +479,211 @@ export struct OrbitSettingsMcpPage {
 
   build() {
     NavDestination() {
-      Refresh({ refreshing: $$this.isRefreshing }) {
-      List({ space: OrbitTokens.SPACE_MD }) {
-        ListItem() {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            ForEach(
-              this.mcpControlBindings('mcp_scope'),
-              (binding: OrbitSettingsControlBinding) => {
-                Button(
-                  this.includeProjectScope
-                    ? $r('app.string.settings_ext_scope_project')
-                    : $r('app.string.settings_ext_scope_host'),
-                  { type: ButtonType.Capsule, stateEffect: true }
-                )
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                  .accessibilityText($r('app.string.settings_ext_scope_toggle_a11y'))
-                  .onClick(() => {
-                    this.toggleIncludeProjectScope(binding);
-                  })
-              },
-              (binding: OrbitSettingsControlBinding) =>
-                `mcp_scope_${binding.renderKey}_${this.includeProjectScope ? '1' : '0'}`
-            )
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-
-        if (this.resolvedHostId().length === 0) {
-          ListItem() {
-            Text($r('app.string.settings_no_host_selected'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding(OrbitTokens.SPACE_LG)
-              .width('100%')
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else if (this.loading && this.serverBindings.length === 0) {
+      Column({ space: 0 }) {
+        Refresh({ refreshing: $$this.isRefreshing }) {
+        List({ space: OrbitTokens.SPACE_MD }) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
-              Text($r('app.string.common_loading'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              ForEach(
+                this.mcpScopeBindings,
+                (binding: OrbitSettingsControlBinding): void => {
+                  Button(
+                    this.includeProjectScope
+                      ? $r('app.string.settings_ext_scope_project')
+                      : $r('app.string.settings_ext_scope_host'),
+                    { type: ButtonType.Capsule, stateEffect: true }
+                  )
+                    .attributeModifier(
+                      orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                    )
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                    .accessibilityDescription($r('app.string.settings_ext_scope_toggle_a11y'))
+                    .onClick((): void => {
+                      this.toggleIncludeProjectScope(binding);
+                    })
+                },
+                (binding: OrbitSettingsControlBinding): string => `mcp_scope_${binding.renderKey}`
+              )
             }
             .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else {
-          if (this.errorText.length > 0) {
-            ListItem() {
-              Text(this.errorText)
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
-                .padding(OrbitTokens.SPACE_MD)
-                .backgroundColor(this.store.palette.listCard)
-                .borderRadius(OrbitTokens.RADIUS_MD)
-            }
+            .alignItems(VerticalAlign.Center)
           }
 
-          if (this.serverBindings.length === 0) {
+          if (this.resolvedHostId().length === 0) {
             ListItem() {
-              Text($r('app.string.settings_mcp_empty'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
+              Text($r('app.string.settings_no_host_selected'))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
                 .padding(OrbitTokens.SPACE_LG)
-                .backgroundColor(this.store.palette.listCard)
+                .width('100%')
+                .backgroundColor(ORBIT_COLOR.listCard)
                 .borderRadius(OrbitTokens.RADIUS_LG)
             }
+          } else if (this.loading && this.serverBindings.length === 0) {
+            ListItem() {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
+                Text($r('app.string.common_loading'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              }
+              .width('100%')
+              .padding(OrbitTokens.SPACE_LG)
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+            }
           } else {
-            ListItemGroup() {
-              ForEach(
-                this.serverBindings,
-                (binding: OrbitMcpRowBinding) => {
-                  ListItem() {
-                    Row({ space: OrbitTokens.SPACE_SM }) {
-                      Column({ space: 4 }) {
-                        Row({ space: 6 }) {
-                          Text(binding.server.name)
-                            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+            if (this.errorText.length > 0) {
+              ListItem() {
+                Text(this.errorText)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_MD)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_MD)
+              }
+            }
+
+            if (this.serverBindings.length === 0) {
+              ListItem() {
+                Text($r('app.string.settings_mcp_empty'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_LG)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_LG)
+              }
+            } else {
+              ListItemGroup() {
+                Repeat<OrbitMcpRowBinding>(this.serverBindings)
+                  .each((ri: RepeatItem<OrbitMcpRowBinding>): void => {
+                    ListItem() {
+                      Row({ space: OrbitTokens.SPACE_SM }) {
+                        Column({ space: 4 }) {
+                          Row({ space: 6 }) {
+                            Text(ri.item.server.name)
+                              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .flexShrink(1)
+                            Text(mcpScopeLabel(ri.item.server.scope))
+                              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                              .flexShrink(0)
+                              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                              .backgroundColor(ORBIT_COLOR.subtleSurface)
+                              .borderRadius(OrbitTokens.RADIUS_SM)
+                          }
+                          .alignItems(VerticalAlign.Center)
+
+                          Text(this.transportSummary(ri.item.server))
+                            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .flexShrink(1)
-                          Text(binding.server.scope)
-                            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                            .backgroundColor(this.store.palette.subtleSurface)
-                            .borderRadius(OrbitTokens.RADIUS_SM)
-                        }
-                        .alignItems(VerticalAlign.Center)
+                            .ellipsisMode(EllipsisMode.CENTER)
+                            .width('100%')
 
-                        Text(this.transportSummary(binding.server))
-                          .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(2)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-                        if (binding.server.last_probe !== undefined && binding.server.last_probe !== null) {
-                          Text(
-                            binding.server.last_probe.ok
-                              ? $r(
-                                'app.string.settings_mcp_probe_ok',
-                                binding.server.last_probe.tools.length,
-                                binding.server.last_probe.latency_ms
-                              )
-                              : (binding.server.last_probe.error ?? $r('app.string.common_actionFailed'))
-                          )
-                            .attributeModifier(
-                              orbitTextMeta(
-                                binding.server.last_probe.ok
-                                  ? this.store.palette.statusDirect
-                                  : this.store.palette.statusWarning
-                              )
+                          if (ri.item.server.last_probe !== undefined && ri.item.server.last_probe !== null) {
+                            Text(
+                              ri.item.server.last_probe.ok
+                                ? $r(
+                                  'app.string.settings_mcp_probe_ok',
+                                  ri.item.server.last_probe.tools.length,
+                                  ri.item.server.last_probe.latency_ms
+                                )
+                                : (ri.item.server.last_probe.error ?? $r('app.string.common_actionFailed'))
                             )
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .maxLines(2)
-                        }
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .layoutWeight(1)
-
-                      Toggle({ type: ToggleType.Switch, isOn: binding.server.enabled })
-                        .selectedColor(this.store.palette.accentPrimaryFill)
-                        .enabled(!this.isToggling(binding.server.id) && this.isMcpBindingActionable(binding))
-                        .accessibilityText(binding.server.name)
-                        .onChange((val: boolean) => {
-                          if (val !== binding.server.enabled) {
-                            this.toggleServer(binding, val);
+                              .attributeModifier(
+                                orbitTextMeta(
+                                  ri.item.server.last_probe.ok
+                                    ? ORBIT_COLOR.statusDirect
+                                    : ORBIT_COLOR.statusWarning
+                                )
+                              )
+                              .fontFeature('"tnum" 1')
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(2)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
                           }
-                        })
+                        }
+                        .alignItems(HorizontalAlign.Start)
+                        .layoutWeight(1)
+
+                        Toggle({ type: ToggleType.Switch, isOn: ri.item.server.enabled })
+                          .selectedColor(ORBIT_COLOR.accentPrimaryFill)
+                          .switchPointColor(orbitSwitchPointColor(ri.item.server.enabled))
+                          .enabled(
+                            !this.togglingIdSet.has(ri.item.server.id) &&
+                            this.isLoadedBatchActionable &&
+                            ri.item.loadSeq === this.loadedListSeq &&
+                            ri.item.visibleEpoch === this.visibleEpoch
+                          )
+                          .accessibilityText(ri.item.server.name)
+                          .onChange((val: boolean): void => {
+                            if (val !== ri.item.server.enabled) {
+                              this.toggleServer(ri.item, val);
+                            }
+                          })
+                      }
+                      .width('100%')
+                      .padding(OrbitTokens.SPACE_LG)
+                      .alignItems(VerticalAlign.Center)
                     }
-                    .width('100%')
-                    .padding(OrbitTokens.SPACE_LG)
-                    .alignItems(VerticalAlign.Center)
-                  }
-                },
-                (binding: OrbitMcpRowBinding) =>
-                  `${binding.loadSeq}::${binding.visibleEpoch}::${binding.server.id}::${binding.server.enabled ? '1' : '0'}`
-              )
+                  })
+                  .key((binding: OrbitMcpRowBinding): string =>
+                    `${binding.loadSeq}::${binding.visibleEpoch}::${binding.server.id}`
+                  )
+                  .virtualScroll({ totalCount: this.serverBindings.length })
+              }
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+              .clip(true)
+              .divider({
+                strokeWidth: OrbitTokens.HAIRLINE,
+                color: ORBIT_COLOR.hairline,
+                startMargin: OrbitTokens.SPACE_LG,
+                endMargin: OrbitTokens.SPACE_LG
+              })
             }
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-            .clip(true)
-            .divider({
-              strokeWidth: OrbitTokens.HAIRLINE,
-              color: this.store.palette.hairline,
-              startMargin: OrbitTokens.SPACE_LG,
-              endMargin: OrbitTokens.SPACE_LG
-            })
           }
         }
+        .width('100%')
+        .height('100%')
+        .cachedCount(6)
+        .padding({
+          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+          top: OrbitTokens.SPACE_MD,
+          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+        })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        }
+        .pullToRefresh(true)
+        .onRefreshing((): void => {
+          this.handlePullRefresh();
+        })
+        .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        .height('100%')
       }
       .width('100%')
       .height('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_LG,
-        top: OrbitTokens.SPACE_MD,
-        bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
-      .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-      }
-      .pullToRefresh(true)
-      .onRefreshing(() => {
-        this.handlePullRefresh();
-      })
-      .width('100%')
-      .height('100%')
+      .alignItems(HorizontalAlign.Center)
     }
     .title($r('app.string.settings_item_mcp'))
-    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
-    .backgroundColor(this.store.palette.groupedCanvas)
-    .onShown(() => {
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
+    .onShown((): void => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
       this.pageVisible = true;
+      this.isPageActive = this.pageMounted;
       if (wasHidden) {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
@@ -605,9 +691,10 @@ export struct OrbitSettingsMcpPage {
         void this.loadServers();
       }
     })
-    .onHidden(() => {
+    .onHidden((): void => {
       this.hasHiddenSinceAppear = true;
       this.pageVisible = false;
+      this.isPageActive = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
       this.pullRefreshCtrl.onScopeChanged('hidden');
@@ -738,14 +825,15 @@ export struct OrbitSettingsSkillsPage {
     );
   }
 
-  private skillsControlBindings(scopeKey: string): OrbitSettingsControlBinding[] {
+  @Computed
+  get skillsScopeBindings(): OrbitSettingsControlBinding[] {
     return [
       createSettingsControlBinding(
         this.resolvedHostId(),
         this.store.hostSelectionEpoch,
         this.rootEpoch,
         this.visibleEpoch,
-        scopeKey
+        'skills_scope'
       )
     ];
   }
@@ -776,207 +864,213 @@ export struct OrbitSettingsSkillsPage {
 
   build() {
     NavDestination() {
-      Refresh({ refreshing: $$this.isRefreshing }) {
-      List({ space: OrbitTokens.SPACE_MD }) {
-        ListItem() {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            Text($r('app.string.settings_readonly_badge'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .backgroundColor(this.store.palette.subtleSurface)
-              .borderRadius(OrbitTokens.RADIUS_SM)
-
-            ForEach(
-              this.skillsControlBindings('skills_scope'),
-              (binding: OrbitSettingsControlBinding) => {
-                Button(
-                  this.includeProjectScope
-                    ? $r('app.string.settings_ext_scope_project')
-                    : $r('app.string.settings_ext_scope_host'),
-                  { type: ButtonType.Capsule, stateEffect: true }
-                )
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                  .accessibilityText($r('app.string.settings_ext_scope_toggle_a11y'))
-                  .onClick(() => {
-                    this.toggleSkillsProjectScope(binding);
-                  })
-              },
-              (binding: OrbitSettingsControlBinding) =>
-                `skills_scope_${binding.renderKey}_${this.includeProjectScope ? '1' : '0'}`
-            )
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-
-        if (this.resolvedHostId().length === 0) {
-          ListItem() {
-            Text($r('app.string.settings_no_host_selected'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding(OrbitTokens.SPACE_LG)
-              .width('100%')
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else if (this.loading && this.skills.length === 0) {
+      Column({ space: 0 }) {
+        Refresh({ refreshing: $$this.isRefreshing }) {
+        List({ space: OrbitTokens.SPACE_MD }) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
-              Text($r('app.string.common_loading'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
+              Text($r('app.string.settings_readonly_badge'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else {
-          if (this.errorText.length > 0) {
-            ListItem() {
-              Text(this.errorText)
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
-                .padding(OrbitTokens.SPACE_MD)
-                .backgroundColor(this.store.palette.listCard)
-                .borderRadius(OrbitTokens.RADIUS_MD)
-            }
-          }
+                .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                .backgroundColor(ORBIT_COLOR.subtleSurface)
+                .borderRadius(OrbitTokens.RADIUS_SM)
 
-          if (this.skills.length === 0) {
-            ListItem() {
-              Text($r('app.string.settings_skills_empty'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
-                .padding(OrbitTokens.SPACE_LG)
-                .backgroundColor(this.store.palette.listCard)
-                .borderRadius(OrbitTokens.RADIUS_LG)
-            }
-          } else {
-            ListItemGroup() {
               ForEach(
-                this.skills,
-                (skill: ManagedSkillRecordDto) => {
-                  ListItem() {
-                    Column({ space: 4 }) {
-                      Row({ space: 6 }) {
-                        Text(skill.name)
-                          .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .layoutWeight(1)
-
-                        Text(
-                          skill.source === 'antigravity_user'
-                            ? 'Antigravity'
-                            : (skill.source === 'codex_user'
-                              ? 'Codex'
-                              : (skill.source === 'claude_user'
-                                ? 'Claude'
-                                : (skill.source === 'project'
-                                  ? $r('app.string.settings_rule_scope_project')
-                                  : skill.source)))
-                        )
-                          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(1)
-                          .flexShrink(0)
-                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                          .backgroundColor(this.store.palette.subtleSurface)
-                          .borderRadius(OrbitTokens.RADIUS_SM)
-                      }
-                      .width('100%')
-                      .alignItems(VerticalAlign.Center)
-
-                      if (skill.description.length > 0) {
-                        Text(skill.description)
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(3)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      }
-
-                      Row({ space: OrbitTokens.SPACE_SM }) {
-                        Text(`/${skill.slug}`)
-                          .attributeModifier(orbitTextMono(this.store.palette.accentPrimary))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .layoutWeight(1)
-                        Text($r('app.string.settings_skills_tokens', skill.approx_tokens))
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(1)
-                          .flexShrink(0)
-                        Text(
-                          skill.enabled
-                            ? $r('app.string.settings_state_enabled')
-                            : $r('app.string.settings_state_off')
-                        )
-                          .attributeModifier(
-                            orbitTextMeta(
-                              skill.enabled
-                                ? this.store.palette.statusDirect
-                                : this.store.palette.fgMuted
-                            )
-                          )
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(1)
-                          .flexShrink(0)
-                      }
-                      .width('100%')
-                      .alignItems(VerticalAlign.Center)
-                    }
-                    .width('100%')
-                    .padding(OrbitTokens.SPACE_LG)
-                    .alignItems(HorizontalAlign.Start)
-                  }
+                this.skillsScopeBindings,
+                (binding: OrbitSettingsControlBinding): void => {
+                  Button(
+                    this.includeProjectScope
+                      ? $r('app.string.settings_ext_scope_project')
+                      : $r('app.string.settings_ext_scope_host'),
+                    { type: ButtonType.Capsule, stateEffect: true }
+                  )
+                    .attributeModifier(
+                      orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                    )
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                    .accessibilityDescription($r('app.string.settings_ext_scope_toggle_a11y'))
+                    .onClick((): void => {
+                      this.toggleSkillsProjectScope(binding);
+                    })
                 },
-                (skill: ManagedSkillRecordDto) => `skill_${skill.id}`
+                (binding: OrbitSettingsControlBinding): string => `skills_scope_${binding.renderKey}`
               )
             }
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-            .clip(true)
-            .divider({
-              strokeWidth: OrbitTokens.HAIRLINE,
-              color: this.store.palette.hairline,
-              startMargin: OrbitTokens.SPACE_LG,
-              endMargin: OrbitTokens.SPACE_LG
-            })
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+
+          if (this.resolvedHostId().length === 0) {
+            ListItem() {
+              Text($r('app.string.settings_no_host_selected'))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .padding(OrbitTokens.SPACE_LG)
+                .width('100%')
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else if (this.loading && this.skills.length === 0) {
+            ListItem() {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
+                Text($r('app.string.common_loading'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              }
+              .width('100%')
+              .padding(OrbitTokens.SPACE_LG)
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else {
+            if (this.errorText.length > 0) {
+              ListItem() {
+                Text(this.errorText)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_MD)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_MD)
+              }
+            }
+
+            if (this.skills.length === 0) {
+              ListItem() {
+                Text($r('app.string.settings_skills_empty'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_LG)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_LG)
+              }
+            } else {
+              ListItemGroup() {
+                Repeat<ManagedSkillRecordDto>(this.skills)
+                  .each((ri: RepeatItem<ManagedSkillRecordDto>): void => {
+                    ListItem() {
+                      Column({ space: 4 }) {
+                        Row({ space: 6 }) {
+                          Text(ri.item.name)
+                            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .layoutWeight(1)
+
+                          Text(
+                            ri.item.source === 'antigravity_user'
+                              ? 'Antigravity'
+                              : (ri.item.source === 'codex_user'
+                                ? 'Codex'
+                                : (ri.item.source === 'claude_user'
+                                  ? 'Claude'
+                                  : (ri.item.source === 'project'
+                                    ? $r('app.string.settings_rule_scope_project')
+                                    : ri.item.source)))
+                          )
+                            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                            .flexShrink(0)
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                            .backgroundColor(ORBIT_COLOR.subtleSurface)
+                            .borderRadius(OrbitTokens.RADIUS_SM)
+                        }
+                        .width('100%')
+                        .alignItems(VerticalAlign.Center)
+
+                        if (ri.item.description.length > 0) {
+                          Text(ri.item.description)
+                            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(3)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
+
+                        Row({ space: OrbitTokens.SPACE_SM }) {
+                          Text(`/${ri.item.slug}`)
+                            .attributeModifier(orbitTextMono(ORBIT_COLOR.accentPrimary))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .layoutWeight(1)
+                          Text($r('app.string.settings_skills_tokens', ri.item.approx_tokens))
+                            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                            .fontFeature('"tnum" 1')
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                            .flexShrink(0)
+                          Text(
+                            ri.item.enabled
+                              ? $r('app.string.settings_state_enabled')
+                              : $r('app.string.settings_state_off')
+                          )
+                            .attributeModifier(
+                              orbitTextMeta(
+                                ri.item.enabled
+                                  ? ORBIT_COLOR.statusDirect
+                                  : ORBIT_COLOR.fgMuted
+                              )
+                            )
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                            .flexShrink(0)
+                        }
+                        .width('100%')
+                        .alignItems(VerticalAlign.Center)
+                      }
+                      .width('100%')
+                      .padding(OrbitTokens.SPACE_LG)
+                      .alignItems(HorizontalAlign.Start)
+                      .accessibilityGroup(true)
+                    }
+                  })
+                  .key((skill: ManagedSkillRecordDto): string => `skill_${skill.id}`)
+                  .virtualScroll({ totalCount: this.skills.length })
+              }
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+              .clip(true)
+              .divider({
+                strokeWidth: OrbitTokens.HAIRLINE,
+                color: ORBIT_COLOR.hairline,
+                startMargin: OrbitTokens.SPACE_LG,
+                endMargin: OrbitTokens.SPACE_LG
+              })
+            }
           }
         }
+        .width('100%')
+        .height('100%')
+        .cachedCount(6)
+        .padding({
+          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+          top: OrbitTokens.SPACE_MD,
+          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+        })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        }
+        .pullToRefresh(true)
+        .onRefreshing((): void => {
+          this.handlePullRefresh();
+        })
+        .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        .height('100%')
       }
       .width('100%')
       .height('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_LG,
-        top: OrbitTokens.SPACE_MD,
-        bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
-      .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-      }
-      .pullToRefresh(true)
-      .onRefreshing(() => {
-        this.handlePullRefresh();
-      })
-      .width('100%')
-      .height('100%')
+      .alignItems(HorizontalAlign.Center)
     }
     .title($r('app.string.settings_item_skills'))
-    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
-    .backgroundColor(this.store.palette.groupedCanvas)
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
@@ -1018,6 +1112,7 @@ export struct OrbitSettingsMemoryPage {
   @Local private loadedScopeKey: string = '';
   @Local private loadedRequestCwd: string = '';
   @Local private visibleEpoch: number = 1;
+  @Local private isPageActive: boolean = false;
   private nextLoadSeq: number = 0;
   private mutationEpoch: number = 0;
   private hasHiddenSinceAppear: boolean = false;
@@ -1040,8 +1135,22 @@ export struct OrbitSettingsMemoryPage {
     return collectHostProjectCwds(this.store, this.resolvedHostId());
   }
 
-  private boundProjectCwds(): OrbitMemoryCwdOptionBinding[] {
-    const cwds = this.availableProjectCwds();
+  @Computed
+  get memoizedAvailableCwds(): string[] {
+    const _rev =
+      this.store.projects.length +
+      this.store.fleetStore.hostDetailRevision +
+      this.store.fleetStore.fleetRevision;
+    const _activeCwdLen = this.store.activeCwd.length;
+    if (_rev < 0 || _activeCwdLen < 0) {
+      return [];
+    }
+    return collectHostProjectCwds(this.store, this.resolvedHostId());
+  }
+
+  @Computed
+  get memoizedBoundProjectCwds(): OrbitMemoryCwdOptionBinding[] {
+    const cwds = this.memoizedAvailableCwds;
     const targetHost = this.resolvedHostId();
     const hostEpoch = this.store.hostSelectionEpoch;
     const rEpoch = this.rootEpoch;
@@ -1051,6 +1160,31 @@ export struct OrbitSettingsMemoryPage {
       out.push(createMemoryCwdOptionBinding(targetHost, hostEpoch, rEpoch, vEpoch, cwds[i]));
     }
     return out;
+  }
+
+  @Computed
+  get busyMemoryIdSet(): Set<string> {
+    const out: Set<string> = new Set<string>();
+    for (let i = 0; i < this.busyMemoryIds.length; i++) {
+      out.add(this.busyMemoryIds[i]);
+    }
+    return out;
+  }
+
+  @Computed
+  get isLoadedBatchActionable(): boolean {
+    const liveHost = this.resolvedHostId();
+    const liveCwd = this.currentRequestCwd();
+    return (
+      this.isPageActive &&
+      this.visibleEpoch > 0 &&
+      this.loadedListSeq > 0 &&
+      liveHost.length > 0 &&
+      liveCwd.length > 0 &&
+      this.loadedHostId === liveHost &&
+      this.loadedRequestCwd === liveCwd &&
+      this.loadedScopeKey === `${liveHost}\u0000${liveCwd}`
+    );
   }
 
   private selectMemoryCwd(option: OrbitMemoryCwdOptionBinding): void {
@@ -1141,6 +1275,7 @@ export struct OrbitSettingsMemoryPage {
   aboutToAppear(): void {
     this.pageMounted = true;
     this.pageVisible = true;
+    this.isPageActive = true;
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
@@ -1150,6 +1285,7 @@ export struct OrbitSettingsMemoryPage {
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
+    this.isPageActive = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
     this.pullRefreshCtrl.unmount();
@@ -1332,15 +1468,15 @@ export struct OrbitSettingsMemoryPage {
       },
       primaryButton: {
         value: $r('app.string.action_cancel'),
-        fontColor: this.store.palette.fgSecondary,
-        action: () => {
+        fontColor: ORBIT_COLOR.fgSecondary,
+        action: (): void => {
           this.guard.cancelDeleteConfirm();
         }
       },
       secondaryButton: {
         value: $r('app.string.action_delete'),
-        fontColor: this.store.palette.statusDanger,
-        action: () => {
+        fontColor: ORBIT_COLOR.statusDanger,
+        action: (): void => {
           const liveHost = this.resolvedHostId();
           const liveCwd = this.currentRequestCwd();
           const liveScopeKey = `${liveHost}\u0000${liveCwd}`;
@@ -1403,228 +1539,254 @@ export struct OrbitSettingsMemoryPage {
 
   build() {
     NavDestination() {
-      Refresh({ refreshing: $$this.isRefreshing }) {
-      List({ space: OrbitTokens.SPACE_MD }) {
-        // Project CWD picker chips
-        ListItem() {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Text($r('app.string.settings_memory_workspace_label'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .width('100%')
+      Column({ space: 0 }) {
+        Refresh({ refreshing: $$this.isRefreshing }) {
+        List({ space: OrbitTokens.SPACE_MD }) {
+          // Project CWD picker chips
+          ListItem() {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              Text($r('app.string.settings_memory_workspace_label'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .width('100%')
 
-            if (this.availableProjectCwds().length > 0) {
-              Scroll() {
-                Row({ space: OrbitTokens.SPACE_XS }) {
-                  ForEach(
-                    this.boundProjectCwds(),
-                    (option: OrbitMemoryCwdOptionBinding) => {
-                      Button(basenameOfPath(option.rawCwd) || option.rawCwd, {
-                        type: ButtonType.Capsule,
-                        stateEffect: true
-                      })
-                        .attributeModifier(
-                          orbitButtonMeta(
-                            this.selectedCwd === option.rawCwd
-                              ? this.store.palette.onAccent
-                              : this.store.palette.fgSecondary,
-                            this.selectedCwd === option.rawCwd
-                              ? this.store.palette.accentPrimaryFill
-                              : this.store.palette.subtleSurface
-                          )
-                        )
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                        .accessibilityText(option.rawCwd)
-                        .onClick(() => {
-                          this.selectMemoryCwd(option);
+              if (this.memoizedBoundProjectCwds.length > 0) {
+                Scroll() {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    ForEach(
+                      this.memoizedBoundProjectCwds,
+                      (option: OrbitMemoryCwdOptionBinding): void => {
+                        Button(basenameOfPath(option.rawCwd) || option.rawCwd, {
+                          type: ButtonType.Capsule,
+                          stateEffect: true
                         })
-                    },
-                    (option: OrbitMemoryCwdOptionBinding) => `mem_cwd_${option.renderKey}`
-                  )
-                }
-              }
-              .align(Alignment.Start)
-              .scrollable(ScrollDirection.Horizontal)
-              .scrollBar(BarState.Off)
-              .width('100%')
-            }
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
-
-        if (this.resolvedHostId().length === 0) {
-          ListItem() {
-            Text($r('app.string.settings_no_host_selected'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding(OrbitTokens.SPACE_LG)
-              .width('100%')
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else if (this.selectedCwd.length === 0) {
-          ListItem() {
-            Text($r('app.string.settings_memory_no_workspace'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding(OrbitTokens.SPACE_LG)
-              .width('100%')
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else if (this.loading && this.memoryBindings.length === 0) {
-          ListItem() {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
-              Text($r('app.string.common_loading'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else {
-          if (this.errorText.length > 0) {
-            ListItem() {
-              Text(this.errorText)
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
-                .padding(OrbitTokens.SPACE_MD)
-                .backgroundColor(this.store.palette.listCard)
-                .borderRadius(OrbitTokens.RADIUS_MD)
-            }
-          }
-
-          if (this.memoryBindings.length === 0) {
-            ListItem() {
-              Text($r('app.string.settings_memory_empty'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
-                .padding(OrbitTokens.SPACE_LG)
-                .backgroundColor(this.store.palette.listCard)
-                .borderRadius(OrbitTokens.RADIUS_LG)
-            }
-          } else {
-            ListItemGroup() {
-              ForEach(
-                this.memoryBindings,
-                (binding: OrbitMemoryRowBinding) => {
-                  ListItem() {
-                    Column({ space: OrbitTokens.SPACE_SM }) {
-                      Row({ space: 6 }) {
-                        Text(binding.item.title)
-                          .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(2)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .layoutWeight(1)
-
-                        Text(this.statusBadgeResource(binding.item.status))
                           .attributeModifier(
-                            orbitTextMeta(
-                              binding.item.status === 'confirmed'
-                                ? this.store.palette.statusDirect
-                                : this.store.palette.statusWarning
+                            orbitButtonMeta(
+                              this.selectedCwd === option.rawCwd
+                                ? ORBIT_COLOR.onAccent
+                                : ORBIT_COLOR.fgSecondary,
+                              this.selectedCwd === option.rawCwd
+                                ? ORBIT_COLOR.accentPrimaryFill
+                                : ORBIT_COLOR.subtleSurface
                             )
-                          )
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                          .backgroundColor(this.store.palette.subtleSurface)
-                          .borderRadius(OrbitTokens.RADIUS_SM)
-                      }
-                      .width('100%')
-                      .alignItems(VerticalAlign.Center)
-
-                      Text(binding.item.content)
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                        .width('100%')
-
-                      Row({ space: OrbitTokens.SPACE_SM }) {
-                        Text(binding.item.category)
-                          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                        Blank()
-                        if (binding.item.status !== 'confirmed') {
-                          Button($r('app.string.action_confirm'), { type: ButtonType.Capsule, stateEffect: true })
-                            .attributeModifier(
-                              orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-                            )
-                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                            .enabled(!this.isMemoryBusy(binding.item.id) && this.isBindingActionable(binding))
-                            .accessibilityText($r('app.string.settings_memory_confirm_a11y'))
-                            .onClick(() => {
-                              this.confirmMemory(binding);
-                            })
-                        }
-                        Button($r('app.string.action_delete'), { type: ButtonType.Capsule, stateEffect: true })
-                          .attributeModifier(
-                            orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.subtleSurface)
                           )
                           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                          .enabled(!this.isMemoryBusy(binding.item.id) && this.isBindingActionable(binding))
-                          .accessibilityText($r('app.string.settings_memory_delete_a11y'))
-                          .onClick(() => {
-                            this.promptDeleteMemory(binding);
+                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                          .accessibilityText(option.rawCwd)
+                          .accessibilitySelected(this.selectedCwd === option.rawCwd)
+                          .onClick((): void => {
+                            this.selectMemoryCwd(option);
                           })
+                      },
+                      (option: OrbitMemoryCwdOptionBinding): string => `mem_cwd_${option.renderKey}`
+                    )
+                  }
+                }
+                .align(Alignment.Start)
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .width('100%')
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          }
+
+          if (this.resolvedHostId().length === 0) {
+            ListItem() {
+              Text($r('app.string.settings_no_host_selected'))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .padding(OrbitTokens.SPACE_LG)
+                .width('100%')
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else if (this.selectedCwd.length === 0) {
+            ListItem() {
+              Text($r('app.string.settings_memory_no_workspace'))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .padding(OrbitTokens.SPACE_LG)
+                .width('100%')
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else if (this.loading && this.memoryBindings.length === 0) {
+            ListItem() {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
+                Text($r('app.string.common_loading'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              }
+              .width('100%')
+              .padding(OrbitTokens.SPACE_LG)
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else {
+            if (this.errorText.length > 0) {
+              ListItem() {
+                Text(this.errorText)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_MD)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_MD)
+              }
+            }
+
+            if (this.memoryBindings.length === 0) {
+              ListItem() {
+                Text($r('app.string.settings_memory_empty'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_LG)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_LG)
+              }
+            } else {
+              ListItemGroup() {
+                Repeat<OrbitMemoryRowBinding>(this.memoryBindings)
+                  .each((ri: RepeatItem<OrbitMemoryRowBinding>): void => {
+                    ListItem() {
+                      Column({ space: OrbitTokens.SPACE_SM }) {
+                        Row({ space: OrbitTokens.SPACE_SM }) {
+                          Text(ri.item.item.title)
+                            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(2)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .layoutWeight(1)
+
+                          Text(this.statusBadgeResource(ri.item.item.status))
+                            .attributeModifier(
+                              orbitTextMeta(
+                                ri.item.item.status === 'confirmed'
+                                  ? ORBIT_COLOR.statusDirect
+                                  : ORBIT_COLOR.statusWarning
+                              )
+                            )
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                            .flexShrink(0)
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                            .backgroundColor(ORBIT_COLOR.subtleSurface)
+                            .borderRadius(OrbitTokens.RADIUS_SM)
+                        }
+                        .width('100%')
+                        .alignItems(VerticalAlign.Top)
+
+                        Text(ri.item.item.content)
+                          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                          .width('100%')
+
+                        Row({ space: OrbitTokens.SPACE_SM }) {
+                          Text(ri.item.item.category)
+                            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .layoutWeight(1)
+                          if (ri.item.item.status !== 'confirmed') {
+                            Button($r('app.string.action_confirm'), { type: ButtonType.Capsule, stateEffect: true })
+                              .attributeModifier(
+                                orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
+                              )
+                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                              .flexShrink(0)
+                              .enabled(
+                                !this.busyMemoryIdSet.has(ri.item.item.id) &&
+                                this.isLoadedBatchActionable &&
+                                ri.item.loadSeq === this.loadedListSeq &&
+                                ri.item.visibleEpoch === this.visibleEpoch
+                              )
+                              .accessibilityText($r('app.string.settings_memory_confirm_a11y'))
+                              .accessibilityDescription(ri.item.item.title)
+                              .onClick((): void => {
+                                this.confirmMemory(ri.item);
+                              })
+                          }
+                          Button($r('app.string.action_delete'), { type: ButtonType.Capsule, stateEffect: true })
+                            .attributeModifier(
+                              orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.subtleSurface)
+                            )
+                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                            .flexShrink(0)
+                            .enabled(
+                              !this.busyMemoryIdSet.has(ri.item.item.id) &&
+                              this.isLoadedBatchActionable &&
+                              ri.item.loadSeq === this.loadedListSeq &&
+                              ri.item.visibleEpoch === this.visibleEpoch
+                            )
+                            .accessibilityText($r('app.string.settings_memory_delete_a11y'))
+                            .accessibilityDescription(ri.item.item.title)
+                            .onClick((): void => {
+                              this.promptDeleteMemory(ri.item);
+                            })
+                        }
+                        .width('100%')
+                        .alignItems(VerticalAlign.Center)
                       }
                       .width('100%')
-                      .alignItems(VerticalAlign.Center)
+                      .padding(OrbitTokens.SPACE_LG)
+                      .alignItems(HorizontalAlign.Start)
                     }
-                    .width('100%')
-                    .padding(OrbitTokens.SPACE_LG)
-                    .alignItems(HorizontalAlign.Start)
-                  }
-                },
-                (binding: OrbitMemoryRowBinding) =>
-                  `${binding.loadSeq}::${binding.visibleEpoch}::${binding.item.id}::${binding.item.status}`
-              )
+                  })
+                  .key((binding: OrbitMemoryRowBinding): string =>
+                    `${binding.loadSeq}::${binding.visibleEpoch}::${binding.item.id}`
+                  )
+                  .virtualScroll({ totalCount: this.memoryBindings.length })
+              }
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+              .clip(true)
+              .divider({
+                strokeWidth: OrbitTokens.HAIRLINE,
+                color: ORBIT_COLOR.hairline,
+                startMargin: OrbitTokens.SPACE_LG,
+                endMargin: OrbitTokens.SPACE_LG
+              })
             }
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-            .clip(true)
-            .divider({
-              strokeWidth: OrbitTokens.HAIRLINE,
-              color: this.store.palette.hairline,
-              startMargin: OrbitTokens.SPACE_LG,
-              endMargin: OrbitTokens.SPACE_LG
-            })
           }
         }
+        .width('100%')
+        .height('100%')
+        .cachedCount(6)
+        .padding({
+          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+          top: OrbitTokens.SPACE_MD,
+          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+        })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        }
+        .pullToRefresh(true)
+        .onRefreshing((): void => {
+          this.handlePullRefresh();
+        })
+        .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        .height('100%')
       }
       .width('100%')
       .height('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_LG,
-        top: OrbitTokens.SPACE_MD,
-        bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
-      .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-      }
-      .pullToRefresh(true)
-      .onRefreshing(() => {
-        this.handlePullRefresh();
-      })
-      .width('100%')
-      .height('100%')
+      .alignItems(HorizontalAlign.Center)
     }
     .title($r('app.string.settings_item_memory'))
-    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
-    .backgroundColor(this.store.palette.groupedCanvas)
-    .onShown(() => {
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
+    .onShown((): void => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
       this.pageVisible = true;
+      this.isPageActive = this.pageMounted;
       if (wasHidden) {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
@@ -1632,9 +1794,10 @@ export struct OrbitSettingsMemoryPage {
         void this.pickInitialCwdAndLoad();
       }
     })
-    .onHidden(() => {
+    .onHidden((): void => {
       this.hasHiddenSinceAppear = true;
       this.pageVisible = false;
+      this.isPageActive = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
       this.pullRefreshCtrl.onScopeChanged('hidden');
@@ -1661,6 +1824,7 @@ export struct OrbitSettingsPluginsPage {
   @Local private loadedListSeq: number = 0;
   @Local private loadedHostId: string = '';
   @Local private visibleEpoch: number = 1;
+  @Local private isPageActive: boolean = false;
   private nextLoadSeq: number = 0;
   private mutationEpoch: number = 0;
   private hasHiddenSinceAppear: boolean = false;
@@ -1669,6 +1833,27 @@ export struct OrbitSettingsPluginsPage {
 
   private resolvedHostId(): string {
     return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId.trim();
+  }
+
+  @Computed
+  get togglingIdSet(): Set<string> {
+    const out: Set<string> = new Set<string>();
+    for (let i = 0; i < this.togglingIds.length; i++) {
+      out.add(this.togglingIds[i]);
+    }
+    return out;
+  }
+
+  @Computed
+  get isLoadedBatchActionable(): boolean {
+    const liveHost = this.resolvedHostId();
+    return (
+      this.isPageActive &&
+      this.visibleEpoch > 0 &&
+      this.loadedListSeq > 0 &&
+      liveHost.length > 0 &&
+      this.loadedHostId === liveHost
+    );
   }
 
   private clearLoadedPluginsState(): void {
@@ -1709,6 +1894,7 @@ export struct OrbitSettingsPluginsPage {
   aboutToAppear(): void {
     this.pageMounted = true;
     this.pageVisible = true;
+    this.isPageActive = true;
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
@@ -1718,6 +1904,7 @@ export struct OrbitSettingsPluginsPage {
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
+    this.isPageActive = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
     this.pullRefreshCtrl.unmount();
@@ -1874,151 +2061,169 @@ export struct OrbitSettingsPluginsPage {
 
   build() {
     NavDestination() {
-      Refresh({ refreshing: $$this.isRefreshing }) {
-      List({ space: OrbitTokens.SPACE_MD }) {
-        if (this.resolvedHostId().length === 0) {
-          ListItem() {
-            Text($r('app.string.settings_no_host_selected'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding(OrbitTokens.SPACE_LG)
-              .width('100%')
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else if (this.loading && this.pluginBindings.length === 0) {
-          ListItem() {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
-              Text($r('app.string.common_loading'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else {
-          if (this.errorText.length > 0) {
+      Column({ space: 0 }) {
+        Refresh({ refreshing: $$this.isRefreshing }) {
+        List({ space: OrbitTokens.SPACE_MD }) {
+          if (this.resolvedHostId().length === 0) {
             ListItem() {
-              Text(this.errorText)
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+              Text($r('app.string.settings_no_host_selected'))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
-                .padding(OrbitTokens.SPACE_MD)
-                .backgroundColor(this.store.palette.listCard)
-                .borderRadius(OrbitTokens.RADIUS_MD)
-            }
-          }
-
-          if (this.pluginBindings.length === 0) {
-            ListItem() {
-              Text($r('app.string.settings_plugins_empty'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .width('100%')
                 .padding(OrbitTokens.SPACE_LG)
-                .backgroundColor(this.store.palette.listCard)
+                .width('100%')
+                .backgroundColor(ORBIT_COLOR.listCard)
                 .borderRadius(OrbitTokens.RADIUS_LG)
             }
-          } else {
-            ListItemGroup() {
-              ForEach(
-                this.pluginBindings,
-                (binding: OrbitPluginRowBinding) => {
-                  ListItem() {
-                    Row({ space: OrbitTokens.SPACE_SM }) {
-                      Column({ space: 4 }) {
-                        Row({ space: 6 }) {
-                          Text(binding.plugin.manifest.name)
-                            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .flexShrink(1)
-                          Text(`v${binding.plugin.manifest.version}`)
-                            .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                        }
-                        .alignItems(VerticalAlign.Center)
-
-                        if (binding.plugin.manifest.description.length > 0) {
-                          Text(binding.plugin.manifest.description)
-                            .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .maxLines(3)
-                        }
-
-                        Text(
-                          $r(
-                            'app.string.settings_plugins_caps_summary',
-                            binding.plugin.manifest.mcp_ops.length,
-                            binding.plugin.manifest.capabilities.hook_events.length
-                          )
-                        )
-                          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .layoutWeight(1)
-
-                      Toggle({ type: ToggleType.Switch, isOn: binding.plugin.enabled })
-                        .selectedColor(this.store.palette.accentPrimaryFill)
-                        .enabled(!this.isToggling(binding.plugin.manifest.id) && this.isPluginBindingActionable(binding))
-                        .accessibilityText(binding.plugin.manifest.name)
-                        .onChange((val: boolean) => {
-                          if (val !== binding.plugin.enabled) {
-                            this.togglePlugin(binding, val);
-                          }
-                        })
-                    }
-                    .width('100%')
-                    .padding(OrbitTokens.SPACE_LG)
-                    .alignItems(VerticalAlign.Center)
-                  }
-                },
-                (binding: OrbitPluginRowBinding) =>
-                  `${binding.loadSeq}::${binding.visibleEpoch}::${binding.plugin.manifest.id}::${binding.plugin.enabled ? '1' : '0'}`
-              )
+          } else if (this.loading && this.pluginBindings.length === 0) {
+            ListItem() {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
+                Text($r('app.string.common_loading'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              }
+              .width('100%')
+              .padding(OrbitTokens.SPACE_LG)
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
             }
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-            .clip(true)
-            .divider({
-              strokeWidth: OrbitTokens.HAIRLINE,
-              color: this.store.palette.hairline,
-              startMargin: OrbitTokens.SPACE_LG,
-              endMargin: OrbitTokens.SPACE_LG
-            })
+          } else {
+            if (this.errorText.length > 0) {
+              ListItem() {
+                Text(this.errorText)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_MD)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_MD)
+              }
+            }
+
+            if (this.pluginBindings.length === 0) {
+              ListItem() {
+                Text($r('app.string.settings_plugins_empty'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .width('100%')
+                  .padding(OrbitTokens.SPACE_LG)
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .borderRadius(OrbitTokens.RADIUS_LG)
+              }
+            } else {
+              ListItemGroup() {
+                Repeat<OrbitPluginRowBinding>(this.pluginBindings)
+                  .each((ri: RepeatItem<OrbitPluginRowBinding>): void => {
+                    ListItem() {
+                      Row({ space: OrbitTokens.SPACE_SM }) {
+                        Column({ space: 4 }) {
+                          Row({ space: 6 }) {
+                            Text(ri.item.plugin.manifest.name)
+                              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .flexShrink(1)
+                            Text(`v${ri.item.plugin.manifest.version}`)
+                              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                              .fontFeature('"tnum" 1')
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                              .flexShrink(0)
+                          }
+                          .alignItems(VerticalAlign.Center)
+
+                          if (ri.item.plugin.manifest.description.length > 0) {
+                            Text(ri.item.plugin.manifest.description)
+                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(3)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          }
+
+                          Text(
+                            $r(
+                              'app.string.settings_plugins_caps_summary',
+                              ri.item.plugin.manifest.mcp_ops.length,
+                              ri.item.plugin.manifest.capabilities.hook_events.length
+                            )
+                          )
+                            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                            .fontFeature('"tnum" 1')
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        }
+                        .alignItems(HorizontalAlign.Start)
+                        .layoutWeight(1)
+
+                        Toggle({ type: ToggleType.Switch, isOn: ri.item.plugin.enabled })
+                          .selectedColor(ORBIT_COLOR.accentPrimaryFill)
+                          .switchPointColor(orbitSwitchPointColor(ri.item.plugin.enabled))
+                          .enabled(
+                            !this.togglingIdSet.has(ri.item.plugin.manifest.id) &&
+                            this.isLoadedBatchActionable &&
+                            ri.item.loadSeq === this.loadedListSeq &&
+                            ri.item.visibleEpoch === this.visibleEpoch
+                          )
+                          .accessibilityText(ri.item.plugin.manifest.name)
+                          .onChange((val: boolean): void => {
+                            if (val !== ri.item.plugin.enabled) {
+                              this.togglePlugin(ri.item, val);
+                            }
+                          })
+                      }
+                      .width('100%')
+                      .padding(OrbitTokens.SPACE_LG)
+                      .alignItems(VerticalAlign.Center)
+                    }
+                  })
+                  .key((binding: OrbitPluginRowBinding): string =>
+                    `${binding.loadSeq}::${binding.visibleEpoch}::${binding.plugin.manifest.id}`
+                  )
+                  .virtualScroll({ totalCount: this.pluginBindings.length })
+              }
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+              .clip(true)
+              .divider({
+                strokeWidth: OrbitTokens.HAIRLINE,
+                color: ORBIT_COLOR.hairline,
+                startMargin: OrbitTokens.SPACE_LG,
+                endMargin: OrbitTokens.SPACE_LG
+              })
+            }
           }
         }
+        .width('100%')
+        .height('100%')
+        .cachedCount(6)
+        .padding({
+          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+          top: OrbitTokens.SPACE_MD,
+          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+        })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        }
+        .pullToRefresh(true)
+        .onRefreshing((): void => {
+          this.handlePullRefresh();
+        })
+        .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        .height('100%')
       }
       .width('100%')
       .height('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_LG,
-        top: OrbitTokens.SPACE_MD,
-        bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
-      .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-      }
-      .pullToRefresh(true)
-      .onRefreshing(() => {
-        this.handlePullRefresh();
-      })
-      .width('100%')
-      .height('100%')
+      .alignItems(HorizontalAlign.Center)
     }
     .title($r('app.string.settings_item_plugins'))
-    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
-    .backgroundColor(this.store.palette.groupedCanvas)
-    .onShown(() => {
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
+    .onShown((): void => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
       this.pageVisible = true;
+      this.isPageActive = this.pageMounted;
       if (wasHidden) {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
@@ -2026,9 +2231,10 @@ export struct OrbitSettingsPluginsPage {
         void this.loadPlugins();
       }
     })
-    .onHidden(() => {
+    .onHidden((): void => {
       this.hasHiddenSinceAppear = true;
       this.pageVisible = false;
+      this.isPageActive = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
       this.pullRefreshCtrl.onScopeChanged('hidden');
@@ -2162,188 +2368,221 @@ export struct OrbitSettingsSandboxPage {
 
   build() {
     NavDestination() {
-      Refresh({ refreshing: $$this.isRefreshing }) {
-      List({ space: OrbitTokens.SPACE_MD }) {
-        ListItem() {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            Text($r('app.string.settings_readonly_badge'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .backgroundColor(this.store.palette.subtleSurface)
-              .borderRadius(OrbitTokens.RADIUS_SM)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-
-        if (this.resolvedHostId().length === 0) {
-          ListItem() {
-            Text($r('app.string.settings_no_host_selected'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .padding(OrbitTokens.SPACE_LG)
-              .width('100%')
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else if (this.loading && !this.loaded) {
+      Column({ space: 0 }) {
+        Refresh({ refreshing: $$this.isRefreshing }) {
+        List({ space: OrbitTokens.SPACE_MD }) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
-              Text($r('app.string.common_loading'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
+              Text($r('app.string.settings_readonly_badge'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                .backgroundColor(ORBIT_COLOR.subtleSurface)
+                .borderRadius(OrbitTokens.RADIUS_SM)
             }
             .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
+            .alignItems(VerticalAlign.Center)
           }
-        } else if (this.errorText.length > 0) {
-          ListItem() {
-            Text(this.errorText)
-              .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .width('100%')
-              .padding(OrbitTokens.SPACE_LG)
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else if (this.policy === null) {
-          ListItem() {
-            Text($r('app.string.settings_sandbox_default_notice'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgSecondary))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .width('100%')
-              .padding(OrbitTokens.SPACE_LG)
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-        } else {
-          ListItemGroup() {
+
+          if (this.resolvedHostId().length === 0) {
             ListItem() {
-              Row() {
-                Text($r('app.string.settings_sandbox_mode_label'))
-                  .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                Blank()
-                Text(this.sandboxModeResource(this.policy.mode))
-                  .attributeModifier(orbitTextMono(this.store.palette.accentPrimary))
+              Text($r('app.string.settings_no_host_selected'))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .padding(OrbitTokens.SPACE_LG)
+                .width('100%')
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else if (this.loading && !this.loaded) {
+            ListItem() {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
+                Text($r('app.string.common_loading'))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
               }
               .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-              .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-              .alignItems(VerticalAlign.Center)
+              .padding(OrbitTokens.SPACE_LG)
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
             }
-
+          } else if (this.errorText.length > 0) {
             ListItem() {
-              Row() {
-                Text($r('app.string.settings_sandbox_network_label'))
-                  .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                Blank()
-                Text(
-                  this.policy.allow_network
-                    ? $r('app.string.settings_state_enabled')
-                    : $r('app.string.settings_state_off')
-                )
-                  .attributeModifier(
-                    orbitTextMono(
-                      this.policy.allow_network
-                        ? this.store.palette.statusWarning
-                        : this.store.palette.statusDirect
-                    )
+              Text(this.errorText)
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .width('100%')
+                .padding(OrbitTokens.SPACE_LG)
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else if (this.policy === null) {
+            ListItem() {
+              Text($r('app.string.settings_sandbox_default_notice'))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgSecondary))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .width('100%')
+                .padding(OrbitTokens.SPACE_LG)
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+            }
+          } else {
+            ListItemGroup() {
+              ListItem() {
+                Row({ space: OrbitTokens.SPACE_SM }) {
+                  Text($r('app.string.settings_sandbox_mode_label'))
+                    .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary))
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .flexShrink(0)
+                  Text(this.sandboxModeResource(this.policy.mode))
+                    .attributeModifier(orbitTextMono(ORBIT_COLOR.accentPrimary))
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .textAlign(TextAlign.End)
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                .padding({
+                  left: OrbitTokens.SPACE_LG,
+                  right: OrbitTokens.SPACE_LG,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+                .alignItems(VerticalAlign.Center)
+                .accessibilityGroup(true)
+              }
+
+              ListItem() {
+                Row({ space: OrbitTokens.SPACE_SM }) {
+                  Text($r('app.string.settings_sandbox_network_label'))
+                    .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary))
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .flexShrink(0)
+                  Text(
+                    this.policy.allow_network
+                      ? $r('app.string.settings_state_enabled')
+                      : $r('app.string.settings_state_off')
                   )
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .attributeModifier(
+                      orbitTextMono(
+                        this.policy.allow_network
+                          ? ORBIT_COLOR.statusWarning
+                          : ORBIT_COLOR.statusDirect
+                      )
+                    )
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .textAlign(TextAlign.End)
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                .padding({
+                  left: OrbitTokens.SPACE_LG,
+                  right: OrbitTokens.SPACE_LG,
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
+                })
+                .alignItems(VerticalAlign.Center)
+                .accessibilityGroup(true)
               }
-              .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-              .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-              .alignItems(VerticalAlign.Center)
             }
-          }
-          .backgroundColor(this.store.palette.listCard)
-          .borderRadius(OrbitTokens.RADIUS_LG)
-          .clip(true)
-          .divider({
-            strokeWidth: OrbitTokens.HAIRLINE,
-            color: this.store.palette.hairline,
-            startMargin: OrbitTokens.SPACE_LG,
-            endMargin: OrbitTokens.SPACE_LG
-          })
+            .backgroundColor(ORBIT_COLOR.listCard)
+            .borderRadius(OrbitTokens.RADIUS_LG)
+            .clip(true)
+            .divider({
+              strokeWidth: OrbitTokens.HAIRLINE,
+              color: ORBIT_COLOR.hairline,
+              startMargin: OrbitTokens.SPACE_LG,
+              endMargin: OrbitTokens.SPACE_LG
+            })
 
-          if (this.policy.writable_roots.length > 0) {
-            ListItem() {
-              OrbitSectionHeader({ title: $r('app.string.settings_sandbox_writable_roots') })
-            }
-            ListItem() {
-              Column({ space: 4 }) {
-                ForEach(
-                  this.policy.writable_roots,
-                  (root: string) => {
-                    Text(root)
-                      .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
-                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                  },
-                  (root: string) => `wr_${root}`
-                )
+            if (this.policy.writable_roots.length > 0) {
+              ListItem() {
+                OrbitSectionHeader({ title: $r('app.string.settings_sandbox_writable_roots') })
               }
-              .width('100%')
-              .padding(OrbitTokens.SPACE_LG)
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-              .alignItems(HorizontalAlign.Start)
+              ListItem() {
+                Column({ space: 4 }) {
+                  ForEach(
+                    this.policy.writable_roots,
+                    (root: string): void => {
+                      Text(root)
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .ellipsisMode(EllipsisMode.CENTER)
+                        .width('100%')
+                    },
+                    (root: string): string => `wr_${root}`
+                  )
+                }
+                .width('100%')
+                .padding(OrbitTokens.SPACE_LG)
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+                .alignItems(HorizontalAlign.Start)
+              }
             }
-          }
 
-          if (this.policy.denied_read_paths.length > 0) {
-            ListItem() {
-              OrbitSectionHeader({ title: $r('app.string.settings_sandbox_denied_reads') })
-            }
-            ListItem() {
-              Column({ space: 4 }) {
-                ForEach(
-                  this.policy.denied_read_paths,
-                  (denied: string) => {
-                    Text(denied)
-                      .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                  },
-                  (denied: string) => `dr_${denied}`
-                )
+            if (this.policy.denied_read_paths.length > 0) {
+              ListItem() {
+                OrbitSectionHeader({ title: $r('app.string.settings_sandbox_denied_reads') })
               }
-              .width('100%')
-              .padding(OrbitTokens.SPACE_LG)
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-              .alignItems(HorizontalAlign.Start)
+              ListItem() {
+                Column({ space: 4 }) {
+                  ForEach(
+                    this.policy.denied_read_paths,
+                    (denied: string): void => {
+                      Text(denied)
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .ellipsisMode(EllipsisMode.CENTER)
+                        .width('100%')
+                    },
+                    (denied: string): string => `dr_${denied}`
+                  )
+                }
+                .width('100%')
+                .padding(OrbitTokens.SPACE_LG)
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+                .alignItems(HorizontalAlign.Start)
+              }
             }
           }
         }
+        .width('100%')
+        .height('100%')
+        .padding({
+          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+          top: OrbitTokens.SPACE_MD,
+          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+        })
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        }
+        .pullToRefresh(true)
+        .onRefreshing((): void => {
+          this.handlePullRefresh();
+        })
+        .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        .height('100%')
       }
       .width('100%')
       .height('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_LG,
-        top: OrbitTokens.SPACE_MD,
-        bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
-      .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-      }
-      .pullToRefresh(true)
-      .onRefreshing(() => {
-        this.handlePullRefresh();
-      })
-      .width('100%')
-      .height('100%')
+      .alignItems(HorizontalAlign.Center)
     }
     .title($r('app.string.settings_item_sandbox'))
-    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
-    .backgroundColor(this.store.palette.groupedCanvas)
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;

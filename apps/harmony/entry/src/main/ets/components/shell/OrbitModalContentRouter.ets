@@ -1,12 +1,14 @@
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
+import { orbitApplyWindowSystemBars } from '../../model/OrbitWindowTheme';
 import { OrbitModalRoute } from '../../model/stores/OrbitShellStore';
 import {
   OrbitTokens,
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitIcon } from '../common/OrbitCommonControls';
+import { OrbitHeaderIconButton } from '../common/OrbitCommonControls';
+import { ContextOccupancyDetailSheet } from '../composer/ContextOccupancyPill';
 import { ContextPickerSheet } from '../composer/ContextPickerSheet';
 import { ArchivedSessionsSheet } from '../sheets/ArchivedSessionsSheet';
 import { DirectoryBrowserSheet } from '../sheets/DirectoryBrowserSheet';
@@ -21,6 +23,8 @@ import { RenameWorkspaceSheet } from '../sheets/RenameWorkspaceSheet';
 import { RenameProjectSheet } from '../sheets/RenameProjectSheet';
 import { PersonalAgentBriefingPanel } from '../personal-agent/PersonalAgentBriefingPanel';
 import { OrbitWebviewHost } from '../stage/OrbitWebviewHost';
+
+let activeImageViewerCount: number = 0;
 
 @ComponentV2
 struct OrbitImageViewerContent {
@@ -38,10 +42,36 @@ struct OrbitImageViewerContent {
   private pinchBaseScale: number = 1;
   private panBaseX: number = 0;
   private panBaseY: number = 0;
+  private isMounted: boolean = false;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToAppear(): void {
     this.syncInitialIndex();
+    this.isMounted = true;
+    activeImageViewerCount += 1;
+    orbitApplyWindowSystemBars(true);
+  }
+
+  aboutToDisappear(): void {
+    this.isMounted = false;
+    if (activeImageViewerCount > 0) {
+      activeImageViewerCount -= 1;
+    }
+    if (activeImageViewerCount === 0) {
+      orbitApplyWindowSystemBars(this.store.palette.isDark);
+    }
+  }
+
+  @Computed
+  get themeSyncKey(): string {
+    return `${this.store.themeMode}|${this.store.systemIsDark ? 1 : 0}|${this.store.palette.isDark ? 1 : 0}`;
+  }
+
+  @Monitor('themeSyncKey')
+  onThemeChanged(_mon: IMonitor): void {
+    if (this.isMounted) {
+      orbitApplyWindowSystemBars(true);
+    }
   }
 
   @Monitor('initialIndex', 'galleryUris')
@@ -82,7 +112,6 @@ struct OrbitImageViewerContent {
     const next = (this.activeIndex + delta + this.galleryUris.length) % this.galleryUris.length;
     this.activeIndex = next;
     this.resetZoom();
-    this.store.triggerHapticPreset('selection');
   }
 
   private clampZoom(scale: number): number {
@@ -104,177 +133,160 @@ struct OrbitImageViewerContent {
   }
 
   build() {
-    Stack({ alignContent: Alignment.TopEnd }) {
-      // Full-bleed dark gallery backdrop extending cleanly behind system bars and camera cutouts
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(this.store.palette.terminalBg)
-        .expandSafeArea(
-          [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
-        )
-
-      Column({ space: OrbitTokens.SPACE_MD }) {
-        if (this.currentUri.length > 0) {
-          Image(this.currentUri)
-            .objectFit(ImageFit.Contain)
-            .width('100%')
-            .layoutWeight(1)
-            .scale({ x: this.zoomScale, y: this.zoomScale })
-            .translate({ x: this.offsetX, y: this.offsetY })
-            .onClick(() => {})
-            .gesture(
-              GestureGroup(
-                GestureMode.Parallel,
-                TapGesture({ count: 2 }).onAction(() => {
-                  if (this.zoomScale > 1.05) {
-                    this.resetZoom();
-                  } else {
-                    this.zoomScale = 2.2;
-                  }
-                }),
-                PinchGesture({ fingers: 2 })
-                  .onActionStart(() => {
-                    this.pinchBaseScale = this.zoomScale;
-                  })
-                  .onActionUpdate((event: GestureEvent) => {
-                    const nextScale = this.clampZoom(this.pinchBaseScale * event.scale);
-                    this.zoomScale = nextScale;
-                    if (nextScale <= 1.01) {
-                      this.offsetX = 0;
-                      this.offsetY = 0;
-                    }
-                  })
-                  .onActionEnd(() => {
-                    if (this.zoomScale <= 1.05) {
+    WithTheme({ colorMode: ThemeColorMode.DARK }) {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Column({ space: OrbitTokens.SPACE_MD }) {
+          if (this.currentUri.length > 0) {
+            Image(this.currentUri)
+              .objectFit(ImageFit.Contain)
+              .width('100%')
+              .layoutWeight(1)
+              .accessibilityText(this.currentLabel)
+              .scale({ x: this.zoomScale, y: this.zoomScale })
+              .translate({ x: this.offsetX, y: this.offsetY })
+              .onClick((): void => {})
+              .gesture(
+                GestureGroup(
+                  GestureMode.Parallel,
+                  TapGesture({ count: 2 }).onAction((): void => {
+                    if (this.zoomScale > 1.05) {
                       this.resetZoom();
+                    } else {
+                      this.zoomScale = 2.2;
                     }
                   }),
-                PanGesture({ fingers: 1, distance: 4 })
-                  .onActionStart(() => {
-                    this.panBaseX = this.offsetX;
-                    this.panBaseY = this.offsetY;
-                  })
-                  .onActionUpdate((event: GestureEvent) => {
-                    if (this.zoomScale <= 1.05) {
-                      return;
-                    }
-                    this.offsetX = this.clampPanOffset(
-                      this.panBaseX + event.offsetX,
-                      this.zoomScale,
-                      Math.max(320, this.store.windowWidthVp)
-                    );
-                    this.offsetY = this.clampPanOffset(
-                      this.panBaseY + event.offsetY,
-                      this.zoomScale,
-                      Math.max(480, this.store.windowHeightVp)
-                    );
-                  })
+                  PinchGesture({ fingers: 2 })
+                    .onActionStart((): void => {
+                      this.pinchBaseScale = this.zoomScale;
+                    })
+                    .onActionUpdate((event: GestureEvent): void => {
+                      const nextScale = this.clampZoom(this.pinchBaseScale * event.scale);
+                      this.zoomScale = nextScale;
+                      if (nextScale <= 1.01) {
+                        this.offsetX = 0;
+                        this.offsetY = 0;
+                      }
+                    })
+                    .onActionEnd((): void => {
+                      if (this.zoomScale <= 1.05) {
+                        this.resetZoom();
+                      }
+                    }),
+                  PanGesture({ fingers: 1, distance: 4 })
+                    .onActionStart((): void => {
+                      this.panBaseX = this.offsetX;
+                      this.panBaseY = this.offsetY;
+                    })
+                    .onActionUpdate((event: GestureEvent): void => {
+                      if (this.zoomScale <= 1.05) {
+                        return;
+                      }
+                      this.offsetX = this.clampPanOffset(
+                        this.panBaseX + event.offsetX,
+                        this.zoomScale,
+                        Math.max(320, this.store.windowWidthVp)
+                      );
+                      this.offsetY = this.clampPanOffset(
+                        this.panBaseY + event.offsetY,
+                        this.zoomScale,
+                        Math.max(480, this.store.windowHeightVp)
+                      );
+                    })
+                )
               )
-            )
-        }
-
-        if (this.galleryUris.length > 1) {
-          Row({ space: OrbitTokens.SPACE_MD }) {
-            Button({ type: ButtonType.Circle, stateEffect: true }) {
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_chevron_left'),
-                iconSize: 16,
-                iconColor: this.store.palette.terminalFg
-              })
-            }
-            .width(OrbitTokens.CONTROL_SM)
-            .height(OrbitTokens.CONTROL_SM)
-            .padding(0)
-            .backgroundColor('#242733')
-            .border({ width: 0.5, color: '#29FFFFFF' })
-            .onClick(() => {
-              this.stepGallery(-1);
-            })
-
-            Text($r('app.string.stage_image_gallery_counter', this.activeIndex + 1, this.galleryUris.length))
-              .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
-
-            Button({ type: ButtonType.Circle, stateEffect: true }) {
-              OrbitIcon({
-                icon: $r('app.media.ic_lucide_chevron_right'),
-                iconSize: 16,
-                iconColor: this.store.palette.terminalFg
-              })
-            }
-            .width(OrbitTokens.CONTROL_SM)
-            .height(OrbitTokens.CONTROL_SM)
-            .padding(0)
-            .backgroundColor('#242733')
-            .border({ width: 0.5, color: '#29FFFFFF' })
-            .onClick(() => {
-              this.stepGallery(1);
-            })
           }
-          .alignItems(VerticalAlign.Center)
-          .onClick(() => {})
-        }
 
-        if (this.currentLabel.length > 0) {
-          Text(this.currentLabel)
-            .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: 6,
-              bottom: 6
-            })
-            .backgroundColor('#1E212B')
-            .borderRadius(OrbitTokens.RADIUS_XXL)
-            .border({ width: 0.5, color: '#26FFFFFF' })
-            .onClick(() => {})
+          if (this.galleryUris.length > 1) {
+            Row({ space: OrbitTokens.SPACE_MD }) {
+              OrbitHeaderIconButton({
+                symbol: $r('sys.symbol.chevron_backward'),
+                iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+                iconWeight: FontWeight.Normal,
+                iconColor: this.store.palette.terminalFg,
+                accessibilityLabel: $r('app.string.lightbox_prev_image_a11y'),
+                buttonSize: OrbitTokens.HIT_COMPACT,
+                onAction: (): void => {
+                  this.stepGallery(-1);
+                }
+              })
+
+              Text($r('app.string.stage_image_gallery_counter', this.activeIndex + 1, this.galleryUris.length))
+                .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
+                .fontFeature('"tnum" 1')
+
+              OrbitHeaderIconButton({
+                symbol: $r('sys.symbol.chevron_forward'),
+                iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+                iconWeight: FontWeight.Normal,
+                iconColor: this.store.palette.terminalFg,
+                accessibilityLabel: $r('app.string.lightbox_next_image_a11y'),
+                buttonSize: OrbitTokens.HIT_COMPACT,
+                onAction: (): void => {
+                  this.stepGallery(1);
+                }
+              })
+            }
+            .alignItems(VerticalAlign.Center)
+            .onClick((): void => {})
+          }
+
+          if (this.currentLabel.length > 0) {
+            Text(this.currentLabel)
+              .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .padding({
+                left: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_MD,
+                top: 6,
+                bottom: 6
+              })
+              .backgroundColor(this.store.palette.overlayPillBg)
+              .borderRadius(OrbitTokens.RADIUS_XXL)
+              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.borderDefault })
+              .onClick((): void => {})
+          }
         }
+        .width('100%')
+        .height('100%')
+        .padding({
+          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+          top: OrbitTokens.SPACE_XL + OrbitTokens.HIT_COMPACT + this.store.safeTopVp,
+          bottom: OrbitTokens.SPACE_XL + this.store.safeBottomVp
+        })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .onClick((): void => {
+          this.onClose();
+        })
+
+        Column() {
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.xmark'),
+            iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+            iconWeight: FontWeight.Normal,
+            iconColor: this.store.palette.terminalFg,
+            accessibilityLabel: $r('app.string.action_close'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            onAction: (): void => {
+              this.onClose();
+            }
+          })
+        }
+        .margin({
+          top: OrbitTokens.SPACE_MD + this.store.safeTopVp,
+          right: OrbitTokens.SPACE_LG + this.store.safeRightVp
+        })
       }
       .width('100%')
       .height('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
-        right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
-        top: OrbitTokens.SPACE_XL + OrbitTokens.HIT_COMPACT + this.store.safeTopVp,
-        bottom: OrbitTokens.SPACE_XL + this.store.safeBottomVp
-      })
-      .justifyContent(FlexAlign.Center)
-      .alignItems(HorizontalAlign.Center)
-      .onClick(() => {
-        this.onClose();
-      })
-
-      Button({ type: ButtonType.Circle, stateEffect: true }) {
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_x'),
-          iconSize: 16,
-          iconColor: this.store.palette.terminalFg
-        })
-      }
-      .width(OrbitTokens.HIT_COMPACT)
-      .height(OrbitTokens.HIT_COMPACT)
-      .padding(0)
-      .margin({
-        top: OrbitTokens.SPACE_MD + this.store.safeTopVp,
-        right: OrbitTokens.SPACE_LG + this.store.safeRightVp
-      })
-      .backgroundColor('#242733')
-      .border({ width: 0.5, color: '#29FFFFFF' })
-      .accessibilityText($r('app.string.action_close'))
-      .onClick(() => {
-        this.onClose();
-      })
+      .backgroundColor(this.store.palette.terminalBg)
+      .expandSafeArea(
+        [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+        [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
+      )
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(this.store.palette.terminalBg)
-    .expandSafeArea(
-      [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
-    )
   }
 }
 
@@ -344,7 +356,8 @@ export struct OrbitModalContentRouter {
       current.kind === 'global_search' ||
       current.kind === 'directory_browser' ||
       current.kind === 'work_picker' ||
-      current.kind === 'export_transcript'
+      current.kind === 'export_transcript' ||
+      current.kind === 'context_occupancy'
     ) {
       return this.store.palette.groupedCanvas;
     }
@@ -480,6 +493,15 @@ export struct OrbitModalContentRouter {
             this.onClose(id);
           }
         })
+      } else if (this.activeRoute()!.kind === 'context_occupancy') {
+        ContextOccupancyDetailSheet({
+          hostId: this.activeRoute()!.hostId ?? '',
+          agentId: this.activeRoute()!.agentId ?? '',
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
       } else if (this.activeRoute()!.kind === 'image_viewer') {
         OrbitImageViewerContent({
           imageUri: this.activeRoute()!.imageUri ?? '',
@@ -494,7 +516,7 @@ export struct OrbitModalContentRouter {
         })
       } else {
         OrbitWebviewHost({
-          title: this.activeRoute()!.title ?? (this.activeRoute()!.lightboxContentKind === 'math' ? 'Formula' : 'Diagram'),
+          title: this.activeRoute()!.title ?? '',
           kind: this.activeRoute()!.lightboxContentKind ?? 'diagram',
           htmlContent: this.activeRoute()!.lightboxHtml ?? '',
           diagramSvg: this.activeRoute()!.diagramSvg ?? '',

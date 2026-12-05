@@ -21,16 +21,22 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,34 +45,50 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -75,13 +97,17 @@ import androidx.compose.ui.window.DialogProperties
 import dev.orbit.android.R
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitPalette
+import dev.orbit.android.ui.theme.OrbitRadius
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -103,34 +129,129 @@ val LocalDiagramRenderer =
         null
     }
 
+private const val SYNTHETIC_DIAGRAM_ORIGIN = "https://diagram.orbit.invalid/"
+private const val STALE_TEMP_FILE_AGE_MS = 60_000L
+
+private val DIAGRAM_HEX_DIGITS = charArrayOf(
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+)
+
+private val DiagramTabRipple = ripple(bounded = true)
+
+private fun Color.toCssHexRgb(): String {
+    val rgb = toArgb() and 0x00FFFFFF
+    val chars = CharArray(7)
+    chars[0] = '#'
+    chars[1] = DIAGRAM_HEX_DIGITS[(rgb ushr 20) and 0xF]
+    chars[2] = DIAGRAM_HEX_DIGITS[(rgb ushr 16) and 0xF]
+    chars[3] = DIAGRAM_HEX_DIGITS[(rgb ushr 12) and 0xF]
+    chars[4] = DIAGRAM_HEX_DIGITS[(rgb ushr 8) and 0xF]
+    chars[5] = DIAGRAM_HEX_DIGITS[(rgb ushr 4) and 0xF]
+    chars[6] = DIAGRAM_HEX_DIGITS[rgb and 0xF]
+    return String(chars)
+}
+
+private fun defaultDiagramFgHex(isDark: Boolean): String =
+    (if (isDark) OrbitPalette.DarkInkPrimary else OrbitPalette.LightInkPrimary).toCssHexRgb()
+
+private fun writeUtf8FileAtomically(target: File, content: String) {
+    val parent = target.parentFile ?: return
+    val tmp = File(parent, "${target.name}.${System.nanoTime()}.tmp")
+    try {
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    } catch (t: Throwable) {
+        tmp.delete()
+        throw t
+    }
+}
+
+private fun sweepStaleTempFiles(dir: File) {
+    val cutoff = System.currentTimeMillis() - STALE_TEMP_FILE_AGE_MS
+    val tempFiles = dir.listFiles { f -> f.isFile && f.name.endsWith(".tmp") } ?: return
+    for (tmp in tempFiles) {
+        if (tmp.lastModified() in 1L..cutoff) {
+            tmp.delete()
+        }
+    }
+}
+
 /**
- * Bounded two-tier (in-memory LRU + bounded disk cache under `<cacheDir>/orbit_diagrams/`)
- * SVG diagram render cache (`H-18`) so recycled LazyColumn rows and reopened conversations avoid
- * redundant Rust diagram renderer invocations.
+ * Bounded two-tier (byte-sized in-memory LRU `6 MiB` + bounded atomic disk cache under
+ * `<cacheDir>/orbit_diagrams/`) SVG diagram render cache (`H-18`) so recycled LazyColumn rows
+ * and reopened conversations avoid redundant Rust diagram renderer invocations.
  */
 internal object OrbitDiagramCache {
-    private const val MAX_MEMORY_ENTRIES = 48
+    private const val MAX_MEMORY_KB = 6 * 1024 // 6 MiB UTF-16 SVG cache
+    private const val MAX_SINGLE_ENTRY_KB = MAX_MEMORY_KB / 2
     private const val MAX_DISK_ENTRIES = 48
     private const val MAX_DISK_BYTES = 8L * 1024L * 1024L
 
     private val lock = Any()
-    private val memory = LruCache<String, FfiRenderDiagramView>(MAX_MEMORY_ENTRIES)
+    private val memory = object : LruCache<String, FfiRenderDiagramView>(MAX_MEMORY_KB) {
+        override fun sizeOf(key: String, value: FfiRenderDiagramView): Int =
+            estimateEntryKb(value)
+    }
 
-    fun buildKey(kind: FfiDiagramKind, isDark: Boolean, rawCode: String): String {
+    private fun estimateEntryKb(view: FfiRenderDiagramView): Int {
+        val svgBytes = (view.svg?.length ?: 0) * 2
+        val labelBytes = (view.diagramTypeLabel?.length ?: 0) * 2
+        return ((svgBytes + labelBytes + 1023) / 1024).coerceAtLeast(1)
+    }
+
+    fun buildKey(
+        kind: FfiDiagramKind,
+        isDark: Boolean,
+        rawCode: String,
+        contentHash: String = "",
+    ): String {
+        val prefix = "${kind.name.lowercase()}_${if (isDark) "d" else "l"}"
+        val trimmedHash = contentHash.trim()
+        if (trimmedHash.isNotEmpty()) {
+            val safe = StringBuilder(trimmedHash.length.coerceAtMost(32))
+            for (i in 0 until trimmedHash.length) {
+                val ch = trimmedHash[i]
+                if (ch in '0'..'9' || ch in 'a'..'z' || ch in 'A'..'Z' || ch == '_' || ch == '-') {
+                    safe.append(ch.lowercaseChar())
+                    if (safe.length == 32) break
+                }
+            }
+            if (safe.length >= 8) {
+                return "${prefix}_h_$safe"
+            }
+        }
         val digest = MessageDigest.getInstance("SHA-256")
             .digest("${kind.name}|${if (isDark) "dark" else "light"}|$rawCode".toByteArray(Charsets.UTF_8))
-        val hex = StringBuilder(digest.size * 2)
-        for (b in digest) {
-            hex.append(String.format("%02x", b))
+        val hex = CharArray(24)
+        for (i in 0 until 12) {
+            val v = digest[i].toInt() and 0xFF
+            hex[i * 2] = DIAGRAM_HEX_DIGITS[v ushr 4]
+            hex[i * 2 + 1] = DIAGRAM_HEX_DIGITS[v and 0x0F]
         }
-        return "${kind.name.lowercase()}_${if (isDark) "d" else "l"}_${hex.substring(0, 24)}"
+        return "${prefix}_${String(hex)}"
     }
 
     fun getMemory(key: String): FfiRenderDiagramView? = synchronized(lock) { memory.get(key) }
 
     fun putMemory(key: String, view: FfiRenderDiagramView) {
         if (view.svg.isNullOrBlank() || view.error != null) return
+        if (estimateEntryKb(view) > MAX_SINGLE_ENTRY_KB) return
         synchronized(lock) { memory.put(key, view) }
+    }
+
+    fun trimMemory(fraction: Float = 0.5f) {
+        val ratio = fraction.coerceIn(0f, 1f)
+        synchronized(lock) {
+            memory.trimToSize((MAX_MEMORY_KB * ratio).toInt())
+        }
+    }
+
+    fun clearMemory() {
+        synchronized(lock) { memory.evictAll() }
     }
 
     suspend fun getFromDisk(
@@ -178,14 +299,16 @@ internal object OrbitDiagramCache {
             if (!dir.exists()) dir.mkdirs()
             val svgFile = File(dir, "$key.svg")
             val metaFile = File(dir, "$key.meta")
-            svgFile.writeText(svg, Charsets.UTF_8)
+            // Write SVG payload before metadata so a partial crash never exposes orphan metadata.
+            writeUtf8FileAtomically(svgFile, svg)
             val meta = "${view.width}\n${view.height}\n${view.diagramTypeLabel.orEmpty()}"
-            metaFile.writeText(meta, Charsets.UTF_8)
+            writeUtf8FileAtomically(metaFile, meta)
             evictDiskIfNeeded(dir)
         }
     }
 
     private fun evictDiskIfNeeded(dir: File) {
+        sweepStaleTempFiles(dir)
         val svgFiles = dir.listFiles { f -> f.isFile && f.name.endsWith(".svg") } ?: return
         var totalBytes = svgFiles.sumOf { it.length() }
         if (svgFiles.size <= MAX_DISK_ENTRIES && totalBytes <= MAX_DISK_BYTES) return
@@ -233,9 +356,16 @@ internal object OrbitDiagramBitmapCache {
     }
 
     fun putMemory(bitmapKey: String, image: ImageBitmap, byteCount: Int) {
-        if (byteCount <= 0) return
+        if (byteCount <= 0 || image.width <= 0 || image.height <= 0) return
         synchronized(lock) {
             memory.put(bitmapKey, CachedBitmapEntry(image = image, byteCount = byteCount))
+        }
+    }
+
+    fun trimMemory(fraction: Float = 0.5f) {
+        val ratio = fraction.coerceIn(0f, 1f)
+        synchronized(lock) {
+            memory.trimToSize((MAX_MEMORY_KB * ratio).toInt())
         }
     }
 
@@ -276,24 +406,29 @@ internal object OrbitDiagramBitmapCache {
             val dir = File(context.cacheDir, "orbit_diagrams")
             if (!dir.exists()) dir.mkdirs()
             val target = File(dir, "$bitmapKey.png")
-            val tmp = File(dir, "$bitmapKey.png.tmp")
-            val compressed = FileOutputStream(tmp).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            if (compressed && tmp.length() > 0L) {
-                if (target.exists()) target.delete()
-                if (!tmp.renameTo(target)) {
-                    tmp.copyTo(target, overwrite = true)
+            val tmp = File(dir, "$bitmapKey.png.${System.nanoTime()}.tmp")
+            try {
+                val compressed = FileOutputStream(tmp).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                if (compressed && tmp.length() > 0L) {
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                    evictDiskIfNeeded(dir)
+                } else {
                     tmp.delete()
                 }
-                evictDiskIfNeeded(dir)
-            } else {
+            } catch (t: Throwable) {
                 tmp.delete()
+                throw t
             }
         }
     }
 
     private fun evictDiskIfNeeded(dir: File) {
+        sweepStaleTempFiles(dir)
         val pngFiles = dir.listFiles { f -> f.isFile && f.name.endsWith(".png") } ?: return
         var totalBytes = pngFiles.sumOf { it.length() }
         if (pngFiles.size <= MAX_DISK_PNG_FILES && totalBytes <= MAX_DISK_PNG_BYTES) return
@@ -316,7 +451,7 @@ private tailrec fun Context.findHostingActivity(): Activity? = when (this) {
 
 private fun buildHardenedStaticWebViewClient(
     onMainFrameFinished: ((WebView, String?) -> Unit)? = null,
-    onMainFrameError: ((WebView) -> Unit)? = null,
+    onMainFrameError: ((WebView, String?) -> Unit)? = null,
     onRendererGone: ((WebView) -> Boolean)? = null,
 ): WebViewClient = object : WebViewClient() {
     override fun shouldOverrideUrlLoading(
@@ -341,7 +476,7 @@ private fun buildHardenedStaticWebViewClient(
 
     override fun onPageFinished(view: WebView?, url: String?) {
         super.onPageFinished(view, url)
-        if (view != null && url != "about:blank") {
+        if (view != null && !url.isNullOrBlank() && url != "about:blank") {
             onMainFrameFinished?.invoke(view, url)
         }
     }
@@ -353,7 +488,7 @@ private fun buildHardenedStaticWebViewClient(
     ) {
         super.onReceivedError(view, request, error)
         if (view != null && request?.isForMainFrame == true) {
-            onMainFrameError?.invoke(view)
+            onMainFrameError?.invoke(view, request.url?.toString())
         }
     }
 
@@ -374,10 +509,15 @@ private fun buildHardenedStaticWebViewClient(
  *
  * - Strictly `javaScriptEnabled = false`, `blockNetworkLoads = true`, `blockNetworkImage = true`,
  *   `allowFileAccess = false`, `allowContentAccess = false`, and navigation-blocking `WebViewClient`.
+ * - Each raster job loads under a unique non-network synthetic URL
+ *   (`https://diagram.orbit.invalid/job/<generation>/`) so Android WebView never collapses `baseUrl`
+ *   to `"about:blank"` and stale `onPageFinished` / `onReceivedError` callbacks can never poison a
+ *   subsequent job's bitmap cache entry.
  * - Attached transiently behind the Activity root content view (`alpha = 0.01f`, zero touch/focus/a11y)
  *   only while jobs are actively rasterizing, and immediately detached with `MutableContextWrapper`
  *   reset to `applicationContext` when idle so zero Activity references leak.
- * - Serializes and deduplicates concurrent rasterization requests into `OrbitDiagramBitmapCache`.
+ * - Uses LIFO prioritization with eager cancellation cleanup so fast scrolling rasterizes newly
+ *   visible diagrams first and never wastes work on offscreen rows.
  */
 internal object OrbitDiagramOffscreenRasterizer {
     private const val RASTER_TIMEOUT_MS = 3_500L
@@ -389,7 +529,7 @@ internal object OrbitDiagramOffscreenRasterizer {
         val svg: String,
         val widthPx: Int,
         val heightPx: Int,
-        val isDark: Boolean,
+        val fgHex: String,
         val waiters: MutableList<CompletableDeferred<ImageBitmap?>>,
     )
 
@@ -404,8 +544,18 @@ internal object OrbitDiagramOffscreenRasterizer {
     private val queue = ArrayDeque<PendingJob>()
     private var activeJob: PendingJob? = null
     private var activeGeneration: Long = 0L
+    private var activeJobUrl: String? = null
     private var activeTimeoutJob: Job? = null
     private var activeCaptureJob: Job? = null
+
+    private fun normalizeJobUrl(url: String): String =
+        url.substringBefore('#').substringBefore('?').trimEnd('/')
+
+    private fun matchesActiveJobUrl(url: String?): Boolean {
+        val expected = activeJobUrl ?: return false
+        if (url.isNullOrBlank() || url == "about:blank") return false
+        return normalizeJobUrl(url) == normalizeJobUrl(expected)
+    }
 
     suspend fun rasterize(
         context: Context,
@@ -415,6 +565,7 @@ internal object OrbitDiagramOffscreenRasterizer {
         heightPx: Int,
         isDark: Boolean,
         skipDiskLookup: Boolean = false,
+        fgHex: String = defaultDiagramFgHex(isDark),
     ): ImageBitmap? {
         OrbitDiagramBitmapCache.getMemory(bitmapKey)?.let { return it }
         if (!skipDiskLookup) {
@@ -427,41 +578,76 @@ internal object OrbitDiagramOffscreenRasterizer {
         val clampedW = widthPx.coerceIn(240, 1440)
         val clampedH = heightPx.coerceIn(135, 1080)
 
-        withContext(Dispatchers.Main.immediate) {
-            OrbitDiagramBitmapCache.getMemory(bitmapKey)?.let { hit ->
-                waiter.complete(hit)
-                return@withContext
-            }
-            val current = activeJob
-            if (current != null && current.bitmapKey == bitmapKey) {
-                current.waiters.add(waiter)
-                return@withContext
-            }
-            val queued = queue.firstOrNull { it.bitmapKey == bitmapKey }
-            if (queued != null) {
-                queued.waiters.add(waiter)
-                return@withContext
-            }
-            queue.addLast(
-                PendingJob(
-                    appContext = appCtx,
-                    activityRef = activityRef,
-                    bitmapKey = bitmapKey,
-                    svg = svg,
-                    widthPx = clampedW,
-                    heightPx = clampedH,
-                    isDark = isDark,
-                    waiters = mutableListOf(waiter),
-                ),
-            )
-            pumpNextIfIdle()
-        }
-
         return try {
+            withContext(Dispatchers.Main.immediate) {
+                OrbitDiagramBitmapCache.getMemory(bitmapKey)?.let { hit ->
+                    waiter.complete(hit)
+                    return@withContext
+                }
+                val current = activeJob
+                if (current != null && current.bitmapKey == bitmapKey) {
+                    current.waiters.add(waiter)
+                    return@withContext
+                }
+                val queuedIdx = queue.indexOfFirst { it.bitmapKey == bitmapKey }
+                if (queuedIdx >= 0) {
+                    val queued = queue.removeAt(queuedIdx)
+                    queued.waiters.add(waiter)
+                    queue.addLast(queued)
+                    return@withContext
+                }
+                queue.addLast(
+                    PendingJob(
+                        appContext = appCtx,
+                        activityRef = activityRef,
+                        bitmapKey = bitmapKey,
+                        svg = svg,
+                        widthPx = clampedW,
+                        heightPx = clampedH,
+                        fgHex = fgHex,
+                        waiters = mutableListOf(waiter),
+                    ),
+                )
+                pumpNextIfIdle()
+            }
             waiter.await()
         } catch (ce: CancellationException) {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                cancelWaiter(bitmapKey, waiter)
+            }
             throw ce
         }
+    }
+
+    fun destroyIdleWebView() {
+        mainScope.launch {
+            if (activeJob != null || queue.isNotEmpty()) return@launch
+            webView?.let(::destroyWebViewInstance)
+            detachHostContainerIfIdle(clearBlank = false)
+        }
+    }
+
+    private fun cancelWaiter(bitmapKey: String, waiter: CompletableDeferred<ImageBitmap?>) {
+        val current = activeJob
+        if (current != null && current.bitmapKey == bitmapKey) {
+            current.waiters.remove(waiter)
+            current.waiters.removeAll { it.isCancelled }
+            if (current.waiters.isEmpty()) {
+                runCatching { webView?.stopLoading() }
+                finishActiveJob(null, expectedGeneration = activeGeneration)
+            }
+            return
+        }
+        val queuedIdx = queue.indexOfFirst { it.bitmapKey == bitmapKey }
+        if (queuedIdx >= 0) {
+            val pending = queue[queuedIdx]
+            pending.waiters.remove(waiter)
+            pending.waiters.removeAll { it.isCancelled }
+            if (pending.waiters.isEmpty()) {
+                queue.removeAt(queuedIdx)
+            }
+        }
+        detachHostContainerIfIdle()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -504,15 +690,23 @@ internal object OrbitDiagramOffscreenRasterizer {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 setOnTouchListener { _, _ -> false }
                 webViewClient = buildHardenedStaticWebViewClient(
-                    onMainFrameFinished = { view, _ ->
-                        scheduleBitmapCapture(view, activeGeneration)
+                    onMainFrameFinished = { view, url ->
+                        if (view === webView && matchesActiveJobUrl(url)) {
+                            scheduleBitmapCapture(view, activeGeneration, activeJobUrl)
+                        }
                     },
-                    onMainFrameError = {
-                        finishActiveJob(null)
+                    onMainFrameError = { view, failingUrl ->
+                        if (view === webView && matchesActiveJobUrl(failingUrl)) {
+                            finishActiveJob(null, expectedGeneration = activeGeneration)
+                        }
                     },
                     onRendererGone = { broken ->
+                        val wasActive = broken === webView
+                        val gen = activeGeneration
                         destroyWebViewInstance(broken)
-                        finishActiveJob(null)
+                        if (wasActive) {
+                            finishActiveJob(null, expectedGeneration = gen)
+                        }
                         true
                     },
                 )
@@ -541,8 +735,16 @@ internal object OrbitDiagramOffscreenRasterizer {
         return wv
     }
 
-    private fun detachHostContainerIfIdle() {
+    private fun detachHostContainerIfIdle(clearBlank: Boolean = true) {
         if (activeJob != null || queue.isNotEmpty()) return
+        if (clearBlank) {
+            webView?.let { wv ->
+                runCatching {
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                }
+            }
+        }
         hostContainer?.let { container ->
             (container.parent as? ViewGroup)?.removeView(container)
         }
@@ -563,51 +765,64 @@ internal object OrbitDiagramOffscreenRasterizer {
         }
     }
 
+    private fun popNextLiveJob(): PendingJob? {
+        while (queue.isNotEmpty()) {
+            // LIFO prioritizes newly visible diagrams during fast LazyColumn scrolling.
+            val candidate = queue.removeLast()
+            candidate.waiters.removeAll { it.isCancelled }
+            if (candidate.waiters.isEmpty()) continue
+            val cached = OrbitDiagramBitmapCache.getMemory(candidate.bitmapKey)
+            if (cached != null) {
+                candidate.waiters.forEach { it.complete(cached) }
+                continue
+            }
+            return candidate
+        }
+        return null
+    }
+
     private fun pumpNextIfIdle() {
         if (activeJob != null) return
-        val next = queue.removeFirstOrNull()
+        val next = popNextLiveJob()
         if (next == null) {
             detachHostContainerIfIdle()
-            return
-        }
-        OrbitDiagramBitmapCache.getMemory(next.bitmapKey)?.let { hit ->
-            next.waiters.forEach { it.complete(hit) }
-            pumpNextIfIdle()
             return
         }
 
         activeJob = next
         activeGeneration += 1L
         val generation = activeGeneration
+        val jobUrl = "${SYNTHETIC_DIAGRAM_ORIGIN}job/$generation/"
+        activeJobUrl = jobUrl
 
         val wv = ensureAttachedWebView(next)
         if (wv == null) {
-            finishActiveJob(null)
+            finishActiveJob(null, expectedGeneration = generation)
             return
         }
 
-        val html = buildDiagramHtml(svg = next.svg, isDark = next.isDark, zoomable = false)
+        val html = buildDiagramHtml(svg = next.svg, fgHex = next.fgHex, zoomable = false)
         runCatching {
             wv.stopLoading()
-            wv.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+            wv.loadDataWithBaseURL(jobUrl, html, "text/html", "UTF-8", jobUrl)
         }.onFailure {
-            finishActiveJob(null)
+            finishActiveJob(null, expectedGeneration = generation)
             return
         }
 
         activeTimeoutJob?.cancel()
         activeTimeoutJob = mainScope.launch {
             delay(RASTER_TIMEOUT_MS)
-            if (activeGeneration == generation && activeJob === next) {
+            if (activeGeneration == generation && activeJob === next && activeJobUrl == jobUrl) {
                 runCatching { webView?.stopLoading() }
-                finishActiveJob(null)
+                finishActiveJob(null, expectedGeneration = generation)
             }
         }
     }
 
-    private fun scheduleBitmapCapture(view: WebView, generation: Long) {
+    private fun scheduleBitmapCapture(view: WebView, generation: Long, expectedUrl: String?) {
         val job = activeJob ?: return
-        if (generation != activeGeneration) return
+        if (generation != activeGeneration || expectedUrl == null || expectedUrl != activeJobUrl) return
 
         activeCaptureJob?.cancel()
         activeCaptureJob = mainScope.launch {
@@ -626,38 +841,94 @@ internal object OrbitDiagramOffscreenRasterizer {
             }
             withTimeoutOrNull(260L) { visualCommitted.await() }
             delay(45L)
-            if (generation != activeGeneration || activeJob !== job) return@launch
-
-            var captured = drawWebViewToBitmap(view, job.widthPx, job.heightPx)
-            if (captured != null && !hasVisiblePixels(captured)) {
-                captured.recycle()
-                delay(150L)
-                if (generation != activeGeneration || activeJob !== job) return@launch
-                captured = drawWebViewToBitmap(view, job.widthPx, job.heightPx)
-            }
-
-            if (captured == null || !hasVisiblePixels(captured)) {
-                captured?.recycle()
-                finishActiveJob(null)
+            if (
+                generation != activeGeneration ||
+                activeJob !== job ||
+                expectedUrl != activeJobUrl ||
+                view !== webView
+            ) {
                 return@launch
             }
 
-            val imageBitmap = captured.asImageBitmap()
-            OrbitDiagramBitmapCache.putMemory(job.bitmapKey, imageBitmap, captured.byteCount)
-            val appCtx = job.appContext
-            val key = job.bitmapKey
-            val bitmapForDisk = captured
-            ioScope.launch {
-                OrbitDiagramBitmapCache.putToDisk(appCtx, key, bitmapForDisk)
+            var unownedBitmap: Bitmap? = null
+            try {
+                val first = drawWebViewToBitmap(view, job.widthPx, job.heightPx)
+                unownedBitmap = first
+                val firstVisible = first != null &&
+                    first.width == job.widthPx &&
+                    first.height == job.heightPx &&
+                    hasVisiblePixelsAsync(first)
+
+                val candidate: Bitmap? = if (firstVisible) {
+                    first
+                } else {
+                    first?.takeIf { !it.isRecycled }?.recycle()
+                    unownedBitmap = null
+                    delay(150L)
+                    if (
+                        generation != activeGeneration ||
+                        activeJob !== job ||
+                        expectedUrl != activeJobUrl ||
+                        view !== webView
+                    ) {
+                        return@launch
+                    }
+                    val retry = drawWebViewToBitmap(view, job.widthPx, job.heightPx)
+                    unownedBitmap = retry
+                    val retryVisible = retry != null &&
+                        retry.width == job.widthPx &&
+                        retry.height == job.heightPx &&
+                        hasVisiblePixelsAsync(retry)
+                    if (retryVisible) retry else null
+                }
+
+                if (candidate == null) {
+                    unownedBitmap?.takeIf { !it.isRecycled }?.recycle()
+                    unownedBitmap = null
+                    finishActiveJob(null, expectedGeneration = generation)
+                    return@launch
+                }
+
+                if (
+                    generation != activeGeneration ||
+                    activeJob !== job ||
+                    expectedUrl != activeJobUrl ||
+                    view !== webView ||
+                    candidate.isRecycled ||
+                    candidate.width != job.widthPx ||
+                    candidate.height != job.heightPx ||
+                    job.waiters.none { !it.isCancelled }
+                ) {
+                    candidate.takeIf { !it.isRecycled }?.recycle()
+                    unownedBitmap = null
+                    if (generation == activeGeneration && activeJob === job) {
+                        finishActiveJob(null, expectedGeneration = generation)
+                    }
+                    return@launch
+                }
+
+                // Ownership transfers to the immutable ImageBitmap cached in LRU; never recycle it afterward.
+                unownedBitmap = null
+                val imageBitmap = candidate.asImageBitmap()
+                OrbitDiagramBitmapCache.putMemory(job.bitmapKey, imageBitmap, candidate.byteCount)
+                val appCtx = job.appContext
+                val key = job.bitmapKey
+                ioScope.launch {
+                    OrbitDiagramBitmapCache.putToDisk(appCtx, key, candidate)
+                }
+                finishActiveJob(imageBitmap, expectedGeneration = generation)
+            } catch (ce: CancellationException) {
+                unownedBitmap?.takeIf { !it.isRecycled }?.recycle()
+                unownedBitmap = null
+                throw ce
             }
-            finishActiveJob(imageBitmap)
         }
     }
 
-    private fun drawWebViewToBitmap(view: WebView, fallbackW: Int, fallbackH: Int): Bitmap? =
+    private fun drawWebViewToBitmap(view: WebView, targetW: Int, targetH: Int): Bitmap? =
         runCatching {
-            val w = view.width.takeIf { it > 0 } ?: fallbackW
-            val h = view.height.takeIf { it > 0 } ?: fallbackH
+            val w = targetW.takeIf { it > 0 } ?: view.width
+            val h = targetH.takeIf { it > 0 } ?: view.height
             if (w <= 0 || h <= 0) return@runCatching null
             if (view.width != w || view.height != h) {
                 val wSpec = View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY)
@@ -671,38 +942,49 @@ internal object OrbitDiagramOffscreenRasterizer {
             bitmap
         }.getOrNull()
 
-    private fun hasVisiblePixels(bitmap: Bitmap): Boolean {
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w <= 0 || h <= 0) return false
-        val stepsX = 24.coerceAtMost(w)
-        val stepsY = 24.coerceAtMost(h)
-        for (iy in 0 until stepsY) {
-            val y = ((iy + 0.5f) * h / stepsY).toInt().coerceIn(0, h - 1)
-            for (ix in 0 until stepsX) {
-                val x = ((ix + 0.5f) * w / stepsX).toInt().coerceIn(0, w - 1)
-                if ((bitmap.getPixel(x, y) ushr 24) != 0) {
-                    return true
+    private suspend fun hasVisiblePixelsAsync(bitmap: Bitmap): Boolean =
+        withContext(Dispatchers.Default) {
+            if (bitmap.isRecycled) return@withContext false
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return@withContext false
+            val stepsX = 24.coerceAtMost(w)
+            val stepsY = 24.coerceAtMost(h)
+            val rowBuffer = IntArray(w)
+            for (iy in 0 until stepsY) {
+                if (bitmap.isRecycled) return@withContext false
+                val y = ((iy + 0.5f) * h / stepsY).toInt().coerceIn(0, h - 1)
+                bitmap.getPixels(rowBuffer, 0, w, 0, y, w, 1)
+                for (ix in 0 until stepsX) {
+                    val x = ((ix + 0.5f) * w / stepsX).toInt().coerceIn(0, w - 1)
+                    if ((rowBuffer[x] ushr 24) != 0) {
+                        return@withContext true
+                    }
                 }
             }
+            false
         }
-        return false
-    }
 
-    private fun finishActiveJob(result: ImageBitmap?) {
+    private fun finishActiveJob(result: ImageBitmap?, expectedGeneration: Long? = null) {
+        if (expectedGeneration != null && expectedGeneration != activeGeneration) return
+        activeGeneration += 1L
+        activeJobUrl = null
         activeTimeoutJob?.cancel()
         activeTimeoutJob = null
         activeCaptureJob?.cancel()
         activeCaptureJob = null
         val finished = activeJob
         activeJob = null
-        finished?.waiters?.forEach { it.complete(result) }
+        finished?.waiters?.forEach { waiter ->
+            if (!waiter.isCancelled) {
+                waiter.complete(result)
+            }
+        }
         pumpNextIfIdle()
     }
 }
 
-private fun buildDiagramHtml(svg: String, isDark: Boolean, zoomable: Boolean): String {
-    val fgHex = if (isDark) "#F4F4F5" else "#18181B"
+private fun buildDiagramHtml(svg: String, fgHex: String, zoomable: Boolean): String {
     val viewport = if (zoomable) {
         """<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">"""
     } else {
@@ -748,8 +1030,7 @@ private fun buildDiagramHtml(svg: String, isDark: Boolean, zoomable: Boolean): S
     """.trimIndent()
 }
 
-private fun buildMathLightboxHtml(mathMl: String, tex: String, isDark: Boolean): String {
-    val fgHex = if (isDark) "#ECEFF4" else "#17181E"
+private fun buildMathLightboxHtml(mathMl: String, tex: String, fgHex: String): String {
     val safeContent = if (mathMl.isNotBlank()) {
         mathMl
     } else {
@@ -813,10 +1094,13 @@ private fun HtmlStaticWebCanvas(
     htmlTag: String,
     zoomable: Boolean,
     modifier: Modifier = Modifier,
+    onRendererGone: (() -> Unit)? = null,
 ) {
+    val latestOnRendererGone by rememberUpdatedState(onRendererGone)
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
+            val docUrl = "${SYNTHETIC_DIAGRAM_ORIGIN}lightbox/${htmlTag.hashCode().toUInt()}/"
             WebView(ctx).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -828,7 +1112,18 @@ private fun HtmlStaticWebCanvas(
                 settings.allowContentAccess = false
                 settings.blockNetworkLoads = true
                 settings.blockNetworkImage = true
-                webViewClient = buildHardenedStaticWebViewClient()
+                webViewClient = buildHardenedStaticWebViewClient(
+                    onRendererGone = { broken ->
+                        runCatching {
+                            broken.stopLoading()
+                            (broken.parent as? ViewGroup)?.removeView(broken)
+                            broken.removeAllViews()
+                            broken.destroy()
+                        }
+                        latestOnRendererGone?.invoke()
+                        true
+                    },
+                )
                 settings.setSupportZoom(zoomable)
                 settings.builtInZoomControls = zoomable
                 settings.displayZoomControls = false
@@ -843,20 +1138,23 @@ private fun HtmlStaticWebCanvas(
                     setOnTouchListener { _, _ -> false }
                 }
                 tag = htmlTag
-                loadDataWithBaseURL(null, htmlTag, "text/html", "UTF-8", null)
+                loadDataWithBaseURL(docUrl, htmlTag, "text/html", "UTF-8", docUrl)
             }
         },
         update = { web ->
             if (web.tag != htmlTag) {
+                val docUrl = "${SYNTHETIC_DIAGRAM_ORIGIN}lightbox/${htmlTag.hashCode().toUInt()}/"
                 web.tag = htmlTag
-                web.loadDataWithBaseURL(null, htmlTag, "text/html", "UTF-8", null)
+                web.loadDataWithBaseURL(docUrl, htmlTag, "text/html", "UTF-8", docUrl)
             }
         },
         onRelease = { web ->
-            web.stopLoading()
-            web.loadUrl("about:blank")
-            web.removeAllViews()
-            web.destroy()
+            runCatching {
+                web.stopLoading()
+                web.loadUrl("about:blank")
+                web.removeAllViews()
+                web.destroy()
+            }
         },
     )
 }
@@ -866,6 +1164,9 @@ internal fun DiagramBlockSurface(
     kind: FfiDiagramKind,
     block: FfiRichBlock.CodeBlock,
     modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
+    enableSelection: Boolean = true,
+    stateKey: Any = Unit,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -873,20 +1174,31 @@ internal fun DiagramBlockSurface(
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val renderer = LocalDiagramRenderer.current
+    val fgHex = remember(colors.fgPrimary) { colors.fgPrimary.toCssHexRgb() }
 
-    val cacheKey = remember(kind, block.rawCode, colors.isDark) {
-        OrbitDiagramCache.buildKey(kind, colors.isDark, block.rawCode)
+    val rawCodeKey = if (block.contentHash.trim().length >= 8) "" else block.rawCode
+    val cacheKey = remember(kind, colors.isDark, block.contentHash, rawCodeKey) {
+        OrbitDiagramCache.buildKey(
+            kind = kind,
+            isDark = colors.isDark,
+            rawCode = block.rawCode,
+            contentHash = block.contentHash,
+        )
     }
     var retryNonce by remember(cacheKey) { mutableIntStateOf(0) }
-    var rendered by remember(cacheKey) {
+    var rendered by remember(stateKey, kind, colors.isDark) {
         mutableStateOf(OrbitDiagramCache.getMemory(cacheKey))
     }
-    var isLoading by remember(cacheKey) {
+    var renderedForKey by remember(stateKey, kind, colors.isDark) {
+        mutableStateOf(if (rendered != null) cacheKey else null)
+    }
+    var isLoading by remember(stateKey, kind, colors.isDark) {
         mutableStateOf(rendered == null && renderer != null)
     }
-    var showCode by remember(block.rawCode) { mutableStateOf(false) }
-    var showFullscreen by remember { mutableStateOf(false) }
-    var copied by remember(block.rawCode) { mutableStateOf(false) }
+    var showCode by remember(stateKey) { mutableStateOf(false) }
+    var showLineNumbers by remember(stateKey) { mutableStateOf(false) }
+    var showFullscreen by remember(stateKey) { mutableStateOf(false) }
+    var copied by remember(stateKey) { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -895,35 +1207,60 @@ internal fun DiagramBlockSurface(
         }
     }
 
-    LaunchedEffect(cacheKey, renderer, retryNonce) {
+    LaunchedEffect(cacheKey, renderer, retryNonce, isStreaming) {
         if (renderer == null) {
+            isLoading = false
+            return@LaunchedEffect
+        }
+        val currentRendered = rendered
+        if (
+            retryNonce == 0 &&
+            renderedForKey == cacheKey &&
+            currentRendered != null &&
+            currentRendered.error == null &&
+            !currentRendered.svg.isNullOrBlank()
+        ) {
             isLoading = false
             return@LaunchedEffect
         }
         if (retryNonce == 0) {
             OrbitDiagramCache.getMemory(cacheKey)?.let { cached ->
                 rendered = cached
+                renderedForKey = cacheKey
                 isLoading = false
                 return@LaunchedEffect
             }
             val diskHit = OrbitDiagramCache.getFromDisk(context, cacheKey, kind, colors.isDark)
             if (diskHit != null) {
                 rendered = diskHit
+                renderedForKey = cacheKey
                 isLoading = false
                 return@LaunchedEffect
             }
         }
-        val hadRendered = rendered != null
+        val hadGoodSvg = currentRendered != null &&
+            currentRendered.error == null &&
+            !currentRendered.svg.isNullOrBlank()
         isLoading = true
-        if (hadRendered && retryNonce == 0) {
-            delay(160L)
+        if ((hadGoodSvg || isStreaming) && retryNonce == 0) {
+            delay(if (isStreaming) 320L else 160L)
         }
         val result = renderer(kind, block.rawCode, colors.isDark)
-        rendered = result
-        isLoading = false
         if (result != null && result.error == null && !result.svg.isNullOrBlank()) {
+            rendered = result
+            renderedForKey = cacheKey
+            isLoading = false
             OrbitDiagramCache.putMemory(cacheKey, result)
-            OrbitDiagramCache.putToDisk(context, cacheKey, result)
+            if (!isStreaming) {
+                OrbitDiagramCache.putToDisk(context, cacheKey, result)
+            }
+        } else if (isStreaming && hadGoodSvg) {
+            // Preserve the last good preview while streaming incomplete diagram source.
+            isLoading = false
+        } else {
+            rendered = result
+            renderedForKey = cacheKey
+            isLoading = false
         }
     }
 
@@ -938,8 +1275,18 @@ internal fun DiagramBlockSurface(
         ?: baseTitle
     val svg = rendered?.svg?.takeIf { rendered?.error == null && it.isNotBlank() }
     val errorMsg = rendered?.error?.takeIf { it.isNotBlank() }
+    val showingCodeBody = showCode || (svg == null && !isLoading)
+    val lineCount = remember(block.lines.size, block.rawCode) { countCodeLines(block) }
+    val showLineToggle = showingCodeBody && lineCount > 1
 
-    val shape = RoundedCornerShape(12.dp)
+    val previewTabLabel = stringResource(R.string.stage_w1_diagram_tab_preview)
+    val codeTabLabel = stringResource(R.string.stage_w1_diagram_tab_code)
+    val expandLabel = stringResource(R.string.stage_w1_math_expand)
+    val copyLabel = stringResource(if (copied) R.string.nav_copied else R.string.nav_copy)
+    val toggleLinesLabel = stringResource(R.string.stage_w1_code_toggle_line_numbers)
+    val loadingLabel = stringResource(R.string.w2_settings_loading)
+
+    val shape = RoundedCornerShape(OrbitRadius.lg)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -947,92 +1294,143 @@ internal fun DiagramBlockSurface(
             .background(colors.code, shape)
             .border(OrbitSpacing.hairline, colors.hairline, shape),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = 6.dp, bottom = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OrbitLucideIcon(
-                    iconRes = headerIconRes,
-                    contentDescription = null,
-                    tint = colors.fgMuted,
-                    size = 14.dp,
-                )
-                Text(
-                    text = headerTitle,
-                    style = typography.metaMedium,
-                    color = colors.fgMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (svg != null) {
+        DisableSelection {
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackedTabs = svg != null && (
+                    density.fontScale >= 1.35f ||
+                        (showLineToggle && maxWidth < 368.dp) ||
+                        maxWidth < 300.dp
+                    )
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(colors.subtleFill)
-                            .padding(2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            .fillMaxWidth()
+                            .heightIn(min = OrbitSpacing.touchTarget)
+                            .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        DiagramModeTab(
-                            label = stringResource(R.string.stage_w1_diagram_tab_preview),
-                            active = !showCode,
-                        ) { showCode = false }
-                        DiagramModeTab(
-                            label = stringResource(R.string.stage_w1_diagram_tab_code),
-                            active = showCode,
-                        ) { showCode = true }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = OrbitSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = headerIconRes,
+                                contentDescription = null,
+                                tint = colors.fgSecondary,
+                                size = 14.dp,
+                            )
+                            Text(
+                                text = headerTitle,
+                                style = typography.metaMedium,
+                                color = colors.fgSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (svg != null && !stackedTabs) {
+                                Row(
+                                    modifier = Modifier
+                                        .selectableGroup()
+                                        .padding(end = OrbitSpacing.xs),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DiagramModeTab(
+                                        label = previewTabLabel,
+                                        active = !showCode,
+                                        isStart = true,
+                                        onClick = { showCode = false },
+                                    )
+                                    DiagramModeTab(
+                                        label = codeTabLabel,
+                                        active = showCode,
+                                        isStart = false,
+                                        onClick = { showCode = true },
+                                    )
+                                }
+                            }
+                            if (showLineToggle) {
+                                OrbitBlockHeaderIconButton(
+                                    contentDescription = toggleLinesLabel,
+                                    active = showLineNumbers,
+                                    isToggle = true,
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showLineNumbers = !showLineNumbers
+                                    },
+                                ) {
+                                    Text(
+                                        text = "#",
+                                        style = typography.codeMedium.copy(fontFeatureSettings = "tnum"),
+                                        color = if (showLineNumbers) colors.fgPrimary else colors.fgSecondary,
+                                        softWrap = false,
+                                        maxLines = 1,
+                                        modifier = Modifier.clearAndSetSemantics {},
+                                    )
+                                }
+                            }
+                            if (svg != null) {
+                                OrbitBlockHeaderIconButton(
+                                    contentDescription = expandLabel,
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showFullscreen = true
+                                    },
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.Maximize2,
+                                        contentDescription = null,
+                                        tint = colors.fgSecondary,
+                                        size = 14.dp,
+                                    )
+                                }
+                            }
+                            OrbitBlockHeaderIconButton(
+                                contentDescription = copyLabel,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Diagram source", block.rawCode))
+                                    copied = true
+                                },
+                            ) {
+                                OrbitLucideIcon(
+                                    iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                                    contentDescription = null,
+                                    tint = if (copied) colors.directAdded else colors.fgSecondary,
+                                    size = 14.dp,
+                                )
+                            }
+                        }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showFullscreen = true
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.Maximize2,
-                            contentDescription = stringResource(R.string.stage_w1_math_expand),
-                            tint = colors.fgMuted,
-                            size = 14.dp,
-                        )
+                    if (svg != null && stackedTabs) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = OrbitSpacing.md, end = OrbitSpacing.md, bottom = OrbitSpacing.xs)
+                                .selectableGroup(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            DiagramModeTab(
+                                label = previewTabLabel,
+                                active = !showCode,
+                                isStart = true,
+                                onClick = { showCode = false },
+                            )
+                            DiagramModeTab(
+                                label = codeTabLabel,
+                                active = showCode,
+                                isStart = false,
+                                onClick = { showCode = true },
+                            )
+                        }
                     }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("Diagram source", block.rawCode))
-                            copied = true
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                        contentDescription = stringResource(R.string.nav_copy),
-                        tint = if (copied) colors.directAdded else colors.fgMuted,
-                        size = 14.dp,
-                    )
                 }
             }
         }
@@ -1044,10 +1442,6 @@ internal fun DiagramBlockSurface(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        showFullscreen = true
-                    }
                     .padding(OrbitSpacing.xs),
             ) {
                 val targetHeight = (maxWidth / aspectRatio).coerceIn(130.dp, 400.dp)
@@ -1057,24 +1451,31 @@ internal fun DiagramBlockSurface(
                     OrbitDiagramBitmapCache.buildBitmapKey(cacheKey, targetWidthPx, targetHeightPx)
                 }
                 var rasterRetryNonce by remember(bitmapKey) { mutableIntStateOf(0) }
-                var rasterBitmap by remember(bitmapKey) {
+                var rasterBitmap by remember(stateKey, kind, colors.isDark) {
                     mutableStateOf(OrbitDiagramBitmapCache.getMemory(bitmapKey))
                 }
-                var isRasterizing by remember(bitmapKey) {
+                var rasterForKey by remember(stateKey, kind, colors.isDark) {
+                    mutableStateOf(if (rasterBitmap != null) bitmapKey else null)
+                }
+                var isRasterizing by remember(stateKey, kind, colors.isDark) {
                     mutableStateOf(rasterBitmap == null)
                 }
                 var rasterFailed by remember(bitmapKey) {
                     mutableStateOf(false)
                 }
 
-                LaunchedEffect(bitmapKey, svg, colors.isDark, rasterRetryNonce) {
+                LaunchedEffect(bitmapKey, svg, colors.isDark, fgHex, rasterRetryNonce) {
                     if (rasterRetryNonce == 0) {
                         OrbitDiagramBitmapCache.getMemory(bitmapKey)?.let { hit ->
                             rasterBitmap = hit
+                            rasterForKey = bitmapKey
                             isRasterizing = false
                             rasterFailed = false
                             return@LaunchedEffect
                         }
+                    } else {
+                        rasterBitmap = null
+                        rasterForKey = null
                     }
                     isRasterizing = true
                     rasterFailed = false
@@ -1086,10 +1487,21 @@ internal fun DiagramBlockSurface(
                         heightPx = targetHeightPx,
                         isDark = colors.isDark,
                         skipDiskLookup = rasterRetryNonce > 0,
+                        fgHex = fgHex,
                     )
-                    rasterBitmap = bmp
-                    isRasterizing = false
-                    rasterFailed = bmp == null
+                    if (bmp != null) {
+                        rasterBitmap = bmp
+                        rasterForKey = bitmapKey
+                        isRasterizing = false
+                        rasterFailed = false
+                    } else if (isStreaming && rasterBitmap != null && rasterForKey != null) {
+                        isRasterizing = false
+                    } else {
+                        rasterBitmap = null
+                        rasterForKey = null
+                        isRasterizing = false
+                        rasterFailed = true
+                    }
                 }
 
                 val readyBitmap = rasterBitmap
@@ -1102,7 +1514,15 @@ internal fun DiagramBlockSurface(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(targetHeight),
+                                .height(targetHeight)
+                                .clip(RoundedCornerShape(OrbitRadius.md))
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = expandLabel,
+                                ) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showFullscreen = true
+                                },
                         )
                     }
 
@@ -1110,7 +1530,8 @@ internal fun DiagramBlockSurface(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(targetHeight),
+                                .height(targetHeight)
+                                .semantics { contentDescription = loadingLabel },
                             contentAlignment = Alignment.Center,
                         ) {
                             CircularProgressIndicator(
@@ -1122,73 +1543,93 @@ internal fun DiagramBlockSurface(
                     }
 
                     rasterFailed -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 112.dp)
-                                .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.md),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm, Alignment.CenterVertically),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.stage_w1_diagram_unavailable),
-                                style = typography.meta,
-                                color = colors.fgMuted,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                verticalAlignment = Alignment.CenterVertically,
+                        DisableSelection {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 112.dp)
+                                    .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.md),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm, Alignment.CenterVertically),
                             ) {
+                                Text(
+                                    text = stringResource(R.string.stage_w1_diagram_unavailable),
+                                    style = typography.meta,
+                                    color = colors.fgSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                                 Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(colors.subtleFill)
-                                        .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(7.dp))
-                                        .clickable {
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             rasterRetryNonce += 1
-                                        }
-                                        .padding(horizontal = OrbitSpacing.sm, vertical = 5.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    OrbitLucideIcon(
-                                        iconRes = OrbitLucideIcons.RotateCw,
-                                        contentDescription = null,
-                                        tint = colors.fgSecondary,
-                                        size = 12.dp,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.stage_w1_diagram_retry),
-                                        style = typography.metaMedium,
-                                        color = colors.fgSecondary,
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(colors.primary)
-                                        .clickable {
+                                        },
+                                        shape = RoundedCornerShape(OrbitRadius.md),
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = colors.tonalContainer,
+                                            contentColor = colors.fgPrimary,
+                                        ),
+                                        border = BorderStroke(OrbitSpacing.hairline, colors.borderDefault),
+                                        contentPadding = PaddingValues(
+                                            horizontal = OrbitSpacing.md,
+                                            vertical = OrbitSpacing.xs,
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .heightIn(min = 36.dp)
+                                            .minimumInteractiveComponentSize(),
+                                    ) {
+                                        OrbitLucideIcon(
+                                            iconRes = OrbitLucideIcons.RotateCw,
+                                            contentDescription = null,
+                                            tint = colors.fgPrimary,
+                                            size = 13.dp,
+                                        )
+                                        Spacer(modifier = Modifier.width(OrbitSpacing.xs))
+                                        Text(
+                                            text = stringResource(R.string.stage_w1_diagram_retry),
+                                            style = typography.metaMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             showFullscreen = true
-                                        }
-                                        .padding(horizontal = OrbitSpacing.sm, vertical = 5.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    OrbitLucideIcon(
-                                        iconRes = OrbitLucideIcons.Maximize2,
-                                        contentDescription = null,
-                                        tint = colors.onPrimary,
-                                        size = 12.dp,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.stage_w1_math_expand),
-                                        style = typography.metaMedium,
-                                        color = colors.onPrimary,
-                                    )
+                                        },
+                                        shape = RoundedCornerShape(OrbitRadius.md),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = colors.primary,
+                                            contentColor = colors.onPrimary,
+                                        ),
+                                        contentPadding = PaddingValues(
+                                            horizontal = OrbitSpacing.md,
+                                            vertical = OrbitSpacing.xs,
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .heightIn(min = 36.dp)
+                                            .minimumInteractiveComponentSize(),
+                                    ) {
+                                        OrbitLucideIcon(
+                                            iconRes = OrbitLucideIcons.Maximize2,
+                                            contentDescription = null,
+                                            tint = colors.onPrimary,
+                                            size = 13.dp,
+                                        )
+                                        Spacer(modifier = Modifier.width(OrbitSpacing.xs))
+                                        Text(
+                                            text = expandLabel,
+                                            style = typography.metaMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1199,7 +1640,8 @@ internal fun DiagramBlockSurface(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(96.dp),
+                    .height(96.dp)
+                    .semantics { contentDescription = loadingLabel },
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator(
@@ -1210,51 +1652,67 @@ internal fun DiagramBlockSurface(
             }
         } else {
             if (errorMsg != null && !showCode && renderer != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.xs),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = errorMsg.ifBlank { stringResource(R.string.stage_w1_diagram_unavailable) },
-                        style = typography.meta,
-                        color = colors.fgMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = OrbitSpacing.sm),
-                    )
+                DisableSelection {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(colors.subtleFill)
-                            .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(7.dp))
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                retryNonce += 1
-                            }
-                            .padding(horizontal = OrbitSpacing.sm, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            .fillMaxWidth()
+                            .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.xs),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.RotateCw,
-                            contentDescription = null,
-                            tint = colors.fgSecondary,
-                            size = 12.dp,
-                        )
                         Text(
-                            text = stringResource(R.string.stage_w1_diagram_retry),
-                            style = typography.metaMedium,
+                            text = errorMsg.ifBlank { stringResource(R.string.stage_w1_diagram_unavailable) },
+                            style = typography.meta,
                             color = colors.fgSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = OrbitSpacing.sm),
                         )
+                        FilledTonalButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                retryNonce += 1
+                            },
+                            shape = RoundedCornerShape(OrbitRadius.md),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = colors.tonalContainer,
+                                contentColor = colors.fgPrimary,
+                            ),
+                            border = BorderStroke(OrbitSpacing.hairline, colors.borderDefault),
+                            contentPadding = PaddingValues(
+                                horizontal = OrbitSpacing.md,
+                                vertical = OrbitSpacing.xs,
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .minimumInteractiveComponentSize(),
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.RotateCw,
+                                contentDescription = null,
+                                tint = colors.fgPrimary,
+                                size = 13.dp,
+                            )
+                            Spacer(modifier = Modifier.width(OrbitSpacing.xs))
+                            Text(
+                                text = stringResource(R.string.stage_w1_diagram_retry),
+                                style = typography.metaMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
+                    HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
                 }
             }
-            CodeBlockSurface(block = block, modifier = Modifier.padding(OrbitSpacing.xs))
+            CodeBlockBody(
+                block = block,
+                showLineNumbers = showLineNumbers,
+                enableSelection = enableSelection,
+                isStreaming = isStreaming,
+            )
         }
     }
 
@@ -1313,7 +1771,10 @@ internal fun OrbitMediaLightboxDialog(
     val typography = OrbitTheme.typography
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val fgHex = remember(colors.fgPrimary) { colors.fgPrimary.toCssHexRgb() }
     var copied by remember(content) { mutableStateOf(false) }
+    var rendererCrashed by remember(content, fgHex) { mutableStateOf(false) }
+    var reloadNonce by remember(content, fgHex) { mutableIntStateOf(0) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -1322,16 +1783,18 @@ internal fun OrbitMediaLightboxDialog(
         }
     }
 
-    val htmlTag = remember(content, colors.isDark) {
+    val htmlTag = remember(content, fgHex) {
         when (content) {
             is OrbitMediaLightboxContent.Diagram ->
-                buildDiagramHtml(svg = content.svg, isDark = colors.isDark, zoomable = true)
+                buildDiagramHtml(svg = content.svg, fgHex = fgHex, zoomable = true)
             is OrbitMediaLightboxContent.Math ->
-                buildMathLightboxHtml(mathMl = content.mathMl, tex = content.tex, isDark = colors.isDark)
+                buildMathLightboxHtml(mathMl = content.mathMl, tex = content.tex, fgHex = fgHex)
         }
     }
 
     val mathFooterTex = (content as? OrbitMediaLightboxContent.Math)?.tex?.takeIf { it.isNotBlank() }
+    val copyDesc = stringResource(if (copied) R.string.nav_copied else R.string.nav_copy)
+    val closeDesc = stringResource(R.string.nav_close)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1349,7 +1812,8 @@ internal fun OrbitMediaLightboxDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.xs),
+                    .heightIn(min = OrbitSpacing.touchTarget)
+                    .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = OrbitSpacing.xs, bottom = OrbitSpacing.xs),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1364,61 +1828,99 @@ internal fun OrbitMediaLightboxDialog(
                         .padding(end = OrbitSpacing.sm),
                 )
                 if (content.copySource.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .size(OrbitSpacing.touchTarget)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText(content.copyLabel, content.copySource))
-                                copied = true
-                            },
-                        contentAlignment = Alignment.Center,
+                    OrbitBlockHeaderIconButton(
+                        contentDescription = copyDesc,
+                        visualSize = 36.dp,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText(content.copyLabel, content.copySource))
+                            copied = true
+                        },
                     ) {
                         OrbitLucideIcon(
                             iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                            contentDescription = stringResource(R.string.nav_copy),
+                            contentDescription = null,
                             tint = if (copied) colors.directAdded else colors.fgSecondary,
                             size = 17.dp,
                         )
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .size(OrbitSpacing.touchTarget)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
+                OrbitBlockHeaderIconButton(
+                    contentDescription = closeDesc,
+                    active = true,
+                    visualSize = 36.dp,
+                    onClick = onDismiss,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.X,
-                            contentDescription = stringResource(R.string.nav_close),
-                            tint = colors.fgPrimary,
-                            size = 18.dp,
-                        )
-                    }
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.X,
+                        contentDescription = null,
+                        tint = colors.fgPrimary,
+                        size = 18.dp,
+                    )
                 }
             }
             HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
 
-            HtmlStaticWebCanvas(
-                htmlTag = htmlTag,
-                zoomable = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .then(if (mathFooterTex == null) Modifier.navigationBarsPadding() else Modifier),
-            )
+            if (rendererCrashed) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .then(if (mathFooterTex == null) Modifier.navigationBarsPadding() else Modifier)
+                        .padding(OrbitSpacing.lg),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md, Alignment.CenterVertically),
+                ) {
+                    Text(
+                        text = stringResource(R.string.stage_w1_diagram_unavailable),
+                        style = typography.subhead,
+                        color = colors.fgSecondary,
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            rendererCrashed = false
+                            reloadNonce += 1
+                        },
+                        shape = RoundedCornerShape(OrbitRadius.md),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = colors.tonalContainer,
+                            contentColor = colors.fgPrimary,
+                        ),
+                        border = BorderStroke(OrbitSpacing.hairline, colors.borderDefault),
+                        modifier = Modifier
+                            .heightIn(min = 40.dp)
+                            .minimumInteractiveComponentSize(),
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.RotateCw,
+                            contentDescription = null,
+                            tint = colors.fgPrimary,
+                            size = 14.dp,
+                        )
+                        Spacer(modifier = Modifier.width(OrbitSpacing.xs))
+                        Text(
+                            text = stringResource(R.string.stage_w1_diagram_retry),
+                            style = typography.subheadMedium,
+                        )
+                    }
+                }
+            } else {
+                key(reloadNonce) {
+                    HtmlStaticWebCanvas(
+                        htmlTag = htmlTag,
+                        zoomable = true,
+                        onRendererGone = { rendererCrashed = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .then(if (mathFooterTex == null) Modifier.navigationBarsPadding() else Modifier),
+                    )
+                }
+            }
 
             if (mathFooterTex != null) {
+                val mathFooterHScroll = rememberScrollState()
                 HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
                 SelectionContainer {
                     Box(
@@ -1428,7 +1930,8 @@ internal fun OrbitMediaLightboxDialog(
                             .background(colors.code)
                             .heightIn(max = 140.dp)
                             .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
+                            .orbitHorizontalScrollDrawerArbitration(mathFooterHScroll)
+                            .horizontalScroll(mathFooterHScroll)
                             .padding(OrbitSpacing.md),
                     ) {
                         Text(
@@ -1467,23 +1970,60 @@ internal fun OrbitMathLightboxDialog(
 private fun DiagramModeTab(
     label: String,
     active: Boolean,
+    isStart: Boolean,
     onClick: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val bg = if (active) colors.elevated else colors.subtleFill
+    val interactionSource = remember { MutableInteractionSource() }
+    val trackShape = if (isStart) {
+        RoundedCornerShape(topStart = OrbitRadius.md, bottomStart = OrbitRadius.md)
+    } else {
+        RoundedCornerShape(topEnd = OrbitRadius.md, bottomEnd = OrbitRadius.md)
+    }
+    val pillShape = RoundedCornerShape(OrbitRadius.sm)
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(5.dp))
-            .background(bg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 7.dp, vertical = 3.dp),
+            .heightIn(min = OrbitSpacing.touchTarget)
+            .selectable(
+                selected = active,
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = typography.metaMedium,
-            color = if (active) colors.fgPrimary else colors.fgMuted,
-        )
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minWidth = OrbitSpacing.touchTarget, minHeight = 32.dp)
+                .background(colors.subtleFill, trackShape)
+                .padding(
+                    start = if (isStart) 2.dp else 1.dp,
+                    end = if (isStart) 1.dp else 2.dp,
+                    top = 2.dp,
+                    bottom = 2.dp,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 45.dp, minHeight = 28.dp)
+                    .clip(pillShape)
+                    .background(if (active) colors.elevated else Color.Transparent, pillShape)
+                    .indication(interactionSource, DiagramTabRipple)
+                    .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = typography.metaMedium,
+                    color = if (active) colors.fgPrimary else colors.fgSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }

@@ -33,6 +33,7 @@ struct SessionOverviewPanel: View {
     var onNavigateAction: (() -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedTaskIds: Set<String> = []
     @State private var renameTarget: RenameTarget?
     @State private var isRenamePresented = false
@@ -40,10 +41,41 @@ struct SessionOverviewPanel: View {
     @State private var renameHandle = ""
     @State private var pendingOutlineJump: OutlineItem?
     @State private var outlineError: String?
+    @State private var cachedOutlineKey: OutlineCacheKey?
+    @State private var cachedOutlineItems: [OutlineItem] = []
+    @State private var pendingStopTask: FfiSessionBackgroundTask?
+    @State private var isStopTaskConfirmPresented = false
 
     private struct RenameTarget {
         let hostId: String
         let agentId: String
+    }
+
+    private struct ManagedSubagentRow: Identifiable {
+        let index: Int
+        let hostId: String
+        let agent: FfiAgentCard
+        var id: String { "\(hostId)::\(agent.agentId)" }
+    }
+
+    private struct TouchedFileRow: Identifiable {
+        let id: String
+        let index: Int
+        let file: FfiSessionTouchedFile
+    }
+
+    private struct OutlineCacheKey: Equatable {
+        let hostId: String
+        let agentId: String?
+        let windowStartTurnIndex: UInt32
+        let outlineCount: Int
+        let firstOutlineSeq: UInt64?
+        let lastOutlineSeq: UInt64?
+        let lastOutlinePreviewCount: Int
+        let turnsCount: Int
+        let firstTurnKey: String?
+        let lastTurnKey: String?
+        let lastTurnPromptSeq: UInt64?
     }
 
     private struct OutlineItem: Identifiable, Equatable {
@@ -57,7 +89,6 @@ struct SessionOverviewPanel: View {
             return turnKey ?? "prompt-\(index)"
         }
     }
-
 
     init(store: OrbitIosStore, onNavigateAction: (() -> Void)? = nil) {
         self.store = store
@@ -74,7 +105,31 @@ struct SessionOverviewPanel: View {
             || (stageState.agentStage?.insights.outlinePrompts.isEmpty == true && stageState.windowStartTurnIndex > 0)
     }
 
-    private var turnOutlineItems: [OutlineItem] {
+    private var currentOutlineCacheKey: OutlineCacheKey? {
+        guard let stage = stageState.agentStage else { return nil }
+        let prompts = stage.insights.outlinePrompts
+        let lastTurnPromptSeq: UInt64? = {
+            if case let .userPrompt(seq, _, _, _, _, _, _, _, _)? = stage.turns.last?.userPrompt {
+                return seq
+            }
+            return nil
+        }()
+        return OutlineCacheKey(
+            hostId: stage.hostId,
+            agentId: stage.agent?.agentId,
+            windowStartTurnIndex: stageState.windowStartTurnIndex,
+            outlineCount: prompts.count,
+            firstOutlineSeq: prompts.first?.seq,
+            lastOutlineSeq: prompts.last?.seq,
+            lastOutlinePreviewCount: prompts.last?.preview.count ?? 0,
+            turnsCount: stage.turns.count,
+            firstTurnKey: stage.turns.first?.key,
+            lastTurnKey: stage.turns.last?.key,
+            lastTurnPromptSeq: lastTurnPromptSeq
+        )
+    }
+
+    private func computeTurnOutlineItems() -> [OutlineItem] {
         guard let stage = stageState.agentStage else { return [] }
         if !stage.insights.outlinePrompts.isEmpty {
             return stage.insights.outlinePrompts.enumerated().map { index, prompt in
@@ -97,12 +152,10 @@ struct SessionOverviewPanel: View {
         }
     }
 
-    private var backgroundTasks: [FfiSessionBackgroundTask] {
-        insights?.backgroundTasks ?? []
-    }
-
-    private var touchedFiles: [FfiSessionTouchedFile] {
-        insights?.touchedFiles ?? []
+    private func syncOutlineCache(for key: OutlineCacheKey?) {
+        guard cachedOutlineKey != key else { return }
+        cachedOutlineKey = key
+        cachedOutlineItems = computeTurnOutlineItems()
     }
 
     private var managedSubagents: [(hostId: String, agent: FfiAgentCard)] {
@@ -113,14 +166,16 @@ struct SessionOverviewPanel: View {
         store.activeProviderSubagents.filter { !store.isSubagentArchived(kind: "native", id: $0.subagentId) }
     }
 
-    private var hasAnySubagents: Bool {
-        !managedSubagents.isEmpty || !providerSubagents.isEmpty
-    }
-
     var body: some View {
-        let outline = turnOutlineItems
+        let outlineKey = currentOutlineCacheKey
+        let outline = (cachedOutlineKey == outlineKey) ? cachedOutlineItems : computeTurnOutlineItems()
+        let managed = managedSubagents
+        let native = providerSubagents
+        let tasks = insights?.backgroundTasks ?? []
+        let files = insights?.touchedFiles ?? []
+
         ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
+            LazyVStack(alignment: .leading, spacing: OrbitSpacing.lg) {
                 if let agent = store.activeAgent {
                     sessionSummaryCard(agent)
                 }
@@ -129,8 +184,8 @@ struct SessionOverviewPanel: View {
                     sessionUsageCard(usage)
                 }
 
-                if hasAnySubagents {
-                    subagentsSection
+                if !managed.isEmpty || !native.isEmpty {
+                    subagentsSection(managed: managed, native: native)
                 }
 
                 quickActionsSection
@@ -139,20 +194,25 @@ struct SessionOverviewPanel: View {
                     turnOutlineSection(outline)
                 }
 
-                if !backgroundTasks.isEmpty {
-                    backgroundTasksSection
+                if !tasks.isEmpty {
+                    backgroundTasksSection(tasks)
                 }
 
-                if !touchedFiles.isEmpty {
-                    touchedFilesSection
+                if !files.isEmpty {
+                    touchedFilesSection(files)
                 }
             }
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.vertical, OrbitSpacing.md)
         }
+        .orbitSoftScrollEdgeEffect()
         .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
         .onAppear {
+            syncOutlineCache(for: outlineKey)
             store.refreshActiveSessionUsage()
+        }
+        .onChange(of: outlineKey) { nextKey in
+            syncOutlineCache(for: nextKey)
         }
         .alert(OrbitL10n.tr("Rename Session"), isPresented: $isRenamePresented, presenting: renameTarget) { target in
             TextField(OrbitL10n.tr("Title"), text: $renameTitle)
@@ -163,6 +223,22 @@ struct SessionOverviewPanel: View {
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
         } message: { _ in
             Text(OrbitL10n.tr("Enter a new display name or handle."))
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Stop background task?"),
+            isPresented: $isStopTaskConfirmPresented,
+            titleVisibility: .visible,
+            presenting: pendingStopTask
+        ) { task in
+            Button(OrbitL10n.tr("Stop Task"), role: .destructive) {
+                store.stopBackgroundTask(task)
+                pendingStopTask = nil
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                pendingStopTask = nil
+            }
+        } message: { _ in
+            Text(OrbitL10n.tr("Stopping this task interrupts the currently running agent."))
         }
         .task(id: pendingOutlineJump) {
             guard let item = pendingOutlineJump else { return }
@@ -177,6 +253,8 @@ struct SessionOverviewPanel: View {
         outlineError = nil
         isRenamePresented = false
         renameTarget = nil
+        isStopTaskConfirmPresented = false
+        pendingStopTask = nil
     }
 
     private func saveRename(_ target: RenameTarget) {
@@ -247,19 +325,25 @@ struct SessionOverviewPanel: View {
         outlineError = OrbitL10n.tr("Could not load this turn. Tap it to retry.")
     }
 
-    private var subagentsSection: some View {
-        let managed = managedSubagents
-        let native = providerSubagents
+    private func subagentsSection(
+        managed: [(hostId: String, agent: FfiAgentCard)],
+        native: [FfiProviderSubagentDescriptor]
+    ) -> some View {
+        let managedRows = managed.enumerated().map { idx, entry in
+            ManagedSubagentRow(index: idx, hostId: entry.hostId, agent: entry.agent)
+        }
         let total = managed.count + native.count
         let parentHost = store.selectedHostId ?? ""
         let parentAgent = store.selectedAgentId ?? ""
         let parentInFlight = store.activeAgent?.isSessionInFlight ?? false
-        return VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+        return VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
             HStack {
-                Text("\(OrbitL10n.tr("Subagents")) (\(total))")
+                Text(OrbitL10n.fmt("Subagents (%d)", total))
                     .font(OrbitTypography.meta(.semibold))
+                    .monospacedDigit()
                     .foregroundStyle(palette.fgMuted)
-                Spacer()
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: OrbitSpacing.sm)
                 Button {
                     store.hapticLight()
                     onNavigateAction?()
@@ -268,58 +352,67 @@ struct SessionOverviewPanel: View {
                     Text(OrbitL10n.tr("Manage"))
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.primary)
+                        .padding(.horizontal, OrbitSpacing.xs)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(OrbitL10n.tr("Manage subagents"))
             }
             .padding(.horizontal, 4)
 
-            VStack(spacing: 0) {
-                ForEach(Array(managed.enumerated()), id: \.element.agent.agentId) { idx, entry in
-                    let child = entry.agent
+            LazyVStack(spacing: 0) {
+                ForEach(managedRows) { row in
+                    let child = row.agent
                     let isArchived = child.archivedAtRfc3339 != nil
                     let dotColor: Color? = !isArchived && child.isAwaitingPermission
                         ? palette.warning
                         : (!isArchived && child.isRunning ? palette.direct : nil)
+                    let displayTitle = child.title.isEmpty ? child.providerLabel : child.title
+                    let statusText = isArchived ? OrbitL10n.tr("Completed") : child.statusLabel
                     Button {
                         store.hapticLight()
                         store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                            hostId: entry.hostId,
+                            hostId: row.hostId,
                             parentHostId: child.parentHostId ?? parentHost,
                             parentAgentId: child.parentAgentId ?? parentAgent,
                             childAgentId: child.agentId,
                             providerSubagentId: nil,
-                            title: child.title.isEmpty ? child.providerLabel : child.title,
+                            title: displayTitle,
                             fallbackPrompt: child.taskSummary
                         )
                     } label: {
                         HStack(spacing: OrbitSpacing.sm) {
-                            OrbitSubagentAvatarView(
+                            CachedSubagentAvatarView(
                                 seed: child.agentId,
                                 size: 22,
                                 statusDotColor: dotColor
                             )
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(child.title.isEmpty ? child.providerLabel : child.title)
+                                Text(displayTitle)
                                     .font(OrbitTypography.subhead(.medium))
                                     .foregroundStyle(palette.fgPrimary)
                                     .lineLimit(1)
-                                Text(isArchived ? OrbitL10n.tr("Completed") : child.statusLabel)
+                                Text(statusText)
                                     .font(OrbitTypography.meta(.regular))
                                     .foregroundStyle(!isArchived && child.isAwaitingPermission ? palette.warning : palette.fgMuted)
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 4)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(OrbitTypography.iconMicro)
                                 .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
                         }
                         .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, 8)
                         .frame(minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
+                        .accessibilityElement(children: .combine)
                     }
                     .buttonStyle(.plain)
 
-                    if idx < managed.count - 1 || !native.isEmpty {
+                    if row.index < managedRows.count - 1 || !native.isEmpty {
                         OrbitHairline().padding(.leading, 44)
                     }
                 }
@@ -329,6 +422,15 @@ struct SessionOverviewPanel: View {
                     let dotColor: Color? = isRunning
                         ? palette.direct
                         : (desc.status == .failed ? palette.danger : nil)
+                    let displayTitle = desc.title.isEmpty ? desc.subagentId : desc.title
+                    let statusLabel: String = {
+                        switch desc.status {
+                        case .running: return isRunning ? OrbitL10n.tr("Running") : OrbitL10n.tr("Completed")
+                        case .completed: return OrbitL10n.tr("Completed")
+                        case .failed: return OrbitL10n.tr("Failed")
+                        case .canceled: return OrbitL10n.tr("Canceled")
+                        }
+                    }()
                     Button {
                         store.hapticLight()
                         store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
@@ -337,29 +439,21 @@ struct SessionOverviewPanel: View {
                             parentAgentId: desc.parentAgentId.isEmpty ? parentAgent : desc.parentAgentId,
                             childAgentId: nil,
                             providerSubagentId: desc.subagentId,
-                            title: desc.title.isEmpty ? desc.subagentId : desc.title,
+                            title: displayTitle,
                             fallbackPrompt: OrbitSubagentDisplayLogic.sanitizedProviderFallbackPrompt(desc.subtitle)
                         )
                     } label: {
                         HStack(spacing: OrbitSpacing.sm) {
-                            OrbitSubagentAvatarView(
+                            CachedSubagentAvatarView(
                                 seed: desc.subagentId,
                                 size: 22,
                                 statusDotColor: dotColor
                             )
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(desc.title.isEmpty ? desc.subagentId : desc.title)
+                                Text(displayTitle)
                                     .font(OrbitTypography.subhead(.medium))
                                     .foregroundStyle(palette.fgPrimary)
                                     .lineLimit(1)
-                                let statusLabel: String = {
-                                    switch desc.status {
-                                    case .running: return isRunning ? OrbitL10n.tr("Running") : OrbitL10n.tr("Completed")
-                                    case .completed: return OrbitL10n.tr("Completed")
-                                    case .failed: return OrbitL10n.tr("Failed")
-                                    case .canceled: return OrbitL10n.tr("Canceled")
-                                    }
-                                }()
                                 Text(statusLabel)
                                     .font(OrbitTypography.meta(.regular))
                                     .foregroundStyle(desc.status == .failed ? palette.danger : palette.fgMuted)
@@ -367,12 +461,15 @@ struct SessionOverviewPanel: View {
                             }
                             Spacer(minLength: 4)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(OrbitTypography.iconMicro)
                                 .foregroundStyle(palette.fgMuted)
+                                .accessibilityHidden(true)
                         }
                         .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, 8)
                         .frame(minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
+                        .accessibilityElement(children: .combine)
                     }
                     .buttonStyle(.plain)
 
@@ -393,12 +490,15 @@ struct SessionOverviewPanel: View {
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
 
             let totalInputTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+            let inStr = OrbitContextOccupancyLogic.formatTokenCount(totalInputTokens)
+            let outStr = OrbitContextOccupancyLogic.formatTokenCount(usage.outputTokens)
             HStack(spacing: OrbitSpacing.md) {
                 usageMetric(label: OrbitL10n.tr("Turns"), value: "\(usage.turns)")
                 OrbitHairline(axis: .vertical).frame(height: 26)
-                usageMetric(label: OrbitL10n.tr("In / Out"), value: "\(formatTokenCount(totalInputTokens)) / \(formatTokenCount(usage.outputTokens))")
+                usageMetric(label: OrbitL10n.tr("In / Out"), value: "\(inStr) / \(outStr)")
                 OrbitHairline(axis: .vertical).frame(height: 26)
                 usageMetric(label: OrbitL10n.tr("Est. Cost"), value: String(format: "$%.3f", usage.estimatedCostUsd))
             }
@@ -413,24 +513,18 @@ struct SessionOverviewPanel: View {
     private func usageMetric(label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgMuted)
+                .lineLimit(1)
             Text(value)
                 .font(OrbitTypography.code(.semibold))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgPrimary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func formatTokenCount(_ count: UInt64) -> String {
-        if count >= 1_000_000 {
-            return String(format: "%.1fM", Double(count) / 1_000_000.0)
-        }
-        if count >= 1_000 {
-            return String(format: "%.1fk", Double(count) / 1_000.0)
-        }
-        return "\(count)"
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - 1. Session Summary + AI Sparkle
@@ -439,6 +533,7 @@ struct SessionOverviewPanel: View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: 8) {
                 OrbitProviderIcon(provider: agent.provider, size: 15)
+                    .accessibilityHidden(true)
 
                 Text(agent.title.isEmpty ? OrbitL10n.tr("Untitled Session") : agent.title)
                     .font(OrbitTypography.subhead(.semibold))
@@ -451,12 +546,11 @@ struct SessionOverviewPanel: View {
                     store.summarizeAgent(agent.agentId, hostId: store.selectedHostId)
                 } label: {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(OrbitTypography.iconSmall)
                         .foregroundStyle(palette.accentViolet)
                         .frame(width: 30, height: 30)
                         .background(palette.accentViolet.opacity(0.12), in: Circle())
-                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
+                        .orbitHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(OrbitL10n.tr("AI Summarize Session"))
@@ -469,12 +563,11 @@ struct SessionOverviewPanel: View {
                         isRenamePresented = true
                     } label: {
                         Image(systemName: "pencil")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(OrbitTypography.iconMicro)
                             .foregroundStyle(palette.fgSecondary)
                             .frame(width: 30, height: 30)
                             .background(palette.subtleFill, in: Circle())
-                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
+                            .orbitHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Rename Session"))
@@ -494,6 +587,7 @@ struct SessionOverviewPanel: View {
                         Circle()
                             .fill(overviewToneColor(tone))
                             .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
                     }
                 }
                 metaPill(agent.statusLabel)
@@ -524,13 +618,15 @@ struct SessionOverviewPanel: View {
     }
 
     private func turnOutlineSection(_ items: [OutlineItem]) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+        let partial = isOutlinePartial
+        return VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
             Text(OrbitL10n.tr("Turn Outline"))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
 
-            if isOutlinePartial {
+            if partial {
                 Text(OrbitL10n.tr("Showing loaded history"))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
@@ -553,8 +649,9 @@ struct SessionOverviewPanel: View {
                         pendingOutlineJump = item
                     } label: {
                         HStack(spacing: OrbitSpacing.sm) {
-                            Text(isOutlinePartial ? "…" : "#\(item.index)")
+                            Text(partial ? "…" : "#\(item.index)")
                                 .font(OrbitTypography.code(.semibold))
+                                .monospacedDigit()
                                 .foregroundStyle(palette.primary)
                                 .frame(minWidth: 26, alignment: .leading)
 
@@ -569,15 +666,22 @@ struct SessionOverviewPanel: View {
                                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
                             } else {
                                 Image(systemName: "arrow.up.forward")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(OrbitTypography.iconMicro)
                                     .foregroundStyle(palette.fgMuted)
+                                    .accessibilityHidden(true)
                             }
                         }
                         .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, 10)
                         .frame(minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        partial
+                            ? OrbitL10n.fmt("Loaded turn: %@", item.preview)
+                            : OrbitL10n.fmt("Turn %d: %@", item.index, item.preview)
+                    )
 
                     if item.id != items.last?.id {
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
@@ -594,16 +698,19 @@ struct SessionOverviewPanel: View {
         HStack(spacing: 3) {
             if let icon {
                 Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(OrbitTypography.iconMicro)
+                    .accessibilityHidden(true)
             }
             Text(text)
-                .font(.system(size: 11, weight: .medium))
+                .font(OrbitTypography.meta(.medium))
                 .lineLimit(1)
+                .truncationMode(.middle)
         }
         .foregroundStyle(palette.fgSecondary)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(palette.subtleFill, in: Capsule())
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - 2. Quick Workspace Actions
@@ -619,6 +726,7 @@ struct SessionOverviewPanel: View {
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
 
             VStack(spacing: 0) {
                 actionRow(
@@ -721,9 +829,10 @@ struct SessionOverviewPanel: View {
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(OrbitTypography.iconSmall)
                     .foregroundStyle(palette.fgSecondary)
                     .frame(width: 20)
+                    .accessibilityHidden(true)
 
                 Text(title)
                     .font(OrbitTypography.subhead(.medium))
@@ -734,32 +843,38 @@ struct SessionOverviewPanel: View {
                 if let badge, !badge.isEmpty {
                     Text(badge)
                         .font(OrbitTypography.meta(.regular))
+                        .monospacedDigit()
                         .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
                 }
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(OrbitTypography.iconMicro)
                     .foregroundStyle(palette.fgMuted)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, OrbitSpacing.md)
+            .padding(.vertical, 10)
             .frame(minHeight: OrbitSpacing.hitTarget)
             .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
         }
         .buttonStyle(.plain)
     }
 
     // MARK: - 3. Live Background Tasks
 
-    private var backgroundTasksSection: some View {
+    private func backgroundTasksSection(_ tasks: [FfiSessionBackgroundTask]) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text(OrbitL10n.fmt("Background Tasks (%d)", backgroundTasks.count))
+            Text(OrbitL10n.fmt("Background Tasks (%d)", tasks.count))
                 .font(OrbitTypography.meta(.semibold))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
 
-            VStack(spacing: OrbitSpacing.sm) {
-                ForEach(backgroundTasks, id: \.id) { task in
+            LazyVStack(spacing: OrbitSpacing.sm) {
+                ForEach(tasks, id: \.id) { task in
                     backgroundTaskCard(task)
                 }
             }
@@ -769,13 +884,17 @@ struct SessionOverviewPanel: View {
     private func backgroundTaskCard(_ task: FfiSessionBackgroundTask) -> some View {
         let isExpanded = expandedTaskIds.contains(task.id)
         let isRunning = task.status == .running
+        let hasLogPath = !(task.logPath?.isEmpty ?? true)
 
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
                 if isRunning {
                     PulsingDotView(color: palette.direct, size: 7)
                 } else {
-                    Circle().fill(palette.fgMuted).frame(width: 6, height: 6)
+                    Circle()
+                        .fill(palette.fgMuted)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -792,20 +911,17 @@ struct SessionOverviewPanel: View {
                                 .lineLimit(1)
                         }
                         if isRunning, let startMs = task.startedAtMs {
-                            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                                let sec = max(0, Int(ctx.date.timeIntervalSince1970) - Int(startMs / 1000))
-                                Text(String(format: "%d:%02d", sec / 60, sec % 60))
-                                    .font(OrbitTypography.code(.regular))
-                                    .foregroundStyle(palette.direct)
-                            }
+                            OverviewElapsedTickerView(startedAtMs: startMs, color: palette.direct)
                         }
                     }
                 }
+                .accessibilityElement(children: .combine)
 
                 Spacer(minLength: 4)
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    OrbitHaptics.trigger(.selection)
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                         if isExpanded {
                             expandedTaskIds.remove(task.id)
                         } else {
@@ -814,12 +930,23 @@ struct SessionOverviewPanel: View {
                     }
                 } label: {
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(OrbitTypography.iconMicro)
                         .foregroundStyle(palette.fgMuted)
                         .frame(width: 28, height: 28)
                         .background(palette.subtleFill, in: Circle())
+                        .orbitHitTarget()
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(
+                    isExpanded
+                        ? OrbitL10n.tr("Collapse task details")
+                        : OrbitL10n.tr("Expand task details")
+                )
+                .accessibilityValue(
+                    isExpanded
+                        ? OrbitL10n.tr("Expanded")
+                        : OrbitL10n.tr("Collapsed")
+                )
             }
 
             if isExpanded {
@@ -840,30 +967,41 @@ struct SessionOverviewPanel: View {
                 }
             }
 
-            HStack(spacing: OrbitSpacing.md) {
-                if let logPath = task.logPath, !logPath.isEmpty {
-                    Button {
-                        onNavigateAction?()
-                        store.openWorkspaceFiles(initialPath: logPath)
-                    } label: {
-                        Label(OrbitL10n.tr("Open Log"), systemImage: "doc.text")
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.primary)
+            if hasLogPath || isRunning {
+                HStack(spacing: OrbitSpacing.md) {
+                    if let logPath = task.logPath, !logPath.isEmpty {
+                        Button {
+                            OrbitHaptics.trigger(.selection)
+                            onNavigateAction?()
+                            store.openWorkspaceFiles(initialPath: logPath)
+                        } label: {
+                            Label(OrbitL10n.tr("Open Log"), systemImage: "doc.text")
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.primary)
+                                .padding(.vertical, 10)
+                                .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                }
 
-                Spacer()
+                    Spacer(minLength: 0)
 
-                if isRunning {
-                    Button {
-                        store.stopBackgroundTask(task)
-                    } label: {
-                        Label(OrbitL10n.tr("Stop Task"), systemImage: "stop.circle")
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.danger)
+                    if isRunning {
+                        Button {
+                            OrbitHaptics.trigger(.warning)
+                            pendingStopTask = task
+                            isStopTaskConfirmPresented = true
+                        } label: {
+                            Label(OrbitL10n.tr("Stop Task"), systemImage: "stop.circle")
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.danger)
+                                .padding(.vertical, 10)
+                                .frame(minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -878,17 +1016,33 @@ struct SessionOverviewPanel: View {
 
     // MARK: - 4. Touched Files Section
 
-    private var touchedFilesSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text(OrbitL10n.fmt("Touched Files (%d)", touchedFiles.count))
+    private func deduplicatedTouchedFileRows(_ files: [FfiSessionTouchedFile]) -> [TouchedFileRow] {
+        var counts: [String: Int] = [:]
+        return files.prefix(20).enumerated().map { idx, tf in
+            let base = tf.path.isEmpty ? tf.displayPath : tf.path
+            let seen = counts[base, default: 0]
+            counts[base] = seen + 1
+            let id = seen == 0 ? base : "\(base)#\(seen)"
+            return TouchedFileRow(id: id, index: idx, file: tf)
+        }
+    }
+
+    private func touchedFilesSection(_ files: [FfiSessionTouchedFile]) -> some View {
+        let rows = deduplicatedTouchedFileRows(files)
+        return VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+            Text(OrbitL10n.fmt("Touched Files (%d)", files.count))
                 .font(OrbitTypography.meta(.semibold))
+                .monospacedDigit()
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
 
-            VStack(spacing: 0) {
-                ForEach(Array(touchedFiles.prefix(20).enumerated()), id: \.element.path) { idx, tf in
-                    if idx > 0 { OrbitHairline().padding(.leading, 40) }
+            LazyVStack(spacing: 0) {
+                ForEach(rows) { row in
+                    let tf = row.file
+                    if row.index > 0 { OrbitHairline().padding(.leading, 40) }
                     Button {
+                        OrbitHaptics.trigger(.selection)
                         onNavigateAction?()
                         if tf.action == .edited || tf.action == .created {
                             store.openGitDiff(focusFilePath: tf.path)
@@ -899,9 +1053,10 @@ struct SessionOverviewPanel: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: OrbitFormatters.semanticFileIcon(for: OrbitFormatters.shortPath(tf.displayPath)))
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(OrbitTypography.iconSmall)
                                 .foregroundStyle(palette.fgMuted)
                                 .frame(width: 18)
+                                .accessibilityHidden(true)
 
                             Text(tf.displayPath)
                                 .font(OrbitTypography.code(.regular))
@@ -916,23 +1071,27 @@ struct SessionOverviewPanel: View {
                                     if tf.additions > 0 {
                                         Text("+\(tf.additions)")
                                             .font(OrbitTypography.code(.regular))
+                                            .monospacedDigit()
                                             .foregroundStyle(palette.added)
                                     }
                                     if tf.deletions > 0 {
                                         Text("-\(tf.deletions)")
                                             .font(OrbitTypography.code(.regular))
+                                            .monospacedDigit()
                                             .foregroundStyle(palette.removed)
                                     }
                                 }
                             } else {
                                 Text(actionLabel(tf.action))
-                                    .font(.system(size: 11))
+                                    .font(OrbitTypography.meta(.regular))
                                     .foregroundStyle(palette.fgMuted)
                             }
                         }
                         .padding(.horizontal, OrbitSpacing.md)
-                        .frame(minHeight: 40)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
+                        .accessibilityElement(children: .combine)
                     }
                     .buttonStyle(.plain)
                 }
@@ -951,6 +1110,35 @@ struct SessionOverviewPanel: View {
         case .created: return OrbitL10n.tr("New")
         case .edited: return OrbitL10n.tr("Edited")
         case .read: return OrbitL10n.tr("Read")
+        }
+    }
+}
+
+/// Isolated elapsed ticker that pauses when the app leaves the foreground.
+private struct OverviewElapsedTickerView: View {
+    let startedAtMs: Int64
+    let color: Color
+
+    @Environment(\.scenePhase) private var scenePhase
+
+    private func formatted(at date: Date) -> String {
+        let sec = max(0, Int(date.timeIntervalSince1970) - Int(startedAtMs / 1000))
+        return String(format: "%d:%02d", sec / 60, sec % 60)
+    }
+
+    var body: some View {
+        if scenePhase == .active {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                Text(formatted(at: ctx.date))
+                    .font(OrbitTypography.code(.regular))
+                    .monospacedDigit()
+                    .foregroundStyle(color)
+            }
+        } else {
+            Text(formatted(at: Date()))
+                .font(OrbitTypography.code(.regular))
+                .monospacedDigit()
+                .foregroundStyle(color)
         }
     }
 }

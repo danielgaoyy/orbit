@@ -2,13 +2,58 @@ import SwiftUI
 import UIKit
 
 /// Custom `UITextView` subclass that intercepts Backspace at caret offset 0
-/// so an active inline slash directive (e.g. `/plan`) can be removed directly from the keyboard.
+/// so an active inline slash directive (e.g. `/plan`) can be removed directly from the keyboard,
+/// and provides hardware keyboard navigation for active autocomplete panels.
 final class OrbitComposerUITextView: UITextView {
     var onBackspaceAtStart: (() -> Bool)?
     var onPasteImage: ((UIImage) -> Void)?
     var onLargeTextPaste: ((String) -> Void)?
     var onWindowAttached: ((OrbitComposerUITextView) -> Void)?
     var onLayout: ((OrbitComposerUITextView) -> Void)?
+    var isAutocompleteActive: Bool = false
+    var onAutocompleteMoveUp: (() -> Void)?
+    var onAutocompleteMoveDown: (() -> Void)?
+    var onAutocompleteConfirm: (() -> Void)?
+    var onAutocompleteDismiss: (() -> Void)?
+
+    private static let autocompleteKeyCommands: [UIKeyCommand] = {
+        let specs: [(String, Selector)] = [
+            (UIKeyCommand.inputUpArrow, #selector(OrbitComposerUITextView.handleAutocompleteUp)),
+            (UIKeyCommand.inputDownArrow, #selector(OrbitComposerUITextView.handleAutocompleteDown)),
+            ("\r", #selector(OrbitComposerUITextView.handleAutocompleteConfirm)),
+            ("\t", #selector(OrbitComposerUITextView.handleAutocompleteConfirm)),
+            (UIKeyCommand.inputEscape, #selector(OrbitComposerUITextView.handleAutocompleteDismiss)),
+        ]
+        return specs.map { input, selector in
+            let command = UIKeyCommand(input: input, modifierFlags: [], action: selector)
+            command.wantsPriorityOverSystemBehavior = true
+            return command
+        }
+    }()
+
+    override var keyCommands: [UIKeyCommand]? {
+        let base = super.keyCommands ?? []
+        guard isAutocompleteActive, markedTextRange == nil else {
+            return base
+        }
+        return Self.autocompleteKeyCommands + base
+    }
+
+    @objc private func handleAutocompleteUp() {
+        onAutocompleteMoveUp?()
+    }
+
+    @objc private func handleAutocompleteDown() {
+        onAutocompleteMoveDown?()
+    }
+
+    @objc private func handleAutocompleteConfirm() {
+        onAutocompleteConfirm?()
+    }
+
+    @objc private func handleAutocompleteDismiss() {
+        onAutocompleteDismiss?()
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -57,37 +102,65 @@ struct ComposerTextView: UIViewRepresentable {
     let tintColor: UIColor
     var maxLines: Int = 6
     var customMaxHeight: CGFloat? = nil
+    var cursorIsUtf16: Bool = false
+    var isAutocompleteActive: Bool = false
     let onBackspaceAtStart: () -> Bool
     var onFocusChanged: ((Bool) -> Void)? = nil
     var onPasteImage: ((UIImage) -> Void)? = nil
     var onLargeTextPaste: ((String) -> Void)? = nil
+    var onAutocompleteMoveUp: (() -> Void)? = nil
+    var onAutocompleteMoveDown: (() -> Void)? = nil
+    var onAutocompleteConfirm: (() -> Void)? = nil
+    var onAutocompleteDismiss: (() -> Void)? = nil
 
-    static let bodyFont: UIFont = .systemFont(ofSize: 15, weight: .regular)
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    static let baseBodyPointSize: CGFloat = 15
+    static let maxScaledBodyPointSize: CGFloat = 28
+    static let bodyFont: UIFont = .systemFont(ofSize: baseBodyPointSize, weight: .regular)
     static let lineSpacing: CGFloat = 4
 
-    private var resolvedMaxHeight: CGFloat {
-        let cap = ceil((Self.bodyFont.lineHeight + Self.lineSpacing) * CGFloat(max(1, maxLines))) + 6
+    static func scaledBodyFont(for traitCollection: UITraitCollection? = nil) -> UIFont {
+        let base = UIFont.systemFont(ofSize: baseBodyPointSize, weight: .regular)
+        return UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: base,
+            maximumPointSize: maxScaledBodyPointSize,
+            compatibleWith: traitCollection
+        )
+    }
+
+    private func resolvedMaxHeight(for font: UIFont) -> CGFloat {
+        let singleLine = ceil(font.lineHeight) + 8
+        let cap = ceil((font.lineHeight + Self.lineSpacing) * CGFloat(max(1, maxLines))) + 6
         if let customMaxHeight {
-            return min(cap, max(ceil(Self.bodyFont.lineHeight) + 8, customMaxHeight))
+            return min(cap, max(singleLine, customMaxHeight))
         }
         return cap
     }
 
-    static func inlineDirectiveIndent(for directive: OrbitSlashDirective?) -> CGFloat {
+    static func inlineDirectiveIndent(
+        for directive: OrbitSlashDirective?,
+        traitCollection: UITraitCollection? = nil
+    ) -> CGFloat {
         guard let directive else { return 0 }
+        let font = scaledBodyFont(for: traitCollection)
         let labelWidth = (directive.rawValue as NSString)
-            .size(withAttributes: [.font: bodyFont])
+            .size(withAttributes: [.font: font])
             .width
         // 15pt icon + 5.5pt gap + directive text + 8pt breathing gap before text/caret
         return ceil(15 + 5.5 + labelWidth + 8)
     }
 
-    static func makeTypingAttributes(indent: CGFloat, textColor: UIColor) -> [NSAttributedString.Key: Any] {
+    static func makeTypingAttributes(
+        indent: CGFloat,
+        textColor: UIColor,
+        font: UIFont? = nil
+    ) -> [NSAttributedString.Key: Any] {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = lineSpacing
         style.firstLineHeadIndent = indent
         return [
-            .font: bodyFont,
+            .font: font ?? scaledBodyFont(),
             .foregroundColor: textColor,
             .paragraphStyle: style,
         ]
@@ -99,9 +172,11 @@ struct ComposerTextView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> OrbitComposerUITextView {
         let view = OrbitComposerUITextView(usingTextLayoutManager: false)
+        let activeFont = Self.scaledBodyFont(for: view.traitCollection)
         view.delegate = context.coordinator
         view.backgroundColor = .clear
-        view.font = Self.bodyFont
+        view.font = activeFont
+        view.adjustsFontForContentSizeCategory = true
         view.textColor = textColor
         view.tintColor = tintColor
         view.textContainerInset = UIEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
@@ -110,20 +185,33 @@ struct ComposerTextView: UIViewRepresentable {
         view.autocorrectionType = .default
         view.showsVerticalScrollIndicator = false
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        view.accessibilityLabel = "Prompt input"
+        view.accessibilityLabel = OrbitL10n.tr("Prompt input")
         view.accessibilityIdentifier = "orbit.composer.textView"
 
         let resolvedCG = textColor.resolvedColor(with: view.traitCollection).cgColor
-        let attrs = Self.makeTypingAttributes(indent: firstLineHeadIndent, textColor: textColor)
+        let attrs = Self.makeTypingAttributes(
+            indent: firstLineHeadIndent,
+            textColor: textColor,
+            font: activeFont
+        )
         view.typingAttributes = attrs
         if !text.isEmpty {
             view.attributedText = NSAttributedString(string: text, attributes: attrs)
         }
+        view.isAutocompleteActive = isAutocompleteActive
         view.onBackspaceAtStart = onBackspaceAtStart
         view.onPasteImage = onPasteImage
         view.onLargeTextPaste = onLargeTextPaste
+        view.onAutocompleteMoveUp = onAutocompleteMoveUp
+        view.onAutocompleteMoveDown = onAutocompleteMoveDown
+        view.onAutocompleteConfirm = onAutocompleteConfirm
+        view.onAutocompleteDismiss = onAutocompleteDismiss
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
+        context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
+        context.coordinator.lastContentSizeCategory = view.traitCollection.preferredContentSizeCategory
+        context.coordinator.lastDynamicTypeSize = dynamicTypeSize
+        context.coordinator.lastResolvedMaxHeight = resolvedMaxHeight(for: activeFont)
         let coordinator = context.coordinator
         view.onWindowAttached = { [weak coordinator] view in
             coordinator?.scheduleResponderUpdate(for: view)
@@ -138,68 +226,105 @@ struct ComposerTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: OrbitComposerUITextView, context: Context) {
         context.coordinator.parent = self
+        uiView.isAutocompleteActive = isAutocompleteActive
         uiView.onBackspaceAtStart = onBackspaceAtStart
         uiView.onPasteImage = onPasteImage
         uiView.onLargeTextPaste = onLargeTextPaste
-        uiView.tintColor = tintColor
+        uiView.onAutocompleteMoveUp = onAutocompleteMoveUp
+        uiView.onAutocompleteMoveDown = onAutocompleteMoveDown
+        uiView.onAutocompleteConfirm = onAutocompleteConfirm
+        uiView.onAutocompleteDismiss = onAutocompleteDismiss
+
+        let localizedLabel = OrbitL10n.tr("Prompt input")
+        if uiView.accessibilityLabel != localizedLabel {
+            uiView.accessibilityLabel = localizedLabel
+        }
+        if uiView.tintColor != tintColor {
+            uiView.tintColor = tintColor
+        }
 
         context.coordinator.scheduleResponderUpdate(for: uiView)
 
         // Never overwrite attributedText while Chinese/Japanese IME composition is active
         guard uiView.markedTextRange == nil else { return }
 
+        let activeFont = Self.scaledBodyFont(for: uiView.traitCollection)
+        let maxHeight = resolvedMaxHeight(for: activeFont)
         let resolvedCG = textColor.resolvedColor(with: uiView.traitCollection).cgColor
         let textChanged = uiView.text != text
         let indentChanged = abs(context.coordinator.lastAppliedIndent - firstLineHeadIndent) > 0.25
         let colorChanged = context.coordinator.lastAppliedCGColor != resolvedCG
-        let maxHeightChanged = abs(context.coordinator.lastResolvedMaxHeight - resolvedMaxHeight) > 0.5
+        let categoryChanged = context.coordinator.lastContentSizeCategory != uiView.traitCollection.preferredContentSizeCategory
+            || context.coordinator.lastDynamicTypeSize != dynamicTypeSize
+        let fontChanged = categoryChanged
+            || abs(context.coordinator.lastAppliedFontPointSize - activeFont.pointSize) > 0.1
+        let maxHeightChanged = abs(context.coordinator.lastResolvedMaxHeight - maxHeight) > 0.5
 
-        let attrs = Self.makeTypingAttributes(indent: firstLineHeadIndent, textColor: textColor)
-        if text.isEmpty && (textChanged || indentChanged || colorChanged) {
-            uiView.typingAttributes = attrs
-        }
-
-        if !textChanged && !indentChanged && !colorChanged {
+        guard textChanged || indentChanged || colorChanged || fontChanged else {
             if maxHeightChanged {
-                context.coordinator.lastResolvedMaxHeight = resolvedMaxHeight
-                updateScrollEnabledAndIntrinsicHeightIfNeeded(uiView, coordinator: context.coordinator)
+                context.coordinator.lastResolvedMaxHeight = maxHeight
+                updateScrollEnabledAndIntrinsicHeightIfNeeded(uiView, coordinator: context.coordinator, font: activeFont)
             }
             return
         }
+
+        let attrs = Self.makeTypingAttributes(
+            indent: firstLineHeadIndent,
+            textColor: textColor,
+            font: activeFont
+        )
 
         context.coordinator.isUpdatingProgrammatically = true
         defer { context.coordinator.isUpdatingProgrammatically = false }
 
         let prevRange = uiView.selectedRange
-        uiView.typingAttributes = attrs
-        uiView.attributedText = NSAttributedString(string: text, attributes: attrs)
-        uiView.typingAttributes = attrs
-
-        let utf16Len = (text as NSString).length
-        let targetLoc: Int
         if textChanged {
-            targetLoc = Self.utf16Location(fromStringOffset: cursorOffset, in: text)
+            uiView.typingAttributes = attrs
+            uiView.attributedText = NSAttributedString(string: text, attributes: attrs)
+            uiView.typingAttributes = attrs
+            let utf16Len = (text as NSString).length
+            let targetLoc = cursorIsUtf16
+                ? min(max(0, cursorOffset), utf16Len)
+                : Self.utf16Location(fromStringOffset: cursorOffset, in: text)
+            uiView.selectedRange = NSRange(location: targetLoc, length: 0)
         } else {
-            targetLoc = min(prevRange.location, utf16Len)
+            // Apply attribute-only changes (theme, indent, Dynamic Type) via textStorage to preserve undo history.
+            let storageLength = uiView.textStorage.length
+            if storageLength > 0 {
+                uiView.textStorage.beginEditing()
+                uiView.textStorage.addAttributes(attrs, range: NSRange(location: 0, length: storageLength))
+                uiView.textStorage.endEditing()
+            } else if fontChanged {
+                uiView.font = activeFont
+            }
+            uiView.typingAttributes = attrs
+            let clampedLoc = min(prevRange.location, storageLength)
+            let clampedLen = min(prevRange.length, max(0, storageLength - clampedLoc))
+            if uiView.selectedRange.location != clampedLoc || uiView.selectedRange.length != clampedLen {
+                uiView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+            }
         }
-        let targetLen = textChanged ? 0 : min(prevRange.length, max(0, utf16Len - targetLoc))
-        uiView.selectedRange = NSRange(location: targetLoc, length: targetLen)
 
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
-        context.coordinator.lastResolvedMaxHeight = resolvedMaxHeight
-        updateScrollEnabledAndIntrinsicHeightIfNeeded(uiView, coordinator: context.coordinator)
+        context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
+        context.coordinator.lastContentSizeCategory = uiView.traitCollection.preferredContentSizeCategory
+        context.coordinator.lastDynamicTypeSize = dynamicTypeSize
+        context.coordinator.lastResolvedMaxHeight = maxHeight
+        updateScrollEnabledAndIntrinsicHeightIfNeeded(uiView, coordinator: context.coordinator, font: activeFont)
     }
 
     private func updateScrollEnabledAndIntrinsicHeightIfNeeded(
         _ uiView: OrbitComposerUITextView,
-        coordinator: Coordinator
+        coordinator: Coordinator,
+        font: UIFont? = nil
     ) {
         let width = uiView.bounds.width
         guard width > 0 else { return }
         coordinator.lastLayoutWidth = width
-        let minHeight = ceil(Self.bodyFont.lineHeight) + 4
-        let maxHeight = resolvedMaxHeight
+        let activeFont = font ?? Self.scaledBodyFont(for: uiView.traitCollection)
+        let minHeight = ceil(activeFont.lineHeight) + 4
+        let maxHeight = resolvedMaxHeight(for: activeFont)
         let contentHeight = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         let needsScroll = uiView.isScrollEnabled
             ? (contentHeight > maxHeight - 1)
@@ -222,8 +347,9 @@ struct ComposerTextView: UIViewRepresentable {
         let width = proposal.width ?? uiView.bounds.width
         guard width > 0 else { return nil }
 
-        let minHeight = ceil(Self.bodyFont.lineHeight) + 4
-        let maxHeight = resolvedMaxHeight
+        let activeFont = Self.scaledBodyFont(for: uiView.traitCollection)
+        let minHeight = ceil(activeFont.lineHeight) + 4
+        let maxHeight = resolvedMaxHeight(for: activeFont)
         let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         let clamped = min(max(fitting.height, minHeight), maxHeight)
         return CGSize(width: width, height: clamped)
@@ -251,6 +377,9 @@ struct ComposerTextView: UIViewRepresentable {
         var parent: ComposerTextView
         var lastAppliedIndent: CGFloat = 0
         var lastAppliedCGColor: CGColor? = nil
+        var lastAppliedFontPointSize: CGFloat = 0
+        var lastContentSizeCategory: UIContentSizeCategory = .unspecified
+        var lastDynamicTypeSize: DynamicTypeSize? = nil
         var lastIntrinsicHeight: CGFloat = 0
         var lastResolvedMaxHeight: CGFloat = 0
         var lastLayoutWidth: CGFloat = 0
@@ -308,16 +437,21 @@ struct ComposerTextView: UIViewRepresentable {
             if nextText.isEmpty {
                 let attrs = ComposerTextView.makeTypingAttributes(
                     indent: parent.firstLineHeadIndent,
-                    textColor: parent.textColor
+                    textColor: parent.textColor,
+                    font: ComposerTextView.scaledBodyFont(for: textView.traitCollection)
                 )
                 textView.typingAttributes = attrs
             }
-            DispatchQueue.main.async {
-                guard textView.markedTextRange == nil, (textView.text ?? "") == nextText else { return }
-                let nextOffset = ComposerTextView.stringOffset(
-                    fromUtf16Location: textView.selectedRange.location,
-                    in: nextText
-                )
+            DispatchQueue.main.async { [weak self, weak textView] in
+                guard let self, let textView,
+                      textView.markedTextRange == nil,
+                      (textView.text ?? "") == nextText else { return }
+                let nextOffset = self.parent.cursorIsUtf16
+                    ? min(max(0, textView.selectedRange.location), nextText.utf16.count)
+                    : ComposerTextView.stringOffset(
+                        fromUtf16Location: textView.selectedRange.location,
+                        in: nextText
+                    )
                 if self.parent.cursorOffset != nextOffset {
                     self.parent.cursorOffset = nextOffset
                 }
@@ -333,13 +467,16 @@ struct ComposerTextView: UIViewRepresentable {
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isUpdatingProgrammatically, textView.markedTextRange == nil else { return }
             let currentText = textView.text ?? ""
-            DispatchQueue.main.async {
-                guard textView.isFirstResponder, textView.markedTextRange == nil,
+            DispatchQueue.main.async { [weak self, weak textView] in
+                guard let self, let textView,
+                      textView.isFirstResponder, textView.markedTextRange == nil,
                       (textView.text ?? "") == currentText else { return }
-                let nextOffset = ComposerTextView.stringOffset(
-                    fromUtf16Location: textView.selectedRange.location,
-                    in: currentText
-                )
+                let nextOffset = self.parent.cursorIsUtf16
+                    ? min(max(0, textView.selectedRange.location), currentText.utf16.count)
+                    : ComposerTextView.stringOffset(
+                        fromUtf16Location: textView.selectedRange.location,
+                        in: currentText
+                    )
                 if self.parent.cursorOffset != nextOffset {
                     self.parent.cursorOffset = nextOffset
                 }

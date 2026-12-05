@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // MARK: - Goal Shelf Pure State Machine (1:1 Port of HarmonyOS ComposerGoalShelfModel)
@@ -116,6 +117,9 @@ public enum OrbitGoalShelfModel {
         agentId: String
     ) -> FfiGoalRunRecord? {
         guard !agentId.isEmpty else { return nil }
+        let hasMatch = hostDetailGoals.contains { $0.agentId == agentId }
+            || storeGoals.contains { $0.agentId == agentId }
+        guard hasMatch else { return nil }
         var mergedById: [String: FfiGoalRunRecord] = [:]
         for goal in hostDetailGoals where goal.agentId == agentId {
             mergedById[goal.goalId] = goal
@@ -256,24 +260,87 @@ public enum OrbitGoalShelfModel {
     }
 }
 
+// MARK: - Isolated Live Elapsed Clock Leaf & Tactile Button Styles
+
+/// Isolated leaf subview so 1 Hz elapsed ticks only re-render the single duration label
+/// instead of invalidating the entire goal shelf card and `ViewThatFits` measurement.
+private struct GoalElapsedText: View {
+    let goal: FfiGoalRunRecord
+    let color: Color
+
+    private var isLive: Bool {
+        goal.status == .running || goal.status == .verifying
+    }
+
+    var body: some View {
+        if isLive {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                elapsedLabel(now: context.date)
+            }
+        } else {
+            elapsedLabel(now: Date())
+        }
+    }
+
+    private func elapsedLabel(now: Date) -> some View {
+        let nowMs = UInt64(max(0, now.timeIntervalSince1970 * 1000))
+        let secs = OrbitGoalShelfModel.resolveElapsedSecs(goal, nowMs: nowMs)
+        return Text(OrbitGoalShelfModel.formatDuration(secs))
+            .font(OrbitTypography.code(.regular).monospacedDigit())
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+private struct GoalShelfPressStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.97
+    var pressedOpacity: Double = 0.80
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1.0)
+            .opacity(configuration.isPressed ? pressedOpacity : 1.0)
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
+    }
+}
+
 // MARK: - Composer Goal Shelf View (H-28)
 
 /// Compact docked shelf above `OmniComposerView` displaying active, verifying, paused, or
 /// freshly-completed `/goal` runs with step/criteria progress, semantic status pill, and quick controls.
 struct ComposerGoalShelfView: View {
-    @ObservedObject var store: OrbitIosStore
+    private struct GoalShelfInput: Equatable {
+        let scopeKey: String
+        let goal: FfiGoalRunRecord?
+        let isDismissed: Bool
+
+        static let empty = GoalShelfInput(scopeKey: "::", goal: nil, isDismissed: false)
+    }
+
+    let store: OrbitIosStore
     @Binding private var isEditing: Bool
-    @ObservedObject private var stageState: OrbitStageStreamState
-    @ObservedObject private var composer: OrbitComposerState
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.displayScale) private var displayScale
 
     @State private var shelfState: OrbitGoalShelfState = .empty
+    @State private var cachedInput: GoalShelfInput = .empty
+    @State private var hasSyncedOnce: Bool = false
     @State private var lastTailTurn: OrbitGoalTailTurnSnapshot? = nil
-    @State private var clockNowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
     @State private var autoDismissTask: Task<Void, Never>? = nil
+
+    @State private var isConfirmingStop: Bool = false
+    @State private var pendingControlAction: FfiGoalControlAction? = nil
+    @State private var controlGeneration: UInt64 = 0
+    @State private var controlTask: Task<Void, Never>? = nil
 
     @State private var editHostId: String = ""
     @State private var editAgentId: String = ""
@@ -282,93 +349,135 @@ struct ComposerGoalShelfView: View {
     @State private var editCriteriaText: String = ""
     @State private var isSavingEdit: Bool = false
     @State private var editGeneration: UInt64 = 0
+    @State private var saveEditTask: Task<Void, Never>? = nil
 
     init(store: OrbitIosStore, isEditing: Binding<Bool>) {
         self.store = store
         self._isEditing = isEditing
-        self._stageState = ObservedObject(wrappedValue: store.stageState)
-        self._composer = ObservedObject(wrappedValue: store.composerState)
-    }
-
-    private var activeScopeKey: String {
-        "\(store.selectedHostId ?? "")::\(store.selectedAgentId ?? "")"
-    }
-
-    private var activeSessionGoal: FfiGoalRunRecord? {
-        guard let aid = store.selectedAgentId, !aid.isEmpty else { return nil }
-        let detailGoals = store.detail(forHostId: store.selectedHostId)?.goalRuns ?? []
-        return OrbitGoalShelfModel.selectSessionGoalRun(
-            hostDetailGoals: detailGoals,
-            storeGoals: store.goalRuns,
-            agentId: aid
-        )
-    }
-
-    private var isLiveClockNeeded: Bool {
-        guard let status = shelfState.visibleGoal?.status else { return false }
-        return status == .running || status == .verifying
-    }
-
-    private var goalSyncFingerprint: String {
-        let g = activeSessionGoal
-        let dismissed = composer.dismissedGoalIds.count
-        let statusDesc = g.map { String(describing: $0.status) } ?? ""
-        return "\(activeScopeKey)|\(g?.goalId ?? "")|\(statusDesc)|\(g?.updatedAtMs ?? 0)|\(g?.currentIteration ?? 0)|\(g?.criteria.map(\.passed).description ?? "")|\(dismissed)"
     }
 
     var body: some View {
         Group {
             if let goal = shelfState.visibleGoal {
                 shelfCard(for: goal)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity)
+                    )
             }
         }
         .sheet(isPresented: $isEditing, onDismiss: cancelEditing) {
             goalEditorSheet
         }
-        .onAppear {
-            lastTailTurn = captureTailTurnSnapshot()
-            clockNowMs = currentNowMs()
-            syncGoalShelf(newTurnStarted: false)
-        }
-        .onDisappear {
-            autoDismissTask?.cancel()
-            autoDismissTask = nil
-        }
-        .onChange(of: activeScopeKey) { _ in
-            cancelEditing()
-            autoDismissTask?.cancel()
-            autoDismissTask = nil
-            shelfState = .empty
-            lastTailTurn = captureTailTurnSnapshot()
-            syncGoalShelf(newTurnStarted: false)
-        }
-        .onChange(of: goalSyncFingerprint) { _ in
-            syncGoalShelf(newTurnStarted: false)
-        }
-        .onChange(of: stageState.agentStage?.revision ?? 0) { _ in
-            let nextSnap = captureTailTurnSnapshot()
-            let appended = OrbitGoalShelfModel.detectNewTurnAppendedForScope(
-                prev: lastTailTurn,
-                scopeKey: nextSnap.scopeKey,
-                tailTurnKey: nextSnap.tailTurnKey,
-                totalTurnCount: nextSnap.totalTurnCount
-            )
-            lastTailTurn = nextSnap
-            if appended {
-                syncGoalShelf(newTurnStarted: true)
-            }
-        }
-        .task(id: isLiveClockNeeded ? (shelfState.visibleGoal?.goalId ?? "") : "") {
-            guard isLiveClockNeeded else { return }
-            while !Task.isCancelled {
-                clockNowMs = currentNowMs()
-                do {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
-                } catch {
-                    break
+        .confirmationDialog(
+            OrbitL10n.tr("Stop this goal run?"),
+            isPresented: $isConfirmingStop,
+            titleVisibility: .visible
+        ) {
+            Button(OrbitL10n.tr("Stop Goal"), role: .destructive) {
+                if let goal = shelfState.visibleGoal {
+                    executeGoalControl(goal: goal, action: .cancel)
                 }
             }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: {
+            Text(OrbitL10n.tr("Stopping this goal run cancels remaining iterations."))
+        }
+        .onAppear {
+            let hostId = store.selectedHostId
+            let agentId = store.selectedAgentId
+            lastTailTurn = captureTailTurnSnapshot(
+                hostId: hostId,
+                agentId: agentId,
+                stage: store.stageState.agentStage,
+                totalTurnCount: store.stageState.totalTurnCount
+            )
+            handleScopeOrGoalUpdate(
+                hostId: hostId,
+                agentId: agentId,
+                goalRuns: store.goalRuns,
+                detailsByHostId: store.hostDetailsByHostId,
+                currentHostDetail: store.currentHostDetail,
+                dismissedIds: store.composerState.dismissedGoalIds
+            )
+        }
+        .onDisappear {
+            cancelAllTasks()
+            pendingControlAction = nil
+            isConfirmingStop = false
+        }
+        .onReceive(store.$selectedHostId.removeDuplicates()) { nextHostId in
+            handleScopeOrGoalUpdate(
+                hostId: nextHostId,
+                agentId: store.selectedAgentId,
+                goalRuns: store.goalRuns,
+                detailsByHostId: store.hostDetailsByHostId,
+                currentHostDetail: store.currentHostDetail,
+                dismissedIds: store.composerState.dismissedGoalIds
+            )
+        }
+        .onReceive(store.$selectedAgentId.removeDuplicates()) { nextAgentId in
+            handleScopeOrGoalUpdate(
+                hostId: store.selectedHostId,
+                agentId: nextAgentId,
+                goalRuns: store.goalRuns,
+                detailsByHostId: store.hostDetailsByHostId,
+                currentHostDetail: store.currentHostDetail,
+                dismissedIds: store.composerState.dismissedGoalIds
+            )
+        }
+        .onReceive(store.$goalRuns) { nextGoalRuns in
+            handleScopeOrGoalUpdate(
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                goalRuns: nextGoalRuns,
+                detailsByHostId: store.hostDetailsByHostId,
+                currentHostDetail: store.currentHostDetail,
+                dismissedIds: store.composerState.dismissedGoalIds
+            )
+        }
+        .onReceive(store.$hostDetailsByHostId) { nextDetails in
+            handleScopeOrGoalUpdate(
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                goalRuns: store.goalRuns,
+                detailsByHostId: nextDetails,
+                currentHostDetail: store.currentHostDetail,
+                dismissedIds: store.composerState.dismissedGoalIds
+            )
+        }
+        .onReceive(store.$currentHostDetail) { nextCurrentDetail in
+            handleScopeOrGoalUpdate(
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                goalRuns: store.goalRuns,
+                detailsByHostId: store.hostDetailsByHostId,
+                currentHostDetail: nextCurrentDetail,
+                dismissedIds: store.composerState.dismissedGoalIds
+            )
+        }
+        .onReceive(store.composerState.$dismissedGoalIds.removeDuplicates()) { nextDismissedIds in
+            handleScopeOrGoalUpdate(
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                goalRuns: store.goalRuns,
+                detailsByHostId: store.hostDetailsByHostId,
+                currentHostDetail: store.currentHostDetail,
+                dismissedIds: nextDismissedIds
+            )
+        }
+        .onReceive(store.stageState.$agentStage) { nextStage in
+            handleStageUpdate(
+                stage: nextStage,
+                totalTurnCount: store.stageState.totalTurnCount
+            )
+        }
+        .onReceive(store.stageState.$totalTurnCount.removeDuplicates()) { nextTotalCount in
+            handleStageUpdate(
+                stage: store.stageState.agentStage,
+                totalTurnCount: nextTotalCount
+            )
         }
     }
 
@@ -376,18 +485,17 @@ struct ComposerGoalShelfView: View {
 
     private func shelfCard(for goal: FfiGoalRunRecord) -> some View {
         let criteriaCounts = OrbitGoalShelfModel.countCriteria(goal)
-        let elapsedText = OrbitGoalShelfModel.formatDuration(
-            OrbitGoalShelfModel.resolveElapsedSecs(goal, nowMs: clockNowMs)
-        )
+        let hairlineWidth = 1.0 / max(displayScale, 1.0)
 
         return VStack(alignment: .leading, spacing: 0) {
-            // Compact single-line header row
-            HStack(spacing: OrbitSpacing.xs + 2) {
+            // Compact single-line header row (both disclosure & dismiss >= 44pt touch target)
+            HStack(spacing: 0) {
                 Button {
                     toggleExpanded()
                 } label: {
                     HStack(spacing: OrbitSpacing.xs + 2) {
                         statusLeadingGlyph(for: goal.status)
+                            .accessibilityHidden(true)
 
                         statusPill(for: goal.status)
 
@@ -400,34 +508,43 @@ struct ComposerGoalShelfView: View {
 
                         if criteriaCounts.total > 0 {
                             Text("\(criteriaCounts.passed)/\(criteriaCounts.total)")
-                                .font(OrbitTypography.code(.medium))
+                                .font(OrbitTypography.code(.medium).monospacedDigit())
                                 .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
                                 .fixedSize()
                         } else if goal.maxIterations > 0 {
                             Text("#\(goal.currentIteration)/\(goal.maxIterations)")
-                                .font(OrbitTypography.code(.medium))
+                                .font(OrbitTypography.code(.medium).monospacedDigit())
                                 .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
                                 .fixedSize()
                         }
 
-                        Text(elapsedText)
-                            .font(OrbitTypography.code(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .fixedSize()
+                        GoalElapsedText(goal: goal, color: palette.fgMuted)
 
                         Image(systemName: "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(palette.fgMuted)
                             .rotationEffect(.degrees(shelfState.expanded ? 180 : 0))
-                            .animation(reduceMotion ? nil : OrbitMotion.ui, value: shelfState.expanded)
+                            .animation(
+                                OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
+                                value: shelfState.expanded
+                            )
+                            .accessibilityHidden(true)
                     }
                     .padding(.leading, OrbitSpacing.md)
                     .padding(.trailing, OrbitSpacing.xs)
-                    .frame(minHeight: 40)
+                    .padding(.vertical, OrbitSpacing.sm)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(goalHeaderAccessibilityLabel(goal: goal, elapsedText: elapsedText))
+                .buttonStyle(GoalShelfPressStyle(pressedScale: 1.0, pressedOpacity: 0.72))
+                .accessibilityLabel(goalHeaderAccessibilityLabel(goal: goal))
+                .accessibilityHint(
+                    shelfState.expanded
+                        ? OrbitL10n.tr("Collapse goal details")
+                        : OrbitL10n.tr("Expand goal details")
+                )
 
                 Button {
                     dismissCurrentGoal()
@@ -435,10 +552,11 @@ struct ComposerGoalShelfView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 34, height: 40)
+                        .frame(width: 28, height: 28)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(GoalShelfPressStyle(pressedScale: 0.92, pressedOpacity: 0.65))
                 .accessibilityLabel(OrbitL10n.tr("Dismiss goal shelf"))
             }
 
@@ -452,12 +570,12 @@ struct ComposerGoalShelfView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.75)
+                .strokeBorder(palette.hairline, lineWidth: hairlineWidth)
         )
         .shadow(
             color: palette.isDark
                 ? Color.black.opacity(0.18)
-                : Color(hex: "#14161D").opacity(0.043),
+                : palette.fgPrimary.opacity(0.043),
             radius: 8,
             y: 2
         )
@@ -490,13 +608,13 @@ struct ComposerGoalShelfView: View {
         switch status {
         case .succeeded:
             fg = palette.direct
-            bg = palette.direct.opacity(0.14)
+            bg = palette.direct.opacity(0.12)
         case .paused:
             fg = palette.warning
-            bg = palette.warning.opacity(0.14)
+            bg = palette.warning.opacity(0.12)
         case .verifying:
             fg = palette.accentSky
-            bg = palette.accentSky.opacity(0.14)
+            bg = palette.accentSky.opacity(0.12)
         case .running, .failed, .canceled:
             fg = palette.fgSecondary
             bg = palette.subtleFill
@@ -524,7 +642,10 @@ struct ComposerGoalShelfView: View {
     }
 
     private func expandedGoalBody(for goal: FfiGoalRunRecord) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+        let showActions = goal.status != .succeeded
+        let isControlBusy = pendingControlAction != nil
+
+        return VStack(alignment: .leading, spacing: showActions ? OrbitSpacing.xs : OrbitSpacing.sm) {
             ViewThatFits(in: .vertical) {
                 goalDetails(for: goal)
                     .fixedSize(horizontal: false, vertical: true)
@@ -535,73 +656,110 @@ struct ComposerGoalShelfView: View {
             }
             .frame(maxHeight: verticalSizeClass == .compact ? 96 : 156)
 
-            if goal.status != .succeeded {
-                HStack(spacing: OrbitSpacing.xs + 2) {
-                    if goal.status == .paused {
-                        Button {
-                            store.controlGoal(goalId: goal.goalId, action: .resume)
-                        } label: {
-                            Text(OrbitL10n.tr("Resume"))
-                                .font(OrbitTypography.meta(.semibold))
-                                .foregroundStyle(palette.onPrimary)
-                                .padding(.horizontal, OrbitSpacing.md)
-                                .frame(height: 30)
-                                .background(palette.primary, in: Capsule())
-                                .contentShape(Capsule())
+            if showActions {
+                HStack(alignment: .center, spacing: OrbitSpacing.sm) {
+                    OrbitFlowLayout(spacing: OrbitSpacing.sm, rowSpacing: 0, alignment: .leading) {
+                        if goal.status == .paused {
+                            actionCapsuleButton(
+                                title: OrbitL10n.tr("Resume"),
+                                weight: .semibold,
+                                foreground: palette.onPrimary,
+                                background: palette.primary,
+                                isBusy: pendingControlAction == .resume,
+                                isDisabled: isControlBusy
+                            ) {
+                                executeGoalControl(goal: goal, action: .resume)
+                            }
+                        } else {
+                            actionCapsuleButton(
+                                title: OrbitL10n.tr("Pause"),
+                                weight: .medium,
+                                foreground: palette.fgPrimary,
+                                background: palette.subtleFill,
+                                isBusy: pendingControlAction == .pause,
+                                isDisabled: isControlBusy
+                            ) {
+                                executeGoalControl(goal: goal, action: .pause)
+                            }
                         }
-                        .buttonStyle(.plain)
-                    } else {
-                        Button {
-                            store.controlGoal(goalId: goal.goalId, action: .pause)
-                        } label: {
-                            Text(OrbitL10n.tr("Pause"))
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .padding(.horizontal, OrbitSpacing.md)
-                                .frame(height: 30)
-                                .background(palette.subtleFill, in: Capsule())
-                                .contentShape(Capsule())
+
+                        actionCapsuleButton(
+                            title: OrbitL10n.tr("Stop"),
+                            weight: .medium,
+                            foreground: palette.danger,
+                            background: palette.danger.opacity(0.11),
+                            isBusy: pendingControlAction == .cancel,
+                            isDisabled: isControlBusy
+                        ) {
+                            OrbitHaptics.trigger(.warning)
+                            isConfirmingStop = true
                         }
-                        .buttonStyle(.plain)
+
+                        actionCapsuleButton(
+                            title: OrbitL10n.tr("Edit"),
+                            weight: .medium,
+                            foreground: palette.fgSecondary,
+                            background: palette.subtleFill,
+                            isBusy: false,
+                            isDisabled: isControlBusy
+                        ) {
+                            beginEditing(goal)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Button {
-                        store.controlGoal(goalId: goal.goalId, action: .cancel)
-                    } label: {
-                        Text(OrbitL10n.tr("Stop"))
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.danger)
-                            .padding(.horizontal, OrbitSpacing.md)
-                            .frame(height: 30)
-                            .background(palette.danger.opacity(0.13), in: Capsule())
-                            .contentShape(Capsule())
+                    if goal.maxIterations > 0 {
+                        Text("#\(goal.currentIteration)/\(goal.maxIterations)")
+                            .font(OrbitTypography.code(.regular).monospacedDigit())
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .accessibilityLabel(
+                                OrbitL10n.fmt(
+                                    "Iteration %d of %d",
+                                    Int(goal.currentIteration),
+                                    Int(goal.maxIterations)
+                                )
+                            )
                     }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        beginEditing(goal)
-                    } label: {
-                        Text(OrbitL10n.tr("Edit"))
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgSecondary)
-                            .padding(.horizontal, OrbitSpacing.md)
-                            .frame(height: 30)
-                            .background(palette.subtleFill, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 4)
-
-                    Text("#\(goal.currentIteration)/\(goal.maxIterations)")
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgMuted)
-                        .fixedSize()
                 }
             }
         }
         .padding(.horizontal, OrbitSpacing.md)
-        .padding(.vertical, OrbitSpacing.sm + 2)
+        .padding(.top, OrbitSpacing.md)
+        .padding(.bottom, showActions ? 6 : OrbitSpacing.md)
+    }
+
+    /// Visually `>=32pt` capsule with symmetric vertical padding centered inside a `>=44x44pt` hit target.
+    private func actionCapsuleButton(
+        title: String,
+        weight: Font.Weight,
+        foreground: Color,
+        background: Color,
+        isBusy: Bool,
+        isDisabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if isBusy {
+                    OrbitSpinnerRingView(color: foreground, size: 11)
+                }
+                Text(title)
+                    .font(OrbitTypography.meta(weight))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, OrbitSpacing.md)
+            .padding(.vertical, 6)
+            .frame(minHeight: 32)
+            .background(background, in: Capsule())
+            .opacity(isDisabled && !isBusy ? 0.55 : 1.0)
+            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GoalShelfPressStyle())
+        .disabled(isDisabled)
     }
 
     private func goalDetails(for goal: FfiGoalRunRecord) -> some View {
@@ -621,13 +779,13 @@ struct ComposerGoalShelfView: View {
             }
 
             if !goal.criteria.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(goal.criteria, id: \.id) { criterion in
-                        HStack(alignment: .top, spacing: 7) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(goal.criteria.enumerated()), id: \.offset) { _, criterion in
+                        HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.sm) {
                             Image(systemName: criterion.passed ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(criterion.passed ? palette.direct : palette.fgMuted)
-                                .padding(.top, 1.5)
+                                .accessibilityHidden(true)
 
                             Text(criterion.label)
                                 .font(OrbitTypography.meta(.regular))
@@ -636,6 +794,13 @@ struct ComposerGoalShelfView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(criterion.label)
+                        .accessibilityValue(
+                            criterion.passed
+                                ? OrbitL10n.tr("Completed")
+                                : OrbitL10n.tr("Pending")
+                        )
                     }
                 }
             }
@@ -650,11 +815,13 @@ struct ComposerGoalShelfView: View {
                     TextField(OrbitL10n.tr("Goal objective"), text: $editObjective, axis: .vertical)
                         .lineLimit(1...4)
                 }
+                .listRowBackground(palette.elevated)
 
                 Section(OrbitL10n.tr("Criteria (one per line)")) {
                     TextField(OrbitL10n.tr("Acceptance criteria…"), text: $editCriteriaText, axis: .vertical)
                         .lineLimit(3...8)
                 }
+                .listRowBackground(palette.elevated)
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
@@ -667,7 +834,7 @@ struct ComposerGoalShelfView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isSavingEdit ? OrbitL10n.tr("Saving…") : OrbitL10n.tr("Save")) {
-                        if let goal = activeSessionGoal {
+                        if let goal = cachedInput.goal ?? resolveCurrentSessionGoal() {
                             saveGoalEdits(goal)
                         }
                     }
@@ -681,36 +848,178 @@ struct ComposerGoalShelfView: View {
         .interactiveDismissDisabled(isSavingEdit)
     }
 
-    // MARK: - Actions & Reconciliation
+    // MARK: - Narrow Input Projection & Reconciliation
 
     private func currentNowMs() -> UInt64 {
         UInt64(max(0, Date().timeIntervalSince1970 * 1000))
     }
 
-    private func captureTailTurnSnapshot() -> OrbitGoalTailTurnSnapshot {
-        let turns = stageState.agentStage?.turns ?? []
-        let tailKey = turns.last?.key ?? ""
-        return OrbitGoalTailTurnSnapshot(
-            scopeKey: activeScopeKey,
-            tailTurnKey: tailKey,
-            totalTurnCount: turns.count
+    private func resolveDetailGoals(
+        hostId: String?,
+        detailsByHostId: [String: FfiHostDetail],
+        currentHostDetail: FfiHostDetail?
+    ) -> [FfiGoalRunRecord] {
+        if let hostId, !hostId.isEmpty {
+            if let cached = detailsByHostId[hostId] {
+                return cached.goalRuns
+            }
+            if currentHostDetail?.host.hostId == hostId {
+                return currentHostDetail?.goalRuns ?? []
+            }
+            return []
+        }
+        return currentHostDetail?.goalRuns ?? []
+    }
+
+    private func resolveCurrentSessionGoal() -> FfiGoalRunRecord? {
+        guard let aid = store.selectedAgentId, !aid.isEmpty else { return nil }
+        let detailGoals = resolveDetailGoals(
+            hostId: store.selectedHostId,
+            detailsByHostId: store.hostDetailsByHostId,
+            currentHostDetail: store.currentHostDetail
+        )
+        return OrbitGoalShelfModel.selectSessionGoalRun(
+            hostDetailGoals: detailGoals,
+            storeGoals: store.goalRuns,
+            agentId: aid
         )
     }
 
-    private func syncGoalShelf(newTurnStarted: Bool) {
-        let goal = activeSessionGoal
+    private func captureTailTurnSnapshot(
+        hostId: String?,
+        agentId: String?,
+        stage: FfiAgentStage?,
+        totalTurnCount: UInt32
+    ) -> OrbitGoalTailTurnSnapshot {
+        let hid = hostId ?? ""
+        let aid = agentId ?? ""
+        let scopeKey = "\(hid)::\(aid)"
+        let matchesScope: Bool = {
+            guard let stage else { return false }
+            if !stage.hostId.isEmpty && stage.hostId != hid { return false }
+            if let stageAgentId = stage.agent?.agentId, !stageAgentId.isEmpty, stageAgentId != aid {
+                return false
+            }
+            return true
+        }()
+        guard matchesScope, let stage else {
+            return OrbitGoalTailTurnSnapshot(scopeKey: scopeKey, tailTurnKey: "", totalTurnCount: 0)
+        }
+        let turns = stage.turns
+        let tailKey = turns.last?.key ?? ""
+        let resolvedCount = max(Int(totalTurnCount), turns.count)
+        return OrbitGoalTailTurnSnapshot(
+            scopeKey: scopeKey,
+            tailTurnKey: tailKey,
+            totalTurnCount: resolvedCount
+        )
+    }
+
+    private func handleScopeOrGoalUpdate(
+        hostId: String?,
+        agentId: String?,
+        goalRuns: [FfiGoalRunRecord],
+        detailsByHostId: [String: FfiHostDetail],
+        currentHostDetail: FfiHostDetail?,
+        dismissedIds: [String]
+    ) {
+        let nextScopeKey = "\(hostId ?? "")::\(agentId ?? "")"
+        let goal: FfiGoalRunRecord? = {
+            guard let aid = agentId, !aid.isEmpty else { return nil }
+            let detailGoals = resolveDetailGoals(
+                hostId: hostId,
+                detailsByHostId: detailsByHostId,
+                currentHostDetail: currentHostDetail
+            )
+            return OrbitGoalShelfModel.selectSessionGoalRun(
+                hostDetailGoals: detailGoals,
+                storeGoals: goalRuns,
+                agentId: aid
+            )
+        }()
+        // Evaluate explicit membership rather than dismissed count so capping at 64 entries
+        // never masks newly dismissed goals.
+        let isDismissed = goal.map { dismissedIds.contains($0.goalId) } ?? false
+        let nextInput = GoalShelfInput(
+            scopeKey: nextScopeKey,
+            goal: goal,
+            isDismissed: isDismissed
+        )
+
+        if hasSyncedOnce && nextScopeKey != cachedInput.scopeKey {
+            cancelAllTasks()
+            cancelEditing()
+            pendingControlAction = nil
+            isConfirmingStop = false
+            if shelfState != .empty {
+                shelfState = .empty
+            }
+            lastTailTurn = captureTailTurnSnapshot(
+                hostId: hostId,
+                agentId: agentId,
+                stage: store.stageState.agentStage,
+                totalTurnCount: store.stageState.totalTurnCount
+            )
+        } else if hasSyncedOnce && nextInput == cachedInput {
+            return
+        }
+
+        hasSyncedOnce = true
+        cachedInput = nextInput
+        syncGoalShelf(input: nextInput, hostId: hostId, agentId: agentId, newTurnStarted: false)
+    }
+
+    private func handleStageUpdate(stage: FfiAgentStage?, totalTurnCount: UInt32) {
+        let nextSnap = captureTailTurnSnapshot(
+            hostId: store.selectedHostId,
+            agentId: store.selectedAgentId,
+            stage: stage,
+            totalTurnCount: totalTurnCount
+        )
+        guard nextSnap != lastTailTurn else { return }
+        let appended = OrbitGoalShelfModel.detectNewTurnAppendedForScope(
+            prev: lastTailTurn,
+            scopeKey: nextSnap.scopeKey,
+            tailTurnKey: nextSnap.tailTurnKey,
+            totalTurnCount: nextSnap.totalTurnCount
+        )
+        lastTailTurn = nextSnap
+        if appended && shelfState.visibleGoal?.status == .succeeded {
+            syncGoalShelf(
+                input: cachedInput,
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                newTurnStarted: true
+            )
+        }
+    }
+
+    private func syncGoalShelf(
+        input: GoalShelfInput,
+        hostId: String?,
+        agentId: String?,
+        newTurnStarted: Bool
+    ) {
+        let goal = input.goal
         if isEditing && (
             goal == nil
                 || goal?.goalId != editGoalId
                 || goal?.status == .succeeded
-                || store.selectedHostId != editHostId
-                || store.selectedAgentId != editAgentId
+                || hostId != editHostId
+                || agentId != editAgentId
         ) {
             cancelEditing()
         }
 
+        if isConfirmingStop && (goal == nil || goal?.status == .succeeded || input.isDismissed) {
+            isConfirmingStop = false
+        }
+
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let dismissedSet = Set(composer.dismissedGoalIds)
+        let dismissedSet: Set<String> = {
+            guard input.isDismissed, let gid = goal?.goalId else { return [] }
+            return [gid]
+        }()
         let result = OrbitGoalShelfModel.reconcile(
             prev: shelfState,
             goal: goal,
@@ -718,12 +1027,31 @@ struct ComposerGoalShelfView: View {
             dismissedGoalIds: dismissedSet,
             newTurnStarted: newTurnStarted
         )
-        shelfState = result.state
+        if shelfState != result.state {
+            shelfState = result.state
+        }
         if let autoDismissId = result.autoDismissGoalId {
             cancelEditing()
-            composer.dismissGoalInShelf(autoDismissId)
+            isConfirmingStop = false
+            cachedInput = GoalShelfInput(
+                scopeKey: input.scopeKey,
+                goal: input.goal,
+                isDismissed: true
+            )
+            store.composerState.dismissGoalInShelf(autoDismissId)
         }
         scheduleAutoDismissIfNeeded(nowMs: nowMs)
+    }
+
+    private func cancelAllTasks() {
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+        controlGeneration &+= 1
+        controlTask?.cancel()
+        controlTask = nil
+        editGeneration &+= 1
+        saveEditTask?.cancel()
+        saveEditTask = nil
     }
 
     private func scheduleAutoDismissIfNeeded(nowMs: Int64) {
@@ -745,20 +1073,74 @@ struct ComposerGoalShelfView: View {
                 return
             }
             guard !Task.isCancelled, shelfState.visibleGoal?.goalId == capturedGoalId else { return }
-            syncGoalShelf(newTurnStarted: false)
+            syncGoalShelf(
+                input: cachedInput,
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                newTurnStarted: false
+            )
+        }
+    }
+
+    // MARK: - Actions
+
+    private func executeGoalControl(goal: FfiGoalRunRecord, action: FfiGoalControlAction) {
+        guard pendingControlAction == nil else { return }
+        guard let targetHostId = store.selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !targetHostId.isEmpty else {
+            return
+        }
+        let targetAgentId = store.selectedAgentId ?? ""
+        let targetGoalId = goal.goalId
+
+        controlGeneration &+= 1
+        let capturedGen = controlGeneration
+        pendingControlAction = action
+        OrbitHaptics.trigger(action == .cancel ? .action : .selection)
+
+        controlTask?.cancel()
+        controlTask = Task { @MainActor in
+            defer {
+                if controlGeneration == capturedGen {
+                    pendingControlAction = nil
+                }
+            }
+
+            let outcome = await store.runScopedCoreRpc(hostId: targetHostId) { core, hid in
+                try core.controlGoalRun(hostId: hid, goalId: targetGoalId, action: action)
+            }
+            guard !Task.isCancelled,
+                  controlGeneration == capturedGen,
+                  store.selectedHostId == targetHostId,
+                  store.selectedAgentId == targetAgentId else {
+                return
+            }
+
+            switch outcome {
+            case let .success(updated):
+                if let idx = store.goalRuns.firstIndex(where: { $0.goalId == updated.goalId }) {
+                    store.goalRuns[idx] = updated
+                } else {
+                    store.goalRuns.insert(updated, at: 0)
+                }
+                OrbitHaptics.trigger(.success)
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
         }
     }
 
     private func toggleExpanded() {
         let nextExpanded = !shelfState.expanded
-        store.hapticLight()
-        if reduceMotion {
+        OrbitHaptics.trigger(.light)
+        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
             shelfState.expanded = nextExpanded
-            if !nextExpanded { cancelEditing() }
-        } else {
-            withAnimation(OrbitMotion.ui) {
-                shelfState.expanded = nextExpanded
-                if !nextExpanded { cancelEditing() }
+            if !nextExpanded {
+                isConfirmingStop = false
+                cancelEditing()
             }
         }
         if nextExpanded {
@@ -773,14 +1155,26 @@ struct ComposerGoalShelfView: View {
         guard let goal = shelfState.visibleGoal else { return }
         autoDismissTask?.cancel()
         autoDismissTask = nil
+        controlGeneration &+= 1
+        controlTask?.cancel()
+        controlTask = nil
+        pendingControlAction = nil
+        isConfirmingStop = false
         cancelEditing()
-        composer.dismissGoalInShelf(goal.goalId)
+        cachedInput = GoalShelfInput(
+            scopeKey: cachedInput.scopeKey,
+            goal: cachedInput.goal,
+            isDismissed: true
+        )
+        store.composerState.dismissGoalInShelf(goal.goalId)
         shelfState = .empty
-        store.hapticLight()
+        OrbitHaptics.trigger(.light)
     }
 
     private func beginEditing(_ goal: FfiGoalRunRecord) {
         editGeneration &+= 1
+        saveEditTask?.cancel()
+        saveEditTask = nil
         editHostId = store.selectedHostId ?? ""
         editAgentId = store.selectedAgentId ?? ""
         editGoalId = goal.goalId
@@ -788,18 +1182,20 @@ struct ComposerGoalShelfView: View {
         editCriteriaText = goal.criteria.map(\.label).joined(separator: "\n")
         isEditing = true
         isSavingEdit = false
-        store.hapticLight()
+        OrbitHaptics.trigger(.light)
     }
 
     private func cancelEditing() {
         editGeneration &+= 1
-        isEditing = false
-        isSavingEdit = false
-        editHostId = ""
-        editAgentId = ""
-        editGoalId = ""
-        editObjective = ""
-        editCriteriaText = ""
+        saveEditTask?.cancel()
+        saveEditTask = nil
+        if isEditing { isEditing = false }
+        if isSavingEdit { isSavingEdit = false }
+        if !editHostId.isEmpty { editHostId = "" }
+        if !editAgentId.isEmpty { editAgentId = "" }
+        if !editGoalId.isEmpty { editGoalId = "" }
+        if !editObjective.isEmpty { editObjective = "" }
+        if !editCriteriaText.isEmpty { editCriteriaText = "" }
     }
 
     private func isEditingCurrentGoal(_ goal: FfiGoalRunRecord) -> Bool {
@@ -823,7 +1219,8 @@ struct ComposerGoalShelfView: View {
             .filter { !$0.isEmpty }
 
         isSavingEdit = true
-        Task { @MainActor in
+        saveEditTask?.cancel()
+        saveEditTask = Task { @MainActor in
             let outcome = await store.runScopedCoreRpc(hostId: targetHostId) { core, hid in
                 try core.updateGoalRun(
                     hostId: hid,
@@ -836,9 +1233,13 @@ struct ComposerGoalShelfView: View {
                     maxDurationSecs: nil
                 )
             }
-            guard gen == editGeneration,
+            guard !Task.isCancelled,
+                  gen == editGeneration,
                   store.selectedHostId == targetHostId,
                   store.selectedAgentId == targetAgentId else {
+                if gen == editGeneration {
+                    isSavingEdit = false
+                }
                 return
             }
             isSavingEdit = false
@@ -849,23 +1250,34 @@ struct ComposerGoalShelfView: View {
                 } else {
                     store.goalRuns.insert(updated, at: 0)
                 }
-                store.hapticSuccess()
+                OrbitHaptics.trigger(.success)
                 store.showToast(OrbitL10n.tr("Goal updated"))
                 cancelEditing()
             case .stale:
                 cancelEditing()
             case let .failure(msg):
-                store.hapticWarning()
+                OrbitHaptics.trigger(.warning)
                 store.showToast(msg, isWarning: true)
             }
         }
     }
 
-    private func goalHeaderAccessibilityLabel(goal: FfiGoalRunRecord, elapsedText: String) -> String {
+    private func goalHeaderAccessibilityLabel(goal: FfiGoalRunRecord) -> String {
         let status = statusLabel(for: goal.status)
         let counts = OrbitGoalShelfModel.countCriteria(goal)
+        let elapsedText = OrbitGoalShelfModel.formatDuration(
+            OrbitGoalShelfModel.resolveElapsedSecs(goal, nowMs: currentNowMs())
+        )
         if counts.total > 0 {
-            return "\(status): \(goal.objective), \(counts.passed) of \(counts.total), \(elapsedText)"
+            return "\(status): \(goal.objective), \(counts.passed) / \(counts.total), \(elapsedText)"
+        }
+        if goal.maxIterations > 0 {
+            let iter = OrbitL10n.fmt(
+                "Iteration %d of %d",
+                Int(goal.currentIteration),
+                Int(goal.maxIterations)
+            )
+            return "\(status): \(goal.objective), \(iter), \(elapsedText)"
         }
         return "\(status): \(goal.objective), \(elapsedText)"
     }

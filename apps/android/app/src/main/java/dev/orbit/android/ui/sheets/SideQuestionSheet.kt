@@ -3,67 +3,92 @@ package dev.orbit.android.ui.sheets
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.Reply
-import androidx.compose.material.icons.outlined.ArrowUpward
-import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.DeleteSweep
-import androidx.compose.material.icons.outlined.Forum
-import androidx.compose.material.icons.outlined.NorthEast
-import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.orbit.android.R
 import dev.orbit.android.ui.stage.MarkdownBlocks
-import dev.orbit.android.ui.theme.OrbitCopyIcon
+import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
+import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
+import dev.orbit.android.ui.theme.OrbitHapticTier
+import dev.orbit.android.ui.theme.OrbitLucideIcon
+import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitMenuActionRow
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import uniffi.orbit_ffi_uniffi.FfiRichBlock
 import uniffi.orbit_ffi_uniffi.parseMarkdownPreview
+
+private const val STREAMING_MARKDOWN_DEBOUNCE_MS = 56L
+
+private val SIDE_QUESTION_QUICK_PROMPTS = listOf(
+    "Summarize the current task state and next steps",
+    "Explain the latest error or failure concisely",
+    "What edge cases or regressions should we watch for?",
+    "Summarize the uncommitted git changes",
+)
 
 @Immutable
 data class SideQuestionStepItem(
@@ -104,22 +129,35 @@ fun SideQuestionSheet(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
+    val keyboardController = LocalSoftwareKeyboardController.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
     var promoteMenuExpanded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        onOpen()
+    val isStreaming = remember(entries) { entries.any { it.isStreaming } }
+    val entryKeys = remember(entries) {
+        assignStableUniqueKeys(entries) { entry -> "side_q:${entry.id}" }
+    }
+    val canSend = draft.trim().isNotEmpty() && !isStreaming
+
+    fun dismissSheet() {
+        promoteMenuExpanded = false
+        keyboardController?.hide()
+        onDismiss()
     }
 
-    val quickPrompts = remember {
-        listOf(
-            "Summarize the current task state and next steps",
-            "Explain the latest error or failure concisely",
-            "What edge cases or regressions should we watch for?",
-            "Summarize the uncommitted git changes",
-        )
+    fun submitDraft() {
+        val q = draft.trim()
+        if (q.isEmpty() || isStreaming) return
+        haptics.perform(OrbitHapticTier.ACTION)
+        keyboardController?.hide()
+        onDraftChange("")
+        onAsk(q)
+    }
+
+    LaunchedEffect(Unit) {
+        onOpen()
     }
 
     LaunchedEffect(entries.size) {
@@ -129,129 +167,97 @@ fun SideQuestionSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { dismissSheet() },
         sheetState = sheetState,
-        containerColor = colors.canvas,
+        containerColor = colors.groupedCanvas,
         contentColor = colors.fgPrimary,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.86f)
+                .navigationBarsPadding()
                 .imePadding()
-                .navigationBarsPadding(),
+                .fillMaxHeight(ORBIT_TOOL_SHEET_HEIGHT_FRACTION),
         ) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = OrbitSpacing.lg)
-                    .padding(bottom = OrbitSpacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Forum,
-                    contentDescription = null,
-                    tint = colors.fgPrimary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Side Question (/btw)",
-                    style = typography.title,
-                    color = colors.fgPrimary,
-                    modifier = Modifier.weight(1f),
-                )
-                if (entries.isNotEmpty()) {
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable { promoteMenuExpanded = true },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.NorthEast,
+            OrbitToolSheetHeader(
+                title = stringResource(R.string.nav_side_question),
+                leadingIconRes = OrbitLucideIcons.MessageCircleQuestion,
+                onClose = { dismissSheet() },
+                actions = {
+                    if (entries.isNotEmpty()) {
+                        Box {
+                            OrbitToolSheetIconButton(
+                                iconRes = OrbitLucideIcons.ArrowUpRight,
                                 contentDescription = "Promote to session",
+                                active = promoteMenuExpanded,
                                 tint = colors.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = promoteMenuExpanded,
-                            onDismissRequest = { promoteMenuExpanded = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Promote (Same Directory)") },
                                 onClick = {
-                                    promoteMenuExpanded = false
-                                    onPromoteToSession(false)
-                                    onDismiss()
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    promoteMenuExpanded = true
                                 },
                             )
-                            DropdownMenuItem(
-                                text = { Text("Promote (New Git Worktree)") },
-                                onClick = {
-                                    promoteMenuExpanded = false
-                                    onPromoteToSession(true)
-                                    onDismiss()
-                                },
-                            )
+                            OrbitCompactDropdownMenu(
+                                expanded = promoteMenuExpanded,
+                                onDismissRequest = { promoteMenuExpanded = false },
+                                width = 264.dp,
+                            ) {
+                                OrbitMenuActionRow(
+                                    title = "Promote (Same Directory)",
+                                    lucideIconRes = OrbitLucideIcons.Folder,
+                                    onClick = {
+                                        promoteMenuExpanded = false
+                                        keyboardController?.hide()
+                                        onPromoteToSession(false)
+                                        onDismiss()
+                                    },
+                                )
+                                OrbitMenuActionRow(
+                                    title = "Promote (New Git Worktree)",
+                                    lucideIconRes = OrbitLucideIcons.GitBranch,
+                                    onClick = {
+                                        promoteMenuExpanded = false
+                                        keyboardController?.hide()
+                                        onPromoteToSession(true)
+                                        onDismiss()
+                                    },
+                                )
+                            }
                         }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        OrbitToolSheetIconButton(
+                            iconRes = OrbitLucideIcons.Trash2,
+                            contentDescription = "Clear side questions",
+                            onClick = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
                                 onClear()
                             },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteSweep,
-                            contentDescription = "Clear side questions",
-                            tint = colors.fgSecondary,
-                            modifier = Modifier.size(18.dp),
                         )
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .clickable { onDismiss() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "Close",
-                        tint = colors.fgSecondary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
-
-            HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
+                },
+            )
 
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(OrbitSpacing.lg),
+                contentPadding = PaddingValues(
+                    start = OrbitSpacing.lg,
+                    end = OrbitSpacing.lg,
+                    top = OrbitSpacing.md,
+                    bottom = OrbitSpacing.lg,
+                ),
                 verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
             ) {
                 if (entries.isEmpty()) {
-                    item(key = "side_q_empty") {
+                    item(key = "side_q_empty", contentType = "empty") {
                         Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md)) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
                                     text = "Ask without interrupting",
                                     style = typography.bodySemiBold,
                                     color = colors.fgPrimary,
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 Text(
                                     text = "Side thread with full session context. Inspects code and runs checks without polluting or blocking your main agent run.",
@@ -260,66 +266,81 @@ fun SideQuestionSheet(
                                 )
                             }
 
-                            Text(
-                                text = "Quick Prompts",
-                                style = typography.metaMedium,
-                                color = colors.fgMuted,
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OrbitToolSheetSectionHeader(title = "Quick Prompts")
 
-                            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
-                                quickPrompts.forEach { prompt ->
-                                    val shape = RoundedCornerShape(12.dp)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(shape)
-                                            .background(colors.elevated, shape)
-                                            .border(OrbitSpacing.hairline, colors.hairline, shape)
-                                            .clickable {
-                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                onAsk(prompt)
-                                            }
-                                            .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = colors.fgSecondary,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Text(
-                                            text = prompt,
-                                            style = typography.subhead,
-                                            color = colors.fgPrimary,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        Icon(
-                                            imageVector = Icons.Outlined.NorthEast,
-                                            contentDescription = null,
-                                            tint = colors.fgMuted,
-                                            modifier = Modifier.size(14.dp),
-                                        )
+                                // 12.dp horizontal padding + 16.dp icon + 8.dp spacing = 36.dp
+                                OrbitGroupedInsetCard(contentPadding = PaddingValues(0.dp)) {
+                                    SIDE_QUESTION_QUICK_PROMPTS.forEachIndexed { idx, prompt ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = OrbitSpacing.touchTarget)
+                                                .clickable(role = Role.Button) {
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    keyboardController?.hide()
+                                                    onAsk(prompt)
+                                                }
+                                                .padding(horizontal = OrbitSpacing.md, vertical = 12.dp),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            OrbitLucideIcon(
+                                                iconRes = OrbitLucideIcons.Sparkles,
+                                                contentDescription = null,
+                                                tint = colors.fgSecondary,
+                                                size = OrbitSpacing.iconSm,
+                                                modifier = Modifier.padding(top = 1.dp),
+                                            )
+                                            Text(
+                                                text = prompt,
+                                                style = typography.subhead,
+                                                color = colors.fgPrimary,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            OrbitLucideIcon(
+                                                iconRes = OrbitLucideIcons.ArrowUpRight,
+                                                contentDescription = null,
+                                                tint = colors.fgMuted,
+                                                size = 14.dp,
+                                                modifier = Modifier.padding(top = 2.dp),
+                                            )
+                                        }
+                                        if (idx < SIDE_QUESTION_QUICK_PROMPTS.lastIndex) {
+                                            HorizontalDivider(
+                                                modifier = Modifier.padding(start = 36.dp),
+                                                thickness = OrbitSpacing.hairline,
+                                                color = colors.hairline,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 } else {
-                    items(entries, key = { it.id }) { entry ->
+                    itemsIndexed(
+                        items = entries,
+                        key = { idx, _ -> entryKeys[idx] },
+                        contentType = { _, _ -> "entry" },
+                    ) { _, entry ->
                         SideQuestionCard(
                             entry = entry,
                             onCopy = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText("side_question_answer", entry.answer))
+                                haptics.perform(OrbitHapticTier.SELECTION)
                                 onCopiedAnswer()
                             },
                             onPromote = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                keyboardController?.hide()
                                 onPromoteToComposer(entry)
                                 onDismiss()
                             },
                             onPromoteToSession = {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                keyboardController?.hide()
                                 onPromoteToSession(false)
                                 onDismiss()
                             },
@@ -331,30 +352,33 @@ fun SideQuestionSheet(
             HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
 
             // Input bar
-            val isStreaming = entries.any { it.isStreaming }
-            val canSend = draft.trim().isNotEmpty() && !isStreaming
+            val inputPlaceholder = "Ask a read-only side question…"
+            val inputShape = RoundedCornerShape(22.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(colors.canvas)
-                    .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.sm),
+                    .background(colors.groupedCanvas)
+                    .padding(start = OrbitSpacing.lg, end = OrbitSpacing.md, top = OrbitSpacing.sm, bottom = OrbitSpacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             ) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 40.dp, max = 108.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(colors.subtleFill)
-                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                        .heightIn(min = 44.dp)
+                        .clip(inputShape)
+                        .background(colors.elevated, inputShape)
+                        .border(OrbitSpacing.hairline, colors.borderDefault, inputShape)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     if (draft.isEmpty()) {
                         Text(
-                            text = "Ask a read-only side question…",
+                            text = inputPlaceholder,
                             style = typography.body,
                             color = colors.fgMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     BasicTextField(
@@ -363,50 +387,51 @@ fun SideQuestionSheet(
                         textStyle = typography.body.copy(color = colors.fgPrimary),
                         cursorBrush = SolidColor(colors.primary),
                         maxLines = 4,
-                        modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { submitDraft() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics {
+                                contentDescription = inputPlaceholder
+                            },
                     )
                 }
 
                 if (isStreaming) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtleFill)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onCancel()
-                            },
-                        contentAlignment = Alignment.Center,
+                    FilledTonalIconButton(
+                        onClick = {
+                            haptics.perform(OrbitHapticTier.WARNING)
+                            keyboardController?.hide()
+                            onCancel()
+                        },
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = colors.dangerBg,
+                            contentColor = colors.dangerRemoved,
+                        ),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(11.dp)
-                                .clip(RoundedCornerShape(2.5.dp))
-                                .background(colors.dangerRemoved),
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Square,
+                            contentDescription = stringResource(R.string.composer_delivery_stop_only),
+                            size = 13.dp,
                         )
                     }
                 } else {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(if (canSend) colors.primary else colors.subtleFill)
-                            .clickable(enabled = canSend) {
-                                val q = draft.trim()
-                                if (q.isNotEmpty()) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onDraftChange("")
-                                    onAsk(q)
-                                }
-                            },
-                        contentAlignment = Alignment.Center,
+                    FilledTonalIconButton(
+                        onClick = { submitDraft() },
+                        enabled = canSend,
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
+                            disabledContainerColor = colors.tonalContainer,
+                            disabledContentColor = colors.fgMuted,
+                        ),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.ArrowUpward,
-                            contentDescription = "Ask side question",
-                            tint = if (canSend) colors.onPrimary else colors.fgMuted,
-                            modifier = Modifier.size(18.dp),
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.ArrowUp,
+                            contentDescription = stringResource(R.string.composer_send),
+                            size = 18.dp,
                         )
                     }
                 }
@@ -415,6 +440,7 @@ fun SideQuestionSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SideQuestionCard(
     entry: SideQuestionEntry,
@@ -424,208 +450,259 @@ private fun SideQuestionCard(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val cardShape = RoundedCornerShape(14.dp)
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(cardShape)
-            .background(colors.elevated, cardShape)
-            .border(OrbitSpacing.hairline, colors.hairline, cardShape)
-            .padding(OrbitSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-    ) {
-        Row(
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(colors.subtleFill),
-                contentAlignment = Alignment.Center,
+    OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
+        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(text = "Q", style = typography.metaSemiBold, color = colors.fgPrimary)
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
+                        .clip(CircleShape)
+                        .background(colors.subtleFill, CircleShape)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                        .clearAndSetSemantics {},
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Q",
+                        style = typography.metaSemiBold,
+                        color = colors.fgPrimary,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    text = entry.question,
+                    style = typography.subheadSemiBold,
+                    color = colors.fgPrimary,
+                    modifier = Modifier.weight(1f),
+                )
             }
-            Text(
-                text = entry.question,
-                style = typography.subheadSemiBold,
-                color = colors.fgPrimary,
-                modifier = Modifier.weight(1f),
-            )
-        }
 
-        HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
+            HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
 
-        if (entry.steps.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                entry.steps.forEach { step ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (step.status == "running") {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(10.dp),
-                                strokeWidth = 1.5.dp,
-                                color = colors.fgSecondary,
-                            )
-                        } else if (step.status == "failed") {
-                            Icon(
-                                imageVector = Icons.Outlined.WarningAmber,
-                                contentDescription = null,
-                                tint = colors.dangerRemoved,
-                                modifier = Modifier.size(12.dp),
-                            )
-                        } else {
+            if (entry.steps.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    entry.steps.forEach { step ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            when (step.status) {
+                                "running" -> CircularProgressIndicator(
+                                    modifier = Modifier.size(10.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = colors.fgSecondary,
+                                )
+                                "failed" -> OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.TriangleAlert,
+                                    contentDescription = null,
+                                    tint = colors.dangerRemoved,
+                                    size = 12.dp,
+                                )
+                                else -> Text(
+                                    text = if (step.status == "blocked") "!" else "·",
+                                    style = typography.metaSemiBold,
+                                    color = if (step.status == "blocked") colors.dangerRemoved else colors.fgMuted,
+                                )
+                            }
                             Text(
-                                text = if (step.status == "blocked") "!" else "·",
-                                style = typography.metaSemiBold,
-                                color = if (step.status == "blocked") colors.dangerRemoved else colors.fgMuted,
+                                text = step.label,
+                                style = typography.meta,
+                                color = colors.fgSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(
-                            text = step.label,
-                            style = typography.meta,
-                            color = colors.fgSecondary,
-                            maxLines = 1,
-                        )
                     }
                 }
             }
-        }
 
-        when {
-            !entry.error.isNullOrBlank() -> {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.WarningAmber,
-                        contentDescription = null,
-                        tint = colors.dangerRemoved,
-                        modifier = Modifier
-                            .padding(top = 1.dp)
-                            .size(15.dp),
-                    )
-                    Text(
-                        text = entry.error,
-                        style = typography.meta,
-                        color = colors.dangerRemoved,
-                    )
-                }
-            }
-            entry.answer.isEmpty() && entry.isStreaming -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(vertical = 4.dp),
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(13.dp),
-                        strokeWidth = 1.8.dp,
-                        color = colors.fgSecondary,
-                    )
-                    Text(text = "Thinking…", style = typography.meta, color = colors.fgMuted)
-                }
-            }
-            else -> {
-                val parsed = remember(entry.answer, entry.isStreaming) {
-                    runCatching { parseMarkdownPreview(entry.answer, entry.isStreaming) }
-                        .getOrDefault(emptyList())
-                }
-                MarkdownBlocks(
-                    blocks = parsed,
-                    fallbackText = entry.answer,
-                )
-                if (entry.isStreaming) {
+            when {
+                !entry.error.isNullOrBlank() -> {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.TriangleAlert,
+                            contentDescription = null,
+                            tint = colors.dangerRemoved,
+                            size = 15.dp,
+                            modifier = Modifier.padding(top = 1.dp),
+                        )
+                        Text(
+                            text = entry.error,
+                            style = typography.meta,
+                            color = colors.dangerRemoved,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                entry.answer.isEmpty() && entry.isStreaming -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    ) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(11.dp),
-                            strokeWidth = 1.6.dp,
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = colors.fgSecondary,
+                        )
+                        Text(
+                            text = stringResource(R.string.stage_w1_thinking_active),
+                            style = typography.meta,
                             color = colors.fgMuted,
                         )
-                        Text(text = "Streaming…", style = typography.meta, color = colors.fgMuted)
+                    }
+                }
+                else -> {
+                    var lastParsedAtMs by remember(entry.id) { mutableLongStateOf(0L) }
+                    val parsed by produceState<List<FfiRichBlock>>(
+                        initialValue = emptyList(),
+                        key1 = entry.answer,
+                        key2 = entry.isStreaming,
+                    ) {
+                        if (entry.answer.isEmpty()) {
+                            value = emptyList()
+                            lastParsedAtMs = 0L
+                            return@produceState
+                        }
+                        if (entry.isStreaming) {
+                            val elapsed = SystemClock.elapsedRealtime() - lastParsedAtMs
+                            val waitMs = STREAMING_MARKDOWN_DEBOUNCE_MS - elapsed
+                            if (waitMs > 0L) {
+                                delay(waitMs)
+                            }
+                        }
+                        value = withContext(Dispatchers.Default) {
+                            runCatching { parseMarkdownPreview(entry.answer, entry.isStreaming) }
+                                .getOrDefault(emptyList())
+                        }
+                        lastParsedAtMs = SystemClock.elapsedRealtime()
+                    }
+                    MarkdownBlocks(
+                        blocks = parsed,
+                        fallbackText = entry.answer,
+                        cacheKeyPrefix = "side_q:${entry.id}",
+                        isStreaming = entry.isStreaming,
+                    )
+                    if (entry.isStreaming) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(11.dp),
+                                strokeWidth = 1.6.dp,
+                                color = colors.fgMuted,
+                            )
+                            Text(
+                                text = "Streaming…",
+                                style = typography.meta,
+                                color = colors.fgMuted,
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        if (entry.writeBlocks.isNotEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.subtleFill)
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+            if (entry.writeBlocks.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.subtleFill)
+                        .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = entry.writeBlocks.joinToString(" · "),
+                        style = typography.meta,
+                        color = colors.fgSecondary,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = onPromoteToSession)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Text(
+                            text = "Promote to Session to Edit",
+                            style = typography.metaSemiBold,
+                            color = colors.primary,
+                        )
+                    }
+                }
+            }
+
+            if (entry.isCancelled) {
                 Text(
-                    text = entry.writeBlocks.joinToString(" · "),
+                    text = stringResource(R.string.wave1_shell_sidebar_status_stopped),
                     style = typography.meta,
-                    color = colors.fgSecondary,
-                )
-                Text(
-                    text = "Promote to Session to Edit",
-                    style = typography.metaSemiBold,
-                    color = colors.primary,
-                    modifier = Modifier.clickable(onClick = onPromoteToSession),
+                    color = colors.fgMuted,
                 )
             }
-        }
 
-        if (entry.isCancelled) {
-            Text(text = "Stopped", style = typography.meta, color = colors.fgMuted)
-        }
-
-        if (!entry.isStreaming && entry.answer.isNotBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onCopy)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+            if (!entry.isStreaming && entry.answer.isNotBlank()) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(
-                        imageVector = OrbitCopyIcon,
-                        contentDescription = null,
-                        tint = colors.fgSecondary,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(text = "Copy", style = typography.metaMedium, color = colors.fgSecondary)
-                }
+                    Row(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = onCopy)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Copy,
+                            contentDescription = null,
+                            tint = colors.fgSecondary,
+                            size = 13.dp,
+                        )
+                        Text(
+                            text = stringResource(R.string.nav_copy),
+                            style = typography.metaMedium,
+                            color = colors.fgSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
 
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onPromote)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.Reply,
-                        contentDescription = null,
-                        tint = colors.primary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(text = "Send to Main Chat", style = typography.metaSemiBold, color = colors.primary)
+                    Row(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = onPromote)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.CornerDownRight,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            size = 14.dp,
+                        )
+                        Text(
+                            text = "Send to Main Chat",
+                            style = typography.metaSemiBold,
+                            color = colors.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-
-                Spacer(modifier = Modifier.weight(1f))
             }
         }
     }

@@ -1,70 +1,71 @@
+import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 
 export const DIAGRAM_SVG_CACHE_MAX_ENTRIES: number = 48;
 export const DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET: number = 8;
+export const DIAGRAM_SVG_CACHE_MAX_FILE_BYTES: number = 2 * 1024 * 1024;
+export const DIAGRAM_SVG_CACHE_MAX_TOTAL_BYTES: number = 16 * 1024 * 1024;
+
+let sharedUtf8Encoder: util.TextEncoder | null = null;
 
 function utf8BytesOf(input: string): Uint8Array {
-  const out: number[] = [];
-  for (let i = 0; i < input.length; i++) {
-    let code = input.charCodeAt(i);
-    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < input.length) {
-      const next = input.charCodeAt(i + 1);
-      if (next >= 0xDC00 && next <= 0xDFFF) {
-        code = ((code - 0xD800) << 10) + (next - 0xDC00) + 0x10000;
-        i += 1;
-      }
-    }
-    if (code < 0x80) {
-      out.push(code);
-    } else if (code < 0x800) {
-      out.push(0xC0 | (code >> 6));
-      out.push(0x80 | (code & 0x3F));
-    } else if (code < 0x10000) {
-      out.push(0xE0 | (code >> 12));
-      out.push(0x80 | ((code >> 6) & 0x3F));
-      out.push(0x80 | (code & 0x3F));
-    } else {
-      out.push(0xF0 | (code >> 18));
-      out.push(0x80 | ((code >> 12) & 0x3F));
-      out.push(0x80 | ((code >> 6) & 0x3F));
-      out.push(0x80 | (code & 0x3F));
-    }
+  if (input.length === 0) {
+    return new Uint8Array(0);
   }
-  const bytes = new Uint8Array(out.length);
-  for (let i = 0; i < out.length; i++) {
-    bytes[i] = out[i];
+  if (sharedUtf8Encoder === null) {
+    sharedUtf8Encoder = new util.TextEncoder();
   }
-  return bytes;
+  return sharedUtf8Encoder.encodeInto(input);
 }
 
 function rotl32(x: number, n: number): number {
   return ((x << n) | (x >>> (32 - n))) >>> 0;
 }
 
-/**
- * Pure-ArkTS SHA-1 hex digest used to key on-disk diagram SVG files
- * (`sha1(svg + theme)`). Deterministic and testable in both runtime & Hypium.
- */
-export function computeSha1Hex(input: string): string {
-  const data = utf8BytesOf(input);
-  const bitLen = data.length * 8;
-  const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
-  const buf = new Uint8Array(paddedLen);
-  for (let i = 0; i < data.length; i++) {
-    buf[i] = data[i];
+function readPaddedSha1Byte(
+  primary: Uint8Array,
+  suffix: Uint8Array | undefined,
+  totalLen: number,
+  paddedLen: number,
+  highBits: number,
+  lowBits: number,
+  idx: number
+): number {
+  const primaryLen = primary.byteLength;
+  if (idx < primaryLen) {
+    return primary[idx];
   }
-  buf[data.length] = 0x80;
+  if (suffix !== undefined) {
+    if (idx === primaryLen) {
+      return 0;
+    }
+    const sIdx = idx - primaryLen - 1;
+    if (sIdx < suffix.byteLength) {
+      return suffix[sIdx];
+    }
+  }
+  if (idx === totalLen) {
+    return 0x80;
+  }
+  const tailStart = paddedLen - 8;
+  if (idx >= tailStart) {
+    const shift = (7 - (idx - tailStart)) * 8;
+    if (shift >= 32) {
+      return (highBits >>> (shift - 32)) & 0xFF;
+    }
+    return (lowBits >>> shift) & 0xFF;
+  }
+  return 0;
+}
+
+function computeSha1HexFromBytes(primary: Uint8Array, suffix?: Uint8Array): string {
+  const primaryLen = primary.byteLength;
+  const totalLen = suffix !== undefined ? primaryLen + 1 + suffix.byteLength : primaryLen;
+  const bitLen = totalLen * 8;
+  const paddedLen = Math.ceil((totalLen + 9) / 64) * 64;
   const highBits = Math.floor(bitLen / 4294967296);
   const lowBits = bitLen >>> 0;
-  buf[paddedLen - 8] = (highBits >>> 24) & 0xFF;
-  buf[paddedLen - 7] = (highBits >>> 16) & 0xFF;
-  buf[paddedLen - 6] = (highBits >>> 8) & 0xFF;
-  buf[paddedLen - 5] = highBits & 0xFF;
-  buf[paddedLen - 4] = (lowBits >>> 24) & 0xFF;
-  buf[paddedLen - 3] = (lowBits >>> 16) & 0xFF;
-  buf[paddedLen - 2] = (lowBits >>> 8) & 0xFF;
-  buf[paddedLen - 1] = lowBits & 0xFF;
 
   let h0: number = 0x67452301;
   let h1: number = 0xEFCDAB89;
@@ -74,14 +75,25 @@ export function computeSha1Hex(input: string): string {
   const w = new Uint32Array(80);
 
   for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i++) {
-      const idx = offset + i * 4;
-      w[i] = (
-        ((buf[idx] << 24) |
-          (buf[idx + 1] << 16) |
-          (buf[idx + 2] << 8) |
-          buf[idx + 3]) >>> 0
-      );
+    if (offset + 64 <= primaryLen) {
+      for (let i = 0; i < 16; i++) {
+        const idx = offset + i * 4;
+        w[i] = (
+          ((primary[idx] << 24) |
+            (primary[idx + 1] << 16) |
+            (primary[idx + 2] << 8) |
+            primary[idx + 3]) >>> 0
+        );
+      }
+    } else {
+      for (let i = 0; i < 16; i++) {
+        const idx = offset + i * 4;
+        const b0 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx);
+        const b1 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx + 1);
+        const b2 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx + 2);
+        const b3 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx + 3);
+        w[i] = (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0);
+      }
     }
     for (let i = 16; i < 80; i++) {
       w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
@@ -133,8 +145,16 @@ export function computeSha1Hex(input: string): string {
   );
 }
 
+/**
+ * Pure-ArkTS SHA-1 hex digest used to key on-disk diagram SVG files
+ * (`sha1(svg + theme)`). Deterministic and testable in both runtime & Hypium.
+ */
+export function computeSha1Hex(input: string): string {
+  return computeSha1HexFromBytes(utf8BytesOf(input));
+}
+
 export function diagramSvgCacheKey(svg: string, theme: string): string {
-  return computeSha1Hex(`${svg}\u0000${theme}`);
+  return computeSha1HexFromBytes(utf8BytesOf(svg), utf8BytesOf(theme));
 }
 
 export interface DiagramCacheEntry {
@@ -166,6 +186,15 @@ export class DiagramCacheLru {
     return out;
   }
 
+  public peek(key: string): string | null {
+    const hit = this.map.get(key);
+    return hit !== undefined ? hit : null;
+  }
+
+  public isMostRecent(key: string): boolean {
+    return this.order.length > 0 && this.order[this.order.length - 1] === key;
+  }
+
   public get(key: string): string | null {
     const hit = this.map.get(key);
     if (hit === undefined) {
@@ -173,6 +202,19 @@ export class DiagramCacheLru {
     }
     this.promoteKey(key);
     return hit;
+  }
+
+  public evictOldest(): DiagramCacheEntry | null {
+    const oldestKey = this.order.shift();
+    if (oldestKey === undefined) {
+      return null;
+    }
+    const oldPath = this.map.get(oldestKey);
+    this.map.delete(oldestKey);
+    if (oldPath === undefined) {
+      return null;
+    }
+    return { key: oldestKey, filePath: oldPath };
   }
 
   public put(key: string, filePath: string): DiagramCacheEntry[] {
@@ -314,17 +356,23 @@ const DIAGRAM_INDEX_RETRY_BASE_MS: number = 500;
 const DIAGRAM_INDEX_RETRY_MAX_MS: number = 10_000;
 const DIAGRAM_WRITE_CHUNK_BYTES: number = 64 * 1024;
 
-async function writeAllUtf8BytesAsync(fd: number, text: string): Promise<void> {
-  const bytes = utf8BytesOf(text);
+async function writeAllBytesAsync(fd: number, bytes: Uint8Array): Promise<void> {
   const totalBytes = bytes.byteLength;
   let writtenTotal = 0;
+  const canPassWholeBuffer =
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    totalBytes <= DIAGRAM_WRITE_CHUNK_BYTES;
   while (writtenTotal < totalBytes) {
     const remaining = totalBytes - writtenTotal;
     const chunkLen = Math.min(remaining, DIAGRAM_WRITE_CHUNK_BYTES);
-    const chunk = bytes.buffer.slice(
-      bytes.byteOffset + writtenTotal,
-      bytes.byteOffset + writtenTotal + chunkLen
-    );
+    const chunk: ArrayBuffer = (canPassWholeBuffer && writtenTotal === 0)
+      ? (bytes.buffer as ArrayBuffer)
+      : (bytes.buffer.slice(
+          bytes.byteOffset + writtenTotal,
+          bytes.byteOffset + writtenTotal + chunkLen
+        ) as ArrayBuffer);
     let written = 0;
     try {
       written = await fileIo.write(fd, chunk);
@@ -343,47 +391,25 @@ async function writeAllUtf8BytesAsync(fd: number, text: string): Promise<void> {
   }
 }
 
-function writeAllUtf8BytesSync(fd: number, text: string): void {
-  const bytes = utf8BytesOf(text);
-  const totalBytes = bytes.byteLength;
-  let writtenTotal = 0;
-  while (writtenTotal < totalBytes) {
-    const remaining = totalBytes - writtenTotal;
-    const chunkLen = Math.min(remaining, DIAGRAM_WRITE_CHUNK_BYTES);
-    const chunk = bytes.buffer.slice(
-      bytes.byteOffset + writtenTotal,
-      bytes.byteOffset + writtenTotal + chunkLen
-    );
-    let written = 0;
-    try {
-      written = fileIo.writeSync(fd, chunk);
-    } catch (err) {
-      throw err as Error;
-    }
-    if (
-      typeof written !== 'number' ||
-      !Number.isFinite(written) ||
-      written <= 0 ||
-      written > chunkLen
-    ) {
-      throw new Error(`Short write: wrote ${writtenTotal}/${totalBytes} bytes`);
-    }
-    writtenTotal += written;
-  }
-}
-
 /**
  * Persistent on-disk SVG cache backing `DiagramBlockView` (`<cacheDir>/diagrams/<sha1>.svg`
  * + `<cacheDir>/diagrams/index.json`).
- * Enforces `<= 48` files (and `<= 8` under memory pressure) across cold restarts, uses atomic
- * tmp+rename full-byte writes tracked in `inFlightTmpNames`, and coalesces async `index.json`
- * persistence with failure retry preservation and shared in-flight flush promises (R3-09 / Nit 2).
+ * Enforces `<= 48` files (and `<= 8` under memory pressure) plus byte budgets across cold restarts,
+ * coalesces concurrent writes per content hash, uses atomic tmp+rename full-byte writes tracked in
+ * `inFlightTmpNames`, and coalesces async `index.json` persistence with failure retry preservation
+ * and sync-throw-safe in-flight flush guards.
  */
 export class OrbitDiagramSvgCache {
   private static instance: OrbitDiagramSvgCache | null = null;
   private readonly lru: DiagramCacheLru = new DiagramCacheLru(DIAGRAM_SVG_CACHE_MAX_ENTRIES);
   private readonly inFlightTmpNames: Set<string> = new Set<string>();
+  private readonly inFlightWrites: Map<string, Promise<string | null>> =
+    new Map<string, Promise<string | null>>();
+  private readonly entrySizes: Map<string, number> = new Map<string, number>();
+  private totalCachedBytes: number = 0;
   private diagramsDir: string = '';
+  private dirReady: boolean = false;
+  private trimEpoch: number = 0;
   private writeCounter: number = 0;
   private indexDirty: boolean = false;
   private indexWriteEpoch: number = 0;
@@ -405,93 +431,124 @@ export class OrbitDiagramSvgCache {
     }
     const normalized = trimmed.endsWith('/') ? trimmed.substring(0, trimmed.length - 1) : trimmed;
     this.diagramsDir = `${normalized}/diagrams`;
+    this.dirReady = false;
     this.ensureDirExists(this.diagramsDir);
     this.reconcileDirectoryWithLimit(DIAGRAM_SVG_CACHE_MAX_ENTRIES);
+  }
+
+  public hasCachedFile(path: string): boolean {
+    if (path.length === 0) {
+      return false;
+    }
+    return this.fileExists(path);
+  }
+
+  public async hasCachedFileAsync(path: string): Promise<boolean> {
+    if (path.length === 0) {
+      return false;
+    }
+    return await this.fileExistsAsync(path);
   }
 
   public async getOrWriteSvgFileAsync(svg: string, theme: string): Promise<string | null> {
     if (svg.trim().length === 0 || this.diagramsDir.length === 0) {
       return null;
     }
-    this.ensureDirExists(this.diagramsDir);
-    const hash = diagramSvgCacheKey(svg, theme);
-    const cachedPath = this.lru.get(hash);
-    if (cachedPath !== null && this.fileExists(cachedPath)) {
-      this.schedulePersistIndexAsync();
-      return cachedPath;
-    }
-    const targetPath = `${this.diagramsDir}/${hash}.svg`;
-    this.writeCounter += 1;
-    const tmpName = `${hash}.svg.tmp.${this.writeCounter}`;
-    const tmpPath = `${this.diagramsDir}/${tmpName}`;
-    this.inFlightTmpNames.add(tmpName);
-    try {
-      const fd = await fileIo.open(
-        tmpPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+    const svgBytes = utf8BytesOf(svg);
+    if (svgBytes.byteLength > DIAGRAM_SVG_CACHE_MAX_FILE_BYTES) {
+      orbitLogWarn(
+        'OrbitDiagramSvgCache',
+        `Bypassed caching oversized SVG (${svgBytes.byteLength} bytes > ${DIAGRAM_SVG_CACHE_MAX_FILE_BYTES})`
       );
-      try {
-        await writeAllUtf8BytesAsync(fd.fd, svg);
-      } finally {
-        await fileIo.close(fd.fd);
-      }
-      await fileIo.rename(tmpPath, targetPath);
-      const evicted = this.lru.put(hash, targetPath);
-      this.unlinkEntries(evicted);
-      this.schedulePersistIndexAsync();
-      return targetPath;
-    } catch (err) {
-      this.tryUnlink(tmpPath);
-      orbitLogWarn('OrbitDiagramSvgCache', 'Failed to async-write SVG cache file', err as Object);
       return null;
-    } finally {
-      this.inFlightTmpNames.delete(tmpName);
     }
-  }
+    const hash = computeSha1HexFromBytes(svgBytes, utf8BytesOf(theme));
+    const peekedPath = this.lru.peek(hash);
+    if (peekedPath !== null) {
+      if (await this.fileExistsAsync(peekedPath)) {
+        if (!this.lru.isMostRecent(hash)) {
+          this.lru.get(hash);
+          this.schedulePersistIndexAsync();
+        }
+        return peekedPath;
+      }
+      this.lru.remove(hash);
+      this.forgetEntrySize(hash);
+    }
 
-  public getOrWriteSvgFile(svg: string, theme: string): string | null {
-    if (svg.trim().length === 0 || this.diagramsDir.length === 0) {
-      return null;
+    const existingWrite = this.inFlightWrites.get(hash);
+    if (existingWrite !== undefined) {
+      return await existingWrite;
     }
-    this.ensureDirExists(this.diagramsDir);
-    const hash = diagramSvgCacheKey(svg, theme);
-    const cachedPath = this.lru.get(hash);
-    if (cachedPath !== null && this.fileExists(cachedPath)) {
-      this.schedulePersistIndexAsync();
-      return cachedPath;
-    }
+
+    const startTrimEpoch = this.trimEpoch;
     const targetPath = `${this.diagramsDir}/${hash}.svg`;
     this.writeCounter += 1;
     const tmpName = `${hash}.svg.tmp.${this.writeCounter}`;
     const tmpPath = `${this.diagramsDir}/${tmpName}`;
     this.inFlightTmpNames.add(tmpName);
-    try {
-      const fd = fileIo.openSync(
-        tmpPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
-      );
+
+    let finished = false;
+    let writeTask: Promise<string | null> | null = null;
+    writeTask = (async (): Promise<string | null> => {
       try {
-        writeAllUtf8BytesSync(fd.fd, svg);
+        await this.ensureDirExistsAsync(this.diagramsDir);
+        const fd = await fileIo.open(
+          tmpPath,
+          fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+        );
+        try {
+          await writeAllBytesAsync(fd.fd, svgBytes);
+        } finally {
+          await fileIo.close(fd.fd);
+        }
+        await fileIo.rename(tmpPath, targetPath);
+        const evicted = this.lru.put(hash, targetPath);
+        this.recordEntrySize(hash, svgBytes.byteLength);
+        this.forgetEvictedSizes(evicted);
+        while (this.totalCachedBytes > DIAGRAM_SVG_CACHE_MAX_TOTAL_BYTES && this.lru.size() > 1) {
+          const extra = this.lru.evictOldest();
+          if (extra === null) {
+            break;
+          }
+          this.forgetEntrySize(extra.key);
+          evicted.push(extra);
+        }
+        if (this.trimEpoch !== startTrimEpoch) {
+          const trimmed = this.lru.trimTo(DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET);
+          this.forgetEvictedSizes(trimmed);
+          for (let i = 0; i < trimmed.length; i++) {
+            evicted.push(trimmed[i]);
+          }
+        }
+        if (evicted.length > 0) {
+          void this.unlinkEntriesAsync(evicted);
+        }
+        this.schedulePersistIndexAsync();
+        return targetPath;
+      } catch (err) {
+        await this.tryUnlinkAsync(tmpPath);
+        orbitLogWarn('OrbitDiagramSvgCache', 'Failed to async-write SVG cache file', err as Object);
+        return null;
       } finally {
-        fileIo.closeSync(fd.fd);
+        finished = true;
+        this.inFlightTmpNames.delete(tmpName);
+        if (writeTask !== null && this.inFlightWrites.get(hash) === writeTask) {
+          this.inFlightWrites.delete(hash);
+        }
       }
-      fileIo.renameSync(tmpPath, targetPath);
-      const evicted = this.lru.put(hash, targetPath);
-      this.unlinkEntries(evicted);
-      this.schedulePersistIndexAsync();
-      return targetPath;
-    } catch (err) {
-      this.tryUnlink(tmpPath);
-      orbitLogWarn('OrbitDiagramSvgCache', 'Failed to write SVG cache file', err as Object);
-      return null;
-    } finally {
-      this.inFlightTmpNames.delete(tmpName);
+    })();
+
+    if (!finished) {
+      this.inFlightWrites.set(hash, writeTask);
     }
+    return await writeTask;
   }
 
   public invalidateEntry(svg: string, theme: string): void {
     const hash = diagramSvgCacheKey(svg, theme);
     const removedPath = this.lru.remove(hash);
+    this.forgetEntrySize(hash);
     if (removedPath !== null) {
       this.tryUnlink(removedPath);
       this.schedulePersistIndexAsync();
@@ -501,12 +558,21 @@ export class OrbitDiagramSvgCache {
   }
 
   public trimOnMemoryPressure(): void {
+    this.trimEpoch += 1;
     if (this.diagramsDir.length > 0) {
       this.reconcileDirectoryWithLimit(DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET);
       return;
     }
     const evicted = this.lru.trimTo(DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET);
+    this.forgetEvictedSizes(evicted);
     this.unlinkEntries(evicted);
+  }
+
+  public dispose(): void {
+    if (this.indexFlushTimerId !== -1) {
+      clearTimeout(this.indexFlushTimerId);
+      this.indexFlushTimerId = -1;
+    }
   }
 
   public async flushIndexNowAsync(): Promise<void> {
@@ -556,16 +622,19 @@ export class OrbitDiagramSvgCache {
     const tmpPath = `${this.diagramsDir}/${tmpName}`;
     this.inFlightTmpNames.add(tmpName);
 
-    const task: Promise<void> = (async (): Promise<void> => {
+    let finished = false;
+    let task: Promise<void> | null = null;
+    task = (async (): Promise<void> => {
       let succeeded = false;
       try {
-        const payload = JSON.stringify(this.lru.keysOldestFirst());
+        await this.ensureDirExistsAsync(this.diagramsDir);
+        const payloadBytes = utf8BytesOf(JSON.stringify(this.lru.keysOldestFirst()));
         const fd = await fileIo.open(
           tmpPath,
           fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
         );
         try {
-          await writeAllUtf8BytesAsync(fd.fd, payload);
+          await writeAllBytesAsync(fd.fd, payloadBytes);
         } finally {
           await fileIo.close(fd.fd);
         }
@@ -575,15 +644,19 @@ export class OrbitDiagramSvgCache {
         if (this.indexWriteEpoch === attemptEpoch) {
           this.indexDirty = false;
         }
-      } catch (_err) {
-        this.tryUnlink(tmpPath);
+      } catch (err) {
+        await this.tryUnlinkAsync(tmpPath);
+        orbitLogWarn('OrbitDiagramSvgCache', 'Failed to persist diagram cache index', err as Object);
         // Keep `indexDirty = true` on transient write failure so a subsequent explicit
         // `flushIndexNowAsync()` or bounded backoff retry persists the index (Nit 2 / R3-09).
         this.indexDirty = true;
         this.indexRetryFailures += 1;
       } finally {
+        finished = true;
         this.inFlightTmpNames.delete(tmpName);
-        this.inFlightIndexFlush = null;
+        if (task !== null && this.inFlightIndexFlush === task) {
+          this.inFlightIndexFlush = null;
+        }
         if (this.indexDirty) {
           if (succeeded) {
             this.schedulePersistIndexAsync(DIAGRAM_INDEX_FLUSH_DEBOUNCE_MS);
@@ -598,7 +671,9 @@ export class OrbitDiagramSvgCache {
       }
     })();
 
-    this.inFlightIndexFlush = task;
+    if (!finished) {
+      this.inFlightIndexFlush = task;
+    }
     await task;
   }
 
@@ -648,23 +723,99 @@ export class OrbitDiagramSvgCache {
       this.tryUnlink(`${this.diagramsDir}/${plan.evictFilenames[i]}`);
     }
     this.lru.trimTo(0);
+    this.entrySizes.clear();
+    this.totalCachedBytes = 0;
     for (let i = 0; i < plan.keptKeysOldestFirst.length; i++) {
       const key = plan.keptKeysOldestFirst[i];
-      this.lru.put(key, `${this.diagramsDir}/${key}.svg`);
+      const path = `${this.diagramsDir}/${key}.svg`;
+      this.lru.put(key, path);
+      this.recordEntrySize(key, this.readFileSizeSync(path));
+    }
+    while (this.totalCachedBytes > DIAGRAM_SVG_CACHE_MAX_TOTAL_BYTES && this.lru.size() > 0) {
+      const extra = this.lru.evictOldest();
+      if (extra === null) {
+        break;
+      }
+      this.forgetEntrySize(extra.key);
+      this.tryUnlink(extra.filePath);
     }
     this.schedulePersistIndexAsync();
   }
 
+  private recordEntrySize(key: string, sizeBytes: number): void {
+    const safeBytes = sizeBytes > 0 ? sizeBytes : 0;
+    const prev = this.entrySizes.get(key);
+    if (prev !== undefined) {
+      this.totalCachedBytes = Math.max(0, this.totalCachedBytes - prev);
+    }
+    this.entrySizes.set(key, safeBytes);
+    this.totalCachedBytes += safeBytes;
+  }
+
+  private forgetEntrySize(key: string): void {
+    const prev = this.entrySizes.get(key);
+    if (prev !== undefined) {
+      this.entrySizes.delete(key);
+      this.totalCachedBytes = Math.max(0, this.totalCachedBytes - prev);
+    }
+  }
+
+  private forgetEvictedSizes(entries: DiagramCacheEntry[]): void {
+    for (let i = 0; i < entries.length; i++) {
+      this.forgetEntrySize(entries[i].key);
+    }
+  }
+
+  private readFileSizeSync(path: string): number {
+    try {
+      const st = fileIo.statSync(path);
+      return st.size > 0 ? st.size : 0;
+    } catch (_err) {
+      return 0;
+    }
+  }
+
   private ensureDirExists(dirPath: string): void {
+    if (this.dirReady) {
+      return;
+    }
     try {
       if (!fileIo.accessSync(dirPath)) {
         fileIo.mkdirSync(dirPath);
       }
+      this.dirReady = true;
     } catch (_err) {
       try {
         fileIo.mkdirSync(dirPath);
+        this.dirReady = true;
       } catch (_mkdirErr) {
         // Ignore if already created concurrently
+      }
+    }
+  }
+
+  private async ensureDirExistsAsync(dirPath: string): Promise<void> {
+    if (this.dirReady) {
+      return;
+    }
+    try {
+      const exists = await fileIo.access(dirPath);
+      if (!exists) {
+        await fileIo.mkdir(dirPath);
+      }
+      this.dirReady = true;
+    } catch (_err) {
+      try {
+        await fileIo.mkdir(dirPath);
+        this.dirReady = true;
+      } catch (_mkdirErr) {
+        try {
+          if (await fileIo.access(dirPath)) {
+            this.dirReady = true;
+          }
+        } catch (_recheckErr) {
+          // Ignore if directory cannot be accessed yet
+        }
       }
     }
   }
@@ -677,9 +828,23 @@ export class OrbitDiagramSvgCache {
     }
   }
 
+  private async fileExistsAsync(path: string): Promise<boolean> {
+    try {
+      return await fileIo.access(path);
+    } catch (_err) {
+      return false;
+    }
+  }
+
   private unlinkEntries(entries: DiagramCacheEntry[]): void {
     for (let i = 0; i < entries.length; i++) {
       this.tryUnlink(entries[i].filePath);
+    }
+  }
+
+  private async unlinkEntriesAsync(entries: DiagramCacheEntry[]): Promise<void> {
+    for (let i = 0; i < entries.length; i++) {
+      await this.tryUnlinkAsync(entries[i].filePath);
     }
   }
 
@@ -687,6 +852,16 @@ export class OrbitDiagramSvgCache {
     try {
       if (fileIo.accessSync(path)) {
         fileIo.unlinkSync(path);
+      }
+    } catch (_err) {
+      // Ignore cleanup race
+    }
+  }
+
+  private async tryUnlinkAsync(path: string): Promise<void> {
+    try {
+      if (await fileIo.access(path)) {
+        await fileIo.unlink(path);
       }
     } catch (_err) {
       // Ignore cleanup race

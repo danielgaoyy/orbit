@@ -920,6 +920,7 @@ struct SubagentInspectorSheet: View {
                             store: store,
                             requestId: requestId,
                             questions: questions,
+                            viewportBudget: 320,
                             queuePosition: idx + 1,
                             totalQueued: total,
                             onDidSubmit: {

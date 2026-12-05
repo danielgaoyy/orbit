@@ -105,7 +105,12 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 Rust 质量任务通过 `bash scripts/check-ohos-dts-sync.sh --print-count` 核对 N-API 声明。脚本先读 crate 根文件，再按路径字典序读取 `src/napi/**/*.rs`。同一类重名或签名漂移会导致失败。修改导出后使用 `--write` 重新生成声明。
 
-[HarmonyOS PR Build](../../.github/workflows/harmony-ci.yml)（Job `harmony-build`）在鸿蒙相关 PR 上依次执行：N-API 声明同步（`bash scripts/check-ohos-dts-sync.sh --print-count`，当前基线 **264** 导出）、Rust DTO fixture 可再生性（`export_dto_fixtures --check`）与 ArkTS 契约比对（`node scripts/check-harmony-dto-contract.mjs`，24 份 fixture 覆盖 17 个接口）、三项 HarmonyOS 资源与文案门禁（均运行于 Node 24）及 500 帧宿主回放测试（`cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay`），随后交叉编译 `x86_64` `.so` 并组装 unsigned debug HAP（`entry@default`）。工具链沿用 Release 的 Temurin 17 与 API 26（26.0.0.821），关闭 SDK 缓存。该任务独立显示结果，稳定运行两周后再评估纳入 Ruleset。
+[HarmonyOS PR Build](../../.github/workflows/harmony-ci.yml)（Job `harmony-build`）在鸿蒙相关 PR 上依次执行：N-API 声明同步（`bash scripts/check-ohos-dts-sync.sh --print-count`，当前基线 **300** 导出）、Rust DTO fixture 可再生性（`export_dto_fixtures --check`）与 ArkTS 契约比对（`node scripts/check-harmony-dto-contract.mjs`，**29** 份 fixture 覆盖 **28** 个接口）、三项 HarmonyOS 资源与文案门禁（均运行于 Node 24）及 500 帧宿主回放测试（`cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay`），随后交叉编译 `x86_64` `.so` 并组装 unsigned debug HAP（`entry@default`）。工具链沿用 Release 的 Temurin 17 与 API 26（26.0.0.821），关闭 SDK 缓存。该任务独立显示结果，稳定运行两周后再评估纳入 Ruleset。
+
+### 任务路由、QA 契约与多账号切换端到端验证
+
+- **QA 裁决对抗基准（10 缺陷 + 10 干净用例）**：`crates/orbit-daemon/src/qa_verifier.rs` 单元测试对空检查列表、虚构产物 ID、越权自称模式、未归因失败、过期修订、自检 recall 跌破 `0.60`、必填命令非零退出与超预算等 10 类对抗缺陷与 10 类干净场景执行零容忍断言。
+- **Daemon ↔ Client E2E（`crates/orbit-cli/tests/e2e_routing_and_failover.rs`）**：纳入 `ci.yml` 的 `Orchestration & Fleet Mesh`（`orchestration`）矩阵分片执行，端到端覆盖 10 角色任务路由解析与自定义回退、沙箱 QA 实命令执行与修改后 `Stale` 失效、每 Provider 至多 3 个单调账号槽（含 Antigravity OAuth 诚实能力拒绝）、以及同 `agent_id` Codex `slot_1 -> slot_3` Tier-1 热切换（保留并发同槽 sibling 会话、插入分界线、重放被阻塞 Prompt 与 `DeliveryUncertain` 恢复）。
 
 - **`node scripts/gen-harmony-strings.mjs --check`**：以 `apps/desktop/src/lib/i18n/locales/{en,zh-CN,ja}.ts`、`apps/harmony/i18n-keys.txt`（桌面 key 白名单）与 `apps/harmony/i18n-harmony-only.json`（鸿蒙独有文案）为输入，在内存中重新生成 `resources/{base,zh_CN,ja_JP}/element/string.json` 并逐字节比对，防止三语资源漂移或 key 冲突。
 - **`bash scripts/check-harmony-i18n.sh`**：校验三套 `string.json` 的 key 集合、每个槽位的占位符类型与出现次数（拦截混用、空槽与同槽冲突）、禁用术语（如旧“个人路由/机群网/Personal Router/Hermes/パーソナルルーター”），并对渐进式覆盖清单（已涵盖 `shell/`、`personal-agent/`、`settings/`、核心面板与模态组件）执行单行及跨行裸英文扫描（支持 `--all` 扫描全仓）。

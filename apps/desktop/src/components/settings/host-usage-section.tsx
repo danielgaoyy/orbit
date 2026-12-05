@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Folder, RefreshCw } from "lucide-react";
+import { Folder, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import {
   SettingCard,
   SettingGroup,
   SettingPageHeader,
+  SettingRow,
+  SettingSelect,
+  ToggleSwitch,
 } from "@/components/settings/settings-primitives";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "@/components/ui/icon-button";
+import { Input } from "@/components/ui/input";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Progress } from "@/components/ui/progress";
 import { ProviderIcon } from "@/components/ui/provider-icons";
@@ -14,6 +19,9 @@ import { Segmented, type SegmentedOption } from "@/components/ui/segmented";
 import { t, useI18n } from "@/lib/i18n";
 import {
   PROVIDER_LIST,
+  type AccountFailoverPolicy,
+  type AccountIsolationKind,
+  type AccountSlotsSnapshotView,
   type ProviderKind,
   type ProviderQuotaSnapshot,
   type QuotaDepletionForecast,
@@ -212,6 +220,14 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   const [breakdownView, setBreakdownView] = useState<BreakdownView>("provider");
   const [breakdownExpanded, setBreakdownExpanded] = useState(false);
   const [insights, setInsights] = useState<UsageInsightsSnapshot | null>(null);
+  const [slotsView, setSlotsView] = useState<AccountSlotsSnapshotView | null>(null);
+  const [newProvider, setNewProvider] = useState<ProviderKind>("codex");
+  const [newLabel, setNewLabel] = useState("");
+  const [newIsolation, setNewIsolation] = useState<AccountIsolationKind>("gcp_adc");
+  const [slotBusy, setSlotBusy] = useState(false);
+  const [loginPrompt, setLoginPrompt] = useState<{ command: string | null; hint: string } | null>(
+    null,
+  );
   const [loadingInsights, setLoadingInsights] = useState(true);
   const [insightsError, setInsightsError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(() => quotas.length === 0);
@@ -265,6 +281,23 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     void fetchInsights(hostId, rangeDays);
   }, [fetchInsights, hostId, rangeDays]);
 
+  const fetchAccountSlots = useCallback(async (targetHostId: string) => {
+    try {
+      const snap = await orbitIpc.listAccountSlots(targetHostId);
+      if (activeHostRef.current === targetHostId) {
+        setSlotsView(snap);
+      }
+    } catch {
+      // Account slots endpoint omitted on legacy daemons.
+    }
+  }, []);
+
+  useEffect(() => {
+    setSlotsView(null);
+    setLoginPrompt(null);
+    void fetchAccountSlots(hostId);
+  }, [fetchAccountSlots, hostId]);
+
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -273,10 +306,85 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
       // The historical ledger is available even when a live quota probe fails.
     }
     if (activeHostRef.current === hostId) {
-      await fetchInsights(hostId, rangeRef.current);
+      await Promise.all([
+        fetchInsights(hostId, rangeRef.current),
+        fetchAccountSlots(hostId),
+      ]);
       if (activeHostRef.current === hostId) setRefreshing(false);
     }
-  }, [fetchInsights, hostId]);
+  }, [fetchAccountSlots, fetchInsights, hostId]);
+
+  const handleAddAccountSlot = useCallback(async () => {
+    const trimmed = newLabel.trim();
+    if (!trimmed || slotBusy) return;
+    setSlotBusy(true);
+    try {
+      const isolation = newProvider === "antigravity" ? newIsolation : null;
+      const created = await orbitIpc.createAccountSlot(hostId, newProvider, trimmed, isolation);
+      if (created) {
+        setLoginPrompt({ command: created.login_command, hint: created.login_hint });
+        setNewLabel("");
+      }
+      await fetchAccountSlots(hostId);
+    } catch (err) {
+      orbitActions.showToast(String(err));
+    } finally {
+      setSlotBusy(false);
+    }
+  }, [fetchAccountSlots, hostId, newIsolation, newLabel, newProvider, slotBusy]);
+
+  const handleSetDefaultSlot = useCallback(
+    async (provider: ProviderKind, slotId: string) => {
+      if (slotBusy) return;
+      setSlotBusy(true);
+      try {
+        const next = await orbitIpc.setDefaultAccountSlot(hostId, provider, slotId);
+        if (next) setSlotsView(next);
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        setSlotBusy(false);
+      }
+    },
+    [hostId, slotBusy],
+  );
+
+  const handleDeleteSlot = useCallback(
+    async (provider: ProviderKind, slotId: string) => {
+      if (slotBusy) return;
+      setSlotBusy(true);
+      try {
+        const next = await orbitIpc.deleteAccountSlot(hostId, provider, slotId);
+        if (next) setSlotsView(next);
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        setSlotBusy(false);
+      }
+    },
+    [hostId, slotBusy],
+  );
+
+  const handleToggleAutoFailover = useCallback(
+    async (enabled: boolean) => {
+      if (!slotsView || slotBusy) return;
+      setSlotBusy(true);
+      const nextPolicy: AccountFailoverPolicy = {
+        ...slotsView.policy,
+        mode: enabled ? "auto_after_opt_in" : "manual",
+        opt_in_confirmed: enabled,
+      };
+      try {
+        const next = await orbitIpc.setAccountFailoverPolicy(hostId, nextPolicy);
+        if (next) setSlotsView(next);
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        setSlotBusy(false);
+      }
+    },
+    [hostId, slotBusy, slotsView],
+  );
 
   useEffect(() => {
     if (quotas.length > 0 || autoFetchedHostRef.current === hostId) return;
@@ -287,7 +395,11 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   const forecastByKey = useMemo(() => {
     const map = new Map<string, QuotaDepletionForecast>();
     for (const f of insights?.forecasts ?? []) {
-      map.set(`${f.provider}::${f.window_label}`, f);
+      const slot = f.account_slot_id ?? "";
+      map.set(`${f.provider}::${slot}::${f.window_label}`, f);
+      if (slot && !map.has(`${f.provider}::::${f.window_label}`)) {
+        map.set(`${f.provider}::::${f.window_label}`, f);
+      }
     }
     return map;
   }, [insights]);
@@ -423,7 +535,10 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
             )}
           >
             {quotas.map((q) => (
-              <SettingCard key={q.provider} className="divide-y-0">
+              <SettingCard
+                key={`${q.provider}::${q.account_slot_id ?? "default"}`}
+                className="divide-y-0"
+              >
                 <div className="flex flex-col gap-3 p-4">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
@@ -431,6 +546,11 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                       <span className="text-ink-primary shrink-0 text-[13px] font-semibold">
                         {formatProviderName(q.provider)}
                       </span>
+                      {q.account_slot_id && (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          {q.account_slot_id}
+                        </Badge>
+                      )}
                       {q.account_label && (
                         <span
                           title={q.account_label}
@@ -453,7 +573,12 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                     <div className="flex flex-col gap-3">
                       {q.windows.map((w) => {
                         const resetLabel = formatResetTime(w.resets_at);
-                        const forecast = forecastByKey.get(`${q.provider}::${w.label}`) ?? null;
+                        const forecast =
+                          forecastByKey.get(
+                            `${q.provider}::${q.account_slot_id ?? ""}::${w.label}`,
+                          ) ??
+                          forecastByKey.get(`${q.provider}::::${w.label}`) ??
+                          null;
                         const depletionLabel =
                           forecast &&
                           forecast.estimated_depletion_secs !== null &&
@@ -543,6 +668,175 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
           </div>
         )}
       </SettingGroup>
+
+      {/* Account Slots (<= 3 per provider) & Seamless Failover */}
+      {slotsView && (
+        <SettingGroup settingId="usage.accounts" title={t("usage.accountsTitle")}>
+          <SettingCard>
+            <SettingRow
+              title={t("usage.autoFailoverTitle")}
+              description={t("usage.autoFailoverDesc")}
+            >
+              <ToggleSwitch
+                checked={
+                  slotsView.policy.mode === "auto_after_opt_in" &&
+                  slotsView.policy.opt_in_confirmed
+                }
+                disabled={slotBusy}
+                ariaLabel={t("usage.autoFailoverTitle")}
+                onChange={(next) => void handleToggleAutoFailover(next)}
+              />
+            </SettingRow>
+
+            {slotsView.slots.length === 0 ? (
+              <div className="text-ink-muted px-4 py-4 text-[13px]">
+                {t("usage.noAccountSlots")}
+              </div>
+            ) : (
+              slotsView.slots.map((slot) => (
+                <div
+                  key={`${slot.provider}::${slot.slot_id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <ProviderIcon provider={slot.provider} className="size-4 shrink-0" />
+                    <span className="text-ink-primary truncate text-[13px] font-medium">
+                      {slot.label}
+                    </span>
+                    <span className="text-ink-faint font-mono text-[11px]">{slot.slot_id}</span>
+                    {slot.is_default && (
+                      <Badge variant="outline">{t("usage.defaultSlotBadge")}</Badge>
+                    )}
+                    <Badge
+                      variant={
+                        slot.auth_state === "ready"
+                          ? "success"
+                          : slot.auth_state === "exhausted" || slot.auth_state === "auth_required"
+                            ? "warning"
+                            : "secondary"
+                      }
+                    >
+                      {slot.auth_state}
+                    </Badge>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {!slot.is_default && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={slotBusy}
+                        onClick={() => void handleSetDefaultSlot(slot.provider, slot.slot_id)}
+                      >
+                        {t("usage.setDefaultSlot")}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={slotBusy}
+                      aria-label={t("common.delete")}
+                      onClick={() => void handleDeleteSlot(slot.provider, slot.slot_id)}
+                    >
+                      <Trash2 />
+                    </Button>
+                  </div>
+                </div>
+              ))
+            )}
+
+            {/* Inline Add Account Row (capped at 3 per provider) */}
+            {(() => {
+              const selectedSlotCount = slotsView.slots.filter(
+                (s) => s.provider === newProvider,
+              ).length;
+              const atCap = selectedSlotCount >= 3;
+              const addProviderOptions = [
+                { value: "codex" as ProviderKind, label: "Codex" },
+                { value: "claude_code" as ProviderKind, label: "Claude Code" },
+                { value: "gemini_cli" as ProviderKind, label: "Gemini CLI" },
+                { value: "pi" as ProviderKind, label: "Pi" },
+                { value: "antigravity" as ProviderKind, label: "Antigravity (GCP ADC / API Key)" },
+              ];
+              return (
+                <div className="flex flex-col gap-2 px-4 py-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SettingSelect<ProviderKind>
+                      align="start"
+                      value={newProvider}
+                      options={addProviderOptions}
+                      onChange={(v) => setNewProvider(v)}
+                    />
+                    {newProvider === "antigravity" && (
+                      <SettingSelect<AccountIsolationKind>
+                        align="start"
+                        value={newIsolation}
+                        options={[
+                          { value: "gcp_adc", label: "GCP ADC" },
+                          { value: "api_key", label: "GEMINI_API_KEY" },
+                        ]}
+                        onChange={(v) => setNewIsolation(v)}
+                      />
+                    )}
+                    <Input
+                      value={newLabel}
+                      onChange={(e) => setNewLabel(e.target.value)}
+                      placeholder={t("usage.accountLabelPlaceholder")}
+                      className="min-w-[160px] flex-1"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={slotBusy || atCap || !newLabel.trim()}
+                      onClick={() => void handleAddAccountSlot()}
+                    >
+                      <Plus data-icon="inline-start" />
+                      {atCap ? t("usage.accountCapReached") : t("usage.addAccount")}
+                    </Button>
+                  </div>
+                  {loginPrompt && (
+                    <div className="bg-surface-recessed border-border-subtle rounded-lg border px-3 py-2 text-[12px]">
+                      <div className="text-ink-secondary">{loginPrompt.hint}</div>
+                      {loginPrompt.command && (
+                        <code className="text-ink-primary mt-1 block font-mono text-[11px] select-all">
+                          {loginPrompt.command}
+                        </code>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Honest Multi-Account Capability Boundaries */}
+            {slotsView.capabilities
+              .filter((cap) => !cap.supported)
+              .map((cap) => (
+                <div
+                  key={`${cap.provider}-${cap.isolation_kind}`}
+                  className="bg-surface-recessed/50 flex items-start gap-2.5 px-4 py-3 text-[12px]"
+                >
+                  <ShieldAlert className="text-ink-muted mt-0.5 size-4 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-ink-primary font-medium">
+                      {formatProviderName(cap.provider)} · {t("usage.capabilityBoundaryBadge")}
+                    </div>
+                    {cap.reason && <p className="text-ink-secondary mt-0.5">{cap.reason}</p>}
+                    {cap.alternatives.length > 0 && (
+                      <ul className="text-ink-muted mt-1 list-disc space-y-0.5 pl-4 text-[11px]">
+                        {cap.alternatives.map((alt) => (
+                          <li key={alt}>{alt}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              ))}
+          </SettingCard>
+        </SettingGroup>
+      )}
 
       {/* Section 2: Cost Attribution (Single Card, 3 Views) */}
       <SettingGroup title={t("usage.spend")}>

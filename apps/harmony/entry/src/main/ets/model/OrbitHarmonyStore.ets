@@ -6309,6 +6309,10 @@ export class OrbitHarmonyStore {
       this.setSlashDirective('/review');
       return;
     }
+    if (cmd.id === 'verify') {
+      this.setSlashDirective('/verify');
+      return;
+    }
     if (cmd.id === 'diff') {
       this.toggleTopBarGitDiff();
       return;
@@ -7672,6 +7676,7 @@ export class OrbitHarmonyStore {
     if (
       clean === 'plan' ||
       clean === 'review' ||
+      clean === 'verify' ||
       clean === 'compact' ||
       clean === 'orbit' ||
       clean === 'orbit-handoff' ||

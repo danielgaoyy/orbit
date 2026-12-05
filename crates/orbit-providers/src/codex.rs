@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
@@ -26,10 +26,33 @@ use crate::driver::{
     emit_shim_frame_boundary, emit_turn_activated, hydrate_persisted_deferred_prompts,
 };
 
-/// Serialize concurrent `codex app-server` SQLite state runtime startups.
-fn codex_startup_mutex() -> &'static AsyncMutex<()> {
-    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| AsyncMutex::new(()))
+/// Resolve effective `CODEX_HOME` directory from process environment or `$HOME/.codex`.
+fn resolve_default_codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".codex")
+        })
+}
+
+/// Bucket `codex app-server` startup locks by canonical `CODEX_HOME` directory so
+/// separate account slots (`slot_1`, `slot_2`, `slot_3`) never block each other.
+fn codex_startup_mutex_for(codex_home: &Path) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
+    let registry = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
 }
 
 fn build_codex_launch_args(fast_mode: bool, mode: &SessionMode) -> Vec<String> {
@@ -183,7 +206,14 @@ pub async fn spawn_codex_session(
     let (shim, is_reattached) = if let Some(existing) = reattached {
         (existing, true)
     } else {
-        let startup_guard = codex_startup_mutex().lock().await;
+        let effective_codex_home = cfg
+            .extra_env
+            .get("CODEX_HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(resolve_default_codex_home);
+        let startup_mutex = codex_startup_mutex_for(&effective_codex_home);
+        let startup_guard = startup_mutex.lock().await;
 
         let mut env = cfg.extra_env.clone();
         env.insert("NO_COLOR".into(), "1".into());
@@ -4974,20 +5004,22 @@ struct CodexAuthTokens {
 }
 
 pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
-    let codex_home = std::env::var("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".codex")
-        });
+    let codex_home = resolve_default_codex_home();
+    probe_codex_quota_in_dir(&codex_home, None).await
+}
+
+/// Strictly read-only per-slot Codex quota probe reading `$CODEX_HOME/auth.json` without ever
+/// triggering OAuth token refreshes or modifying on-disk credentials.
+pub async fn probe_codex_quota_in_dir(
+    codex_home: &Path,
+    slot_id: Option<&str>,
+) -> ProviderQuotaSnapshot {
+    let slot_opt = slot_id.map(ToOwned::to_owned);
     let auth_path: &Path = &codex_home.join("auth.json");
     let Ok(raw) = tokio::fs::read_to_string(auth_path).await else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
             credits_remaining: None,
@@ -4999,6 +5031,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
             credits_remaining: None,
@@ -5010,6 +5043,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Some(tokens) = parsed.tokens else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
             credits_remaining: None,
@@ -5020,6 +5054,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Some(access_token) = tokens.access_token else {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
             credits_remaining: None,
@@ -5036,6 +5071,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
         Err(e) => {
             return ProviderQuotaSnapshot {
                 provider: ProviderKind::Codex,
+                account_slot_id: slot_opt,
                 account_label: None,
                 windows: Vec::new(),
                 credits_remaining: None,
@@ -5091,6 +5127,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
                             label,
                             used_percent: used as f32,
                             resets_at,
+                            unknown: false,
                         });
                     }
                 }
@@ -5098,6 +5135,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
                     coerce_f64(val.pointer("/credits/balance")).filter(|c| *c > 0.0);
                 ProviderQuotaSnapshot {
                     provider: ProviderKind::Codex,
+                    account_slot_id: slot_opt,
                     account_label,
                     windows,
                     credits_remaining,
@@ -5107,6 +5145,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             } else {
                 ProviderQuotaSnapshot {
                     provider: ProviderKind::Codex,
+                    account_slot_id: slot_opt,
                     account_label: None,
                     windows: Vec::new(),
                     credits_remaining: None,
@@ -5117,6 +5156,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
         }
         Ok(resp) => ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
             credits_remaining: None,
@@ -5125,6 +5165,7 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
         },
         Err(e) => ProviderQuotaSnapshot {
             provider: ProviderKind::Codex,
+            account_slot_id: slot_opt,
             account_label: None,
             windows: Vec::new(),
             credits_remaining: None,
@@ -5132,6 +5173,229 @@ pub async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             updated_at: Utc::now(),
         },
     }
+}
+
+/// Summary of a Tier-1 Codex JSONL rollout migration across `CODEX_HOME` account slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexTransferReport {
+    pub thread_id: String,
+    pub target_rollout_path: PathBuf,
+    pub kept_records: usize,
+    pub stripped_reasoning_items: usize,
+    pub synthesized_event_msgs: usize,
+}
+
+fn find_codex_rollout_file(root: &Path, thread_id: &str) -> Option<(PathBuf, PathBuf)> {
+    let sessions_dir = root.join("sessions");
+    let search_root = if sessions_dir.is_dir() {
+        sessions_dir
+    } else {
+        root.to_path_buf()
+    };
+    let mut stack = vec![search_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.contains(thread_id) {
+                    let rel = p
+                        .strip_prefix(&search_root)
+                        .unwrap_or(p.as_path())
+                        .to_path_buf();
+                    return Some((p, rel));
+                }
+                if let Ok(raw) = std::fs::read_to_string(&p)
+                    && let Some(first_line) = raw.lines().next()
+                    && first_line.contains(thread_id)
+                {
+                    let rel = p
+                        .strip_prefix(&search_root)
+                        .unwrap_or(p.as_path())
+                        .to_path_buf();
+                    return Some((p, rel));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scrub_codex_value_fields(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            let remove_keys: Vec<String> = map
+                .keys()
+                .filter(|k| *k == "encrypted_content" || k.starts_with("creator_"))
+                .cloned()
+                .collect();
+            for k in remove_keys {
+                map.remove(&k);
+            }
+            for v in map.values_mut() {
+                scrub_codex_value_fields(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_codex_value_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_codex_assistant_text(val: &Value) -> Option<String> {
+    let payload = val.get("payload").unwrap_or(val);
+    let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    if role != "assistant" {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(arr) = payload.get("content").and_then(|v| v.as_array()) {
+        for block in arr {
+            if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    if parts.is_empty()
+        && let Some(t) = payload.get("text").and_then(|v| v.as_str())
+    {
+        parts.push(t.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// Sanitize and copy a Codex rollout JSONL from `source_home` to `target_home` (`X1-X4` safe):
+/// removes reasoning/`rs_*`/`encrypted_content`/`creator_*`, renumbers `ordinal` contiguously,
+/// and pairs missing `event_msg` assistant items so `thread/read` surfaces full conversation turns.
+pub fn transfer_codex_rollout(
+    source_home: &Path,
+    target_home: &Path,
+    thread_id: &str,
+) -> Result<CodexTransferReport, String> {
+    let (src_path, rel_path) = find_codex_rollout_file(source_home, thread_id)
+        .ok_or_else(|| format!("source Codex rollout not found for thread `{thread_id}`"))?;
+    let raw = std::fs::read_to_string(&src_path)
+        .map_err(|e| format!("failed to read source rollout: {e}"))?;
+
+    let mut parsed_records: Vec<Value> = Vec::new();
+    let mut existing_event_msgs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut stripped_reasoning_items = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let top_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let payload_type = val
+            .pointer("/payload/type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let payload_id = val
+            .pointer("/payload/id")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("id").and_then(|v| v.as_str()))
+            .unwrap_or("");
+
+        if top_type == "reasoning" || payload_type == "reasoning" || payload_id.starts_with("rs_") {
+            stripped_reasoning_items += 1;
+            continue;
+        }
+
+        if (top_type == "event_msg" || payload_type == "agent_message")
+            && let Some(msg) = val
+                .pointer("/payload/message")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.pointer("/payload/text").and_then(|v| v.as_str()))
+        {
+            existing_event_msgs.insert(msg.to_string());
+        }
+
+        scrub_codex_value_fields(&mut val);
+        parsed_records.push(val);
+    }
+
+    let mut final_records: Vec<Value> = Vec::with_capacity(parsed_records.len() * 2);
+    let mut synthesized_event_msgs = 0usize;
+    let mut next_ordinal = 0u64;
+
+    for mut rec in parsed_records {
+        let has_ordinal = rec.get("ordinal").is_some();
+        if has_ordinal {
+            rec["ordinal"] = json!(next_ordinal);
+            next_ordinal += 1;
+        }
+        let assistant_text = extract_codex_assistant_text(&rec);
+        let item_id = rec
+            .pointer("/payload/id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        final_records.push(rec);
+
+        if let Some(txt) = assistant_text
+            && !existing_event_msgs.contains(&txt)
+        {
+            existing_event_msgs.insert(txt.clone());
+            let mut ev = json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "agent_message",
+                    "item_id": item_id.unwrap_or_else(|| format!("msg_{next_ordinal}")),
+                    "status": "item_completed",
+                    "message": txt,
+                }
+            });
+            if has_ordinal {
+                ev["ordinal"] = json!(next_ordinal);
+                next_ordinal += 1;
+            }
+            synthesized_event_msgs += 1;
+            final_records.push(ev);
+        }
+    }
+
+    let target_rollout_path = target_home.join("sessions").join(rel_path);
+    if let Some(parent) = target_rollout_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create target sessions dir: {e}"))?;
+    }
+    let tmp_path = target_rollout_path.with_extension("jsonl.tmp");
+    let mut serialized = String::new();
+    for rec in &final_records {
+        let line = serde_json::to_string(rec)
+            .map_err(|e| format!("failed to serialize codex record: {e}"))?;
+        serialized.push_str(&line);
+        serialized.push('\n');
+    }
+    std::fs::write(&tmp_path, serialized.as_bytes())
+        .map_err(|e| format!("failed to write target rollout tmp: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, &target_rollout_path)
+        .map_err(|e| format!("failed to atomically rename target rollout: {e}"))?;
+
+    Ok(CodexTransferReport {
+        thread_id: thread_id.to_string(),
+        target_rollout_path,
+        kept_records: final_records.len(),
+        stripped_reasoning_items,
+        synthesized_event_msgs,
+    })
 }
 
 fn coerce_f64(v: Option<&Value>) -> Option<f64> {
@@ -5571,7 +5835,8 @@ pub async fn probe_codex_models(executable: Option<&Path>) -> ProviderModelCatal
     };
 
     let rpc_res = tokio::time::timeout(Duration::from_secs(6), async {
-        let _startup_guard = codex_startup_mutex().lock().await;
+        let startup_mutex = codex_startup_mutex_for(&resolve_default_codex_home());
+        let _startup_guard = startup_mutex.lock().await;
         let mut cmd = crate::headless_tokio_command(exe);
         cmd.arg("app-server")
             .env("NO_COLOR", "1")
@@ -8848,5 +9113,73 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn codex_startup_mutex_buckets_by_canonical_codex_home_and_rollout_transfer_sanitizes() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_codex_transfer_unit_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home_a = root.join("slot_1");
+        let home_b = root.join("slot_2");
+        let sess_dir = home_a.join("sessions").join("2026").join("12").join("05");
+        std::fs::create_dir_all(&sess_dir).expect("mkdir");
+        std::fs::create_dir_all(&home_b).expect("mkdir b");
+
+        let lock_a = codex_startup_mutex_for(&home_a);
+        let lock_a2 = codex_startup_mutex_for(&home_a.join("."));
+        let lock_b = codex_startup_mutex_for(&home_b);
+        assert!(
+            Arc::ptr_eq(&lock_a, &lock_a2),
+            "canonical alias must share lock"
+        );
+        assert!(
+            !Arc::ptr_eq(&lock_a, &lock_b),
+            "distinct CODEX_HOME slots must not share lock"
+        );
+
+        let rollout = sess_dir.join("rollout-thr_test_1.jsonl");
+        let lines = [
+            serde_json::json!({"ordinal": 0, "type": "session_meta", "id": "thr_test_1", "creator_user_id": "usr_1"}),
+            serde_json::json!({"ordinal": 1, "type": "response_item", "payload": {"id": "rs_secret", "type": "reasoning", "encrypted_content": "opaque"}}),
+            serde_json::json!({"ordinal": 5, "type": "response_item", "payload": {"id": "msg_1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}}),
+            serde_json::json!({"ordinal": 9, "type": "response_item", "payload": {"id": "msg_2", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi back"}]}}),
+        ];
+        std::fs::write(
+            &rollout,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write rollout");
+
+        let report =
+            transfer_codex_rollout(&home_a, &home_b, "thr_test_1").expect("transfer rollout");
+        assert_eq!(report.stripped_reasoning_items, 1);
+        assert_eq!(report.synthesized_event_msgs, 1);
+
+        let transferred = std::fs::read_to_string(&report.target_rollout_path).expect("read out");
+        assert!(!transferred.contains("rs_secret"));
+        assert!(!transferred.contains("encrypted_content"));
+        assert!(!transferred.contains("creator_user_id"));
+        assert!(transferred.contains("hi back"));
+        assert!(transferred.contains("item_completed"));
+
+        let out_records: Vec<Value> = transferred
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("parse out"))
+            .collect();
+        for (idx, rec) in out_records.iter().enumerate() {
+            assert_eq!(
+                rec["ordinal"].as_u64(),
+                Some(idx as u64),
+                "ordinals must be contiguous"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

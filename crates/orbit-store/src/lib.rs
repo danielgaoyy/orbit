@@ -2887,6 +2887,60 @@ impl OrbitStore {
         Ok(())
     }
 
+    /// Update an existing agent's active account slot and monotonic generation in `labels_json`,
+    /// optionally clearing `persistence_ref` when switching falls back to Tier-2 structured handoff.
+    pub fn update_agent_account_slot(
+        &self,
+        agent_id: &str,
+        slot_id: &str,
+        generation: u64,
+        clear_persistence_ref: bool,
+    ) -> Result<Option<AgentSummary>, StoreError> {
+        {
+            let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let tx = conn.transaction()?;
+            let existing_labels: Option<String> = tx
+                .query_row(
+                    "SELECT labels_json FROM agents WHERE agent_id = ?1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw_labels) = existing_labels else {
+                return Ok(None);
+            };
+            let mut labels: HashMap<String, String> =
+                serde_json::from_str(&raw_labels).unwrap_or_default();
+            labels.insert(
+                orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+                slot_id.to_string(),
+            );
+            labels.insert(
+                orbit_protocol::LABEL_ACCOUNT_GENERATION.to_string(),
+                generation.to_string(),
+            );
+            let next_labels_json = serde_json::to_string(&labels)?;
+            let now = Utc::now().to_rfc3339();
+            if clear_persistence_ref {
+                tx.execute(
+                    "UPDATE agents
+                     SET labels_json = ?1, persistence_ref = NULL, updated_at = ?2
+                     WHERE agent_id = ?3",
+                    params![next_labels_json, now, agent_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE agents
+                     SET labels_json = ?1, updated_at = ?2
+                     WHERE agent_id = ?3",
+                    params![next_labels_json, now, agent_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.get_agent(agent_id)
+    }
+
     pub fn get_agent_shim_cursor(&self, agent_id: &str) -> Option<u64> {
         let key = format!("shim_cursor:{agent_id}");
         let conn = self.conn.lock().ok()?;
@@ -12576,6 +12630,26 @@ impl OrbitStore {
         )?;
         events.reverse();
         Ok((events, has_older))
+    }
+
+    /// Fetch the newest `limit` timeline events (tail-first) in ascending `seq` order along with
+    /// the total count of persisted timeline events for `agent_id`.
+    pub fn fetch_timeline_tail(
+        &self,
+        agent_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<TimelineEvent>, usize), StoreError> {
+        let (events, _) = self.fetch_timeline_tail_budgeted(agent_id, limit, usize::MAX)?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let total_i64: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM timeline_events WHERE agent_id = ?1",
+            params![agent_id],
+            |r| r.get(0),
+        )?;
+        let total = usize::try_from(total_i64)
+            .unwrap_or(events.len())
+            .max(events.len());
+        Ok((events, total))
     }
 
     /// Fetch timeline events strictly older than `before_seq` bounded by `limit` and `max_bytes`,

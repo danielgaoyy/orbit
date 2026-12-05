@@ -234,6 +234,7 @@ export interface QuotaWindowDto {
 
 export interface ProviderQuotaDto {
   provider: string;
+  account_slot_id?: string | null;
   account_label: string | null;
   windows: QuotaWindowDto[];
   credits_remaining: number | null;
@@ -823,6 +824,15 @@ export interface HostDetailDto {
   goal_runs?: GoalRunRecordDto[];
   monitor_watches?: MonitorWatchRecordDto[];
   workflow_runs?: WorkflowRunRecordDto[];
+  task_routing_policy?: TaskRoutingPolicyDto | null;
+  effective_task_routes?: EffectiveTaskRouteDto[];
+  routing_ready_provider_count?: number;
+  routing_distinct_family_count?: number;
+  account_slots?: ProviderAccountSlotDto[];
+  account_capabilities?: ProviderMultiAccountCapabilityDto[];
+  account_failover_policy?: AccountFailoverPolicyDto;
+  active_failovers?: ConversationFailoverStateDto[];
+  qa_verdicts_by_agent?: Record<string, QaVerdictRecordDto>;
 }
 
 export interface PromptBadgeDto {
@@ -2799,6 +2809,9 @@ export function slashCommandSymbol(id: string): Resource {
   if (id === 'review') {
     return $r('app.media.ic_lucide_file_search');
   }
+  if (id === 'verify') {
+    return $r('app.media.ic_lucide_shield_check');
+  }
   if (id === 'diff') {
     return $r('app.media.ic_lucide_git_compare_arrows');
   }
@@ -4375,6 +4388,7 @@ export interface UsageProjectBreakdownDto {
 
 export interface QuotaDepletionForecastDto {
   provider: string;
+  account_slot_id?: string | null;
   window_label: string;
   remaining_percent: number;
   burn_rate_pct_per_hour: number;
@@ -4551,4 +4565,167 @@ export interface AcpAgentTestResultDto {
   server_name?: string | null;
   server_version?: string | null;
   error?: string | null;
+}
+
+export interface TaskRoleRuleDto {
+  role: string;
+  enabled: boolean;
+  preferred_providers: string[];
+  preferred_models: string[];
+  effort?: string | null;
+  mode?: string | null;
+  prefer_distinct_family: boolean;
+  fan_out: number;
+  fallback_to_parent: boolean;
+}
+
+export interface ProjectRoutePinDto {
+  workspace_cwd: string;
+  role?: string | null;
+  provider: string;
+  model?: string | null;
+  account_slot_id?: string | null;
+  strictness: string;
+}
+
+export interface QaBudgetDto {
+  max_tool_calls: number;
+  wall_clock_secs: number;
+  max_verdict_tokens: number;
+  small_diff_budget_tokens: number;
+  large_diff_budget_tokens: number;
+  chunk_large_diffs: boolean;
+}
+
+export interface TaskRoutingPolicyDto {
+  version: number;
+  enabled: boolean;
+  preset: string;
+  role_rules: TaskRoleRuleDto[];
+  project_pins: ProjectRoutePinDto[];
+  qa_self_recall_floor: number;
+  qa_budget: QaBudgetDto;
+}
+
+export interface EffectiveTaskRouteDto {
+  role: string;
+  role_label: string;
+  resolved_provider?: string | null;
+  resolved_model?: string | null;
+  effort?: string | null;
+  mode?: string | null;
+  account_slot_id?: string | null;
+  fan_out_count: number;
+  prefer_distinct_family: boolean;
+  reason: string;
+  reason_detail: string;
+}
+
+export interface QaCheckCriterionDto {
+  id: string;
+  title: string;
+  command_hint?: string | null;
+  required: boolean;
+}
+
+export interface QaArtifactEvidenceDto {
+  artifact_id: string;
+  command: string;
+  exit_code: number;
+  stdout_excerpt: string;
+  stderr_excerpt: string;
+  recorded_at: string;
+  revision: string;
+}
+
+export interface QaCheckResultDto {
+  criterion_id: string;
+  status: string;
+  artifact_id: string;
+  summary: string;
+}
+
+export interface QaFindingDto {
+  severity: string;
+  criterion_id: string;
+  file_path?: string | null;
+  line?: number | null;
+  message: string;
+  suggested_fix?: string | null;
+}
+
+export interface QaVerdictRecordDto {
+  verification_id: string;
+  agent_id: string;
+  workspace_cwd: string;
+  revision: string;
+  status: string;
+  phase: string;
+  authoritative_mode: string;
+  implementer_provider?: string | null;
+  verifier_provider?: string | null;
+  verifier_model?: string | null;
+  verifier_account_slot_id?: string | null;
+  criteria: QaCheckCriterionDto[];
+  checks: QaCheckResultDto[];
+  artifacts: QaArtifactEvidenceDto[];
+  findings: QaFindingDto[];
+  budget: QaBudgetDto;
+  tool_calls_used: number;
+  elapsed_ms: number;
+  inconclusive_reason?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderAccountSlotDto {
+  slot_id: string;
+  provider: string;
+  label: string;
+  isolation_kind: string;
+  principal_hash?: string | null;
+  is_default: boolean;
+  auth_state: string;
+  cooldown_until?: string | null;
+  created_at: string;
+  last_used_at?: string | null;
+}
+
+export interface ProviderMultiAccountCapabilityDto {
+  provider: string;
+  supported: boolean;
+  max_slots: number;
+  isolation_kind: string;
+  reason?: string | null;
+  alternatives: string[];
+}
+
+export interface AccountFailoverPolicyDto {
+  mode: string;
+  opt_in_confirmed: boolean;
+  max_burst_retries: number;
+  spare_probe_interval_secs: number;
+}
+
+export interface FailoverCandidateSummaryDto {
+  slot_id: string;
+  label: string;
+  remaining_percent?: number | null;
+  resets_at?: string | null;
+}
+
+export interface ConversationFailoverStateDto {
+  agent_id: string;
+  provider: string;
+  current_slot_id?: string | null;
+  status: string;
+  epoch: number;
+  generation: number;
+  burst_retries: number;
+  pending_msg_id?: string | null;
+  candidates: FailoverCandidateSummaryDto[];
+  earliest_reset_at?: string | null;
+  partial_turn_summary?: string | null;
+  detail?: string | null;
+  updated_at: string;
 }

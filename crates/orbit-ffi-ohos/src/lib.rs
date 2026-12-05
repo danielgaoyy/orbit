@@ -14,6 +14,8 @@ mod replay;
 mod tests_pr5;
 #[cfg(test)]
 mod tests_pr6;
+#[cfg(test)]
+mod tests_routing_accounts;
 
 pub use facade::OhosCoreFacade;
 

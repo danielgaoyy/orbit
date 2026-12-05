@@ -419,6 +419,24 @@ pub struct HostDetailView {
     pub monitor_watches: Vec<MonitorWatchRecord>,
     #[serde(default)]
     pub workflow_runs: Vec<WorkflowRunRecord>,
+    #[serde(default)]
+    pub task_routing_policy: Option<TaskRoutingPolicy>,
+    #[serde(default)]
+    pub effective_task_routes: Vec<EffectiveTaskRouteView>,
+    #[serde(default)]
+    pub routing_ready_provider_count: usize,
+    #[serde(default)]
+    pub routing_distinct_family_count: usize,
+    #[serde(default)]
+    pub account_slots: Vec<ProviderAccountSlot>,
+    #[serde(default)]
+    pub account_capabilities: Vec<ProviderMultiAccountCapability>,
+    #[serde(default)]
+    pub account_failover_policy: AccountFailoverPolicy,
+    #[serde(default)]
+    pub active_failovers: Vec<ConversationFailoverState>,
+    #[serde(default)]
+    pub qa_verdicts_by_agent: HashMap<String, QaVerdictRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

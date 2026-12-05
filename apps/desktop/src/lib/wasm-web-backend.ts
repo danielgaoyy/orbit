@@ -1352,6 +1352,175 @@ export class WasmWebBackend implements OrbitTransportBackend {
         const reply = await this.rpc(h, "get_usage_insights", { days }, 15000);
         return reply.snapshot;
       }
+      case "get_task_routing_policy": {
+        const reply = await this.rpc(h, "get_task_routing_policy", {}, 15000);
+        return {
+          policy: reply.policy,
+          effective_routes: reply.effective_routes ?? [],
+          ready_provider_count: Number(reply.ready_provider_count ?? 0),
+          distinct_family_count: Number(reply.distinct_family_count ?? 0),
+        };
+      }
+      case "update_task_routing_policy": {
+        const reply = await this.rpc(
+          h,
+          "update_task_routing_policy",
+          { policy: a.policy },
+          15000,
+        );
+        return {
+          policy: reply.policy,
+          effective_routes: reply.effective_routes ?? [],
+          ready_provider_count: Number(reply.ready_provider_count ?? 0),
+          distinct_family_count: Number(reply.distinct_family_count ?? 0),
+        };
+      }
+      case "resolve_task_route": {
+        const reply = await this.rpc(
+          h,
+          "resolve_task_route",
+          {
+            prompt: String(a.prompt ?? ""),
+            explicit_role: a.explicitRole ?? null,
+            workspace_cwd: a.workspaceCwd ?? null,
+            parent_provider: a.parentProvider ?? null,
+            parent_model: a.parentModel ?? null,
+            parent_account_slot_id: a.parentAccountSlotId ?? null,
+          },
+          15000,
+        );
+        return reply.decision;
+      }
+      case "run_qa_verification": {
+        const reply = await this.rpc(
+          h,
+          "run_qa_verification",
+          {
+            agent_id: agent,
+            workspace_cwd: String(a.workspaceCwd ?? ""),
+            criteria_override: a.criteriaOverride ?? null,
+            budget_override: a.budgetOverride ?? null,
+            deterministic_only: Boolean(a.deterministicOnly),
+          },
+          120000,
+        );
+        return reply.verdict;
+      }
+      case "get_qa_verification": {
+        const reply = await this.rpc(
+          h,
+          "get_qa_verification",
+          { agent_id: agent },
+          15000,
+        );
+        return reply.verdict ?? null;
+      }
+      case "list_account_slots": {
+        const reply = await this.rpc(h, "list_account_slots", {}, 15000);
+        return {
+          slots: reply.slots ?? [],
+          capabilities: reply.capabilities ?? [],
+          policy: reply.policy,
+          active_failovers: reply.active_failovers ?? [],
+        };
+      }
+      case "create_account_slot": {
+        const reply = await this.rpc(
+          h,
+          "create_account_slot",
+          {
+            provider: String(a.provider ?? "codex"),
+            label: String(a.label ?? ""),
+            isolation_kind: a.isolationKind ?? null,
+          },
+          15000,
+        );
+        return {
+          slot: reply.slot,
+          login_command: reply.login_command ?? null,
+          login_hint: String(reply.login_hint ?? ""),
+        };
+      }
+      case "delete_account_slot": {
+        const reply = await this.rpc(
+          h,
+          "delete_account_slot",
+          {
+            provider: String(a.provider ?? "codex"),
+            slot_id: String(a.slotId ?? ""),
+          },
+          15000,
+        );
+        return {
+          slots: reply.slots ?? [],
+          capabilities: reply.capabilities ?? [],
+          policy: reply.policy,
+          active_failovers: reply.active_failovers ?? [],
+        };
+      }
+      case "set_default_account_slot": {
+        const reply = await this.rpc(
+          h,
+          "set_default_account_slot",
+          {
+            provider: String(a.provider ?? "codex"),
+            slot_id: String(a.slotId ?? ""),
+          },
+          15000,
+        );
+        return {
+          slots: reply.slots ?? [],
+          capabilities: reply.capabilities ?? [],
+          policy: reply.policy,
+          active_failovers: reply.active_failovers ?? [],
+        };
+      }
+      case "set_account_failover_policy": {
+        const reply = await this.rpc(
+          h,
+          "set_account_failover_policy",
+          { policy: a.policy },
+          15000,
+        );
+        return {
+          slots: reply.slots ?? [],
+          capabilities: reply.capabilities ?? [],
+          policy: reply.policy,
+          active_failovers: reply.active_failovers ?? [],
+        };
+      }
+      case "switch_conversation_account": {
+        const reply = await this.rpc(
+          h,
+          "switch_conversation_account",
+          {
+            agent_id: agent,
+            target_slot_id: a.targetSlotId ?? null,
+            resume_partial_turn: Boolean(a.resumePartialTurn),
+          },
+          45000,
+        );
+        return {
+          agent_id: String(reply.agent_id ?? agent),
+          from_slot_id: reply.from_slot_id ?? null,
+          to_slot_id: String(reply.to_slot_id ?? ""),
+          generation: Number(reply.generation ?? 0),
+          transfer_tier: String(reply.transfer_tier ?? ""),
+          state: reply.state,
+        };
+      }
+      case "reconcile_conversation_failover": {
+        const reply = await this.rpc(
+          h,
+          "reconcile_conversation_failover",
+          {
+            agent_id: agent,
+            action: String(a.action ?? "check_if_delivered"),
+          },
+          15000,
+        );
+        return reply.state;
+      }
       case "get_context_occupancy": {
         if (agent.startsWith("opt_")) {
           return {

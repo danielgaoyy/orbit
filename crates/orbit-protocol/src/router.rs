@@ -423,6 +423,20 @@ impl AgentSummary {
         self.role() == AgentRole::PersonalRouter
     }
 
+    pub fn account_slot_id(&self) -> Option<&str> {
+        self.labels
+            .get(crate::LABEL_ACCOUNT_SLOT_ID)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn account_generation(&self) -> u64 {
+        self.labels
+            .get(crate::LABEL_ACCOUNT_GENERATION)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
     /// Return the authoritative visibility & lifecycle tier of this session.
     pub fn session_tier(&self) -> SessionTier {
         resolve_session_tier(

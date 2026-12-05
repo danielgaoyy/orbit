@@ -88,3 +88,7 @@ To help us reproduce and fix the issue quickly, please include:
 ## WASM plugins
 
 Installed plugins execute in a fuel-metered interpreter with per-call memory and wall-clock limits. Imports grant read-only access to explicitly matched regular files within an authorized workspace and HTTPS GET to declared public hosts. See the [plugin SDK](docs/architecture/plugins.md) for the complete boundary and UI rendering contract.
+
+## QA verification and multi-account slots
+
+`RunQaVerification` authorizes `workspace_cwd` against registered host workspaces via `authorize_workspace_mutation_cwd` and verifies containment inside the target agent's workspace when present. Paired clients supplying `criteria_override` are trusted control-plane callers for check commands; deterministic commands run through Orbit's OS sandbox (`SideSandboxCommand` with `allow_network: false` on Linux/macOS, bounded capture, and process-group kill on timeout) and treat missing OS sandbox primitives via the documented fallback boundary while hiding `$ORBIT_HOME/accounts.json`, `$ORBIT_HOME/account_slots`, and `$ORBIT_HOME/task_routing.json`. Multi-account slot metadata persists under `$ORBIT_HOME/accounts.json` (`0o600`) with slot credential directories under `$ORBIT_HOME/account_slots/<provider>/<slot_id>` (`0o700`), and credential paths, tokens, and session secrets are never serialized over wire, MCP, or FFI payloads.

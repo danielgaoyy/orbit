@@ -17,6 +17,7 @@ pub enum SlashDirective {
     Plan,
     Goal,
     Review,
+    Verify,
     Compact,
     Orbit,
     OrbitHandoff,
@@ -30,6 +31,7 @@ impl SlashDirective {
             Self::Plan => "plan",
             Self::Goal => "goal",
             Self::Review => "review",
+            Self::Verify => "verify",
             Self::Compact => "compact",
             Self::Orbit => "orbit",
             Self::OrbitHandoff => "orbit-handoff",
@@ -43,6 +45,7 @@ impl SlashDirective {
             Self::Plan => "/plan",
             Self::Goal => "/goal",
             Self::Review => "/review",
+            Self::Verify => "/verify",
             Self::Compact => "/compact",
             Self::Orbit => "/orbit",
             Self::OrbitHandoff => "/orbit-handoff",
@@ -194,6 +197,23 @@ pub fn slash_commands(platform: ClientPlatform) -> Vec<SlashCommandView> {
                 "audit".into(),
                 "critique".into(),
                 "git".into(),
+            ],
+            desktop_only: false,
+        },
+        SlashCommandView {
+            id: "verify".into(),
+            command: "/verify".into(),
+            label: "Verify Changes".into(),
+            description:
+                "Run an independent QA verification pass against the current workspace diff".into(),
+            shortcut_key: None,
+            icon_key: "verify".into(),
+            keywords: vec![
+                "verify".into(),
+                "qa".into(),
+                "test".into(),
+                "check".into(),
+                "regression".into(),
             ],
             desktop_only: false,
         },
@@ -520,6 +540,7 @@ pub fn parse_leading_slash_directive(raw_text: &str) -> (Option<SlashDirective>,
         ("/plan", SlashDirective::Plan),
         ("/goal", SlashDirective::Goal),
         ("/review", SlashDirective::Review),
+        ("/verify", SlashDirective::Verify),
         ("/compact", SlashDirective::Compact),
     ] {
         if lower == prefix {
@@ -657,6 +678,15 @@ pub fn build_workflow_instruction(directive: SlashDirective) -> &'static str {
             "Perform a thorough engineering code review of the attached changes.\n",
             "Focus on correctness bugs, regressions, edge cases, concurrency/state hazards, security, and adherence to project conventions.\n",
             "Cite exact file paths and line numbers, prioritize findings by severity, and do NOT modify files unless asked.\n",
+            "</WORKFLOW_INSTRUCTION>"
+        ),
+        SlashDirective::Verify => concat!(
+            "<WORKFLOW_INSTRUCTION command=\"/verify\">\n",
+            "You are invoked with the /verify workflow (Verification / QA Subagent).\n",
+            "Verify the current workspace changes independently with zero speculation:\n",
+            "1. Inspect the uncommitted diff and derive concrete pass/fail check criteria.\n",
+            "2. Run bounded real checks/tests and bind every conclusion to observed command outputs and file:line evidence.\n",
+            "3. Report concrete defects with file, line, severity, and suggested fix; return `Inconclusive` rather than guessing if checks could not run.\n",
             "</WORKFLOW_INSTRUCTION>"
         ),
         SlashDirective::Compact => concat!(
@@ -1158,10 +1188,12 @@ pub fn compose_prompt(
     }
 
     let mut contexts = req.contexts.clone();
-    if effective_directive == Some(SlashDirective::Review)
-        && !contexts
-            .iter()
-            .any(|c| matches!(c, ComposerContextInput::GitDiff { .. }))
+    if matches!(
+        effective_directive,
+        Some(SlashDirective::Review | SlashDirective::Verify)
+    ) && !contexts
+        .iter()
+        .any(|c| matches!(c, ComposerContextInput::GitDiff { .. }))
     {
         contexts.push(ComposerContextInput::GitDiff {
             staged: false,
@@ -1174,7 +1206,12 @@ pub fn compose_prompt(
         || !contexts.is_empty()
         || !req.quotes.is_empty()
         || !req.pastes.is_empty();
-    if !has_substantive && effective_directive != Some(SlashDirective::Review) {
+    if !has_substantive
+        && !matches!(
+            effective_directive,
+            Some(SlashDirective::Review | SlashDirective::Verify)
+        )
+    {
         return ComposedPromptView {
             wire_prompt: String::new(),
             display_prompt: String::new(),
@@ -1329,7 +1366,10 @@ pub fn compose_prompt(
                     "@working-diff"
                 };
                 if !clean_user_text.contains(alias)
-                    && effective_directive != Some(SlashDirective::Review)
+                    && !matches!(
+                        effective_directive,
+                        Some(SlashDirective::Review | SlashDirective::Verify)
+                    )
                 {
                     badges.push(PromptBadge {
                         kind: "git_diff".into(),
@@ -1754,6 +1794,11 @@ pub fn compose_prompt(
     } else if effective_directive == Some(SlashDirective::Review) {
         wire_sections.push(
             "<USER_REQUEST>\nReview the attached workspace changes thoroughly.\n</USER_REQUEST>"
+                .to_string(),
+        );
+    } else if effective_directive == Some(SlashDirective::Verify) {
+        wire_sections.push(
+            "<USER_REQUEST>\nVerify the attached workspace changes with concrete evidence and pass/fail checks.\n</USER_REQUEST>"
                 .to_string(),
         );
     }
@@ -2479,6 +2524,17 @@ mod tests {
         );
         assert!(build_workflow_instruction(SlashDirective::Goal).contains("command=\"/goal\""));
         assert!(build_workflow_instruction(SlashDirective::Goal).contains("orbit_goal"));
+        assert_eq!(
+            parse_leading_slash_directive("/verify check auth"),
+            (Some(SlashDirective::Verify), "check auth".to_string())
+        );
+        assert!(
+            catalog
+                .iter()
+                .any(|c| c.id == "verify" && c.command == "/verify")
+        );
+        assert!(build_workflow_instruction(SlashDirective::Verify).contains("command=\"/verify\""));
+        assert!(!filter_slash_commands("verify", ClientPlatform::Harmony).is_empty());
 
         let goal_composed = compose_prompt(
             &ComposePromptRequest {

@@ -1,5 +1,14 @@
 {
+  "account_capabilities": [],
+  "account_failover_policy": {
+    "max_burst_retries": 3,
+    "mode": "manual",
+    "opt_in_confirmed": false,
+    "spare_probe_interval_secs": 900
+  },
+  "account_slots": [],
   "acp_agents": [],
+  "active_failovers": [],
   "active_terminal_id": null,
   "active_terminal_slot": 0,
   "agents": [],
@@ -8,6 +17,7 @@
   "connected_hosts": [],
   "directory_listing": null,
   "discovered_projects": [],
+  "effective_task_routes": [],
   "git_repos_by_cwd": {},
   "goal_runs": [],
   "host": {
@@ -68,10 +78,14 @@
   "profiles": [],
   "provider_catalogs": [],
   "provider_subagents": {},
+  "qa_verdicts_by_agent": {},
   "quotas": [],
   "replaced_optimistic_agents": {},
   "revision": 0,
+  "routing_distinct_family_count": 0,
+  "routing_ready_provider_count": 0,
   "schedules": [],
+  "task_routing_policy": null,
   "terminals": [],
   "workflow_runs": [],
   "workspace_boards": {},

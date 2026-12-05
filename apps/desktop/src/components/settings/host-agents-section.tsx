@@ -1,5 +1,5 @@
-import { memo, useMemo, useRef, useState } from "react";
-import { Plus, RefreshCw, Trash2 } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { HostAcpSection } from "./host-acp-section";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
 import {
@@ -12,6 +12,7 @@ import {
   SettingSelect,
   ToggleSwitch,
 } from "./settings-primitives";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
@@ -22,9 +23,13 @@ import { useI18n } from "@/lib/i18n";
 import {
   PROVIDER_LIST,
   orbitIpc,
+  formatProviderLabel,
   type AgentProfile,
   type OrchestrationConfig,
   type ProviderKind,
+  type TaskRoutingPolicy,
+  type TaskRoutingPolicySnapshotView,
+  type TaskRoutingPreset,
 } from "@/lib/orbit-ipc";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
@@ -272,6 +277,38 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const updateSeqRef = useRef(0);
   const [editor, setEditor] = useState<AgentProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AgentProfile | null>(null);
+  const [routingSnap, setRoutingSnap] = useState<TaskRoutingPolicySnapshotView | null>(null);
+  const [routingBusy, setRoutingBusy] = useState(false);
+
+  const loadRouting = useCallback(async (targetHostId: string) => {
+    try {
+      const snap = await orbitIpc.getTaskRoutingPolicy(targetHostId);
+      setRoutingSnap(snap);
+    } catch {
+      // Routing controls remain hidden on legacy daemons.
+    }
+  }, []);
+
+  useEffect(() => {
+    setRoutingSnap(null);
+    void loadRouting(hostId);
+  }, [hostId, loadRouting]);
+
+  const applyRoutingPolicy = useCallback(
+    async (nextPolicy: TaskRoutingPolicy) => {
+      if (routingBusy) return;
+      setRoutingBusy(true);
+      try {
+        const snap = await orbitIpc.updateTaskRoutingPolicy(hostId, nextPolicy);
+        setRoutingSnap(snap);
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        setRoutingBusy(false);
+      }
+    },
+    [hostId, routingBusy],
+  );
   const installed = useMemo(
     () => PROVIDER_LIST.filter((provider) => available.includes(provider.id)),
     [available],
@@ -418,6 +455,157 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
           </SettingRow>
         </SettingCard>
       </SettingGroup>
+      {routingSnap && (
+        <SettingGroup
+          title={t("settings.taskRoutingTitle")}
+          settingId="settings.taskRouting"
+          action={
+            <div className="flex items-center gap-2">
+              <span className="text-ink-faint font-mono text-[11px] tabular-nums">
+                {t("settings.taskRoutingReadiness", {
+                  providers: String(routingSnap.ready_provider_count),
+                  families: String(routingSnap.distinct_family_count),
+                })}
+              </span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={routingBusy}
+                onClick={() =>
+                  void applyRoutingPolicy({
+                    ...routingSnap.policy,
+                    enabled: true,
+                    preset: "auto_zero_config",
+                    role_rules: [],
+                  })
+                }
+              >
+                <RotateCcw data-icon="inline-start" />
+                {t("settings.taskRoutingReset")}
+              </Button>
+            </div>
+          }
+        >
+          <SettingCard>
+            <SettingRow
+              title={t("settings.taskRoutingEnabled")}
+              description={t("settings.taskRoutingEnabledDesc")}
+              settingId="settings.taskRouting.enabled"
+            >
+              <ToggleSwitch
+                checked={routingSnap.policy.enabled}
+                disabled={routingBusy}
+                onChange={(enabled) =>
+                  void applyRoutingPolicy({
+                    ...routingSnap.policy,
+                    enabled,
+                  })
+                }
+              />
+            </SettingRow>
+            <SettingRow
+              title={t("settings.taskRoutingPreset")}
+              description={t("settings.taskRoutingPresetDesc")}
+              settingId="settings.taskRouting.preset"
+            >
+              <SettingSelect<TaskRoutingPreset>
+                value={routingSnap.policy.preset}
+                options={[
+                  { value: "auto_zero_config", label: t("settings.routingPresetAuto") },
+                  { value: "quality_first", label: t("settings.routingPresetQuality") },
+                  { value: "cost_saver", label: t("settings.routingPresetCost") },
+                  { value: "custom", label: t("settings.routingPresetCustom") },
+                ]}
+                onChange={(preset) =>
+                  void applyRoutingPolicy({
+                    ...routingSnap.policy,
+                    preset,
+                  })
+                }
+              />
+            </SettingRow>
+            {routingSnap.effective_routes.map((route) => {
+              const matchingRule = routingSnap.policy.role_rules.find(
+                (r) => r.role === route.role,
+              );
+              const overrideValue =
+                routingSnap.policy.preset === "custom" &&
+                matchingRule &&
+                matchingRule.preferred_providers.length === 1
+                  ? matchingRule.preferred_providers[0]
+                  : "__auto__";
+              return (
+                <div
+                  key={route.role}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-ink-primary text-[13px] font-medium">
+                        {route.role_label}
+                      </span>
+                      {route.fan_out_count > 1 && (
+                        <Badge variant="secondary" className="font-mono text-[10px] tabular-nums">
+                          {route.fan_out_count}×
+                        </Badge>
+                      )}
+                      {route.prefer_distinct_family && (
+                        <Badge variant="outline" className="text-[10px]">
+                          {t("settings.routingDistinctFamily")}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="text-ink-muted mt-0.5 truncate font-mono text-[11px]">
+                      {route.resolved_provider
+                        ? formatProviderLabel(route.resolved_provider)
+                        : t("settings.routingParentSelf")}
+                      {route.resolved_model ? ` · ${route.resolved_model}` : ""}
+                      {route.effort ? ` · ${route.effort}` : ""}
+                    </div>
+                  </div>
+                  <SettingSelect<string>
+                    align="end"
+                    value={overrideValue}
+                    options={[
+                      { value: "__auto__", label: t("settings.routingAuto") },
+                      ...PROVIDER_LIST.map((p) => ({ value: p.id, label: p.label })),
+                    ]}
+                    onChange={(choice) => {
+                      const nextRules = [...routingSnap.policy.role_rules];
+                      const idx = nextRules.findIndex((r) => r.role === route.role);
+                      const preferred = choice === "__auto__" ? [] : [choice as ProviderKind];
+                      if (idx >= 0) {
+                        nextRules[idx] = {
+                          ...nextRules[idx],
+                          preferred_providers: preferred,
+                        };
+                      } else {
+                        nextRules.push({
+                          role: route.role,
+                          enabled: true,
+                          preferred_providers: preferred,
+                          preferred_models: [],
+                          effort: route.effort,
+                          mode: route.mode,
+                          prefer_distinct_family: route.prefer_distinct_family,
+                          fan_out: route.fan_out_count,
+                          fallback_to_parent: true,
+                        });
+                      }
+                      void applyRoutingPolicy({
+                        ...routingSnap.policy,
+                        preset: "custom",
+                        role_rules: nextRules,
+                      });
+                    }}
+                  />
+                </div>
+              );
+            })}
+          </SettingCard>
+        </SettingGroup>
+      )}
       <HostAcpSection hostId={hostId} />
       <SettingGroup
         title={t("settings.agentProfiles")}

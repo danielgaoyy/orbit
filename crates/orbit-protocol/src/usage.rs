@@ -1,6 +1,36 @@
 //! Usage insights, cost/token ledger, quota depletion forecasting, and context occupancy wire types.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+/// Typed classification of an upstream provider quota/rate-limit signal.
+///
+/// Crucially distinguishes transient concurrency limits (`BurstBackoff`) from true quota-window
+/// depletion (`EntitlementExhausted`) and authentication errors (`AuthRequired`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSignalKind {
+    Available,
+    BurstBackoff,
+    EntitlementExhausted,
+    AuthRequired,
+    #[default]
+    Unknown,
+}
+
+/// Structured classification result for an upstream provider error or usage probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaSignal {
+    pub kind: QuotaSignalKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub message: String,
+}
 
 /// Single persisted turn-level token & cost ledger entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -9,6 +39,8 @@ pub struct UsageLedgerEntry {
     pub agent_id: String,
     pub workspace_cwd: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slot_id: Option<String>,
     pub model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -59,6 +91,8 @@ pub struct UsageProjectBreakdown {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaDepletionForecast {
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slot_id: Option<String>,
     pub window_label: String,
     pub remaining_percent: f64,
     pub burn_rate_pct_per_hour: f64,

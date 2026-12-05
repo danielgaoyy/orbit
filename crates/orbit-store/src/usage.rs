@@ -19,6 +19,7 @@ pub const QUOTA_SAMPLES_RETENTION_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaSampleRecord {
     pub provider: String,
+    pub account_slot_id: Option<String>,
     pub window_label: String,
     pub used_percent: f64,
     pub resets_at_ms: Option<i64>,
@@ -44,6 +45,7 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
             agent_id           TEXT NOT NULL,
             workspace_cwd      TEXT NOT NULL,
             provider           TEXT NOT NULL,
+            account_slot_id    TEXT,
             model              TEXT NOT NULL,
             input_tokens       INTEGER NOT NULL DEFAULT 0,
             output_tokens      INTEGER NOT NULL DEFAULT 0,
@@ -64,12 +66,13 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
             ON usage_ledger(provider, model);
 
         CREATE TABLE IF NOT EXISTS quota_samples (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            provider      TEXT NOT NULL,
-            window_label  TEXT NOT NULL,
-            used_percent  REAL NOT NULL,
-            resets_at_ms  INTEGER,
-            sampled_at_ms INTEGER NOT NULL
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider        TEXT NOT NULL,
+            account_slot_id TEXT,
+            window_label    TEXT NOT NULL,
+            used_percent    REAL NOT NULL,
+            resets_at_ms    INTEGER,
+            sampled_at_ms   INTEGER NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_quota_samples_series
@@ -86,37 +89,69 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
         );
         ",
     )?;
+    ensure_column_exists(conn, "usage_ledger", "account_slot_id", "TEXT")?;
+    ensure_column_exists(conn, "quota_samples", "account_slot_id", "TEXT")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_quota_samples_slot_series
+            ON quota_samples(provider, account_slot_id, window_label, sampled_at_ms DESC);",
+    )?;
+    Ok(())
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    col_type: &str,
+) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut present = false;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for name in rows {
+        if name? == col {
+            present = true;
+            break;
+        }
+    }
+    if !present {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {col_type}"),
+            [],
+        )?;
+    }
     Ok(())
 }
 
 fn map_usage_ledger_row(row: &Row<'_>) -> rusqlite::Result<UsageLedgerEntry> {
-    let input_i64: i64 = row.get(5)?;
-    let output_i64: i64 = row.get(6)?;
-    let cache_read_i64: i64 = row.get(7)?;
-    let cache_write_i64: i64 = row.get(8)?;
+    let input_i64: i64 = row.get(6)?;
+    let output_i64: i64 = row.get(7)?;
+    let cache_read_i64: i64 = row.get(8)?;
+    let cache_write_i64: i64 = row.get(9)?;
     Ok(UsageLedgerEntry {
         id: row.get(0)?,
         agent_id: row.get(1)?,
         workspace_cwd: row.get(2)?,
         provider: row.get(3)?,
-        model: row.get(4)?,
+        account_slot_id: row.get(4)?,
+        model: row.get(5)?,
         input_tokens: input_i64.max(0) as u64,
         output_tokens: output_i64.max(0) as u64,
         cache_read_tokens: cache_read_i64.max(0) as u64,
         cache_write_tokens: cache_write_i64.max(0) as u64,
-        estimated_cost_usd: row.get(9)?,
-        cache_savings_usd: row.get(10)?,
-        recorded_at_ms: row.get(11)?,
+        estimated_cost_usd: row.get(10)?,
+        cache_savings_usd: row.get(11)?,
+        recorded_at_ms: row.get(12)?,
     })
 }
 
 fn map_quota_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRecord> {
     Ok(QuotaSampleRecord {
         provider: row.get(0)?,
-        window_label: row.get(1)?,
-        used_percent: row.get(2)?,
-        resets_at_ms: row.get(3)?,
-        sampled_at_ms: row.get(4)?,
+        account_slot_id: row.get(1)?,
+        window_label: row.get(2)?,
+        used_percent: row.get(3)?,
+        resets_at_ms: row.get(4)?,
+        sampled_at_ms: row.get(5)?,
     })
 }
 
@@ -151,15 +186,16 @@ impl OrbitStore {
         let cache_savings_usd = sanitize_non_negative_f64(entry.cache_savings_usd);
         tx.execute(
             "INSERT OR REPLACE INTO usage_ledger (
-                id, agent_id, workspace_cwd, provider, model,
+                id, agent_id, workspace_cwd, provider, account_slot_id, model,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                 estimated_cost_usd, cache_savings_usd, recorded_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 entry.id,
                 entry.agent_id,
                 entry.workspace_cwd,
                 entry.provider,
+                entry.account_slot_id,
                 entry.model,
                 entry.input_tokens.min(i64::MAX as u64) as i64,
                 entry.output_tokens.min(i64::MAX as u64) as i64,
@@ -188,7 +224,7 @@ impl OrbitStore {
     ) -> Result<Vec<UsageLedgerEntry>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT id, agent_id, workspace_cwd, provider, model,
+            "SELECT id, agent_id, workspace_cwd, provider, account_slot_id, model,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                     estimated_cost_usd, cache_savings_usd, recorded_at_ms
              FROM usage_ledger
@@ -214,7 +250,7 @@ impl OrbitStore {
     ) -> Result<Option<UsageLedgerEntry>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.query_row(
-            "SELECT id, agent_id, workspace_cwd, provider, model,
+            "SELECT id, agent_id, workspace_cwd, provider, account_slot_id, model,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                     estimated_cost_usd, cache_savings_usd, recorded_at_ms
              FROM usage_ledger
@@ -243,10 +279,11 @@ impl OrbitStore {
             max_ts = max_ts.max(sample.sampled_at_ms);
             tx.execute(
                 "INSERT INTO quota_samples (
-                    provider, window_label, used_percent, resets_at_ms, sampled_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    provider, account_slot_id, window_label, used_percent, resets_at_ms, sampled_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     sample.provider,
+                    sample.account_slot_id,
                     sample.window_label,
                     sample.used_percent.clamp(0.0, 100.0),
                     sample.resets_at_ms,
@@ -272,7 +309,7 @@ impl OrbitStore {
     ) -> Result<Vec<QuotaSampleRecord>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT provider, window_label, used_percent, resets_at_ms, sampled_at_ms
+            "SELECT provider, account_slot_id, window_label, used_percent, resets_at_ms, sampled_at_ms
              FROM quota_samples
              WHERE sampled_at_ms >= ?1
              ORDER BY sampled_at_ms ASC, id ASC",
@@ -363,6 +400,7 @@ mod tests {
             agent_id: "ag_1".into(),
             workspace_cwd: "/repo/a".into(),
             provider: "claude_code".into(),
+            account_slot_id: Some("slot_1".into()),
             model: "claude-sonnet-4-5".into(),
             input_tokens: 1_000,
             output_tokens: 500,
@@ -381,6 +419,7 @@ mod tests {
             agent_id: "ag_1".into(),
             workspace_cwd: "/repo/a".into(),
             provider: "claude_code".into(),
+            account_slot_id: Some("slot_2".into()),
             model: "claude-opus-4-6".into(),
             input_tokens: 10_000,
             output_tokens: 2_500,
@@ -419,6 +458,7 @@ mod tests {
             .record_quota_samples(&[
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
+                    account_slot_id: Some("slot_1".into()),
                     window_label: "5h window".into(),
                     used_percent: 10.0,
                     resets_at_ms: Some(stale_ms + 3_600_000),
@@ -426,6 +466,7 @@ mod tests {
                 },
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
+                    account_slot_id: Some("slot_2".into()),
                     window_label: "5h window".into(),
                     used_percent: 32.5,
                     resets_at_ms: Some(now_ms + 3 * 3_600_000),
@@ -433,6 +474,7 @@ mod tests {
                 },
                 QuotaSampleRecord {
                     provider: "claude_code".into(),
+                    account_slot_id: Some("slot_2".into()),
                     window_label: "5h window".into(),
                     used_percent: 45.0,
                     resets_at_ms: Some(now_ms + 3 * 3_600_000),

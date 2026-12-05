@@ -961,6 +961,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func controlGoalRun(hostId: String, goalId: String, action: FfiGoalControlAction) throws  -> FfiGoalRunRecord
     
+    func createAccountSlotJson(hostId: String, provider: String, label: String, isolationKind: String?) throws  -> String
+    
     func createAgent(hostId: String, cwd: String, provider: FfiProviderKind, mode: FfiSessionMode, initialPrompt: String, worktreeBranch: String?) 
     
     func createAgentFull(hostId: String, cwd: String, extraDirs: [String], provider: FfiProviderKind, acpAgentId: String?, model: String?, effort: FfiReasoningEffort?, mode: FfiSessionMode, initialPrompt: String, initialDisplayPrompt: String?, initialBadges: [FfiPromptBadge], worktreeBranch: String?)  -> String
@@ -974,6 +976,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func createSessionInWorkspace(req: FfiCreateSessionRequest, workspaceId: String?, handle: String?, autoCluster: Bool?)  -> String
     
     func createWorkspaceEntry(req: FfiCreateWorkspaceEntryRequest) throws  -> FfiWorkspaceEntryMutationResult
+    
+    func deleteAccountSlotJson(hostId: String, provider: String, slotId: String) throws  -> String
     
     func deleteAgent(hostId: String, agentId: String) 
     
@@ -1033,7 +1037,11 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func getPrimaryRouterSelection()  -> FfiPrimaryRouterSelection?
     
+    func getQaVerificationJson(hostId: String, agentId: String) throws  -> String
+    
     func getSideQuestionThreadJson(hostId: String, agentId: String?, cwd: String) throws  -> String?
+    
+    func getTaskRoutingPolicyJson(hostId: String) throws  -> String
     
     func getToolCallDiff(hostId: String, agentId: String, seq: UInt64)  -> [FfiDiffFile]
     
@@ -1050,6 +1058,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func interruptAgentAndContinue(hostId: String, agentId: String) 
     
     func killTerminal(hostId: String, terminalId: String) 
+    
+    func listAccountSlotsJson(hostId: String) throws  -> String
     
     func listAcpAgents(hostId: String)  -> [FfiAcpAgentAvailability]
     
@@ -1123,6 +1133,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func readWorkspaceFileRequest(req: FfiReadWorkspaceFileRequest) throws  -> FfiWorkspaceFile
     
+    func reconcileConversationFailoverJson(hostId: String, agentId: String, action: String) throws  -> String
+    
     func refreshAcpAgents(hostId: String) 
     
     func refreshAcpRegistry(hostId: String, registryUrl: String?) throws  -> FfiAcpRegistryRefreshResult
@@ -1167,11 +1179,15 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func resolvePermission(hostId: String, agentId: String, permissionRequestId: String, decision: String) 
     
+    func resolveTaskRouteJson(hostId: String, prompt: String, explicitRole: String?, workspaceCwd: String?, parentProvider: String?, parentModel: String?, parentAccountSlotId: String?) throws  -> String
+    
     func resumeSchedule(hostId: String, scheduleId: String) 
     
     func rewindAgent(hostId: String, agentId: String, toBeforeSeq: UInt64, restoreFiles: Bool) throws  -> FfiRewindAgentResult
     
     func rewindAgentRequest(req: FfiRewindAgentRequest) throws  -> FfiRewindAgentResult
+    
+    func runQaVerificationJson(hostId: String, agentId: String, workspaceCwd: String, criteriaJson: String?, budgetJson: String?, deterministicOnly: Bool) throws  -> String
     
     func runScheduleOnce(hostId: String, scheduleId: String) 
     
@@ -1199,6 +1215,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func setAccountDefaultMode(mode: FfiSessionMode, updatedAtMs: Int64) 
     
+    func setAccountFailoverPolicyJson(hostId: String, policyJson: String) throws  -> String
+    
     func setAgentConfig(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?) 
     
     func setAgentConfigWithFastMode(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool?) 
@@ -1206,6 +1224,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func setAgentFastMode(hostId: String, agentId: String, fastMode: Bool) 
     
     func setAgentPinned(hostId: String, agentId: String, pinned: Bool) 
+    
+    func setDefaultAccountSlotJson(hostId: String, provider: String, slotId: String) throws  -> String
     
     func setHostMeshParticipate(hostId: String, participate: Bool) throws  -> FfiHostCard
     
@@ -1230,6 +1250,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func summarizeAgent(hostId: String, agentId: String) 
     
     func switchAgentProvider(hostId: String, agentId: String, provider: FfiProviderKind, model: String?, effort: FfiReasoningEffort?, acpAgentId: String?) 
+    
+    func switchConversationAccountJson(hostId: String, agentId: String, targetSlotId: String?, resumePartialTurn: Bool) throws  -> String
     
     func syncComposerDraft(hostId: String, scopeKey: String, text: String, config: FfiComposerDraftConfig?, immediate: Bool) 
     
@@ -1264,6 +1286,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func updateHostConfigRequest(req: FfiUpdateHostConfigRequest) throws  -> FfiHostCard
     
     func updateHostRelay(hostId: String, relayUrl: String?) throws 
+    
+    func updateTaskRoutingPolicyJson(hostId: String, policyJson: String) throws  -> String
     
     func updateUiPreferences(patch: FfiClientUiPreferencesPatch) throws  -> FfiClientUiPreferences
     
@@ -1921,6 +1945,19 @@ open func controlGoalRun(hostId: String, goalId: String, action: FfiGoalControlA
 })
 }
     
+open func createAccountSlotJson(hostId: String, provider: String, label: String, isolationKind: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_account_slot_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(provider),
+        FfiConverterString.lower(label),
+        FfiConverterOptionString.lower(isolationKind),uniffiCallStatus
+    )
+})
+}
+    
 open func createAgent(hostId: String, cwd: String, provider: FfiProviderKind, mode: FfiSessionMode, initialPrompt: String, worktreeBranch: String?)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_agent(
@@ -2009,6 +2046,18 @@ open func createWorkspaceEntry(req: FfiCreateWorkspaceEntryRequest)throws  -> Ff
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_workspace_entry(
             self.uniffiCloneHandle(),
         FfiConverterTypeFfiCreateWorkspaceEntryRequest_lower(req),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteAccountSlotJson(hostId: String, provider: String, slotId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_delete_account_slot_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(provider),
+        FfiConverterString.lower(slotId),uniffiCallStatus
     )
 })
 }
@@ -2325,6 +2374,17 @@ open func getPrimaryRouterSelection() -> FfiPrimaryRouterSelection?  {
 })
 }
     
+open func getQaVerificationJson(hostId: String, agentId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_qa_verification_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),uniffiCallStatus
+    )
+})
+}
+    
 open func getSideQuestionThreadJson(hostId: String, agentId: String?, cwd: String)throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -2333,6 +2393,16 @@ open func getSideQuestionThreadJson(hostId: String, agentId: String?, cwd: Strin
         FfiConverterString.lower(hostId),
         FfiConverterOptionString.lower(agentId),
         FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func getTaskRoutingPolicyJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_task_routing_policy_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
     )
 })
 }
@@ -2421,6 +2491,16 @@ open func killTerminal(hostId: String, terminalId: String)  {try! rustCall() {
         FfiConverterString.lower(terminalId),uniffiCallStatus
     )
 }
+}
+    
+open func listAccountSlotsJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_account_slots_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
 }
     
 open func listAcpAgents(hostId: String) -> [FfiAcpAgentAvailability]  {
@@ -2807,6 +2887,18 @@ open func readWorkspaceFileRequest(req: FfiReadWorkspaceFileRequest)throws  -> F
 })
 }
     
+open func reconcileConversationFailoverJson(hostId: String, agentId: String, action: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reconcile_conversation_failover_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterString.lower(action),uniffiCallStatus
+    )
+})
+}
+    
 open func refreshAcpAgents(hostId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_acp_agents(
@@ -3036,6 +3128,22 @@ open func resolvePermission(hostId: String, agentId: String, permissionRequestId
 }
 }
     
+open func resolveTaskRouteJson(hostId: String, prompt: String, explicitRole: String?, workspaceCwd: String?, parentProvider: String?, parentModel: String?, parentAccountSlotId: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_task_route_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(prompt),
+        FfiConverterOptionString.lower(explicitRole),
+        FfiConverterOptionString.lower(workspaceCwd),
+        FfiConverterOptionString.lower(parentProvider),
+        FfiConverterOptionString.lower(parentModel),
+        FfiConverterOptionString.lower(parentAccountSlotId),uniffiCallStatus
+    )
+})
+}
+    
 open func resumeSchedule(hostId: String, scheduleId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resume_schedule(
@@ -3065,6 +3173,21 @@ open func rewindAgentRequest(req: FfiRewindAgentRequest)throws  -> FfiRewindAgen
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rewind_agent_request(
             self.uniffiCloneHandle(),
         FfiConverterTypeFfiRewindAgentRequest_lower(req),uniffiCallStatus
+    )
+})
+}
+    
+open func runQaVerificationJson(hostId: String, agentId: String, workspaceCwd: String, criteriaJson: String?, budgetJson: String?, deterministicOnly: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_run_qa_verification_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterString.lower(workspaceCwd),
+        FfiConverterOptionString.lower(criteriaJson),
+        FfiConverterOptionString.lower(budgetJson),
+        FfiConverterBool.lower(deterministicOnly),uniffiCallStatus
     )
 })
 }
@@ -3205,6 +3328,17 @@ open func setAccountDefaultMode(mode: FfiSessionMode, updatedAtMs: Int64)  {try!
 }
 }
     
+open func setAccountFailoverPolicyJson(hostId: String, policyJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_account_failover_policy_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(policyJson),uniffiCallStatus
+    )
+})
+}
+    
 open func setAgentConfig(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_config(
@@ -3250,6 +3384,18 @@ open func setAgentPinned(hostId: String, agentId: String, pinned: Bool)  {try! r
         FfiConverterBool.lower(pinned),uniffiCallStatus
     )
 }
+}
+    
+open func setDefaultAccountSlotJson(hostId: String, provider: String, slotId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_default_account_slot_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(provider),
+        FfiConverterString.lower(slotId),uniffiCallStatus
+    )
+})
 }
     
 open func setHostMeshParticipate(hostId: String, participate: Bool)throws  -> FfiHostCard  {
@@ -3382,6 +3528,19 @@ open func switchAgentProvider(hostId: String, agentId: String, provider: FfiProv
         FfiConverterOptionString.lower(acpAgentId),uniffiCallStatus
     )
 }
+}
+    
+open func switchConversationAccountJson(hostId: String, agentId: String, targetSlotId: String?, resumePartialTurn: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_conversation_account_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterOptionString.lower(targetSlotId),
+        FfiConverterBool.lower(resumePartialTurn),uniffiCallStatus
+    )
+})
 }
     
 open func syncComposerDraft(hostId: String, scopeKey: String, text: String, config: FfiComposerDraftConfig?, immediate: Bool)  {try! rustCall() {
@@ -3577,6 +3736,17 @@ open func updateHostRelay(hostId: String, relayUrl: String?)throws   {try rustCa
         FfiConverterOptionString.lower(relayUrl),uniffiCallStatus
     )
 }
+}
+    
+open func updateTaskRoutingPolicyJson(hostId: String, policyJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_task_routing_policy_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(policyJson),uniffiCallStatus
+    )
+})
 }
     
 open func updateUiPreferences(patch: FfiClientUiPreferencesPatch)throws  -> FfiClientUiPreferences  {
@@ -13797,6 +13967,7 @@ public func FfiConverterTypeFfiProviderModelSpec_lower(_ value: FfiProviderModel
 public struct FfiProviderQuota: Equatable, Hashable {
     public var provider: FfiProviderKind
     public var providerLabel: String
+    public var accountSlotId: String?
     public var accountLabel: String?
     public var windows: [FfiQuotaWindow]
     public var creditsRemaining: Double?
@@ -13804,9 +13975,10 @@ public struct FfiProviderQuota: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(provider: FfiProviderKind, providerLabel: String, accountLabel: String?, windows: [FfiQuotaWindow], creditsRemaining: Double?, error: String?) {
+    public init(provider: FfiProviderKind, providerLabel: String, accountSlotId: String?, accountLabel: String?, windows: [FfiQuotaWindow], creditsRemaining: Double?, error: String?) {
         self.provider = provider
         self.providerLabel = providerLabel
+        self.accountSlotId = accountSlotId
         self.accountLabel = accountLabel
         self.windows = windows
         self.creditsRemaining = creditsRemaining
@@ -13831,6 +14003,7 @@ public struct FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer {
             try FfiProviderQuota(
                 provider: FfiConverterTypeFfiProviderKind.read(from: &buf), 
                 providerLabel: FfiConverterString.read(from: &buf), 
+                accountSlotId: FfiConverterOptionString.read(from: &buf), 
                 accountLabel: FfiConverterOptionString.read(from: &buf), 
                 windows: FfiConverterSequenceTypeFfiQuotaWindow.read(from: &buf), 
                 creditsRemaining: FfiConverterOptionDouble.read(from: &buf), 
@@ -13841,6 +14014,7 @@ public struct FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer {
     public static func write(_ value: FfiProviderQuota, into buf: inout [UInt8]) {
         FfiConverterTypeFfiProviderKind.write(value.provider, into: &buf)
         FfiConverterString.write(value.providerLabel, into: &buf)
+        FfiConverterOptionString.write(value.accountSlotId, into: &buf)
         FfiConverterOptionString.write(value.accountLabel, into: &buf)
         FfiConverterSequenceTypeFfiQuotaWindow.write(value.windows, into: &buf)
         FfiConverterOptionDouble.write(value.creditsRemaining, into: &buf)
@@ -14434,6 +14608,7 @@ public func FfiConverterTypeFfiQueuedPrompt_lower(_ value: FfiQueuedPrompt) -> R
 
 public struct FfiQuotaDepletionForecast: Equatable, Hashable {
     public var provider: String
+    public var accountSlotId: String?
     public var windowLabel: String
     public var remainingPercent: Double
     public var burnRatePctPerHour: Double
@@ -14443,8 +14618,9 @@ public struct FfiQuotaDepletionForecast: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(provider: String, windowLabel: String, remainingPercent: Double, burnRatePctPerHour: Double, estimatedDepletionSecs: UInt64?, resetsInSecs: UInt64?, likelyToExhaustBeforeReset: Bool) {
+    public init(provider: String, accountSlotId: String?, windowLabel: String, remainingPercent: Double, burnRatePctPerHour: Double, estimatedDepletionSecs: UInt64?, resetsInSecs: UInt64?, likelyToExhaustBeforeReset: Bool) {
         self.provider = provider
+        self.accountSlotId = accountSlotId
         self.windowLabel = windowLabel
         self.remainingPercent = remainingPercent
         self.burnRatePctPerHour = burnRatePctPerHour
@@ -14470,6 +14646,7 @@ public struct FfiConverterTypeFfiQuotaDepletionForecast: FfiConverterRustBuffer 
         return
             try FfiQuotaDepletionForecast(
                 provider: FfiConverterString.read(from: &buf), 
+                accountSlotId: FfiConverterOptionString.read(from: &buf), 
                 windowLabel: FfiConverterString.read(from: &buf), 
                 remainingPercent: FfiConverterDouble.read(from: &buf), 
                 burnRatePctPerHour: FfiConverterDouble.read(from: &buf), 
@@ -14481,6 +14658,7 @@ public struct FfiConverterTypeFfiQuotaDepletionForecast: FfiConverterRustBuffer 
 
     public static func write(_ value: FfiQuotaDepletionForecast, into buf: inout [UInt8]) {
         FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.accountSlotId, into: &buf)
         FfiConverterString.write(value.windowLabel, into: &buf)
         FfiConverterDouble.write(value.remainingPercent, into: &buf)
         FfiConverterDouble.write(value.burnRatePctPerHour, into: &buf)
@@ -14510,13 +14688,15 @@ public struct FfiQuotaWindow: Equatable, Hashable {
     public var label: String
     public var usedPercent: Float
     public var resetsAtRfc3339: String?
+    public var unknown: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(label: String, usedPercent: Float, resetsAtRfc3339: String?) {
+    public init(label: String, usedPercent: Float, resetsAtRfc3339: String?, unknown: Bool) {
         self.label = label
         self.usedPercent = usedPercent
         self.resetsAtRfc3339 = resetsAtRfc3339
+        self.unknown = unknown
     }
 
     
@@ -14537,7 +14717,8 @@ public struct FfiConverterTypeFfiQuotaWindow: FfiConverterRustBuffer {
             try FfiQuotaWindow(
                 label: FfiConverterString.read(from: &buf), 
                 usedPercent: FfiConverterFloat.read(from: &buf), 
-                resetsAtRfc3339: FfiConverterOptionString.read(from: &buf)
+                resetsAtRfc3339: FfiConverterOptionString.read(from: &buf), 
+                unknown: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -14545,6 +14726,7 @@ public struct FfiConverterTypeFfiQuotaWindow: FfiConverterRustBuffer {
         FfiConverterString.write(value.label, into: &buf)
         FfiConverterFloat.write(value.usedPercent, into: &buf)
         FfiConverterOptionString.write(value.resetsAtRfc3339, into: &buf)
+        FfiConverterBool.write(value.unknown, into: &buf)
     }
 }
 
@@ -27944,6 +28126,7 @@ public enum FfiSlashDirective: Equatable, Hashable {
     case plan
     case goal
     case review
+    case verify
     case compact
     case orbit
     case orbitHandoff
@@ -27976,15 +28159,17 @@ public struct FfiConverterTypeFfiSlashDirective: FfiConverterRustBuffer {
         
         case 3: return .review
         
-        case 4: return .compact
+        case 4: return .verify
         
-        case 5: return .orbit
+        case 5: return .compact
         
-        case 6: return .orbitHandoff
+        case 6: return .orbit
         
-        case 7: return .orbitCommittee
+        case 7: return .orbitHandoff
         
-        case 8: return .orbitAdvisor
+        case 8: return .orbitCommittee
+        
+        case 9: return .orbitAdvisor
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -28006,24 +28191,28 @@ public struct FfiConverterTypeFfiSlashDirective: FfiConverterRustBuffer {
             writeInt(&buf, Int32(3))
         
         
-        case .compact:
+        case .verify:
             writeInt(&buf, Int32(4))
         
         
-        case .orbit:
+        case .compact:
             writeInt(&buf, Int32(5))
         
         
-        case .orbitHandoff:
+        case .orbit:
             writeInt(&buf, Int32(6))
         
         
-        case .orbitCommittee:
+        case .orbitHandoff:
             writeInt(&buf, Int32(7))
         
         
-        case .orbitAdvisor:
+        case .orbitCommittee:
             writeInt(&buf, Int32(8))
+        
+        
+        case .orbitAdvisor:
+            writeInt(&buf, Int32(9))
         
         }
     }
@@ -36670,6 +36859,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_control_goal_run() != 5033) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_account_slot_json() != 6148) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_agent() != 64410) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -36689,6 +36881,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_workspace_entry() != 63555) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_delete_account_slot_json() != 37613) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_delete_agent() != 48304) {
@@ -36778,7 +36973,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_primary_router_selection() != 6566) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_qa_verification_json() != 51535) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_side_question_thread_json() != 35420) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_task_routing_policy_json() != 44704) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_tool_call_diff() != 27316) {
@@ -36803,6 +37004,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_kill_terminal() != 53980) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_account_slots_json() != 14562) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_acp_agents() != 49446) {
@@ -36913,6 +37117,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_read_workspace_file_request() != 30638) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reconcile_conversation_failover_json() != 56101) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_acp_agents() != 7598) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -36979,6 +37186,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_permission() != 17662) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_task_route_json() != 60901) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resume_schedule() != 32926) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -36986,6 +37196,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rewind_agent_request() != 56124) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_qa_verification_json() != 14295) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_run_schedule_once() != 9369) {
@@ -37027,6 +37240,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_account_default_mode() != 41375) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_account_failover_policy_json() != 1319) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config() != 45534) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -37037,6 +37253,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned() != 42859) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_default_account_slot_json() != 25386) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate() != 4424) {
@@ -37073,6 +37292,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_agent_provider() != 31107) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_conversation_account_json() != 47580) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_sync_composer_draft() != 26482) {
@@ -37124,6 +37346,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_host_relay() != 50634) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_task_routing_policy_json() != 45964) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_ui_preferences() != 28768) {

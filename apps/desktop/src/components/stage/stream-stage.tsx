@@ -124,6 +124,7 @@ import {
   RewindTurnDialog,
 } from "./stage-prompt-controls";
 import { PlanReviewCard } from "./plan-review-card";
+import { StageQaFailoverDock } from "./stage-qa-failover-dock";
 import { TurnStageSection } from "./stage-turn-card";
 
 export { PromptImageLightbox, TurnStageSection };
@@ -2387,6 +2388,18 @@ export function StreamStage() {
           }}
         >
           <div style={stagePushStyle}>
+            <StageQaFailoverDock
+              hostId={selectedHostId}
+              agentId={selectedAgentId}
+              cwd={effectiveCwd}
+              provider={currentAgent?.provider}
+              showVerifyPrompt={
+                !isPersonalAgentSession &&
+                sessionTurnDiffs.length > 0 &&
+                !pendingPlanApproval &&
+                !hasPendingDecisions
+              }
+            />
             {pendingPlanApproval && (
               <PlanReviewCard
                 hostId={selectedHostId}

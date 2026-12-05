@@ -577,7 +577,7 @@ struct StreamStageView: View {
                         .allowsHitTesting(false)
 
                         let viewportHeight = stageGeo.size.height
-                        let reservedStageHeight = min(96, viewportHeight * 0.30)
+                        let reservedStageHeight = min(80, viewportHeight * 0.30)
                         let dockBudget = max(0, viewportHeight - reservedStageHeight - composerHeight - 36)
                         VStack(spacing: 0) {
                             StickyDecisionDock(
@@ -593,7 +593,7 @@ struct StreamStageView: View {
                             )
                             OmniComposerView(
                                 store: store,
-                                autocompleteHeightLimit: viewportHeight / 3
+                                autocompleteHeightLimit: viewportHeight / 4
                             )
                                 .background {
                                     GeometryReader { geo in

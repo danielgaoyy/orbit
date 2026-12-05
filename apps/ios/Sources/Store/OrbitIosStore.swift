@@ -2336,7 +2336,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
 
-        if let targetAid = debugSelectAgentId, selectedAgentId == nil {
+        if let targetAid = debugSelectAgentId {
             if let matchingHost = hosts.first(where: {
                 detail(forHostId: $0.hostId)?.agents.contains(where: { $0.agentId == targetAid && $0.archivedAtRfc3339 == nil }) == true
             }) {
@@ -3411,27 +3411,33 @@ public final class OrbitIosStore: ObservableObject {
             evaluateAgentQueueDrain(hostId: hostId, agentId: agent.agentId, isBusy: busy)
         }
 
-        guard selectedHostId == hostId else { return }
-        var previousCurrent = currentHostDetail
-        previousCurrent?.revision = detail.revision
-        if previousCurrent != detail { currentHostDetail = detail }
-        if (previousCurrent?.activeTerminalId != detail.activeTerminalId
-            || previousCurrent?.activeTerminalSlot != detail.activeTerminalSlot), activeSheet == .pty {
-            terminalState.setTerminalScreen(nil)
-            scheduleCoalescedTerminalRefresh(hostId: hostId)
+        if selectedHostId == hostId {
+            var previousCurrent = currentHostDetail
+            previousCurrent?.revision = detail.revision
+            if previousCurrent != detail { currentHostDetail = detail }
+            if (previousCurrent?.activeTerminalId != detail.activeTerminalId
+                || previousCurrent?.activeTerminalSlot != detail.activeTerminalSlot), activeSheet == .pty {
+                terminalState.setTerminalScreen(nil)
+                scheduleCoalescedTerminalRefresh(hostId: hostId)
+            }
+            refreshStageProjection()
         }
-        refreshStageProjection()
 
-        // Restore previously active session after cold restart if valid and not overridden by launch args
         #if DEBUG
-        if let debugAid = debugSelectAgentId, selectedAgentId == nil,
+        if let debugAid = debugSelectAgentId,
            detail.agents.contains(where: { $0.agentId == debugAid && $0.archivedAtRfc3339 == nil }) {
             debugSelectAgentId = nil
             pendingRestoreAgentId = nil
-            selectAgent(hostId: hostId, agentId: debugAid)
-            return
+            if selectedHostId != hostId || selectedAgentId != debugAid {
+                selectAgent(hostId: hostId, agentId: debugAid)
+                return
+            }
         }
         #endif
+
+        guard selectedHostId == hostId else { return }
+
+        // Restore the previous session if no explicit launch selection matched.
         if let pendingAid = pendingRestoreAgentId {
             pendingRestoreAgentId = nil
             if selectedAgentId == nil,

@@ -3394,14 +3394,18 @@ async fn run_client_session_loop(
             &out_tx,
         ))
         .await
-            && out_tx
+        {
+            if out_tx
                 .send(SessionFrame::Wire {
                     msg: reply,
                     zstd: use_zstd,
                 })
                 .await
                 .is_err()
-        {
+            {
+                return;
+            }
+        } else if out_tx.is_closed() {
             return;
         }
     }
@@ -3560,14 +3564,18 @@ async fn run_client_session_loop(
                                     &out_tx,
                                 ))
                                 .await
-                                    && out_tx
+                                {
+                                    if out_tx
                                         .send(SessionFrame::Wire {
                                             msg: reply,
                                             zstd: use_zstd,
                                         })
                                         .await
                                         .is_err()
-                                {
+                                    {
+                                        break;
+                                    }
+                                } else if out_tx.is_closed() {
                                     break;
                                 }
                             }
@@ -16383,5 +16391,47 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         if let Some((_, handle)) = slot_to_terminal.remove(&slot) {
             handle.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn enqueue_terminal_attached_closed_channel_reports_session_closed_without_spawning() {
+        let request_id = Uuid::new_v4();
+        let slot = 2;
+        let summary = orbit_protocol::TerminalSummary {
+            terminal_id: "term-b".into(),
+            title: "repo B".into(),
+            cwd: "/tmp/repo_b".into(),
+            cols: 80,
+            rows: 24,
+            created_at: chrono::Utc::now(),
+        };
+        let (_tx, rx) = broadcast::channel(8);
+        let prev_task = tokio::spawn(std::future::pending::<()>());
+        let prev_abort = prev_task.abort_handle();
+        let mut slot_to_terminal = HashMap::from([(slot, ("term-a".to_string(), prev_abort))]);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        drop(out_rx);
+
+        let outcome = enqueue_terminal_attached_and_spawn_stream(
+            request_id,
+            summary,
+            slot,
+            false,
+            b"REPO_B_SNAP".to_vec(),
+            rx,
+            None,
+            &mut slot_to_terminal,
+            &out_tx,
+        )
+        .await;
+        assert!(matches!(outcome, BindTerminalStreamOutcome::SessionClosed));
+        assert!(out_tx.is_closed());
+        assert!(
+            prev_task
+                .await
+                .expect_err("previous stream aborted")
+                .is_cancelled()
+        );
+        assert!(!slot_to_terminal.contains_key(&slot));
     }
 }

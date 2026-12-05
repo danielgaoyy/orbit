@@ -1861,6 +1861,7 @@ impl HostMemoryState {
         request_id: Option<Uuid>,
         workspace_id: String,
         mut scripts: Vec<WorkspaceScriptInfo>,
+        allow_untracked: bool,
     ) -> (bool, Vec<WorkspaceScriptInfo>) {
         if let Some(request_id) = request_id {
             if let Some(prev_ver) = self.pending_workspace_scripts_requests.remove(&request_id) {
@@ -1922,6 +1923,15 @@ impl HostMemoryState {
                         .unwrap_or(scripts),
                 );
             }
+        }
+        if !allow_untracked {
+            return (
+                false,
+                self.workspace_scripts
+                    .get(&workspace_id)
+                    .cloned()
+                    .unwrap_or(scripts),
+            );
         }
         self.workspace_script_live_versions
             .retain(|(id, _), _| id != &workspace_id);
@@ -8994,6 +9004,7 @@ impl OrbitAppCore {
                         Some(request_id),
                         workspace_id,
                         scripts,
+                        true,
                     );
                     notify_host |= did_mutate;
                 }
@@ -17963,7 +17974,12 @@ impl OrbitAppCore {
                 let (did_mutate, scripts) = if let Ok(mut hosts) = self.hosts.write()
                     && let Some(state) = hosts.get_mut(host_id)
                 {
-                    state.commit_workspace_scripts_reply(Some(request_id), workspace_id, scripts)
+                    state.commit_workspace_scripts_reply(
+                        Some(request_id),
+                        workspace_id,
+                        scripts,
+                        false,
+                    )
                 } else {
                     (false, scripts)
                 };
@@ -36150,6 +36166,7 @@ mod tests {
                     Some(*req_id),
                     WORKSPACE.into(),
                     vec![stale_script.clone()],
+                    false,
                 );
             assert!(!did_mutate, "duplicate delivery must be deduplicated");
             assert_eq!(scripts, vec![fresh_script.clone()]);
@@ -36160,6 +36177,96 @@ mod tests {
         assert_eq!(h.workspace_scripts[WORKSPACE], vec![fresh_script]);
         assert!(h.pending_workspace_scripts_requests.is_empty());
         assert!(h.applied_workspace_scripts_request_ids.is_empty());
+    }
+
+    #[test]
+    fn confirmed_script_snapshot_disconnect_prevents_stale_waiter_overwrite() {
+        use orbit_protocol::{WorkspaceScriptKind, WorkspaceScriptStatus};
+
+        const HOST: &str = "script-disconnect-host";
+        const WORKSPACE: &str = "workspace";
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let state = HostMemoryState::new(SavedHostProfile {
+            host_id: HOST.into(),
+            hostname: HOST.into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: "test-key".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "paired".into(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        core.hosts
+            .write()
+            .expect("hosts")
+            .insert(HOST.into(), state);
+
+        let stopped = WorkspaceScriptInfo {
+            workspace_id: WORKSPACE.into(),
+            name: "serve".into(),
+            command: "serve".into(),
+            kind: WorkspaceScriptKind::Service,
+            status: WorkspaceScriptStatus::Stopped,
+            terminal_id: None,
+            port: None,
+            proxy_url: None,
+            last_error: None,
+        };
+        let running = WorkspaceScriptInfo {
+            status: WorkspaceScriptStatus::Running,
+            ..stopped.clone()
+        };
+
+        let req_id = Uuid::new_v4();
+        {
+            let mut hosts = core.hosts.write().expect("hosts");
+            let h = hosts.get_mut(HOST).expect("host");
+            h.pending_workspace_scripts_requests
+                .insert(req_id, h.next_workspace_scripts_ver);
+        }
+
+        // Inbound listener processes first reply (`Stopped`) then a newer live update (`Running`).
+        core.handle_inbound_wire(
+            HOST,
+            WireMessage::WorkspaceScriptsSnapshot {
+                request_id: req_id,
+                workspace_id: WORKSPACE.into(),
+                scripts: vec![stopped.clone()],
+            },
+        );
+        core.handle_inbound_wire(
+            HOST,
+            WireMessage::WorkspaceScriptUpdated {
+                script: running.clone(),
+            },
+        );
+
+        // Disconnect clears pending and applied markers before the RPC waiter commits.
+        {
+            let mut hosts = core.hosts.write().expect("hosts");
+            let h = hosts.get_mut(HOST).expect("host");
+            h.pending_workspace_scripts_requests.clear();
+            h.applied_workspace_scripts_request_ids.clear();
+        }
+
+        // Confirmed RPC waiter commits with `allow_untracked = false` and must not overwrite `Running`.
+        let (did_mutate, scripts) = core
+            .hosts
+            .write()
+            .expect("hosts")
+            .get_mut(HOST)
+            .expect("host")
+            .commit_workspace_scripts_reply(Some(req_id), WORKSPACE.into(), vec![stopped], false);
+        assert!(!did_mutate);
+        assert_eq!(scripts, vec![running.clone()]);
+        let hosts = core.hosts.read().expect("hosts");
+        assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], vec![running]);
     }
 
     #[test]

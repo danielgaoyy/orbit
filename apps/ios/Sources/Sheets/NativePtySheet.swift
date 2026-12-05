@@ -171,7 +171,6 @@ struct NativePtySheet: View {
     @State private var inputMode: OrbitPtyInputMode = .raw
     @State private var isRawKeyboardFocused = false
     @State private var commandBuffer = ""
-    @State private var previousCommandBufferCount: Int = 0
     @State private var isCtrlArmed = false
     @State private var isAltArmed = false
     @State private var hasInitializedPty = false
@@ -184,7 +183,7 @@ struct NativePtySheet: View {
     @State private var isNearBottom = true
     @State private var activeScope: OrbitHostRequestScope? = nil
     @State private var renderTick: UInt64 = 0
-    @FocusState private var isInputFocused: Bool
+    @State private var isInputFocused = false
 
     init(store: OrbitIosStore) {
         self.store = store
@@ -288,8 +287,10 @@ struct NativePtySheet: View {
         }
         .onChange(of: store.hostSelectionEpoch) { _ in
             // Strict cross-host reset (H-47)
-            saveSlotLocalState(for: activeSlot)
+            let outgoingHostId = activeScope?.hostId ?? ""
+            saveSlotLocalState(for: activeSlot, hostId: outgoingHostId)
             activeScope = store.captureHostScope()
+            killConfirmTarget = nil
             slotStates.removeAll()
             activeSlot = 1
             isScrolledUp = false
@@ -467,7 +468,7 @@ struct NativePtySheet: View {
                         Image(systemName: "trash")
                             .font(OrbitTypography.iconSmall)
                             .foregroundStyle(palette.danger)
-                            .frame(width: isCompactWidth ? 36 : OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -587,7 +588,7 @@ struct NativePtySheet: View {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 28, height: 34)
+                                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -837,18 +838,8 @@ struct NativePtySheet: View {
                 .accessibilityLabel(isRawKeyboardFocused ? OrbitL10n.tr("Hide Keyboard") : OrbitL10n.tr("Show Keyboard"))
             } else {
                 HStack(spacing: 4) {
-                    TextField(OrbitL10n.tr("Command…"), text: $commandBuffer)
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 150)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($isInputFocused)
-                        .onChange(of: commandBuffer) { newVal in
-                            persistLineDraftIfInLineMode(newVal)
-                            handleLiveModifierIfArmed(newVal)
-                        }
-                        .onSubmit { submitCommandLine() }
+                    commandField(placeholder: OrbitL10n.tr("Command…"))
+                        .frame(width: 150, height: 32)
 
                     Button {
                         submitCommandLine()
@@ -1001,31 +992,17 @@ struct NativePtySheet: View {
                 .foregroundStyle(palette.primary)
                 .padding(.leading, OrbitSpacing.sm)
 
-            TextField(
-                isCtrlArmed
+            commandField(
+                placeholder: isCtrlArmed
                     ? OrbitL10n.tr("Press key for CTRL+…")
-                    : (isAltArmed ? OrbitL10n.tr("Press key for ALT+…") : OrbitL10n.tr("Send command or keys…")),
-                text: $commandBuffer
+                    : (isAltArmed ? OrbitL10n.tr("Press key for ALT+…") : OrbitL10n.tr("Send command or keys…"))
             )
-            .font(OrbitTypography.code(.regular))
-            .foregroundStyle(palette.fgPrimary)
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .focused($isInputFocused)
-            .onChange(of: commandBuffer) { newVal in
-                persistLineDraftIfInLineMode(newVal)
-                handleLiveModifierIfArmed(newVal)
-            }
-            .onSubmit {
-                submitCommandLine()
-            }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 34)
 
             Button {
                 OrbitHaptics.trigger(.selection)
                 if !commandBuffer.isEmpty {
                     let next = String(commandBuffer.dropLast())
-                    previousCommandBufferCount = next.count
                     commandBuffer = next
                     persistLineDraftIfInLineMode(next)
                 } else {
@@ -1079,7 +1056,6 @@ struct NativePtySheet: View {
         } else {
             // Restore preserved line-mode draft cleanly when returning to Line mode (H-42)
             let restored = OrbitPtyDraftStore.shared.draft(hostId: hostId, slot: activeSlot)
-            previousCommandBufferCount = restored.count
             commandBuffer = restored
             OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                 inputMode = .line
@@ -1091,18 +1067,18 @@ struct NativePtySheet: View {
     }
 
     private func persistLineDraftIfInLineMode(_ text: String) {
-        guard inputMode == .line else { return }
-        OrbitPtyDraftStore.shared.setDraft(text, hostId: currentHostId, slot: activeSlot)
+        guard inputMode == .line, let hostId = activeScope?.hostId else { return }
+        OrbitPtyDraftStore.shared.setDraft(text, hostId: hostId, slot: activeSlot)
     }
 
-    private func saveSlotLocalState(for slot: UInt8) {
+    private func saveSlotLocalState(for slot: UInt8, hostId: String? = nil) {
         var state = slotStates[slot] ?? SlotViewState()
         state.inputMode = inputMode
         state.isCtrlArmed = isCtrlArmed
         state.isAltArmed = isAltArmed
         slotStates[slot] = state
         if inputMode == .line {
-            OrbitPtyDraftStore.shared.setDraft(commandBuffer, hostId: currentHostId, slot: slot)
+            OrbitPtyDraftStore.shared.setDraft(commandBuffer, hostId: hostId ?? activeScope?.hostId ?? "", slot: slot)
         }
     }
 
@@ -1114,7 +1090,6 @@ struct NativePtySheet: View {
         let restored = (state.inputMode == .line)
             ? OrbitPtyDraftStore.shared.draft(hostId: currentHostId, slot: slot)
             : ""
-        previousCommandBufferCount = restored.count
         commandBuffer = restored
     }
 
@@ -1253,13 +1228,13 @@ struct NativePtySheet: View {
     // MARK: - Input Routing (Per Active Slot)
 
     private func sendBytesToActiveSlot(_ bytes: Data) {
-        guard !bytes.isEmpty else { return }
+        guard !bytes.isEmpty, activeScope?.hostId == store.selectedHostId else { return }
         store.sendTerminalBytes(bytes, slot: activeSlot)
         isScrolledUp = false
     }
 
     private func sendKeysToActiveSlot(_ keys: String) {
-        guard !keys.isEmpty, let scope = store.captureHostScope() else { return }
+        guard !keys.isEmpty, let scope = activeScope, store.isScopeCurrent(scope) else { return }
         let slot = activeSlot
         isScrolledUp = false
         Task {
@@ -1270,32 +1245,30 @@ struct NativePtySheet: View {
         }
     }
 
-    private func handleLiveModifierIfArmed(_ newText: String) {
-        let prevCount = previousCommandBufferCount
-        let newCount = newText.count
-        previousCommandBufferCount = newCount
+    private func commandField(placeholder: String) -> some View {
+        OrbitPtyCommandField(
+            text: commandBuffer,
+            placeholder: placeholder,
+            textColor: UIColor(palette.fgPrimary),
+            isFocused: $isInputFocused,
+            onEdit: { text in
+                commandBuffer = text
+                persistLineDraftIfInLineMode(text)
+            },
+            onModifierEdit: handleLiveModifierIfArmed,
+            onSubmit: submitCommandLine
+        )
+    }
 
-        guard isCtrlArmed || isAltArmed else { return }
-        // Only consume newly inserted characters; Backspace/deletion shrinks the buffer
-        // and must never fire CTRL/ALT against the preceding character.
-        guard newCount > prevCount, let ch = newText.last else { return }
-        if isCtrlArmed {
-            if let ascii = ch.asciiValue {
-                let ctrlByte = ascii & 0x1F
-                sendBytesToActiveSlot(Data([ctrlByte]))
-            } else {
-                sendKeysToActiveSlot(String(ch))
-            }
-            isCtrlArmed = false
-        } else if isAltArmed {
-            sendKeysToActiveSlot("\u{001B}" + String(ch))
-            isAltArmed = false
-        }
+    /// Returns the replacement after consuming the first typed character, or nil for a normal edit.
+    private func handleLiveModifierIfArmed(_ replacement: String) -> String? {
+        guard (isCtrlArmed || isAltArmed), let character = replacement.first else { return nil }
+        let bytes = OrbitPtyInputLogic.encodeText(String(character), ctrl: isCtrlArmed, alt: isAltArmed)
+        isCtrlArmed = false
+        isAltArmed = false
+        sendBytesToActiveSlot(bytes)
         OrbitHaptics.trigger(.selection)
-        let trimmed = newCount <= 1 ? "" : String(newText.dropLast())
-        previousCommandBufferCount = trimmed.count
-        commandBuffer = trimmed
-        persistLineDraftIfInLineMode(trimmed)
+        return String(replacement.dropFirst())
     }
 
     private func sendRawKey(_ seq: String) {
@@ -1312,7 +1285,6 @@ struct NativePtySheet: View {
         OrbitHaptics.trigger(.selection)
         if inputMode == .line && isInputFocused && !isCtrlArmed && !isAltArmed {
             let next = commandBuffer + sym
-            previousCommandBufferCount = next.count
             commandBuffer = next
             persistLineDraftIfInLineMode(next)
         } else {
@@ -1325,9 +1297,8 @@ struct NativePtySheet: View {
     private func submitCommandLine() {
         OrbitHaptics.trigger(.selection)
         let line = commandBuffer
-        previousCommandBufferCount = 0
         commandBuffer = ""
-        OrbitPtyDraftStore.shared.setDraft("", hostId: currentHostId, slot: activeSlot)
+        persistLineDraftIfInLineMode("")
         sendKeysToActiveSlot(line + "\r")
     }
 
@@ -1565,6 +1536,102 @@ private struct PtyScrollObserverModifier: ViewModifier {
                             isUserScrollInteracting = false
                         }
                 )
+        }
+    }
+}
+
+
+// UITextField exposes the replacement and its UTF-16 range for edits at the caret or in a selection.
+private struct OrbitPtyCommandField: UIViewRepresentable {
+    let text: String
+    let placeholder: String
+    let textColor: UIColor
+    @Binding var isFocused: Bool
+    let onEdit: (String) -> Void
+    let onModifierEdit: (String) -> String?
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        field.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+            for: .monospacedSystemFont(ofSize: 13, weight: .regular)
+        )
+        field.adjustsFontForContentSizeCategory = true
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.smartQuotesType = .no
+        field.smartDashesType = .no
+        field.returnKeyType = .go
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.parent = self
+        if field.text != text { field.text = text }
+        field.placeholder = placeholder
+        field.accessibilityLabel = placeholder
+        field.textColor = textColor
+        if field.isFirstResponder != isFocused {
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak field, weak coordinator] in
+                guard let field, field.window != nil, let coordinator else { return }
+                if coordinator.parent.isFocused {
+                    field.becomeFirstResponder()
+                } else {
+                    field.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: OrbitPtyCommandField
+
+        init(parent: OrbitPtyCommandField) {
+            self.parent = parent
+        }
+
+        @objc func textChanged(_ field: UITextField) {
+            parent.onEdit(field.text ?? "")
+        }
+
+        func textField(
+            _ field: UITextField,
+            shouldChangeCharactersIn range: NSRange,
+            replacementString replacement: String
+        ) -> Bool {
+            let text = field.text ?? ""
+            guard field.markedTextRange == nil,
+                  let editRange = Range(range, in: text),
+                  let remainder = parent.onModifierEdit(replacement) else { return true }
+            if !remainder.isEmpty {
+                let updated = text.replacingCharacters(in: editRange, with: remainder)
+                field.text = updated
+                if let caret = field.position(from: field.beginningOfDocument, offset: range.location + remainder.utf16.count) {
+                    field.selectedTextRange = field.textRange(from: caret, to: caret)
+                }
+                parent.onEdit(updated)
+            }
+            return false
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            parent.isFocused = true
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            parent.isFocused = false
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            parent.onSubmit()
+            return false
         }
     }
 }

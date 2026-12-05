@@ -1,4 +1,5 @@
 import CoreText
+import Combine
 import SwiftUI
 import UIKit
 import WebKit
@@ -41,6 +42,9 @@ struct WorkspaceFilesPanel: View {
     @State private var currentDir = ""
     @State private var showHiddenFiles = false
     @State private var openedFromExplorer = false
+    @State private var inventoryRevision: UInt64 = 0
+    @State private var directoryCache: [DirectoryCacheKey: [ExplorerEntry]] = [:]
+    @State private var hiddenFileCount = 0
 
     // Read-only file preview state (strictly scoped + auto-fresh via monotonic `openNonce`)
     @State private var openNonce: UInt64 = 0
@@ -54,6 +58,7 @@ struct WorkspaceFilesPanel: View {
     @State private var isLoadingFile = false
     @State private var fileErrorMessage: String? = nil
     @State private var isLoadingNextChunk = false
+    @State private var chunkErrorMessage: String?
     @State private var loadedByteOffset: UInt64 = 0
     @State private var chunkBinaryTailLocked = false
     @State private var chunkSequenceLocked = false
@@ -125,14 +130,6 @@ struct WorkspaceFilesPanel: View {
         return name.isEmpty ? cwd : name
     }
 
-    private var hiddenFileCount: Int {
-        store.workspaceFilesList.reduce(into: 0) { count, path in
-            if Self.isHiddenOrNoisePath(path) {
-                count += 1
-            }
-        }
-    }
-
     private var isSearching: Bool {
         !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -154,13 +151,47 @@ struct WorkspaceFilesPanel: View {
         }
     }
 
+    private struct DirectoryCacheKey: Hashable {
+        let inventoryRevision: UInt64
+        let directory: String
+        let showHiddenFiles: Bool
+    }
+
+    private var directoryCacheKey: DirectoryCacheKey {
+        DirectoryCacheKey(
+            inventoryRevision: inventoryRevision,
+            directory: currentDir,
+            showHiddenFiles: showHiddenFiles
+        )
+    }
+
     private var directoryEntries: [ExplorerEntry] {
-        let prefix = currentDir.isEmpty ? "" : "\(currentDir)/"
+        directoryCache[directoryCacheKey] ?? []
+    }
+
+    private func inventoryDidChange(_ paths: [String]) {
+        inventoryRevision &+= 1
+        directoryCache.removeAll()
+        hiddenFileCount = paths.reduce(into: 0) { count, path in
+            if Self.isHiddenOrNoisePath(path) { count += 1 }
+        }
+        cacheDirectoryEntries(paths, key: directoryCacheKey)
+    }
+
+    private func cacheDirectoryEntries(_ paths: [String], key: DirectoryCacheKey) {
+        guard directoryCache[key] == nil else { return }
+        // Bound the number of cached directories for very large inventories.
+        if directoryCache.count >= 16 { directoryCache.removeAll() }
+        directoryCache[key] = buildDirectoryEntries(paths, key: key)
+    }
+
+    private func buildDirectoryEntries(_ paths: [String], key: DirectoryCacheKey) -> [ExplorerEntry] {
+        let prefix = key.directory.isEmpty ? "" : "\(key.directory)/"
         var dirCounts: [String: Int] = [:]
         var directFiles: [ExplorerEntry] = []
 
-        for raw in store.workspaceFilesList {
-            if !showHiddenFiles && Self.isHiddenOrNoisePath(raw) {
+        for raw in paths {
+            if !key.showHiddenFiles && Self.isHiddenOrNoisePath(raw) {
                 continue
             }
             if !prefix.isEmpty && !raw.hasPrefix(prefix) {
@@ -206,6 +237,7 @@ struct WorkspaceFilesPanel: View {
     private var canLoadNextChunk: Bool {
         guard let file = activeFile,
               file.truncated,
+              file.contentKind == "text",
               !isLoadingNextChunk,
               !chunkBinaryTailLocked,
               !chunkSequenceLocked else {
@@ -216,6 +248,25 @@ struct WorkspaceFilesPanel: View {
             && loadedByteOffset > 0
             && loadedByteOffset < Self.maxChunkedCapBytes
             && loadedByteOffset < file.sizeBytes
+    }
+
+    private struct PendingLineChunkKey: Equatable {
+        let generation: UInt64
+        let offset: UInt64
+    }
+
+    private var pendingLineChunkKey: PendingLineChunkKey? {
+        guard let line = activeFocusStartLine, line > codeModel.lineCount,
+              chunkErrorMessage == nil, canLoadNextChunk else { return nil }
+        return PendingLineChunkKey(generation: loadGeneration, offset: loadedByteOffset)
+    }
+
+    private var hasTerminalPreview: Bool {
+        guard let file = activeFile else { return false }
+        let etag = (file.etag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !file.truncated || loadedByteOffset >= Self.maxChunkedCapBytes
+            || loadedByteOffset >= file.sizeBytes || loadedByteOffset == 0 || etag.isEmpty
+            || chunkBinaryTailLocked || chunkSequenceLocked
     }
 
     private var dirtyPaths: Set<String> {
@@ -244,6 +295,7 @@ struct WorkspaceFilesPanel: View {
         }
         .background(palette.canvas.ignoresSafeArea())
         .onAppear {
+            inventoryDidChange(store.workspaceFilesList)
             activeScope = store.captureHostScope()
             lastObservedStoreOpenNonce = store.workspaceFileOpenNonce
             if store.workspaceFilesList.isEmpty {
@@ -262,6 +314,12 @@ struct WorkspaceFilesPanel: View {
                 activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
                 triggerFreshOpen(path: existingPath, preferSourceForLineTarget: activeFocusStartLine != nil)
             }
+        }
+        .onReceive(store.$workspaceFilesList.dropFirst()) { paths in
+            inventoryDidChange(paths)
+        }
+        .onChange(of: directoryCacheKey) { key in
+            cacheDirectoryEntries(store.workspaceFilesList, key: key)
         }
         .onChange(of: store.workspaceFileOpenNonce) { newNonce in
             guard newNonce != lastObservedStoreOpenNonce else { return }
@@ -304,6 +362,13 @@ struct WorkspaceFilesPanel: View {
             } else {
                 resetPreviewState()
                 store.refreshWorkspaceFiles()
+            }
+        }
+        .onChange(of: pendingLineChunkKey) { key in
+            guard let key else { return }
+            Task { @MainActor in
+                guard key == pendingLineChunkKey else { return }
+                await loadNextFileChunk()
             }
         }
         .task(id: openNonce) {
@@ -788,6 +853,41 @@ struct WorkspaceFilesPanel: View {
 
             OrbitHairline()
 
+            if let file, file.contentKind == "text", file.truncated {
+                let reachedCap = loadedByteOffset >= Self.maxChunkedCapBytes
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                    Text(OrbitL10n.fmt(
+                        "Loaded bytes 0–%@ of %@",
+                        (max(1, loadedByteOffset) - 1).formatted(), file.sizeBytes.formatted()
+                    ))
+                    .foregroundStyle(palette.fgMuted)
+                    if reachedCap {
+                        Label(OrbitL10n.tr("Preview limit reached (16 MiB)."), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(palette.warning)
+                    }
+                    if let error = chunkErrorMessage {
+                        HStack {
+                            Text(error).foregroundStyle(palette.danger)
+                            Spacer()
+                            Button(OrbitL10n.tr("Retry")) {
+                                Task { await loadNextFileChunk() }
+                            }
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                            .disabled(isLoadingNextChunk)
+                        }
+                    }
+                    if hasTerminalPreview, let target = activeFocusStartLine, target > codeModel.lineCount {
+                        Text(OrbitL10n.fmt("Line %d is outside the loaded preview.", target))
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .font(OrbitTypography.meta(.regular))
+                .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.vertical, OrbitSpacing.xs)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.subtleFill)
+            }
+
             // Main content surface
             if isLoadingFile && file == nil {
                 VStack(spacing: OrbitSpacing.sm) {
@@ -894,7 +994,7 @@ struct WorkspaceFilesPanel: View {
                                     }
                                 }
                             )
-                            if canLoadNextChunk {
+                            if canLoadNextChunk && chunkErrorMessage == nil {
                                 Color.clear
                                     .frame(height: 1)
                                     .onAppear {
@@ -923,7 +1023,8 @@ struct WorkspaceFilesPanel: View {
                         targetStartLine: activeFocusStartLine,
                         targetEndLine: activeFocusEndLine ?? activeFocusStartLine,
                         isLoadingNextChunk: isLoadingNextChunk,
-                        canLoadNextChunk: canLoadNextChunk,
+                        canLoadNextChunk: canLoadNextChunk && chunkErrorMessage == nil,
+                        hasTerminalPreview: hasTerminalPreview,
                         palette: palette,
                         onRequestHighlightPage: { pageIdx, codeSlice, generation in
                             Task {
@@ -982,6 +1083,7 @@ struct WorkspaceFilesPanel: View {
         fileErrorMessage = nil
         isLoadingNextChunk = false
         loadedByteOffset = 0
+        chunkErrorMessage = nil
         chunkBinaryTailLocked = false
         chunkSequenceLocked = false
         etagAutoRetried = false
@@ -1017,6 +1119,7 @@ struct WorkspaceFilesPanel: View {
         isDecodingPreviewImage = false
         isLoadingNextChunk = false
         loadedByteOffset = 0
+        chunkErrorMessage = nil
         chunkBinaryTailLocked = false
         chunkSequenceLocked = false
         etagAutoRetried = false
@@ -1099,7 +1202,7 @@ struct WorkspaceFilesPanel: View {
             cwd: target.cwd,
             path: target.path,
             offsetBytes: offset,
-            maxBytes: Self.chunkSizeBytes,
+            maxBytes: min(Self.chunkSizeBytes, Self.maxChunkedCapBytes - offset),
             expectedEtag: expectedEtag
         )
 
@@ -1110,9 +1213,12 @@ struct WorkspaceFilesPanel: View {
         }
 
         switch outcome {
-        case .stale, .failure:
+        case .stale:
             return
+        case let .failure(error):
+            chunkErrorMessage = error
         case let .success(chunk):
+            chunkErrorMessage = nil
             let merged = OrbitWorkspaceFileChunkMerge.merge(
                 current: latest,
                 currentLoadedRawBytes: offset,
@@ -1639,6 +1745,7 @@ private struct OrbitCodeTableView: UIViewRepresentable {
     let targetEndLine: Int?
     let isLoadingNextChunk: Bool
     let canLoadNextChunk: Bool
+    let hasTerminalPreview: Bool
     let palette: OrbitPalette
     let onRequestHighlightPage: (Int, String, UInt64) -> Void
     let onRequestNextChunk: () -> Void
@@ -1790,7 +1897,9 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             }
 
             if let target = parent.targetStartLine, target >= 1 {
-                if totalChunks > 0 && totalCodeRows > 0 && (target != lastTargetStart || parent.targetEndLine != lastTargetEnd) {
+                if totalChunks > 0 && totalCodeRows > 0
+                    && (target <= totalCodeRows || parent.hasTerminalPreview)
+                    && (target != lastTargetStart || parent.targetEndLine != lastTargetEnd) {
                     let lineIndex = min(max(0, target - 1), max(0, totalCodeRows - 1))
                     let chunkIdx = lineIndex / Self.chunkSize
                     if chunkIdx >= 0 && chunkIdx < totalChunks {
@@ -1802,6 +1911,7 @@ private struct OrbitCodeTableView: UIViewRepresentable {
                         )
                         let expectedPath = parent.path
                         let expectedStructureRev = parent.model.structureRevision
+                        let expectedEnd = parent.targetEndLine
                         let targetLineY = CGFloat(lineIndex) * Self.fixedLineHeight
                         lastTargetStart = target
                         lastTargetEnd = parent.targetEndLine
@@ -1810,6 +1920,7 @@ private struct OrbitCodeTableView: UIViewRepresentable {
                                   let tableView,
                                   self.lastPath == expectedPath,
                                   self.lastStructureRevision == expectedStructureRev,
+                                  self.lastTargetStart == target, self.lastTargetEnd == expectedEnd,
                                   tableView.numberOfSections > 0,
                                   chunkIdx >= 0,
                                   chunkIdx < tableView.numberOfRows(inSection: 0) else { return }

@@ -1,22 +1,38 @@
+import Combine
 import SwiftUI
 import UIKit
 
-struct FleetDrawerView: View {
-    private static let maxVisibleConversationsPerProject = 5
-
-    @ObservedObject var store: OrbitIosStore
+@MainActor
+struct FleetDrawerView: View, Equatable {
+    let store: OrbitIosStore
     let isCompactOverlay: Bool
+
+    @ObservedObject private var sidebarState: OrbitSidebarState
+    @StateObject private var chrome: FleetDrawerChrome
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expandedMoreProjectIds: Set<String> = []
     @State private var isSortFilterPopoverPresented: Bool = false
     @State private var isAddWorkspaceHostPickerPresented: Bool = false
     @State private var confirmArchiveWorkspace: (hostId: String, workspace: FfiSidebarWorkspaceGroup, keepUnclassified: Bool)? = nil
     @State private var confirmRemoveProject: FfiSidebarProjectGroup? = nil
 
+    @State private var projectToRename: FfiSidebarProjectGroup?
+    @State private var projectName = ""
+
+    init(store: OrbitIosStore, isCompactOverlay: Bool) {
+        self.store = store
+        self.isCompactOverlay = isCompactOverlay
+        _sidebarState = ObservedObject(wrappedValue: store.sidebarState)
+        _chrome = StateObject(wrappedValue: FleetDrawerChrome(store: store))
+    }
+
+    nonisolated static func == (lhs: FleetDrawerView, rhs: FleetDrawerView) -> Bool {
+        lhs.store === rhs.store && lhs.isCompactOverlay == rhs.isCompactOverlay
+    }
+
     private var trimmedSearchQuery: String {
-        store.drawerSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        sidebarState.drawerSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var softSurfaceFill: Color {
@@ -27,211 +43,9 @@ struct FleetDrawerView: View {
         palette.isDark ? Color.white.opacity(0.095) : Color.black.opacity(0.06)
     }
 
-    private var mutedRowForeground: Color {
-        palette.fgPrimary.opacity(0.80)
-    }
-
-    private var isFilterActive: Bool {
-        store.sidebarThreadFilter == .activeUnread
-    }
-
-    // MARK: - Rust-Authoritative Sidebar Projection
-
-    private struct ScopedConvRow: Identifiable {
-        let id: String
-        let conv: FfiSidebarConversation
-        let projectName: String?
-    }
-
-    private func hostDisplayName(for hostId: String) -> String? {
-        store.hosts.first(where: { $0.hostId == hostId })?.displayName
-    }
-
-    private func hostCard(for hostId: String) -> FfiHostCard? {
-        store.hosts.first(where: { $0.hostId == hostId })
-    }
-
-    private var fleetHealth: OrbitFleetHealthSummary {
-        let phases: [OrbitHostConnectionPhase] = store.hosts.map { host in
-            switch host.connectionState {
-            case .onlineDirect: return .onlineDirect
-            case .onlineRelay: return .onlineRelay
-            case .connectingDirect: return .connectingDirect
-            case .connectingRelay: return .connectingRelay
-            case .disconnected: return .disconnected
-            }
-        }
-        return OrbitFleetHealthLogic.summarize(phases: phases)
-    }
-
-    private var allOrderedProjects: [FfiSidebarProjectGroup] {
-        (store.sidebarView?.projects ?? []).filter { !($0.isHomeWorkspace && $0.conversations.isEmpty) }
-    }
-
-    private var needsAttentionItems: [ScopedConvRow] {
-        let list = (store.sidebarView?.needsAttention ?? [])
-            .filter { !isHiddenSameHostSubagent($0.agent) || $0.agent.isAwaitingPermission }
-        return list.map { conv in
-            ScopedConvRow(
-                id: OrbitSidebarLogic.scopedRowId(section: "attention", hostId: conv.hostId, agentId: conv.agent.agentId),
-                conv: conv,
-                projectName: projectDisplayName(forCwd: conv.agent.cwd, hostId: conv.hostId)
-            )
-        }
-    }
-
-    private var pinnedItems: [ScopedConvRow] {
-        let attentionKeys = Set(needsAttentionItems.map { "\($0.conv.hostId)::\($0.conv.agent.agentId)" })
-        let list = (store.sidebarView?.pinnedConversations ?? [])
-            .filter { !isHiddenSameHostSubagent($0.agent) }
-            .filter { !attentionKeys.contains("\($0.hostId)::\($0.agent.agentId)") }
-        return list.map { conv in
-            ScopedConvRow(
-                id: OrbitSidebarLogic.scopedRowId(section: "pinned", hostId: conv.hostId, agentId: conv.agent.agentId),
-                conv: conv,
-                projectName: projectDisplayName(forCwd: conv.agent.cwd, hostId: conv.hostId)
-            )
-        }
-    }
-
-    private func isHiddenSameHostSubagent(_ agent: FfiAgentCard) -> Bool {
-        agent.parentAgentId != nil && agent.parentHostId == nil
-    }
-
-    private var activeScheduleCount: Int {
-        store.hosts.reduce(0) { acc, host in
-            let schedules = store.detail(forHostId: host.hostId)?.schedules ?? []
-            return acc + schedules.filter { $0.status == .active }.count
-        }
-    }
-
-    private var archivedCount: Int {
-        store.archivedAgentsCount
-    }
-
-    private var displayProjects: [FfiSidebarProjectGroup] {
-        allOrderedProjects
-    }
-
-    // MARK: - Search Mode Matches
-
-    private var searchMatchedConversations: [ScopedConvRow] {
-        guard !trimmedSearchQuery.isEmpty else { return [] }
-        var seen = Set<String>()
-        var results: [ScopedConvRow] = []
-
-        func matches(_ conv: FfiSidebarConversation, projectName: String?, groupTitle: String?) -> Bool {
-            OrbitSidebarLogic.matchesSearch(
-                query: trimmedSearchQuery,
-                fields: [
-                    conv.agent.title,
-                    conv.agent.taskSummary,
-                    conv.agent.cwd,
-                    conv.agent.handle,
-                    projectName,
-                    groupTitle,
-                    hostDisplayName(for: conv.hostId)
-                ]
-            )
-        }
-
-        for row in pinnedItems {
-            let key = "\(row.conv.hostId)::\(row.conv.agent.agentId)"
-            if matches(row.conv, projectName: row.projectName, groupTitle: nil), seen.insert(key).inserted {
-                results.append(
-                    ScopedConvRow(
-                        id: OrbitSidebarLogic.scopedRowId(section: "search", hostId: row.conv.hostId, agentId: row.conv.agent.agentId),
-                        conv: row.conv,
-                        projectName: row.projectName
-                    )
-                )
-            }
-        }
-        for grp in allOrderedProjects {
-            for ws in grp.workspaces {
-                for conv in ws.conversations where !isHiddenSameHostSubagent(conv.agent) {
-                    let key = "\(conv.hostId)::\(conv.agent.agentId)"
-                    if matches(conv, projectName: grp.name, groupTitle: ws.title), seen.insert(key).inserted {
-                        results.append(
-                            ScopedConvRow(
-                                id: OrbitSidebarLogic.scopedRowId(section: "search", hostId: conv.hostId, agentId: conv.agent.agentId),
-                                conv: conv,
-                                projectName: grp.name
-                            )
-                        )
-                    }
-                }
-            }
-            for conv in grp.conversations + grp.unclassifiedConversations where !isHiddenSameHostSubagent(conv.agent) {
-                let key = "\(conv.hostId)::\(conv.agent.agentId)"
-                if matches(conv, projectName: grp.name, groupTitle: nil), seen.insert(key).inserted {
-                    results.append(
-                        ScopedConvRow(
-                            id: OrbitSidebarLogic.scopedRowId(section: "search", hostId: conv.hostId, agentId: conv.agent.agentId),
-                            conv: conv,
-                            projectName: grp.name
-                        )
-                    )
-                }
-            }
-        }
-        return results
-    }
-
-    private var searchMatchedProjects: [(id: String, hostId: String, name: String, cwd: String, branch: String?)] {
-        guard !trimmedSearchQuery.isEmpty else { return [] }
-        let q = trimmedSearchQuery.lowercased()
-        var results: [(id: String, hostId: String, name: String, cwd: String, branch: String?)] = []
-        var seenHostCwds: Set<String> = []
-
-        for proj in allOrderedProjects {
-            let hostName = hostDisplayName(for: proj.hostId) ?? ""
-            let matched = proj.name.localizedCaseInsensitiveContains(q)
-                || proj.primaryCwd.localizedCaseInsensitiveContains(q)
-                || hostName.localizedCaseInsensitiveContains(q)
-                || (proj.gitBranch?.localizedCaseInsensitiveContains(q) ?? false)
-            if matched {
-                seenHostCwds.insert("\(proj.hostId)::\(proj.primaryCwd)")
-                results.append((
-                    id: proj.id,
-                    hostId: proj.hostId,
-                    name: proj.name,
-                    cwd: proj.primaryCwd,
-                    branch: proj.gitBranch
-                ))
-            }
-        }
-
-        for host in store.hosts {
-            let discovered = store.detail(forHostId: host.hostId)?.discoveredProjects ?? []
-            for dp in discovered {
-                let clean = dp.path.trimmingCharacters(in: .whitespacesAndNewlines)
-                let dedupKey = "\(host.hostId)::\(clean)"
-                guard !clean.isEmpty, !seenHostCwds.contains(dedupKey) else { continue }
-                let matched = dp.name.localizedCaseInsensitiveContains(q)
-                    || clean.localizedCaseInsensitiveContains(q)
-                    || host.displayName.localizedCaseInsensitiveContains(q)
-                    || (dp.gitBranch?.localizedCaseInsensitiveContains(q) ?? false)
-                if matched {
-                    seenHostCwds.insert(dedupKey)
-                    results.append((
-                        id: "repo::\(host.hostId)::\(clean)",
-                        hostId: host.hostId,
-                        name: dp.name.isEmpty ? OrbitFormatters.shortPath(clean) : dp.name,
-                        cwd: clean,
-                        branch: dp.gitBranch
-                    ))
-                }
-            }
-        }
-        return results
-    }
-
-    // MARK: - Root Body
-
     var body: some View {
         VStack(spacing: 0) {
-            if !store.hosts.isEmpty {
+            if !chrome.state.hostCount == 0 {
                 drawerTopBar
                 if trimmedSearchQuery.isEmpty {
                     pinnedTopGlobalNavSection
@@ -294,7 +108,7 @@ struct FleetDrawerView: View {
                 Button(OrbitL10n.tr("Remove Project"), role: .destructive) {
                     OrbitHaptics.trigger(.warning)
                     confirmRemoveProject = nil
-                    store.deleteProject(pinnedId)
+                    store.deleteProject(pinnedId, hostId: proj.hostId)
                 }
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {
@@ -312,16 +126,32 @@ struct FleetDrawerView: View {
                 }
             }
         }
+        .alert(
+            OrbitL10n.tr("Rename Project"),
+            isPresented: Binding(
+                get: { projectToRename != nil },
+                set: { if !$0 { projectToRename = nil } }
+            )
+        ) {
+            TextField("Title", text: $projectName)
+            Button("Save") {
+                if let project = projectToRename, let projectId = project.pinnedProjectId {
+                    store.renameProject(projectId: projectId, newName: projectName, hostId: project.hostId)
+                }
+                projectToRename = nil
+            }
+            Button("Cancel", role: .cancel) { projectToRename = nil }
+        }
     }
 
     // MARK: - Pinned Top Global Nav (Automations -> Personal Agent) & Pinned Projects Header (H-02)
 
     private var pinnedTopGlobalNavSection: some View {
-        let isPersonalAgentSelected = !store.isShowingGlobalOverview && store.isActiveAgentPersonalAgent
-        let isOverviewSelected = store.isShowingGlobalOverview
-        let isAutomationsSelected = store.activeSheet == .automations
-        let pendingCount = Int(store.totalPendingApprovals)
-        let hasRouterAgent = store.routerHostCandidates.contains { $0.routerEnabled && $0.activeRouterAgentId != nil }
+        let isPersonalAgentSelected = !chrome.state.isShowingGlobalOverview && chrome.state.isPersonalAgentSelected
+        let isOverviewSelected = chrome.state.isShowingGlobalOverview
+        let isAutomationsSelected = chrome.state.isAutomationsSelected
+        let pendingCount = chrome.state.pendingApprovals
+        let hasRouterAgent = chrome.state.hasRouterAgent
 
         return VStack(spacing: 2) {
             // 1. Automations (matches Desktop & Harmony top global nav order)
@@ -347,8 +177,8 @@ struct FleetDrawerView: View {
 
                     Spacer(minLength: 4)
 
-                    if activeScheduleCount > 0 {
-                        Text("\(activeScheduleCount)")
+                    if chrome.state.activeScheduleCount > 0 {
+                        Text("\(chrome.state.activeScheduleCount)")
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.direct)
                             .padding(.horizontal, 6)
@@ -434,7 +264,7 @@ struct FleetDrawerView: View {
     }
 
     private var pinnedProjectsSectionHeader: some View {
-        let hasCustomSortOrFilter = isFilterActive || store.sidebarProjectSort != .recent
+        let hasCustomSortOrFilter = chrome.state.filter != .all || chrome.state.sort != .recent
         return HStack(spacing: 4) {
             Text(OrbitL10n.tr("Projects"))
                 .font(OrbitTypography.meta(.semibold))
@@ -476,7 +306,7 @@ struct FleetDrawerView: View {
                             OrbitPopoverOptionRow(
                                 title: OrbitL10n.tr(option.label),
                                 systemImage: sortOptionIcon(option),
-                                isSelected: store.sidebarProjectSort == option
+                                isSelected: chrome.state.sort == option
                             ) {
                                 OrbitHaptics.trigger(.selection)
                                 store.sidebarProjectSort = option
@@ -496,7 +326,7 @@ struct FleetDrawerView: View {
                             OrbitPopoverOptionRow(
                                 title: OrbitL10n.tr(option.label),
                                 systemImage: filterOptionIcon(option),
-                                isSelected: store.sidebarThreadFilter == option
+                                isSelected: chrome.state.filter == option
                             ) {
                                 OrbitHaptics.trigger(.selection)
                                 store.sidebarThreadFilter = option
@@ -512,20 +342,20 @@ struct FleetDrawerView: View {
 
             Button {
                 OrbitHaptics.trigger(.selection)
-                if store.hosts.isEmpty {
+                if chrome.state.hostCount == 0 {
                     if isCompactOverlay {
                         OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
                             store.isDrawerOpen = false
                         }
                     }
                     store.presentSheetSafely(.qrPair)
-                } else if store.hosts.count == 1, let onlyHost = store.hosts.first {
+                } else if chrome.state.hostCount == 1, let onlyHostId = chrome.state.firstHostId {
                     if isCompactOverlay {
                         OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
                             store.isDrawerOpen = false
                         }
                     }
-                    store.openDirectoryBrowser(hostId: onlyHost.hostId)
+                    store.openDirectoryBrowser(hostId: onlyHostId)
                 } else {
                     isAddWorkspaceHostPickerPresented.toggle()
                 }
@@ -543,47 +373,21 @@ struct FleetDrawerView: View {
                 arrowEdge: .top,
                 palette: palette
             ) {
-                VStack(alignment: .leading, spacing: 6) {
-                    OrbitPopoverSectionHeader(title: OrbitL10n.tr("Add project from"))
-                        .padding(.horizontal, 10)
-
-                    ScrollView(.vertical, showsIndicators: true) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(store.hosts, id: \.hostId) { host in
-                                let route = OrbitFormatters.compactTopBarConnectionLabel(for: host)
-                                OrbitPopoverOptionRow(
-                                    title: host.displayName,
-                                    subtitle: route,
-                                    isSelected: false,
-                                    action: {
-                                        OrbitHaptics.trigger(.selection)
-                                        isAddWorkspaceHostPickerPresented = false
-                                        if isCompactOverlay {
-                                            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                                                store.isDrawerOpen = false
-                                            }
-                                        }
-                                        store.openDirectoryBrowser(hostId: host.hostId)
-                                    },
-                                    leading: {
-                                        Circle()
-                                            .fill(palette.connectionColor(host.connectionState))
-                                            .frame(width: 7, height: 7)
-                                            .frame(width: 16, alignment: .center)
-                                    },
-                                    trailingBadge: {
-                                        EmptyView()
-                                    }
-                                )
+                OrbitHostPickerPopover(
+                    store: store,
+                    showPairingActions: false,
+                    onSelectHost: { hostId in
+                        OrbitHaptics.trigger(.selection)
+                        isAddWorkspaceHostPickerPresented = false
+                        if isCompactOverlay {
+                            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                                store.isDrawerOpen = false
                             }
                         }
-                        .padding(.horizontal, 10)
-                    }
-                    .frame(height: min(CGFloat(max(1, store.hosts.count)) * 46 + 8, 220))
-                }
-                .padding(.vertical, 10)
-                .frame(width: 248)
-                .fixedSize(horizontal: false, vertical: true)
+                        store.openDirectoryBrowser(hostId: hostId)
+                    },
+                    title: OrbitL10n.tr("Add project from")
+                )
             }
         }
         .padding(.leading, OrbitSpacing.lg)
@@ -622,7 +426,10 @@ struct FleetDrawerView: View {
 
                 TextField(
                     "",
-                    text: $store.drawerSearchQuery,
+                    text: Binding(
+                        get: { sidebarState.drawerSearchQuery },
+                        set: { store.drawerSearchQuery = $0 }
+                    ),
                     prompt: Text("Search").foregroundColor(palette.fgMuted.opacity(0.65))
                 )
                 .font(OrbitTypography.body(.regular))
@@ -631,7 +438,7 @@ struct FleetDrawerView: View {
                 .autocorrectionDisabled(true)
                 .submitLabel(.search)
 
-                if !store.drawerSearchQuery.isEmpty {
+                if !sidebarState.drawerSearchQuery.isEmpty {
                     Button {
                         store.hapticLight()
                         store.drawerSearchQuery = ""
@@ -647,13 +454,13 @@ struct FleetDrawerView: View {
                 }
             }
             .padding(.leading, OrbitSpacing.md)
-            .padding(.trailing, store.drawerSearchQuery.isEmpty ? OrbitSpacing.md : 4)
+            .padding(.trailing, sidebarState.drawerSearchQuery.isEmpty ? OrbitSpacing.md : 4)
             .frame(height: 38)
             .background(softSurfaceFill, in: Capsule())
 
             Button {
                 store.hapticLight()
-                store.startNewSessionDraft()
+                store.startNewSessionDraft(hostId: store.selectedHostId ?? store.hosts.first?.hostId)
             } label: {
                 Image(systemName: "square.and.pencil")
                     .font(.system(size: 15.5, weight: .medium))
@@ -685,13 +492,16 @@ struct FleetDrawerView: View {
     // MARK: - Main Scrollable List (Zero Hairlines, Transparent Backing)
 
     private var drawerContentList: some View {
-        List {
-            if store.hosts.isEmpty {
+        let projectsWithCuratedWorkspaces = Set<String>(sidebarState.projectsById.values.compactMap { project in
+            project.workspaces.contains { $0.isCurated || $0.isMultiAgent } ? project.id : nil
+        })
+        return List {
+            if chrome.state.hostCount == 0 {
                 unpairedDrawerContent
-            } else if !trimmedSearchQuery.isEmpty {
-                searchResultsContent
             } else {
-                missionControlContent
+                ForEach(sidebarState.rows) { row in
+                    displayRow(row, projectsWithCuratedWorkspaces: projectsWithCuratedWorkspaces)
+                }
             }
         }
         .listStyle(.plain)
@@ -706,14 +516,14 @@ struct FleetDrawerView: View {
     private var unpairedDrawerContent: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.md) {
             Text(
-                store.localDaemonUri != nil
+                chrome.state.hasLocalDaemon
                     ? "Local Orbit daemon detected on this Mac."
                     : "Pair your workstation or Linux devbox to inspect projects and live conversations."
             )
             .font(OrbitTypography.subhead(.regular))
             .foregroundStyle(palette.fgSecondary)
 
-            if store.localDaemonUri != nil {
+            if chrome.state.hasLocalDaemon {
                 Button {
                     _ = store.connectLocalSimulatorHost()
                 } label: {
@@ -739,7 +549,73 @@ struct FleetDrawerView: View {
     }
 
     @ViewBuilder
-    private var searchResultsContent: some View {
+    private func displayRow(_ row: OrbitSidebarDisplayRow, projectsWithCuratedWorkspaces: Set<String>) -> some View {
+        switch row.kind {
+        case let .attentionRow(conversation), let .sessionRow(conversation):
+            let isIndented = conversation.workspaceId != nil || (
+                row.section == .projects && conversation.projectId.map(projectsWithCuratedWorkspaces.contains) == true
+            )
+            FleetDrawerConversationRow(
+                store: store,
+                row: conversation,
+                section: row.section,
+                isIndented: isIndented,
+                hasMultipleHosts: chrome.state.hostCount > 1,
+                isCompactOverlay: isCompactOverlay
+            )
+            .equatable()
+        case let .sectionHeader(count):
+            switch row.section {
+            case .attention:
+                sectionHeaderRow(OrbitL10n.tr("Needs Attention"), count: count, accentColor: palette.warning, topPadding: 4)
+            case .pinned:
+                sectionHeaderRow(OrbitL10n.tr("Pinned"), topPadding: 12)
+            case .searchConversations:
+                sectionHeaderRow(OrbitL10n.tr("Conversations"))
+            case .searchProjects:
+                sectionHeaderRow(OrbitL10n.tr("Projects"), topPadding: 14)
+            case .projects, .search:
+                EmptyView()
+            }
+        case let .emptyProjectBanner(isFiltered):
+            emptyProjectBanner(isFiltered: isFiltered)
+        case let .projectHeader(projectId, _, _, isCollapsed):
+            if let project = sidebarState.projectsById[projectId] {
+                projectHeaderRow(project: project, isCollapsed: isCollapsed)
+            }
+        case let .organizingProgress(status):
+            organizingProgressRow(status: status)
+        case let .workspaceHeader(projectId, workspaceId, isCollapsed):
+            if let project = sidebarState.projectsById[projectId],
+               let workspace = project.workspaces.first(where: { $0.workspaceId == workspaceId }) {
+                workspaceHeaderRow(workspace: workspace, project: project, isCollapsed: isCollapsed)
+            }
+        case let .emptyWorkspacePlaceholder(projectId, workspaceId):
+            if let project = sidebarState.projectsById[projectId],
+               let workspace = project.workspaces.first(where: { $0.workspaceId == workspaceId }) {
+                emptyWorkspacePlaceholderRow(workspace: workspace, project: project)
+            }
+        case let .inboxHeader(projectId, agentIds, isCollapsed):
+            if let project = sidebarState.projectsById[projectId] {
+                unclassifiedInboxHeaderRow(
+                    project: project,
+                    count: agentIds.count,
+                    isCollapsed: isCollapsed,
+                    unclassifiedIds: agentIds
+                )
+            }
+        case let .showMoreLess(projectId, hiddenCount, isExpanded):
+            showMoreLessRow(projectId: projectId, hiddenCount: hiddenCount, isExpandedAll: isExpanded)
+        case .searchGlobalButton:
+            searchGlobalButton
+        case let .searchEmptyState(query):
+            searchEmptyState(query: query)
+        case let .searchProjectRow(hostId, name, cwd, branch, hostDisplayName):
+            searchProjectRow(hostId: hostId, name: name, cwd: cwd, branch: branch, hostDisplayName: hostDisplayName)
+        }
+    }
+
+    private var searchGlobalButton: some View {
         Button {
             store.hapticLight()
             let q = trimmedSearchQuery
@@ -777,268 +653,104 @@ struct FleetDrawerView: View {
         .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 6, trailing: 8))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
+    }
 
-        if searchMatchedConversations.isEmpty && searchMatchedProjects.isEmpty {
-            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                Text("No matches for \"\(trimmedSearchQuery)\"")
-                    .font(OrbitTypography.subhead(.regular))
-                    .foregroundStyle(palette.fgMuted)
+    private func searchEmptyState(query: String) -> some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+            Text("No matches for \"\(query)\"")
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgMuted)
 
+            Button {
+                store.hapticLight()
+                store.drawerSearchQuery = ""
+            } label: {
+                Text("Clear search")
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.primary)
+                    .frame(minHeight: 32, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, OrbitSpacing.md)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    private func searchProjectRow(
+        hostId: String, name: String, cwd: String, branch: String?, hostDisplayName: String?
+    ) -> some View {
+        Button {
+            store.startNewSessionDraft(cwd: cwd, hostId: hostId)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "folder")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .frame(width: 16, height: 16)
+
+                Text(name)
+                    .font(OrbitTypography.body(.medium))
+                    .foregroundStyle(palette.fgPrimary.opacity(0.90))
+                    .lineLimit(1)
+
+                if chrome.state.hostCount > 1,
+                   let hostName = hostDisplayName,
+                   !hostName.isEmpty {
+                    Text(hostName)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(softSurfaceFill, in: Capsule())
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if let br = branch, !br.isEmpty {
+                    Text(br)
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    private func emptyProjectBanner(isFiltered: Bool) -> some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+            Text(isFiltered ? "No active or unread conversations" : "No projects yet")
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgMuted)
+
+            if isFiltered {
                 Button {
                     store.hapticLight()
-                    store.drawerSearchQuery = ""
+                    store.sidebarThreadFilter = .all
                 } label: {
-                    Text("Clear search")
+                    Text("Show all conversations")
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.primary)
                         .frame(minHeight: 32, alignment: .leading)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, OrbitSpacing.md)
-            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        } else {
-            if !searchMatchedConversations.isEmpty {
-                sectionHeaderRow("Conversations")
-                ForEach(searchMatchedConversations) { entry in
-                    sessionRow(
-                        conv: entry.conv,
-                        trailingTag: entry.projectName
-                    )
-                }
-            }
-
-            if !searchMatchedProjects.isEmpty {
-                sectionHeaderRow("Projects", topPadding: searchMatchedConversations.isEmpty ? 6 : 14)
-                ForEach(searchMatchedProjects, id: \.id) { item in
-                    Button {
-                        store.startNewSessionDraft(cwd: item.cwd, hostId: item.hostId)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(palette.fgSecondary)
-                                .frame(width: 16, height: 16)
-
-                            Text(item.name)
-                                .font(OrbitTypography.body(.medium))
-                                .foregroundStyle(palette.fgPrimary.opacity(0.90))
-                                .lineLimit(1)
-
-                            if store.hosts.count > 1,
-                               let hostName = hostDisplayName(for: item.hostId),
-                               !hostName.isEmpty {
-                                Text(hostName)
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(softSurfaceFill, in: Capsule())
-                                    .lineLimit(1)
-                            }
-
-                            Spacer(minLength: 4)
-
-                            if let br = item.branch, !br.isEmpty {
-                                Text(br)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 40)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                }
-            }
         }
-    }
-
-    @ViewBuilder
-    private var missionControlContent: some View {
-        // 1. Conditional Needs Attention (0pt when empty)
-        if !needsAttentionItems.isEmpty {
-            sectionHeaderRow(
-                OrbitL10n.tr("Needs Attention"),
-                count: needsAttentionItems.count,
-                accentColor: palette.warning,
-                topPadding: 4
-            )
-            ForEach(needsAttentionItems) { item in
-                attentionRow(conv: item.conv, projectName: item.projectName ?? OrbitL10n.tr("Session"))
-            }
-        }
-
-        // 2. Conditional Pinned Conversations (0pt when empty)
-        if !pinnedItems.isEmpty {
-            sectionHeaderRow(
-                OrbitL10n.tr("Pinned"),
-                topPadding: needsAttentionItems.isEmpty ? 4 : 12
-            )
-            ForEach(pinnedItems) { row in
-                sessionRow(
-                    conv: row.conv,
-                    project: projectForCwd(row.conv.agent.cwd, hostId: row.conv.hostId),
-                    showHostBadge: true
-                )
-            }
-        }
-
-        // 3. Projects Tree Groups (header is pinned cleanly above this list per H-02)
-        if displayProjects.isEmpty {
-            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                Text(isFilterActive ? "No active or unread conversations" : "No projects yet")
-                    .font(OrbitTypography.subhead(.regular))
-                    .foregroundStyle(palette.fgMuted)
-
-                if isFilterActive {
-                    Button {
-                        store.hapticLight()
-                        store.sidebarThreadFilter = .all
-                    } label: {
-                        Text("Show all conversations")
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.primary)
-                            .frame(minHeight: 32, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, OrbitSpacing.sm)
-            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        } else {
-            ForEach(Array(displayProjects.enumerated()), id: \.element.id) { projIdx, project in
-                let isCollapsed = store.collapsedProjectIds.contains(project.id)
-                let hostId = project.hostId
-                let curatedWorkspaces = project.workspaces.filter { $0.isCurated || $0.isMultiAgent }
-                let visibleUnclassified = (curatedWorkspaces.isEmpty ? project.conversations : project.unclassifiedConversations)
-                    .filter { !isHiddenSameHostSubagent($0.agent) }
-                let orgStatus = store.organizeStatus(forProjectRoot: project.primaryCwd, hostId: hostId)
-
-                projectHeaderRow(
-                    project: project,
-                    projectIndex: projIdx,
-                    totalProjects: displayProjects.count,
-                    isCollapsed: isCollapsed,
-                    hostId: hostId
-                )
-
-                if !isCollapsed {
-                    if let status = orgStatus, status.phase == .running {
-                        organizingProgressRow(status: status)
-                    }
-
-                    // Curated Mission Workspace Groups
-                    ForEach(curatedWorkspaces) { ws in
-                        let wsCollapsed = store.collapsedWorkspaceIds.contains(ws.workspaceId)
-                        let wsConvs = ws.conversations.filter { !isHiddenSameHostSubagent($0.agent) }
-                        workspaceHeaderRow(
-                            workspace: ws,
-                            project: project,
-                            siblingWorkspaces: curatedWorkspaces,
-                            isCollapsed: wsCollapsed
-                        )
-                        if !wsCollapsed {
-                            if wsConvs.isEmpty {
-                                emptyWorkspacePlaceholderRow(workspace: ws, project: project)
-                            } else {
-                                let scopedWsRows = wsConvs.map {
-                                    ScopedConvRow(
-                                        id: OrbitSidebarLogic.scopedRowId(
-                                            section: "ws",
-                                            hostId: $0.hostId,
-                                            agentId: $0.agent.agentId,
-                                            containerId: ws.workspaceId
-                                        ),
-                                        conv: $0,
-                                        projectName: nil
-                                    )
-                                }
-                                ForEach(scopedWsRows) { row in
-                                    sessionRow(conv: row.conv, project: project, isInsideWorkspace: true)
-                                }
-                            }
-                        }
-                    }
-
-                    // Unclassified (`Unassigned`) Inbox or Flat Conversations
-                    if OrbitSidebarLogic.shouldShowLegacyInbox(itemCount: visibleUnclassified.count) {
-                        if !curatedWorkspaces.isEmpty {
-                            let inboxCollapsed = store.isInboxCollapsed(for: project)
-                            unclassifiedInboxHeaderRow(
-                                project: project,
-                                count: visibleUnclassified.count,
-                                isCollapsed: inboxCollapsed,
-                                unclassifiedIds: visibleUnclassified.map(\.agent.agentId)
-                            )
-                            if !inboxCollapsed {
-                                unclassifiedConversationSlice(
-                                    project: project,
-                                    conversations: visibleUnclassified,
-                                    indented: true
-                                )
-                            }
-                        } else {
-                            unclassifiedConversationSlice(
-                                project: project,
-                                conversations: visibleUnclassified,
-                                indented: false
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func unclassifiedConversationSlice(
-        project: FfiSidebarProjectGroup,
-        conversations: [FfiSidebarConversation],
-        indented: Bool
-    ) -> some View {
-        let selectedIdx = conversations.firstIndex {
-            !store.isDraftNewSession
-                && store.selectedHostId == $0.hostId
-                && store.selectedAgentId == $0.agent.agentId
-        } ?? -1
-        let isExpandedAll = expandedMoreProjectIds.contains(project.id)
-            || selectedIdx >= Self.maxVisibleConversationsPerProject
-        let hiddenCount = max(0, conversations.count - Self.maxVisibleConversationsPerProject)
-        let sliced = isExpandedAll
-            ? conversations
-            : Array(conversations.prefix(Self.maxVisibleConversationsPerProject))
-        let scopedSliced = sliced.map {
-            ScopedConvRow(
-                id: OrbitSidebarLogic.scopedRowId(
-                    section: "project",
-                    hostId: $0.hostId,
-                    agentId: $0.agent.agentId,
-                    containerId: project.id
-                ),
-                conv: $0,
-                projectName: nil
-            )
-        }
-
-        ForEach(scopedSliced) { row in
-            sessionRow(conv: row.conv, project: project, isInsideWorkspace: indented)
-        }
-
-        if hiddenCount > 0 {
-            showMoreLessRow(projectId: project.id, hiddenCount: hiddenCount, isExpandedAll: isExpandedAll)
-        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, OrbitSpacing.sm)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     private func organizingProgressRow(status: FfiWorkspaceOrganizeStatus) -> some View {
@@ -1062,11 +774,9 @@ struct FleetDrawerView: View {
     private func workspaceHeaderRow(
         workspace: FfiSidebarWorkspaceGroup,
         project: FfiSidebarProjectGroup,
-        siblingWorkspaces: [FfiSidebarWorkspaceGroup],
         isCollapsed: Bool
     ) -> some View {
         let extraDirs = Array(project.directories.dropFirst())
-        let otherWorkspaces = siblingWorkspaces.filter { $0.workspaceId != workspace.workspaceId }
 
         return HStack(spacing: 4) {
             Button {
@@ -1127,7 +837,7 @@ struct FleetDrawerView: View {
                 Image(systemName: "doc.richtext")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 26, height: 30)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1144,7 +854,7 @@ struct FleetDrawerView: View {
                 Image(systemName: "plus")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 26, height: 30)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1192,6 +902,9 @@ struct FleetDrawerView: View {
                 }
             }
 
+            let otherWorkspaces = project.workspaces.filter {
+                ($0.isCurated || $0.isMultiAgent) && $0.workspaceId != workspace.workspaceId
+            }
             if !otherWorkspaces.isEmpty {
                 Menu {
                     ForEach(otherWorkspaces) { target in
@@ -1349,11 +1062,9 @@ struct FleetDrawerView: View {
 
     private func projectHeaderRow(
         project: FfiSidebarProjectGroup,
-        projectIndex: Int,
-        totalProjects: Int,
-        isCollapsed: Bool,
-        hostId: String
+        isCollapsed: Bool
     ) -> some View {
+        let hostId = project.hostId
         let conversations = project.conversations
         let extraDirs = Array(project.directories.dropFirst())
         let hasCollapsedApproval = isCollapsed && conversations.contains { $0.agent.isAwaitingPermission }
@@ -1366,14 +1077,15 @@ struct FleetDrawerView: View {
                     || $0.agent.attentionLabel == "error"
                     || ($0.isUnread && !$0.agent.isSessionInFlight)
             }
-        let isActiveDraft = store.isDraftNewSession
-            && store.selectedHostId == hostId
-            && project.directories.contains {
-                OrbitFormatters.arePathsEquivalent($0, store.activeCwd)
+        let isActiveDraft = chrome.state.draftCwd.map { cwd in
+            chrome.state.selectedHostId == hostId && project.directories.contains {
+                OrbitFormatters.arePathsEquivalent($0, cwd)
             }
-        let projectActiveWorkspaces = activeWorkspaces(for: project)
-        let projectArchivedWorkspaces = archivedWorkspaces(for: project)
-        let projectHost = hostCard(for: hostId)
+        } ?? false
+        let projectWorkspaces = sidebarState.projectWorkspacesByProjectId[project.id]
+        let projectActiveWorkspaces = projectWorkspaces?.active ?? []
+        let projectArchivedWorkspaces = projectWorkspaces?.archived ?? []
+        let projectHost = chrome.state.hostsById[hostId]
 
         return HStack(spacing: 4) {
             Button {
@@ -1399,7 +1111,7 @@ struct FleetDrawerView: View {
                         .foregroundStyle(palette.fgPrimary.opacity(0.92))
                         .lineLimit(1)
 
-                    if store.hosts.count > 1,
+                    if chrome.state.hostCount > 1,
                        let host = projectHost,
                        !host.displayName.isEmpty {
                         HStack(spacing: 4) {
@@ -1448,7 +1160,7 @@ struct FleetDrawerView: View {
                 Image(systemName: "plus")
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 32, height: 34)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1520,9 +1232,10 @@ struct FleetDrawerView: View {
                     Label(OrbitL10n.tr("Create Workspace"), systemImage: "plus.rectangle.on.folder")
                 }
 
-                if let pinnedId = project.pinnedProjectId {
+                if project.pinnedProjectId != nil {
                     Button {
-                        store.renameTarget = .project(projectId: pinnedId, currentName: project.name)
+                        projectName = project.name
+                        projectToRename = project
                     } label: {
                         Label(OrbitL10n.tr("Rename Project"), systemImage: "pencil")
                     }
@@ -1633,7 +1346,7 @@ struct FleetDrawerView: View {
                 Button {
                     if isCompactOverlay { store.isDrawerOpen = false }
                     store.selectWorkspaceDirectory(project.primaryCwd, hostId: hostId)
-                    store.openWorkspaceFiles()
+                    store.openWorkspaceFiles(hostId: hostId, rootCwd: project.primaryCwd)
                 } label: {
                     Label(OrbitL10n.tr("Files"), systemImage: "doc.text.magnifyingglass")
                 }
@@ -1656,19 +1369,25 @@ struct FleetDrawerView: View {
                     Label(OrbitL10n.tr("Copy Path"), systemImage: "square.on.square")
                 }
 
-                if projectIndex > 0 {
-                    Button {
-                        store.moveProject(sortOrderKey: project.sortOrderKey, offset: -1, within: displayProjects)
-                    } label: {
-                        Label(OrbitL10n.tr("Move Project Up"), systemImage: "arrow.up")
-                    }
+                let hostProjects = sidebarState.rows.compactMap { row -> FfiSidebarProjectGroup? in
+                    guard case let .projectHeader(projectId, _, _, _) = row.kind,
+                          let candidate = sidebarState.projectsById[projectId], candidate.hostId == hostId else { return nil }
+                    return candidate
                 }
-
-                if projectIndex < totalProjects - 1 {
-                    Button {
-                        store.moveProject(sortOrderKey: project.sortOrderKey, offset: 1, within: displayProjects)
-                    } label: {
-                        Label(OrbitL10n.tr("Move Project Down"), systemImage: "arrow.down")
+                if let index = hostProjects.firstIndex(where: { $0.id == project.id }) {
+                    if index > 0 {
+                        Button {
+                            store.moveProject(sortOrderKey: project.sortOrderKey, offset: -1, within: hostProjects, hostId: hostId)
+                        } label: {
+                            Label(OrbitL10n.tr("Move Project Up"), systemImage: "arrow.up")
+                        }
+                    }
+                    if index + 1 < hostProjects.count {
+                        Button {
+                            store.moveProject(sortOrderKey: project.sortOrderKey, offset: 1, within: hostProjects, hostId: hostId)
+                        } label: {
+                            Label(OrbitL10n.tr("Move Project Down"), systemImage: "arrow.down")
+                        }
                     }
                 }
             }
@@ -1677,7 +1396,7 @@ struct FleetDrawerView: View {
             if let pinnedId = project.pinnedProjectId {
                 Section {
                     Button {
-                        store.unpinProject(pinnedId)
+                        store.unpinProject(pinnedId, hostId: project.hostId)
                     } label: {
                         Label(OrbitL10n.tr("Unpin Project"), systemImage: "pin.slash")
                     }
@@ -1695,17 +1414,329 @@ struct FleetDrawerView: View {
         .listRowSeparator(.hidden)
     }
 
-    // MARK: - Strict 2-Line Rows (H-01, H-08)
+    private func showMoreLessRow(projectId: String, hiddenCount: Int, isExpandedAll: Bool) -> some View {
+        Button {
+            store.hapticLight()
+            withAnimation(.easeInOut(duration: 0.16)) {
+                if isExpandedAll {
+                    store.expandedMoreProjectIds.remove(projectId)
+                } else {
+                    store.expandedMoreProjectIds.insert(projectId)
+                }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Color.clear
+                    .frame(width: 16, height: 16)
 
-    private func attentionRow(conv: FfiSidebarConversation, projectName: String) -> some View {
-        let hostId = conv.hostId
-        let agent = conv.agent
-        let isSelected = !store.isDraftNewSession && store.selectedHostId == hostId && store.selectedAgentId == agent.agentId
-        let catalogs = store.detail(forHostId: hostId)?.providerCatalogs ?? []
-        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: agent, catalogs: catalogs)
-        let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
-        let statusBadge = OrbitFormatters.compactAgentStatusSummary(for: agent)
-        let elapsed = OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339)
+                Text(isExpandedAll ? "Show less" : "Show \(hiddenCount) more…")
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgMuted.opacity(0.80))
+
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 2, trailing: 8))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    // MARK: - Bottom Bar: Desktop-Parity Settings + Conditional Fleet Health Pill + Archived
+
+    private var drawerFooterBar: some View {
+        let health = chrome.state.fleetHealth
+        let archivedCount = chrome.state.archivedCount
+        return HStack(spacing: OrbitSpacing.sm) {
+            if chrome.state.hostCount == 0 {
+                Button {
+                    store.hapticLight()
+                    if isCompactOverlay {
+                        store.isDrawerOpen = false
+                    }
+                    store.presentSheetSafely(.qrPair)
+                } label: {
+                    HStack(spacing: OrbitSpacing.xs) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(OrbitTypography.iconSmall)
+                        Text(OrbitL10n.tr("Pair Host"))
+                            .font(OrbitTypography.subhead(.medium))
+                    }
+                    .foregroundStyle(palette.fgPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                    .background(softSurfaceFill, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    openDrawerSettings(initialSection: nil)
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(softSurfaceFill, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("orbit.drawer.settingsButton")
+                .accessibilityLabel(OrbitL10n.tr("Settings"))
+            } else {
+                Button {
+                    openDrawerSettings(initialSection: nil)
+                } label: {
+                    HStack(spacing: OrbitSpacing.xs + 2) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(palette.fgPrimary)
+
+                            if chrome.state.hasOutdatedHosts {
+                                Circle()
+                                    .fill(palette.accentSky)
+                                    .frame(width: 6.5, height: 6.5)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
+
+                        Text(OrbitL10n.tr("Settings"))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+                    .background(softSurfaceFill, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("orbit.drawer.settingsButton")
+                .accessibilityLabel(OrbitL10n.tr("Settings"))
+
+                if health.shouldShowPill {
+                    let dotColor: Color = {
+                        if health.offline == health.total { return palette.danger }
+                        if health.offline > 0 || health.connecting > 0 { return palette.warning }
+                        return palette.direct
+                    }()
+                    let pillLabel: String = {
+                        if health.total > 1 { return "\(health.online)/\(health.total)" }
+                        if health.offline > 0 { return OrbitL10n.tr("Offline") }
+                        return OrbitL10n.tr("Connecting")
+                    }()
+                    Button {
+                        openDrawerSettings(initialSection: "hosts")
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 6.5, height: 6.5)
+                            Text(pillLabel)
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.fgSecondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 38, maxHeight: 38)
+                        .background(softSurfaceFill, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("orbit.drawer.fleetHealthPill")
+                    .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
+                }
+
+                // Archived Threads Circle Button (retained per UX contract, spanning all hosts)
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    if isCompactOverlay {
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                            store.isDrawerOpen = false
+                        }
+                    }
+                    store.presentSheetSafely(.archivedThreads)
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "archivebox")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .frame(width: 38, height: 38)
+                            .background(softSurfaceFill, in: Circle())
+                            .contentShape(Circle())
+
+                        if archivedCount > 0 {
+                            Text("\(min(archivedCount, 99))")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(palette.onPrimary)
+                                .padding(.horizontal, 4)
+                                .frame(minWidth: 16, minHeight: 16)
+                                .background(palette.fgMuted, in: Capsule())
+                                .offset(x: 3, y: -2)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    archivedCount > 0
+                        ? OrbitL10n.fmt("Archived Conversations (%d)", archivedCount)
+                        : OrbitL10n.tr("Archived Conversations")
+                )
+            }
+        }
+        .padding(.horizontal, OrbitSpacing.lg)
+        .padding(.top, 6)
+        .padding(.bottom, OrbitSpacing.sm + 4)
+    }
+
+    private func openDrawerSettings(initialSection: String?) {
+        OrbitHaptics.trigger(.selection)
+        if isCompactOverlay {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                store.isDrawerOpen = false
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                store.openSettings(initialSection: initialSection)
+            }
+        } else {
+            store.openSettings(initialSection: initialSection)
+        }
+    }
+
+    // MARK: - Sidebar Helpers & Wave 0 Workspace v2 Actions
+
+    private func createQuickWorkspaceV2(
+        project: FfiSidebarProjectGroup,
+        isolation: FfiWorkspaceIsolation
+    ) {
+        OrbitHaptics.trigger(.action)
+        Task { @MainActor in
+            let outcome = await store.createWorkspaceV2(
+                hostId: project.hostId,
+                sourceCwd: project.primaryCwd,
+                title: nil,
+                isolation: isolation,
+                worktreeMode: .branchOff
+            )
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(project.hostId)
+                store.showToast(
+                    isolation == .worktree
+                        ? OrbitL10n.tr("Created worktree workspace")
+                        : OrbitL10n.tr("Created workspace")
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
+
+    private func archiveProjectWorkspace(
+        hostId: String,
+        workspaceId: String,
+        keepUnclassified: Bool
+    ) {
+        OrbitHaptics.trigger(.warning)
+        Task { @MainActor in
+            let outcome = await store.archiveWorkspaceV2(
+                hostId: hostId,
+                workspaceId: workspaceId,
+                keepAgentsUnclassified: keepUnclassified
+            )
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(hostId)
+                store.showToast(
+                    keepUnclassified
+                        ? OrbitL10n.tr("Dissolved workspace")
+                        : OrbitL10n.tr("Archived workspace")
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
+
+    private func restoreArchivedWorkspace(
+        hostId: String,
+        workspaceId: String,
+        title: String
+    ) {
+        OrbitHaptics.trigger(.action)
+        Task { @MainActor in
+            let outcome = await store.unarchiveWorkspace(hostId: hostId, workspaceId: workspaceId)
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(hostId)
+                store.showToast(
+                    title.isEmpty
+                        ? OrbitL10n.tr("Restored workspace")
+                        : OrbitL10n.fmt("Restored %@", title)
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
+}
+
+// MARK: - Conversation Rows
+
+@MainActor
+private struct FleetDrawerConversationRow: View, Equatable {
+    let store: OrbitIosStore
+    let row: OrbitSidebarConversationRow
+    let section: OrbitSidebarDisplayRow.Section
+    let isIndented: Bool
+    let hasMultipleHosts: Bool
+    let isCompactOverlay: Bool
+
+    @Environment(\.orbitPalette) private var palette
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.section == rhs.section
+            && lhs.isIndented == rhs.isIndented && lhs.hasMultipleHosts == rhs.hasMultipleHosts
+            && lhs.isCompactOverlay == rhs.isCompactOverlay && lhs.store === rhs.store
+    }
+
+    private var softSurfaceFill: Color {
+        palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055)
+    }
+
+    private var selectedRowFill: Color {
+        palette.isDark ? Color.white.opacity(0.095) : Color.black.opacity(0.06)
+    }
+
+    var body: some View {
+        if section == .attention {
+            attentionRow
+        } else {
+            sessionRow
+        }
+    }
+
+    private var attentionRow: some View {
+        let hostId = row.conversation.hostId
+        let agent = row.conversation.agent
 
         return Button {
             OrbitHaptics.trigger(.selection)
@@ -1733,8 +1764,8 @@ struct FleetDrawerView: View {
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
 
-                        if store.hosts.count > 1,
-                           let hostName = hostDisplayName(for: hostId),
+                        if hasMultipleHosts,
+                           let hostName = row.hostDisplayName,
                            !hostName.isEmpty {
                             Text(hostName)
                                 .font(.system(size: 10, weight: .medium))
@@ -1747,8 +1778,8 @@ struct FleetDrawerView: View {
 
                         Spacer(minLength: OrbitSpacing.xs)
 
-                        if !elapsed.isEmpty {
-                            Text(elapsed)
+                        if !row.rightLabel.isEmpty {
+                            Text(row.rightLabel)
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.fgMuted.opacity(0.75))
                                 .lineLimit(1)
@@ -1758,13 +1789,13 @@ struct FleetDrawerView: View {
 
                     OrbitAgentMetaLineView(
                         provider: agent.provider,
-                        modelLabel: modelLabel,
-                        effortLabel: effortLabel,
+                        modelLabel: row.modelLabel,
+                        effortLabel: row.effortLabel,
                         fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
-                        statusText: statusBadge?.label ?? OrbitL10n.tr("Approval required"),
+                        statusText: row.statusBadge?.label ?? OrbitL10n.tr("Approval required"),
                         statusColor: palette.warning,
                         statusEmphasis: true,
-                        secondaryMeta: projectName
+                        secondaryMeta: row.projectName
                     )
                 }
             }
@@ -1773,7 +1804,7 @@ struct FleetDrawerView: View {
             .frame(minHeight: 40)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? selectedRowFill : palette.warning.opacity(palette.isDark ? 0.08 : 0.06))
+                    .fill(row.isSelected ? selectedRowFill : palette.warning.opacity(palette.isDark ? 0.08 : 0.06))
             )
             .contentShape(Rectangle())
         }
@@ -1783,53 +1814,17 @@ struct FleetDrawerView: View {
         .listRowSeparator(.hidden)
     }
 
-    private func sessionRow(
-        conv: FfiSidebarConversation,
-        project: FfiSidebarProjectGroup? = nil,
-        isInsideWorkspace: Bool = false,
-        trailingTag: String? = nil,
-        showHostBadge: Bool = false
-    ) -> some View {
-        let hostId = conv.hostId
-        let agent = conv.agent
-        let isWorktree = conv.isWorktree
-        let isSelected = !store.isDraftNewSession && store.selectedHostId == hostId && store.selectedAgentId == agent.agentId
-        let isPinned = conv.isPinned || store.isThreadPinned(hostId: hostId, agentId: agent.agentId)
-        let preserveAttentionUnread =
-            agent.attentionLabel == "manual_unread" || agent.attentionLabel == "error"
-        let isUnread = !isSelected
-            && !agent.isForegroundRunning
-            && !agent.isAwaitingPermission
-            && (preserveAttentionUnread || (!agent.isSessionInFlight && conv.isUnread))
-        let titleWeight: Font.Weight = (isSelected || isUnread) ? .semibold : .medium
-        let titleColor = (isSelected || isUnread) ? palette.fgPrimary : mutedRowForeground
-        let rightLabel = trailingTag
-            ?? ((agent.isForegroundRunning || agent.isAsyncWorkRunning)
-                ? "now"
-                : OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339))
-        let catalogs = store.detail(forHostId: hostId)?.providerCatalogs ?? []
-        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: agent, catalogs: catalogs)
-        let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
-        let statusBadge = OrbitFormatters.compactAgentStatusSummary(for: agent)
-        let isCrewOrSubagent = isInsideWorkspace || agent.parentAgentId != nil
-        let semanticHandle: String? = {
-            guard isInsideWorkspace,
-                  let raw = agent.handle?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty,
-                  !OrbitFormatters.isGenericHarnessHandle(raw) else {
-                return nil
-            }
-            return raw.hasPrefix("@") ? raw : "@\(raw)"
-        }()
-        let curatedWorkspaces = (project?.workspaces ?? []).filter { $0.isCurated || $0.isMultiAgent }
-        let effectiveProjectRoot = project?.primaryCwd ?? agent.cwd
-        let avatarStatusDot: Color? = {
-            if agent.isAwaitingPermission { return palette.warning }
-            if statusBadge?.isDanger == true { return palette.danger }
-            if agent.isForegroundRunning || agent.isAsyncWorkRunning { return palette.direct }
-            if isUnread { return palette.accentSky }
-            return nil
-        }()
+    private var sessionRow: some View {
+        let hostId = row.conversation.hostId
+        let agent = row.conversation.agent
+        let isSelected = row.isSelected
+        let isPinned = row.isPinned
+        let isUnread = row.isUnread
+        let isHighlighted = isSelected || isUnread
+        let titleWeight: Font.Weight = isHighlighted ? .semibold : .medium
+        let titleColor = isHighlighted ? palette.fgPrimary : palette.fgPrimary.opacity(0.80)
+        let statusBadge = row.statusBadge
+        let isCrewOrSubagent = isIndented || agent.parentAgentId != nil
 
         return Button {
             OrbitHaptics.trigger(.selection)
@@ -1841,10 +1836,10 @@ struct FleetDrawerView: View {
                     OrbitSubagentAvatarView(
                         seed: agent.agentId,
                         size: 22,
-                        statusDotColor: avatarStatusDot
+                        statusDotColor: avatarStatusDotColor
                     )
                 } else {
-                    sessionStatusGutter(agent: agent, isUnread: isUnread, isWorktree: isWorktree)
+                    sessionStatusGutter(agent: agent, isUnread: isUnread, isWorktree: row.conversation.isWorktree)
                         .frame(width: 16, height: 16)
                 }
 
@@ -1856,7 +1851,7 @@ struct FleetDrawerView: View {
                             .foregroundStyle(titleColor)
                             .lineLimit(1)
 
-                        if let handleTag = semanticHandle {
+                        if let handleTag = row.semanticHandle {
                             Text(handleTag)
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(palette.accentViolet)
@@ -1867,9 +1862,8 @@ struct FleetDrawerView: View {
                                 .fixedSize()
                         }
 
-                        if (showHostBadge || trailingTag != nil),
-                           store.hosts.count > 1,
-                           let hostName = hostDisplayName(for: hostId),
+                        if hasMultipleHosts, section == .pinned || section == .searchConversations,
+                           let hostName = row.hostDisplayName,
                            !hostName.isEmpty {
                             Text(hostName)
                                 .font(.system(size: 10, weight: .medium))
@@ -1883,8 +1877,8 @@ struct FleetDrawerView: View {
 
                         Spacer(minLength: OrbitSpacing.xs)
 
-                        if !rightLabel.isEmpty {
-                            Text(rightLabel)
+                        if !row.rightLabel.isEmpty {
+                            Text(row.rightLabel)
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.fgMuted.opacity(0.75))
                                 .lineLimit(1)
@@ -1895,19 +1889,19 @@ struct FleetDrawerView: View {
                     // Line 2: 12pt [OrbitProviderIcon 11pt][Model][Effort] + optional · [Status]
                     OrbitAgentMetaLineView(
                         provider: agent.provider,
-                        modelLabel: modelLabel,
-                        effortLabel: effortLabel,
+                        modelLabel: row.modelLabel,
+                        effortLabel: row.effortLabel,
                         fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
                         statusText: statusBadge?.label,
                         statusColor: statusBadge.map {
                             $0.isDanger ? palette.danger : ($0.isWarning ? palette.warning : palette.fgMuted)
                         },
                         statusEmphasis: statusBadge?.isWarning == true || statusBadge?.isDanger == true,
-                        secondaryMeta: trailingTag
+                        secondaryMeta: section == .searchConversations ? row.projectName : nil
                     )
                 }
             }
-            .padding(.leading, isInsideWorkspace ? 18 : 8)
+            .padding(.leading, isIndented ? 18 : 8)
             .padding(.trailing, 8)
             .padding(.vertical, 5)
             .frame(minHeight: 40)
@@ -1934,7 +1928,7 @@ struct FleetDrawerView: View {
 
                 Button {
                     store.organizeProjectWorkspaces(
-                        projectRoot: effectiveProjectRoot,
+                        projectRoot: row.effectiveProjectRoot,
                         agentIds: [agent.agentId],
                         autoApply: true,
                         hostId: hostId
@@ -1950,7 +1944,7 @@ struct FleetDrawerView: View {
                 }
 
                 Menu {
-                    ForEach(curatedWorkspaces) { ws in
+                    ForEach((currentProject?.workspaces ?? []).filter { $0.isCurated || $0.isMultiAgent }) { ws in
                         Button {
                             store.moveAgentToWorkspace(
                                 agentId: agent.agentId,
@@ -1968,9 +1962,9 @@ struct FleetDrawerView: View {
                         if isCompactOverlay { store.isDrawerOpen = false }
                         store.activeSheet = .createWorkspace(
                             hostId: hostId,
-                            projectRoot: effectiveProjectRoot,
-                            projectName: project?.name ?? OrbitFormatters.shortPath(effectiveProjectRoot),
-                            isGitRepo: project?.isGitRepo ?? false,
+                            projectRoot: row.effectiveProjectRoot,
+                            projectName: row.projectName,
+                            isGitRepo: currentProject?.isGitRepo ?? false,
                             moveAgentId: agent.agentId
                         )
                     } label: {
@@ -2110,6 +2104,21 @@ struct FleetDrawerView: View {
         .listRowSeparator(.hidden)
     }
 
+    private var currentProject: FfiSidebarProjectGroup? {
+        guard let projectId = row.projectId else { return nil }
+        return store.sidebarState.projectsById[projectId]
+    }
+
+    private var avatarStatusDotColor: Color? {
+        switch row.avatarStatusDot {
+        case .warning: return palette.warning
+        case .danger: return palette.danger
+        case .running: return palette.direct
+        case .unread: return palette.accentSky
+        case nil: return nil
+        }
+    }
+
     @ViewBuilder
     private func sessionStatusGutter(agent: FfiAgentCard, isUnread: Bool, isWorktree: Bool) -> some View {
         // Strict status gutter priority: Awaiting Permission > Error > Foreground/Async Running (spinner) > Manual Unread > Armed Timer > Unread > Worktree
@@ -2144,327 +2153,100 @@ struct FleetDrawerView: View {
         }
     }
 
-    private func showMoreLessRow(projectId: String, hiddenCount: Int, isExpandedAll: Bool) -> some View {
-        Button {
-            store.hapticLight()
-            withAnimation(.easeInOut(duration: 0.16)) {
-                if isExpandedAll {
-                    expandedMoreProjectIds.remove(projectId)
-                } else {
-                    expandedMoreProjectIds.insert(projectId)
+}
+
+// Wave 1's row projection deliberately excludes drawer navigation and badge state.
+@MainActor
+private final class FleetDrawerChrome: ObservableObject {
+    struct Snapshot: Equatable {
+        struct Host: Equatable {
+            let displayName: String
+            let connectionState: FfiConnectionState
+        }
+
+        let hostCount: Int
+        let firstHostId: String?
+        let hostsById: [String: Host]
+        let fleetHealth: OrbitFleetHealthSummary
+        let selectedHostId: String?
+        let draftCwd: String?
+        let hasLocalDaemon: Bool
+        let hasOutdatedHosts: Bool
+        let isPersonalAgentSelected: Bool
+        let isShowingGlobalOverview: Bool
+        let isAutomationsSelected: Bool
+        let hasRouterAgent: Bool
+        let pendingApprovals: Int
+        let activeScheduleCount: Int
+        let archivedCount: Int
+        let sort: OrbitSidebarProjectSort
+        let filter: OrbitSidebarThreadFilter
+
+        @MainActor init(store: OrbitIosStore) {
+            hostCount = store.hosts.count
+            firstHostId = store.hosts.first?.hostId
+            hostsById = Dictionary(store.hosts.map { host in
+                (host.hostId, Host(displayName: host.displayName, connectionState: host.connectionState))
+            }, uniquingKeysWith: { first, _ in first })
+            fleetHealth = OrbitFleetHealthLogic.summarize(phases: store.hosts.map { host in
+                switch host.connectionState {
+                case .onlineDirect: return .onlineDirect
+                case .onlineRelay: return .onlineRelay
+                case .connectingDirect: return .connectingDirect
+                case .connectingRelay: return .connectingRelay
+                case .disconnected: return .disconnected
                 }
+            })
+            selectedHostId = store.selectedHostId
+            draftCwd = store.isDraftNewSession ? store.activeCwd : nil
+            hasLocalDaemon = store.localDaemonUri != nil
+            hasOutdatedHosts = !store.outdatedOnlineHosts.isEmpty
+            isPersonalAgentSelected = store.isActiveAgentPersonalAgent
+            isShowingGlobalOverview = store.isShowingGlobalOverview
+            isAutomationsSelected = store.activeSheet == .automations
+            hasRouterAgent = store.routerHostCandidates.contains { $0.routerEnabled && $0.activeRouterAgentId != nil }
+            pendingApprovals = Int(store.totalPendingApprovals)
+            activeScheduleCount = store.hosts.reduce(0) { total, host in
+                total + (store.detail(forHostId: host.hostId)?.schedules.filter { $0.status == .active }.count ?? 0)
             }
-        } label: {
-            HStack(spacing: 10) {
-                Color.clear
-                    .frame(width: 16, height: 16)
-
-                Text(isExpandedAll ? "Show less" : "Show \(hiddenCount) more…")
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(palette.fgMuted.opacity(0.80))
-
-                Spacer()
-            }
-            .padding(.horizontal, 8)
-            .frame(minHeight: 32)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 2, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-    }
-
-    // MARK: - Bottom Bar: Desktop-Parity Settings + Conditional Fleet Health Pill + Archived
-
-    private var drawerFooterBar: some View {
-        let health = fleetHealth
-        return HStack(spacing: OrbitSpacing.sm) {
-            if store.hosts.isEmpty {
-                Button {
-                    store.hapticLight()
-                    if isCompactOverlay {
-                        store.isDrawerOpen = false
-                    }
-                    store.presentSheetSafely(.qrPair)
-                } label: {
-                    HStack(spacing: OrbitSpacing.xs) {
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(OrbitTypography.iconSmall)
-                        Text(OrbitL10n.tr("Pair Host"))
-                            .font(OrbitTypography.subhead(.medium))
-                    }
-                    .foregroundStyle(palette.fgPrimary)
-                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
-                    .background(softSurfaceFill, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    openDrawerSettings(initialSection: nil)
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 15.5, weight: .medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 38, height: 38)
-                        .background(softSurfaceFill, in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("orbit.drawer.settingsButton")
-                .accessibilityLabel(OrbitL10n.tr("Settings"))
-            } else {
-                Button {
-                    openDrawerSettings(initialSection: nil)
-                } label: {
-                    HStack(spacing: OrbitSpacing.xs + 2) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 14.5, weight: .medium))
-                                .foregroundStyle(palette.fgPrimary)
-
-                            if !store.outdatedOnlineHosts.isEmpty {
-                                Circle()
-                                    .fill(palette.accentSky)
-                                    .frame(width: 6.5, height: 6.5)
-                                    .offset(x: 3, y: -2)
-                            }
-                        }
-
-                        Text(OrbitL10n.tr("Settings"))
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
-                    .background(softSurfaceFill, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("orbit.drawer.settingsButton")
-                .accessibilityLabel(OrbitL10n.tr("Settings"))
-
-                if health.shouldShowPill {
-                    let dotColor: Color = {
-                        if health.offline == health.total { return palette.danger }
-                        if health.offline > 0 || health.connecting > 0 { return palette.warning }
-                        return palette.direct
-                    }()
-                    let pillLabel: String = {
-                        if health.total > 1 { return "\(health.online)/\(health.total)" }
-                        if health.offline > 0 { return OrbitL10n.tr("Offline") }
-                        return OrbitL10n.tr("Connecting")
-                    }()
-                    Button {
-                        openDrawerSettings(initialSection: "hosts")
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(dotColor)
-                                .frame(width: 6.5, height: 6.5)
-                            Text(pillLabel)
-                                .font(OrbitTypography.meta(.semibold))
-                                .foregroundStyle(palette.fgSecondary)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 38, maxHeight: 38)
-                        .background(softSurfaceFill, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("orbit.drawer.fleetHealthPill")
-                    .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
-                }
-
-                // Archived Threads Circle Button (retained per UX contract, spanning all hosts)
-                Button {
-                    OrbitHaptics.trigger(.selection)
-                    if isCompactOverlay {
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                            store.isDrawerOpen = false
-                        }
-                    }
-                    store.presentSheetSafely(.archivedThreads)
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "archivebox")
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .frame(width: 38, height: 38)
-                            .background(softSurfaceFill, in: Circle())
-                            .contentShape(Circle())
-
-                        if archivedCount > 0 {
-                            Text("\(min(archivedCount, 99))")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(palette.onPrimary)
-                                .padding(.horizontal, 4)
-                                .frame(minWidth: 16, minHeight: 16)
-                                .background(palette.fgMuted, in: Capsule())
-                                .offset(x: 3, y: -2)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    archivedCount > 0
-                        ? OrbitL10n.fmt("Archived Conversations (%d)", archivedCount)
-                        : OrbitL10n.tr("Archived Conversations")
-                )
-            }
-        }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.top, 6)
-        .padding(.bottom, OrbitSpacing.sm + 4)
-    }
-
-    private func openDrawerSettings(initialSection: String?) {
-        OrbitHaptics.trigger(.selection)
-        if isCompactOverlay {
-            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                store.isDrawerOpen = false
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                store.openSettings(initialSection: initialSection)
-            }
-        } else {
-            store.openSettings(initialSection: initialSection)
+            archivedCount = store.archivedAgentsCount
+            sort = store.sidebarProjectSort
+            filter = store.sidebarThreadFilter
         }
     }
 
-    // MARK: - Sidebar Helpers & Wave 0 Workspace v2 Actions
+    @Published private(set) var state: Snapshot
+    private var subscription: AnyCancellable?
 
-    private func workspaceBelongsToProject(_ ws: FfiWorkspaceSummary, project: FfiSidebarProjectGroup) -> Bool {
-        if project.workspaceIds.contains(ws.workspaceId) {
-            return true
+    init(store: OrbitIosStore) {
+        state = Snapshot(store: store)
+        func changes<P: Publisher>(_ publisher: P) -> AnyPublisher<Void, Never> where P.Failure == Never {
+            publisher.dropFirst().map { _ in () }.eraseToAnyPublisher()
         }
-        if project.workspaces.contains(where: { $0.workspaceId == ws.workspaceId }) {
-            return true
+
+        subscription = Publishers.MergeMany([
+            changes(store.$hosts),
+            changes(store.$selectedHostId),
+            changes(store.$selectedAgentId),
+            changes(store.$activeCwd),
+            changes(store.$localDaemonUri),
+            changes(store.$isShowingGlobalOverview),
+            changes(store.$activeSheet),
+            changes(store.$routerHostCandidates),
+            changes(store.$totalPendingApprovals),
+            changes(store.$hostDetailsByHostId),
+            changes(store.$currentHostDetail),
+            changes(store.$sidebarProjectSort),
+            changes(store.$sidebarThreadFilter),
+            changes(store.stageState.$agentStage.map { $0?.agent?.isPersonalRouter }.removeDuplicates())
+        ])
+        // Published values arrive before the store's setters finish. Read once after the update.
+        .debounce(for: .zero, scheduler: RunLoop.main)
+        .sink { [weak self, weak store] in
+            guard let self, let store else { return }
+            let next = Snapshot(store: store)
+            if state != next { state = next }
         }
-        let candidateRoots = [ws.projectRoot, ws.sourceCwd, ws.cwd].compactMap { $0 }
-        return candidateRoots.contains { candidate in
-            OrbitFormatters.arePathsEquivalent(candidate, project.primaryCwd)
-                || project.directories.contains { OrbitFormatters.arePathsEquivalent(candidate, $0) }
-        }
-    }
-
-    private func activeWorkspaces(for project: FfiSidebarProjectGroup) -> [FfiWorkspaceSummary] {
-        guard let detail = store.detail(forHostId: project.hostId) else { return [] }
-        return detail.workspaces.filter { workspaceBelongsToProject($0, project: project) }
-    }
-
-    private func archivedWorkspaces(for project: FfiSidebarProjectGroup) -> [FfiWorkspaceSummary] {
-        guard let detail = store.detail(forHostId: project.hostId) else { return [] }
-        return detail.archivedWorkspaces.filter { workspaceBelongsToProject($0, project: project) }
-    }
-
-    private func createQuickWorkspaceV2(
-        project: FfiSidebarProjectGroup,
-        isolation: FfiWorkspaceIsolation
-    ) {
-        OrbitHaptics.trigger(.action)
-        Task { @MainActor in
-            let outcome = await store.createWorkspaceV2(
-                hostId: project.hostId,
-                sourceCwd: project.primaryCwd,
-                title: nil,
-                isolation: isolation,
-                worktreeMode: .branchOff
-            )
-            switch outcome {
-            case .success:
-                OrbitHaptics.trigger(.success)
-                store.reloadHostDetail(project.hostId)
-                store.showToast(
-                    isolation == .worktree
-                        ? OrbitL10n.tr("Created worktree workspace")
-                        : OrbitL10n.tr("Created workspace")
-                )
-            case .stale:
-                break
-            case let .failure(message):
-                OrbitHaptics.trigger(.warning)
-                store.showToast(message, isWarning: true)
-            }
-        }
-    }
-
-    private func archiveProjectWorkspace(
-        hostId: String,
-        workspaceId: String,
-        keepUnclassified: Bool
-    ) {
-        OrbitHaptics.trigger(.warning)
-        Task { @MainActor in
-            let outcome = await store.archiveWorkspaceV2(
-                hostId: hostId,
-                workspaceId: workspaceId,
-                keepAgentsUnclassified: keepUnclassified
-            )
-            switch outcome {
-            case .success:
-                OrbitHaptics.trigger(.success)
-                store.reloadHostDetail(hostId)
-                store.showToast(
-                    keepUnclassified
-                        ? OrbitL10n.tr("Dissolved workspace")
-                        : OrbitL10n.tr("Archived workspace")
-                )
-            case .stale:
-                break
-            case let .failure(message):
-                OrbitHaptics.trigger(.warning)
-                store.showToast(message, isWarning: true)
-            }
-        }
-    }
-
-    private func restoreArchivedWorkspace(
-        hostId: String,
-        workspaceId: String,
-        title: String
-    ) {
-        OrbitHaptics.trigger(.action)
-        Task { @MainActor in
-            let outcome = await store.unarchiveWorkspace(hostId: hostId, workspaceId: workspaceId)
-            switch outcome {
-            case .success:
-                OrbitHaptics.trigger(.success)
-                store.reloadHostDetail(hostId)
-                store.showToast(
-                    title.isEmpty
-                        ? OrbitL10n.tr("Restored workspace")
-                        : OrbitL10n.fmt("Restored %@", title)
-                )
-            case .stale:
-                break
-            case let .failure(message):
-                OrbitHaptics.trigger(.warning)
-                store.showToast(message, isWarning: true)
-            }
-        }
-    }
-
-    private func projectForCwd(_ cwd: String, hostId: String) -> FfiSidebarProjectGroup? {
-        allOrderedProjects.first(where: { grp in
-            grp.hostId == hostId && (
-                grp.directories.contains { OrbitFormatters.arePathsEquivalent($0, cwd) }
-                    || OrbitFormatters.arePathsEquivalent(grp.primaryCwd, cwd)
-            )
-        })
-    }
-
-    private func projectDisplayName(forCwd cwd: String, hostId: String) -> String {
-        if let matched = projectForCwd(cwd, hostId: hostId) {
-            return matched.name
-        }
-        return OrbitFormatters.shortPath(cwd)
     }
 }
 
@@ -2474,6 +2256,7 @@ struct OrbitHostPickerPopover: View {
     let onSelectHost: (String) -> Void
     var onPairNewHost: (() -> Void)? = nil
     var onConnectLocalHost: (() -> Void)? = nil
+    var title: String = OrbitL10n.tr("Hosts")
 
     @Environment(\.orbitPalette) private var palette
 
@@ -2481,7 +2264,7 @@ struct OrbitHostPickerPopover: View {
         let hostCount = max(1, store.hosts.count)
         let listHeight = min(CGFloat(hostCount) * 48 + 8, 220)
         return VStack(alignment: .leading, spacing: 6) {
-            OrbitPopoverSectionHeader(title: OrbitL10n.tr("Hosts"))
+            OrbitPopoverSectionHeader(title: title)
                 .padding(.horizontal, 10)
 
             ScrollView(.vertical, showsIndicators: true) {

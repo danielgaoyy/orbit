@@ -1101,6 +1101,116 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             []
         )
     }
+
+    func testDockClearanceVeilBudgetAndAnchorRestore() throws {
+        // 36pt feather veil must be completely absorbed inside trailing clearance (never eating 16pt into content)
+        try checkEqual(OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: 112, veilHeight: 36), 148)
+        try checkEqual(OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: 180, veilHeight: 36), 216)
+
+        // Only restore bottom anchor when user was pinned to bottom AND dock grew
+        try checkTrue(
+            OrbitDockLayoutLogic.shouldRestoreBottomAnchorAfterDockGrowth(
+                wasPinnedToBottom: true,
+                oldDockHeight: 112,
+                newDockHeight: 162
+            )
+        )
+        try checkFalse(
+            OrbitDockLayoutLogic.shouldRestoreBottomAnchorAfterDockGrowth(
+                wasPinnedToBottom: false,
+                oldDockHeight: 112,
+                newDockHeight: 162
+            )
+        )
+        try checkFalse(
+            OrbitDockLayoutLogic.shouldRestoreBottomAnchorAfterDockGrowth(
+                wasPinnedToBottom: true,
+                oldDockHeight: 162,
+                newDockHeight: 112
+            )
+        )
+
+        // Unobscured stage viewport height & jump-to-bottom pill gating
+        try checkEqual(OrbitDockLayoutLogic.computeUnobscuredStageViewportHeight(totalHeight: 700, dockHeight: 180), 520)
+        try checkEqual(OrbitDockLayoutLogic.computeUnobscuredStageViewportHeight(totalHeight: 140, dockHeight: 200), 0)
+        try checkFalse(
+            OrbitDockLayoutLogic.computeScrollToBottomPillVisibility(
+                hasRows: true,
+                isBottomAnchorMounted: false,
+                unobscuredViewportHeight: 90,
+                minimumViewportHeight: 140
+            )
+        )
+        try checkTrue(
+            OrbitDockLayoutLogic.computeScrollToBottomPillVisibility(
+                hasRows: true,
+                isBottomAnchorMounted: false,
+                unobscuredViewportHeight: 320,
+                minimumViewportHeight: 140
+            )
+        )
+    }
+
+    func testAutocompleteHeightAndOverflowScrolling() throws {
+        // 2 rows at 44pt + 4pt = 92pt fits under 176pt without scrolling
+        let portraitSmall = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: 2, rowHeight: 44, padding: 4, maxHeight: 176
+        )
+        try checkEqual(portraitSmall.height, 92)
+        try checkFalse(portraitSmall.scrollEnabled)
+
+        // 4 rows = 180pt > 176pt: MUST enable scrolling even when <= 5 rows
+        let portraitFour = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: 4, rowHeight: 44, padding: 4, maxHeight: 176
+        )
+        try checkEqual(portraitFour.height, 176)
+        try checkTrue(portraitFour.scrollEnabled)
+
+        // Compact/landscape 88pt cap with 3 rows = 136pt > 88pt: MUST enable scrolling
+        let compactThree = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: 3, rowHeight: 44, padding: 4, maxHeight: 88
+        )
+        try checkEqual(compactThree.height, 88)
+        try checkTrue(compactThree.scrollEnabled)
+    }
+
+    func testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering() throws {
+        let readyOnly = OrbitAttachmentReadinessLogic.evaluateReadiness(attachments: [.ready, .ready])
+        try checkTrue(readyOnly.canSubmit)
+        try checkFalse(readyOnly.hasFailed)
+        try checkFalse(readyOnly.hasUploading)
+
+        let withFailure = OrbitAttachmentReadinessLogic.evaluateReadiness(attachments: [.ready, .failed])
+        try checkFalse(withFailure.canSubmit)
+        try checkTrue(withFailure.hasFailed)
+
+        let withUploading = OrbitAttachmentReadinessLogic.evaluateReadiness(attachments: [.uploading, .ready])
+        try checkFalse(withUploading.canSubmit)
+        try checkTrue(withUploading.hasUploading)
+
+        try checkTrue(OrbitDraftMutationOrderLogic.isCurrent(generation: 7, latestGeneration: 7))
+        try checkFalse(OrbitDraftMutationOrderLogic.isCurrent(generation: 6, latestGeneration: 7))
+        try checkFalse(OrbitDraftMutationOrderLogic.isCurrent(generation: 1, latestGeneration: nil))
+    }
+
+    func testFullMentionTokenReplacementAtMidTokenCaret() throws {
+        // Caret inside existing `@src/foo|bar.swift` must replace the entire token so no `bar.swift` residue remains
+        let text = "Check @src/foobar.swift please"
+        let prefixUpToCaret = "Check @src/foo"
+        let range = OrbitTokenReplacementLogic.mentionRange(
+            in: text,
+            caretUTF16Offset: prefixUpToCaret.utf16.count
+        )
+        try checkTrue(range != nil, "Expected mentionRange inside @src/foobar.swift")
+        if let range {
+            let ns = text as NSString
+            try checkEqual(ns.substring(with: range), "@src/foobar.swift")
+        }
+
+        // Email address should not trigger mention replacement
+        let emailText = "mail dev@orbit.dev soon"
+        try checkNil(OrbitTokenReplacementLogic.mentionRange(in: emailText, caretUTF16Offset: emailText.utf16.count))
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -1157,6 +1267,10 @@ enum OrbitLogicCliMain {
             ("testHostConnectionRefreshGating", suite.testHostConnectionRefreshGating),
             ("testFleetHealthSummaryPillGating", suite.testFleetHealthSummaryPillGating),
             ("testExternalLinkClassificationAndLaunchOrder", suite.testExternalLinkClassificationAndLaunchOrder),
+            ("testDockClearanceVeilBudgetAndAnchorRestore", suite.testDockClearanceVeilBudgetAndAnchorRestore),
+            ("testAutocompleteHeightAndOverflowScrolling", suite.testAutocompleteHeightAndOverflowScrolling),
+            ("testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering", suite.testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering),
+            ("testFullMentionTokenReplacementAtMidTokenCaret", suite.testFullMentionTokenReplacementAtMidTokenCaret),
         ]
 
         var passed = 0

@@ -48,6 +48,9 @@ private enum StickyDecisionQueueEntry: Identifiable {
 struct StickyDecisionDock: View {
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var stageState: OrbitStageStreamState
+    let viewportHeight: CGFloat
+    let availableHeight: CGFloat
+    @Binding var isPlanEditorPresented: Bool
 
     @Environment(\.orbitPalette) private var palette
     @State private var focusedIndex: Int = 0
@@ -56,8 +59,13 @@ struct StickyDecisionDock: View {
     @State private var lastFrontRequestId: String? = nil
     @State private var isSubagentsSheetPresented: Bool = false
 
-    init(store: OrbitIosStore) {
+    init(
+        store: OrbitIosStore, viewportHeight: CGFloat, availableHeight: CGFloat, isPlanEditorPresented: Binding<Bool>
+    ) {
         self.store = store
+        self.viewportHeight = viewportHeight
+        self.availableHeight = availableHeight
+        self._isPlanEditorPresented = isPlanEditorPresented
         self._stageState = ObservedObject(wrappedValue: store.stageState)
     }
 
@@ -143,11 +151,6 @@ struct StickyDecisionDock: View {
         return entries.sorted { $0.seq < $1.seq }
     }
 
-    private var activeIndex: Int {
-        guard !combinedQueue.isEmpty else { return 0 }
-        return min(max(0, focusedIndex), combinedQueue.count - 1)
-    }
-
     private var safeBatchCandidateDecisions: [OrbitGlobalPendingDecision] {
         guard let hid = store.selectedHostId, let aid = store.selectedAgentId else { return [] }
         let hostName = store.activeHost?.displayName ?? hid
@@ -187,130 +190,92 @@ struct StickyDecisionDock: View {
 
     var body: some View {
         let hasPendingApprovals = !pendingSubagentApprovals.isEmpty
-        let hasDecisionQueue = !combinedQueue.isEmpty
+        let queue = combinedQueue
+        let hasDecisionQueue = !queue.isEmpty
         let hasBackgroundWaves = showBackgroundWaveStrip
-
-        VStack(spacing: 0) {
+        let hostId = store.selectedHostId
+        let agentId = store.selectedAgentId
+        let heightBudget = min(availableHeight, viewportHeight * 0.46)
+        return VStack(spacing: 0) {
             if hasPendingApprovals || hasBackgroundWaves || hasDecisionQueue {
-                VStack(spacing: OrbitSpacing.xs) {
-                // 1. ALWAYS surface awaiting-permission subagents immediately (even while foreground streams, H-20)
-                if hasPendingApprovals {
-                    AwaitingSubagentPermissionsStrip(
-                        store: store,
-                        pendingChildren: pendingSubagentApprovals
-                    )
-                }
-
-                // 2. Non-critical background activity waves & subagent crew pill (suppressed while foreground streams, H-20)
-                if hasBackgroundWaves {
-                    backgroundActivityWaveStrip
-                }
-
-                // 3. Pending permissions, clarifying questions, and Wave 0 pending plan approvals
-                if hasDecisionQueue {
-                    let currentIdx = activeIndex
-                    let currentEntry = combinedQueue[currentIdx]
-                    let totalCount = combinedQueue.count
-
+                OrbitBoundedDockScroll(maxHeight: heightBudget) {
                     VStack(spacing: OrbitSpacing.xs) {
-                        if safeBatchCandidateDecisions.count >= 2 {
-                            HStack {
-                                Spacer()
-                                Button {
-                                    store.approveLowRiskBatch(decisions: safeBatchCandidateDecisions)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "checkmark.shield")
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Text(OrbitL10n.fmt("Approve %d Low-Risk", safeBatchCandidateDecisions.count))
-                                            .font(OrbitTypography.meta(.semibold))
-                                    }
-                                    .foregroundStyle(palette.onPrimary)
-                                    .padding(.horizontal, 12)
-                                    .frame(height: 28)
-                                    .background(palette.primary, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
+                        // 1. ALWAYS surface awaiting-permission subagents immediately (even while foreground streams, H-20)
+                        if hasPendingApprovals {
+                            OrbitBoundedDockScroll(maxHeight: hasDecisionQueue ? heightBudget * 0.30 : heightBudget) {
+                                AwaitingSubagentPermissionsStrip(
+                                    store: store,
+                                    pendingChildren: pendingSubagentApprovals
+                                )
                             }
                         }
 
-                        switch currentEntry {
-                        case let .planApproval(plan):
-                            let resolvedPlanTitle: String = {
-                                if let pt = plan.planTitle, !pt.isEmpty { return pt }
-                                return plan.title
-                            }()
-                            let parsedPlan = OrbitParsedPlanApproval(
-                                requestId: plan.requestId,
-                                title: resolvedPlanTitle,
-                                planMarkdown: plan.planMarkdown,
-                                planFilePath: plan.planFilePath,
-                                allowedPrompts: plan.allowedPrompts
-                            )
-                            PlanReviewCardView(
-                                store: store,
-                                plan: parsedPlan,
-                                queuePosition: currentIdx + 1,
-                                totalQueued: totalCount,
-                                isSubmitting: submittingRequestIds.contains(plan.requestId),
-                                onStepQueue: { delta in
-                                    stepQueue(by: delta, total: totalCount)
-                                },
-                                onResolvePlan: { action, editedMd, feedback, mode in
-                                    guard !submittingRequestIds.contains(plan.requestId) else { return }
-                                    submittingRequestIds.insert(plan.requestId)
-                                    scheduleSafetyUnlock(requestId: plan.requestId)
-                                    store.resolvePlanApproval(
-                                        requestId: plan.requestId,
-                                        action: action,
-                                        editedPlanMarkdown: editedMd,
-                                        feedback: feedback,
-                                        targetMode: mode
-                                    )
-                                }
-                            )
+                        // 2. Non-critical background activity waves & subagent crew pill (suppressed while foreground streams, H-20)
+                        if hasBackgroundWaves {
+                            backgroundActivityWaveStrip
+                        }
 
-                        case let .permission(item):
-                            if case let .permissionRequest(_, requestId, title, commandOrPath, detail, allowedDecisions, _, _, planApproval, _, _) = item {
-                                let (toolName, argsJson): (String?, String?) = {
-                                    if case let .generic(tn, args) = detail { return (tn, args) }
-                                    return (nil, nil)
-                                }()
-                                let resolvedPlan: OrbitParsedPlanApproval? = {
-                                    if let p = planApproval {
-                                        let resolvedTitle = (p.planTitle?.isEmpty == false) ? (p.planTitle ?? title) : title
-                                        return OrbitParsedPlanApproval(
-                                            requestId: requestId,
-                                            title: resolvedTitle,
-                                            planMarkdown: p.planMarkdown,
-                                            planFilePath: p.planFilePath,
-                                            allowedPrompts: p.allowedPrompts
-                                        )
+                        // 3. Pending permissions, clarifying questions, and Wave 0 pending plan approvals
+                        if hasDecisionQueue {
+                            let currentIdx = min(max(focusedIndex, 0), queue.count - 1)
+                            let currentEntry = queue[currentIdx]
+                            let totalCount = queue.count
+
+                            VStack(spacing: OrbitSpacing.xs) {
+                                let batchCandidates = safeBatchCandidateDecisions
+                                if batchCandidates.count >= 2 {
+                                    HStack {
+                                        Spacer()
+                                        Button {
+                                            store.approveLowRiskBatch(decisions: batchCandidates)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "checkmark.shield")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                Text(OrbitL10n.fmt("Approve %d Low-Risk", batchCandidates.count))
+                                                    .font(OrbitTypography.meta(.semibold))
+                                            }
+                                            .foregroundStyle(palette.onPrimary)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 28)
+                                            .background(palette.primary, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    return OrbitPlanApprovalLogic.parsePlanApproval(
-                                        requestId: requestId,
-                                        title: title,
-                                        commandOrPath: commandOrPath,
-                                        toolName: toolName,
-                                        argumentsJson: argsJson
+                                }
+
+                                switch currentEntry {
+                                case let .planApproval(plan):
+                                    let resolvedPlanTitle: String = {
+                                        if let pt = plan.planTitle, !pt.isEmpty { return pt }
+                                        return plan.title
+                                    }()
+                                    let parsedPlan = OrbitParsedPlanApproval(
+                                        requestId: plan.requestId,
+                                        title: resolvedPlanTitle,
+                                        planMarkdown: plan.planMarkdown,
+                                        planFilePath: plan.planFilePath,
+                                        allowedPrompts: plan.allowedPrompts
                                     )
-                                }()
-                                if let parsedPlan = resolvedPlan {
                                     PlanReviewCardView(
                                         store: store,
                                         plan: parsedPlan,
                                         queuePosition: currentIdx + 1,
                                         totalQueued: totalCount,
-                                        isSubmitting: submittingRequestIds.contains(requestId),
+                                        isSubmitting: submittingRequestIds.contains(plan.requestId),
+                                        viewportBudget: heightBudget,
+                                        isEditorPresented: $isPlanEditorPresented,
                                         onStepQueue: { delta in
                                             stepQueue(by: delta, total: totalCount)
                                         },
                                         onResolvePlan: { action, editedMd, feedback, mode in
-                                            guard !submittingRequestIds.contains(requestId) else { return }
-                                            submittingRequestIds.insert(requestId)
-                                            scheduleSafetyUnlock(requestId: requestId)
+                                            guard !submittingRequestIds.contains(plan.requestId) else { return }
+                                            submittingRequestIds.insert(plan.requestId)
+                                            scheduleSafetyUnlock(requestId: plan.requestId)
                                             store.resolvePlanApproval(
-                                                requestId: requestId,
+                                                hostId: hostId,
+                                                agentId: agentId,
+                                                requestId: plan.requestId,
                                                 action: action,
                                                 editedPlanMarkdown: editedMd,
                                                 feedback: feedback,
@@ -318,59 +283,114 @@ struct StickyDecisionDock: View {
                                             )
                                         }
                                     )
-                                } else {
-                                    PermissionApprovalCard(
-                                        store: store,
-                                        requestId: requestId,
-                                        title: title,
-                                        commandOrPath: commandOrPath,
-                                        detail: detail,
-                                        allowedDecisions: allowedDecisions,
-                                        queuePosition: currentIdx + 1,
-                                        totalQueued: totalCount,
-                                        isSubmitting: submittingRequestIds.contains(requestId)
-                                            || CFAbsoluteTimeGetCurrent() < transitionGuardUntil,
-                                        onResolve: { decision in
-                                            guard CFAbsoluteTimeGetCurrent() >= transitionGuardUntil else { return }
-                                            guard !submittingRequestIds.contains(requestId) else { return }
-                                            submittingRequestIds.insert(requestId)
-                                            scheduleSafetyUnlock(requestId: requestId)
-                                            store.resolvePermission(requestId: requestId, decision: decision) { _, errMsg in
-                                                submittingRequestIds.remove(requestId)
-                                                if let errMsg, !errMsg.isEmpty {
-                                                    store.showToast(OrbitErrorFormatter.humanize(errMsg))
-                                                }
-                                            }
-                                        },
-                                        onStepQueue: { delta in
-                                            stepQueue(by: delta, total: totalCount)
-                                        }
-                                    )
-                                }
-                            }
 
-                        case let .question(item):
-                            if case let .questionRequest(_, requestId, questions, _, _) = item {
-                                QuestionDecisionCard(
-                                    store: store,
-                                    requestId: requestId,
-                                    questions: questions,
-                                    queuePosition: currentIdx + 1,
-                                    totalQueued: totalCount,
-                                    onDidSubmit: {
-                                        transitionGuardUntil = CFAbsoluteTimeGetCurrent() + 0.35
-                                    },
-                                    onStepQueue: { delta in
-                                        stepQueue(by: delta, total: totalCount)
+                                case let .permission(item):
+                                    if case let .permissionRequest(_, requestId, title, commandOrPath, detail, allowedDecisions, _, _, planApproval, _, _) = item {
+                                        let (toolName, argsJson): (String?, String?) = {
+                                            if case let .generic(tn, args) = detail { return (tn, args) }
+                                            return (nil, nil)
+                                        }()
+                                        let resolvedPlan: OrbitParsedPlanApproval? = {
+                                            if let p = planApproval {
+                                                let resolvedTitle = (p.planTitle?.isEmpty == false) ? (p.planTitle ?? title) : title
+                                                return OrbitParsedPlanApproval(
+                                                    requestId: requestId,
+                                                    title: resolvedTitle,
+                                                    planMarkdown: p.planMarkdown,
+                                                    planFilePath: p.planFilePath,
+                                                    allowedPrompts: p.allowedPrompts
+                                                )
+                                            }
+                                            return OrbitPlanApprovalLogic.parsePlanApproval(
+                                                requestId: requestId,
+                                                title: title,
+                                                commandOrPath: commandOrPath,
+                                                toolName: toolName,
+                                                argumentsJson: argsJson
+                                            )
+                                        }()
+                                        if let parsedPlan = resolvedPlan {
+                                            PlanReviewCardView(
+                                                store: store,
+                                                plan: parsedPlan,
+                                                queuePosition: currentIdx + 1,
+                                                totalQueued: totalCount,
+                                                isSubmitting: submittingRequestIds.contains(requestId),
+                                                viewportBudget: heightBudget,
+                                                isEditorPresented: $isPlanEditorPresented,
+                                                onStepQueue: { delta in
+                                                    stepQueue(by: delta, total: totalCount)
+                                                },
+                                                onResolvePlan: { action, editedMd, feedback, mode in
+                                                    guard !submittingRequestIds.contains(requestId) else { return }
+                                                    submittingRequestIds.insert(requestId)
+                                                    scheduleSafetyUnlock(requestId: requestId)
+                                                    store.resolvePlanApproval(
+                                                        hostId: hostId,
+                                                        agentId: agentId,
+                                                        requestId: requestId,
+                                                        action: action,
+                                                        editedPlanMarkdown: editedMd,
+                                                        feedback: feedback,
+                                                        targetMode: mode
+                                                    )
+                                                }
+                                            )
+                                        } else {
+                                            PermissionApprovalCard(
+                                                store: store,
+                                                requestId: requestId,
+                                                title: title,
+                                                commandOrPath: commandOrPath,
+                                                detail: detail,
+                                                allowedDecisions: allowedDecisions,
+                                                queuePosition: currentIdx + 1,
+                                                totalQueued: totalCount,
+                                                isSubmitting: submittingRequestIds.contains(requestId)
+                                                    || CFAbsoluteTimeGetCurrent() < transitionGuardUntil,
+                                                onResolve: { decision in
+                                                    guard CFAbsoluteTimeGetCurrent() >= transitionGuardUntil else { return }
+                                                    guard !submittingRequestIds.contains(requestId) else { return }
+                                                    submittingRequestIds.insert(requestId)
+                                                    scheduleSafetyUnlock(requestId: requestId)
+                                                    store.resolvePermission(requestId: requestId, decision: decision) { _, errMsg in
+                                                        submittingRequestIds.remove(requestId)
+                                                        if let errMsg, !errMsg.isEmpty {
+                                                            store.showToast(OrbitErrorFormatter.humanize(errMsg))
+                                                        }
+                                                    }
+                                                },
+                                                onStepQueue: { delta in
+                                                    stepQueue(by: delta, total: totalCount)
+                                                }
+                                            )
+                                        }
                                     }
-                                )
+
+                                case let .question(item):
+                                    if case let .questionRequest(_, requestId, questions, _, _) = item {
+                                        QuestionDecisionCard(
+                                            store: store,
+                                            requestId: requestId,
+                                            questions: questions,
+                                            viewportBudget: heightBudget,
+                                            queuePosition: currentIdx + 1,
+                                            totalQueued: totalCount,
+                                            onDidSubmit: {
+                                                transitionGuardUntil = CFAbsoluteTimeGetCurrent() + 0.35
+                                            },
+                                            onStepQueue: { delta in
+                                                stepQueue(by: delta, total: totalCount)
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
+                    .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.top, OrbitSpacing.xs)
                 }
-                }
-                .padding(.horizontal, OrbitSpacing.md)
-                .padding(.top, OrbitSpacing.xs)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -402,15 +422,12 @@ struct StickyDecisionDock: View {
 
                     Button {
                         store.hapticLight()
-                        if let aid = store.selectedAgentId, let firstNative = providerSubagents.first {
-                            store.openProviderSubagentTimeline(parentAgentId: aid, subagentId: firstNative.subagentId)
-                        }
                         isSubagentsSheetPresented = true
                     } label: {
                         HStack(spacing: 6) {
                             HStack(spacing: -6) {
                                 ForEach(avatarSeeds, id: \.self) { seed in
-                                    OrbitSubagentAvatarView(
+                                    CachedSubagentAvatarView(
                                         seed: seed,
                                         size: 20
                                     )
@@ -519,7 +536,8 @@ struct StickyDecisionDock: View {
         guard total > 1 else { return }
         store.hapticLight()
         withAnimation(.easeInOut(duration: 0.18)) {
-            focusedIndex = (activeIndex + delta + total) % total
+            let current = min(max(focusedIndex, 0), total - 1)
+            focusedIndex = (current + delta + total) % total
         }
     }
 }
@@ -828,6 +846,7 @@ private struct QuestionDecisionCard: View {
     @ObservedObject var store: OrbitIosStore
     let requestId: String
     let questions: [FfiQuestionItem]
+    let viewportBudget: CGFloat
     let queuePosition: Int
     let totalQueued: Int
     let onDidSubmit: () -> Void
@@ -879,10 +898,9 @@ private struct QuestionDecisionCard: View {
             .padding(.horizontal, OrbitSpacing.md)
 
             if requiresScrolling {
-                ScrollView(.vertical, showsIndicators: true) {
+                OrbitBoundedDockScroll(maxHeight: min(160, viewportBudget * 0.50)) {
                     questionsListContent
                 }
-                .frame(maxHeight: 320)
             } else {
                 questionsListContent
                     .fixedSize(horizontal: false, vertical: true)
@@ -1064,7 +1082,7 @@ private struct AwaitingSubagentPermissionsStrip: View {
         VStack(spacing: 6) {
             ForEach(pendingChildren, id: \.agentId) { child in
                 HStack(spacing: OrbitSpacing.sm) {
-                    OrbitSubagentAvatarView(
+                    CachedSubagentAvatarView(
                         seed: child.agentId,
                         size: 28,
                         statusDotColor: palette.warning

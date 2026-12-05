@@ -228,6 +228,51 @@ struct ArchivedThreadsSheet: View {
             rfc3339: agent.archivedAtRfc3339 ?? agent.updatedAtRfc3339
         )
 
+        let restore = Button {
+            OrbitHaptics.trigger(.success)
+            store.unarchiveAgent(agent.agentId, hostId: host.hostId)
+        } label: {
+            Label(OrbitL10n.tr("Restore"), systemImage: "arrow.uturn.backward")
+                .font(OrbitTypography.meta(.semibold))
+                .foregroundStyle(palette.onPrimary)
+                .padding(.horizontal, 12)
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
+                .background(palette.primary, in: Capsule())
+        }
+        .buttonStyle(.plain)
+
+        let restoreAndOpen = Button {
+            OrbitHaptics.trigger(.success)
+            store.unarchiveAgent(agent.agentId, hostId: host.hostId)
+            dismiss()
+            store.selectAgent(hostId: host.hostId, agentId: agent.agentId)
+            store.markAgentReadOnCore(hostId: host.hostId, agentId: agent.agentId)
+        } label: {
+            Text(OrbitL10n.tr("Restore & Open"))
+                .font(OrbitTypography.meta(.medium))
+                .foregroundStyle(palette.primary)
+                .padding(.horizontal, 10)
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
+                .background(palette.subtleFill, in: Capsule())
+        }
+        .buttonStyle(.plain)
+
+        let delete = Button(role: .destructive) {
+            OrbitHaptics.trigger(.warning)
+            confirmDeleteItem = (host: host, agent: agent)
+        } label: {
+            Label(OrbitL10n.tr("Delete Permanently"), systemImage: "trash")
+                .font(OrbitTypography.meta(.medium))
+                .foregroundStyle(palette.danger)
+                .padding(.horizontal, 10)
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
+                .background(palette.danger.opacity(0.10), in: Capsule())
+        }
+        .buttonStyle(.plain)
+
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: OrbitSpacing.sm + 2) {
                 OrbitSubagentAvatarView(
@@ -267,50 +312,20 @@ struct ArchivedThreadsSheet: View {
 
             OrbitHairline()
 
-            HStack(spacing: OrbitSpacing.sm) {
-                Button {
-                    OrbitHaptics.trigger(.success)
-                    store.unarchiveAgent(agent.agentId, hostId: host.hostId)
-                } label: {
-                    Label(OrbitL10n.tr("Restore"), systemImage: "arrow.uturn.backward")
-                        .font(OrbitTypography.meta(.semibold))
-                        .foregroundStyle(palette.onPrimary)
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(palette.primary, in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: OrbitSpacing.sm) {
+                    restore
+                    restoreAndOpen
+                    delete
                 }
-                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
 
-                Button {
-                    OrbitHaptics.trigger(.success)
-                    store.unarchiveAgent(agent.agentId, hostId: host.hostId)
-                    dismiss()
-                    store.selectAgent(hostId: host.hostId, agentId: agent.agentId)
-                    store.markAgentReadOnCore(hostId: host.hostId, agentId: agent.agentId)
-                } label: {
-                    Text(OrbitL10n.tr("Restore & Open"))
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.primary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.subtleFill, in: Capsule())
+                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                    restore
+                    restoreAndOpen
+                    delete
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button {
-                    OrbitHaptics.trigger(.warning)
-                    confirmDeleteItem = (host: host, agent: agent)
-                } label: {
-                    Label(OrbitL10n.tr("Delete"), systemImage: "trash")
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.danger)
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.danger.opacity(0.10), in: Capsule())
-                }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, OrbitSpacing.md)
             .padding(.vertical, OrbitSpacing.sm)

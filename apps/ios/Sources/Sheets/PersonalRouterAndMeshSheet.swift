@@ -9,6 +9,7 @@ struct PersonalRouterAndMeshSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
     @State private var pendingMeshPeerStates: [String: Bool] = [:]
+    @State private var peerRequests: [String: UUID] = [:]
 
     private var activeHostId: String {
         store.selectedHostId ?? store.hosts.first?.hostId ?? ""
@@ -89,10 +90,12 @@ struct PersonalRouterAndMeshSheet: View {
             }
             .onChange(of: activeHostId) { _ in
                 pendingMeshPeerStates.removeAll()
+                peerRequests.removeAll()
                 store.refreshRouterAndMesh()
             }
             .onChange(of: store.hostSelectionEpoch) { _ in
                 pendingMeshPeerStates.removeAll()
+                peerRequests.removeAll()
             }
         }
     }
@@ -121,16 +124,12 @@ struct PersonalRouterAndMeshSheet: View {
             Toggle("", isOn: Binding(
                 get: { pendingMeshPeerStates[peer.registrationId] ?? peer.enabled },
                 set: { enabled in
-                    pendingMeshPeerStates[peer.registrationId] = enabled
-                    store.updateFleetMeshPeer(
-                        hostId: hostId,
-                        registrationId: peer.registrationId,
-                        enabled: enabled
-                    )
+                    togglePeer(hostId: hostId, registrationId: peer.registrationId, enabled: enabled)
                 }
             ))
             .labelsHidden()
             .tint(palette.direct)
+            .disabled(peerRequests[peer.registrationId] != nil)
             .onChange(of: peer.enabled) { confirmed in
                 if pendingMeshPeerStates[peer.registrationId] == confirmed {
                     pendingMeshPeerStates.removeValue(forKey: peer.registrationId)
@@ -139,6 +138,32 @@ struct PersonalRouterAndMeshSheet: View {
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
+    }
+
+    private func togglePeer(hostId: String, registrationId: String, enabled: Bool) {
+        guard !hostId.isEmpty, hostId == activeHostId, peerRequests[registrationId] == nil else { return }
+        let request = UUID()
+        let previous = pendingMeshPeerStates[registrationId]
+        let hostEpoch = store.hostSelectionEpoch
+        pendingMeshPeerStates[registrationId] = enabled
+        peerRequests[registrationId] = request
+
+        Task { @MainActor in
+            let ok = await store.updateFleetMeshPeerWithOutcome(
+                hostId: hostId, registrationId: registrationId, enabled: enabled
+            )
+            guard activeHostId == hostId, store.hostSelectionEpoch == hostEpoch,
+                  peerRequests[registrationId] == request else { return }
+            peerRequests[registrationId] = nil
+            if !ok {
+                pendingMeshPeerStates[registrationId] = previous
+                if let error = store.lastError {
+                    store.showToast(error, isWarning: true)
+                }
+            } else if meshPeers.first(where: { $0.registrationId == registrationId })?.enabled == enabled {
+                pendingMeshPeerStates[registrationId] = nil
+            }
+        }
     }
 
     private func meshStatusColor(_ status: ConnectedHostStatus) -> Color {

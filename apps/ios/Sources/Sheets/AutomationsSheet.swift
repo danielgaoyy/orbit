@@ -1357,7 +1357,10 @@ private struct OrbitScheduleDetailPage: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var runs: [FfiScheduleRunRecord] = []
-    @State private var isLoadingRuns = false
+    @State private var isLoadingRuns = true
+    @State private var runsVerified = false
+    @State private var runsError: String?
+    @State private var runsGeneration: UInt64 = 0
     @State private var confirmDelete = false
     @State private var pendingActive: Bool? = nil
 
@@ -1489,15 +1492,23 @@ private struct OrbitScheduleDetailPage: View {
                     // Run History Card
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                         OrbitSettingsSectionHeader(title: OrbitL10n.tr("Run History"))
-                        if isLoadingRuns && runs.isEmpty {
+                        if isLoadingRuns {
                             OrbitSettingsLoadingCard(message: OrbitL10n.tr("Loading run history…"))
-                        } else if runs.isEmpty {
+                        } else if let error = runsError {
+                            OrbitSettingsErrorCard(message: error)
+                            Button(OrbitL10n.tr("Retry")) {
+                                Task { await reloadRuns() }
+                            }
+                            .font(OrbitTypography.subhead(.semibold))
+                            .frame(minHeight: OrbitSpacing.hitTarget)
+                        } else if runsVerified && runs.isEmpty {
                             OrbitSettingsEmptyCard(
                                 icon: "clock",
                                 title: OrbitL10n.tr("No runs recorded yet"),
                                 subtitle: OrbitL10n.tr("Trigger Run Now or wait for the next scheduled execution.")
                             )
-                        } else {
+                        }
+                        if !runs.isEmpty {
                             VStack(spacing: 0) {
                                 ForEach(Array(runs.enumerated()), id: \.element.runId) { idx, run in
                                     if idx > 0 { OrbitHairline().padding(.leading, OrbitSpacing.lg) }
@@ -1542,18 +1553,20 @@ private struct OrbitScheduleDetailPage: View {
         .refreshable {
             await OrbitSettingsRefreshHelper.settle {
                 store.reloadHostDetail(hostId)
-                await reloadRuns(showSpinner: false)
+                await reloadRuns()
             }
         }
-        .task(id: "\(hostId)-\(scheduleId)") {
+        .task(id: "\(hostId)-\(scheduleId)-\(store.hostSelectionEpoch)") {
             runs = []
             pendingActive = nil
-            await reloadRuns(showSpinner: true)
+            await reloadRuns()
         }
-        .onChange(of: store.hostDetailsByHostId[hostId]?.revision) { _ in
-            Task {
-                await syncCachedRuns()
-            }
+        .onChange(of: schedule?.runCount) { _ in
+            guard !isLoadingRuns else { return }
+            Task { await reloadRuns() }
+        }
+        .onDisappear {
+            runsGeneration &+= 1
         }
         .confirmationDialog(
             OrbitL10n.tr("Delete schedule?"),
@@ -1620,68 +1633,75 @@ private struct OrbitScheduleDetailPage: View {
         .padding(.vertical, 11)
     }
 
-    private func syncCachedRuns() async {
-        let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid -> [FfiScheduleRunRecord] in
-            core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
+    private func reloadRuns(expectChangeFrom priorRuns: [FfiScheduleRunRecord]? = nil) async {
+        runsGeneration &+= 1
+        let generation = runsGeneration
+        let targetSchedule = scheduleId
+        guard let scope = store.captureHostScope(hostId: hostId) else {
+            isLoadingRuns = false
+            runsError = OrbitL10n.tr("No host connected")
+            return
         }
-        guard !Task.isCancelled else { return }
-        if case .success(let list) = outcome {
-            if list != runs {
-                runs = list
-            }
-            if !list.isEmpty {
+        isLoadingRuns = true
+        runsError = nil
+        runsVerified = false
+        defer {
+            if runsGeneration == generation {
                 isLoadingRuns = false
             }
         }
-    }
 
-    private func reloadRuns(
-        showSpinner: Bool,
-        expectChangeFrom baseline: [FfiScheduleRunRecord]? = nil
-    ) async {
-        let baselineRev = store.hostDetailsByHostId[hostId]?.revision ?? 0
-        if showSpinner && runs.isEmpty { isLoadingRuns = true }
-        let dispatchOutcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid -> [FfiScheduleRunRecord] in
-            core.fetchScheduleRuns(hostId: hid, scheduleId: scheduleId, limit: 20)
-            return core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && generation == runsGeneration && store.isScopeCurrent(scope)
         }
-        guard !Task.isCancelled else { return }
-        let initialCached: [FfiScheduleRunRecord]
-        switch dispatchOutcome {
-        case .success(let cached):
-            initialCached = cached
-            if !cached.isEmpty {
-                runs = cached
-            }
-        case .stale, .failure:
-            isLoadingRuns = false
+
+        let replyBaseline = store.hostReplySignal.replySeq(for: scope.hostId)
+        let dispatch = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            let cached = core.scheduleRuns(hostId: hid, scheduleId: targetSchedule)
+            core.fetchScheduleRuns(hostId: hid, scheduleId: targetSchedule, limit: 20)
+            return cached
+        }
+        guard isCurrent() else { return }
+
+        let baseline: [FfiScheduleRunRecord]
+        switch dispatch {
+        case let .success(cached):
+            baseline = priorRuns ?? cached
+            if !cached.isEmpty { runs = cached }
+        case let .failure(error):
+            runsError = error
+            return
+        case .stale:
             return
         }
 
-        let compareAgainst = baseline ?? initialCached
-        // `fetchScheduleRuns` dispatches asynchronously over the wire; observe the
-        // incoming `ScheduleRunsSnapshot` revision bump / cache update instead of
-        // settling immediately on the empty pre-reply cache.
-        for _ in 0..<12 {
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled else { return }
-            let currentRev = store.hostDetailsByHostId[hostId]?.revision ?? 0
-            let pollOutcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid -> [FfiScheduleRunRecord] in
-                core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
+        // UniFFI returns [] both before any reply and for an empty reply. Confirm via a changed
+        // schedule snapshot or a post-dispatch host reply roundtrip (so fresh 0-run schedules settle cleanly).
+        for attempt in 0..<20 {
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+            guard isCurrent() else { return }
+            let refetch = priorRuns != nil && attempt == 8
+            let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                if refetch { core.fetchScheduleRuns(hostId: hid, scheduleId: targetSchedule, limit: 20) }
+                return core.scheduleRuns(hostId: hid, scheduleId: targetSchedule)
             }
-            guard !Task.isCancelled else { return }
-            if case .success(let polled) = pollOutcome {
-                if polled != runs {
-                    runs = polled
+            guard isCurrent() else { return }
+            switch outcome {
+            case let .success(snapshot):
+                if snapshot != baseline
+                    || (attempt >= 1 && priorRuns == nil && store.hostReplySignal.replySeq(for: scope.hostId) > replyBaseline) {
+                    runs = snapshot
+                    runsVerified = true
+                    return
                 }
-                if currentRev != baselineRev || polled != compareAgainst {
-                    break
-                }
-            } else {
-                break
+            case let .failure(error):
+                runsError = error
+                return
+            case .stale:
+                return
             }
         }
-        isLoadingRuns = false
+        runsError = OrbitL10n.tr("Timed out waiting for the host to confirm this schedule’s run history.")
     }
 
     private func toggleActive(_ sched: FfiScheduleSpec, active: Bool) {
@@ -1714,17 +1734,17 @@ private struct OrbitScheduleDetailPage: View {
 
     private func runNow(_ sched: FfiScheduleSpec) {
         OrbitHaptics.trigger(.action)
+        let targetSchedule = sched.scheduleId
         Task {
             let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
-                core.runScheduleOnce(hostId: hid, scheduleId: sched.scheduleId)
+                let before = core.scheduleRuns(hostId: hid, scheduleId: targetSchedule)
+                core.runScheduleOnce(hostId: hid, scheduleId: targetSchedule)
+                return before
             }
             switch outcome {
-            case .success:
-                store.showToast(OrbitL10n.tr("Triggered automation run"))
-                let priorRuns = runs
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard !Task.isCancelled else { return }
-                await reloadRuns(showSpinner: false, expectChangeFrom: priorRuns)
+            case let .success(before):
+                store.showToast(OrbitL10n.tr("Automation run queued"))
+                await reloadRuns(expectChangeFrom: before)
             case .stale:
                 break
             case .failure(let msg):

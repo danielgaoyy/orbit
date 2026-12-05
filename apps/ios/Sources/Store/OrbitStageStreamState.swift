@@ -59,7 +59,9 @@ public enum OrbitOlderStageLoadResult: Equatable, Sendable {
 /// across Sidebar, Settings, Composer, Search, and Shell containers.
 @MainActor
 public final class OrbitStageStreamState: ObservableObject {
-    @Published public internal(set) var agentStage: FfiAgentStage? = nil
+    @Published public internal(set) var agentStage: FfiAgentStage? = nil {
+        didSet { rebuildCachedFlattenedRows() }
+    }
     @Published public internal(set) var agentStageHostId: String? = nil
     @Published public internal(set) var stageHasOlderTurns: Bool = false
     @Published public internal(set) var hasOlderHistory: Bool = false
@@ -80,6 +82,73 @@ public final class OrbitStageStreamState: ObservableObject {
     private var olderTurnsLoadGeneration: UInt64 = 0
 
     public init() {}
+
+    // StageDisplayRow is module-internal; the Stage view consumes this cache directly.
+    private(set) var cachedFlattenedRows: [StageDisplayRow] = []
+    public private(set) var cachedRowIndexById: [String: Int] = [:]
+
+    private struct ProjectionOptions: Equatable {
+        var isLatestTurnActive = false
+        var agentStatusLabel: String?
+        var hasLiveBackgroundTasks = false
+        var coalesceExploration = true
+        var isPersonalAgentSession = false
+    }
+    private var projectionOptions = ProjectionOptions()
+
+    public func updateCachedFlattenedRows(
+        isLatestTurnActive: Bool,
+        agentStatusLabel: String?,
+        hasLiveBackgroundTasks: Bool,
+        coalesceExploration: Bool,
+        isPersonalAgentSession: Bool
+    ) {
+        let options = ProjectionOptions(
+            isLatestTurnActive: isLatestTurnActive,
+            agentStatusLabel: agentStatusLabel,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+            coalesceExploration: coalesceExploration,
+            isPersonalAgentSession: isPersonalAgentSession
+        )
+        guard options != projectionOptions else { return }
+        projectionOptions = options
+        objectWillChange.send()
+        rebuildCachedFlattenedRows()
+    }
+
+    private func rebuildCachedFlattenedRows() {
+        let options = projectionOptions
+        cachedFlattenedRows = OrbitStageRowBuilder.flatten(
+            turns: agentStage?.turns ?? [],
+            isLatestTurnActive: options.isLatestTurnActive,
+            agentStatusLabel: options.agentStatusLabel,
+            hasLiveBackgroundTasks: options.hasLiveBackgroundTasks,
+            coalesceExploration: options.coalesceExploration,
+            isPersonalAgentSession: options.isPersonalAgentSession
+        )
+        cachedRowIndexById = Dictionary(
+            cachedFlattenedRows.enumerated().map { ($0.element.id, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private var olderHistoryWake: (hostId: String, agentId: String, signal: AsyncStream<Void>.Continuation)?
+
+    func olderHistoryNotifications(hostId: String, agentId: String) -> AsyncStream<Void> {
+        let (stream, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        olderHistoryWake = (hostId, agentId, signal)
+        return stream
+    }
+
+    func signalOlderHistory(hostId: String, agentId: String) {
+        guard let wake = olderHistoryWake, wake.hostId == hostId, wake.agentId == agentId else { return }
+        wake.signal.yield(())
+    }
+
+    func cancelOlderHistoryWait() {
+        olderHistoryWake?.signal.finish()
+        olderHistoryWake = nil
+    }
 
     /// Earliest loaded timeline sequence across the currently materialized turns.
     public var effectiveOldestLoadedSeq: UInt64 {
@@ -109,7 +178,7 @@ public final class OrbitStageStreamState: ObservableObject {
         hasOlderHistory || stageHasOlderTurns || windowStartTurnIndex > 0 || outlineProvesOlder
     }
 
-    func setAgentStage(_ next: FfiAgentStage?) {
+    func setAgentStage(_ next: FfiAgentStage?, force: Bool = false) {
         switch (agentStage, next) {
         case (nil, nil):
             return
@@ -119,7 +188,7 @@ public final class OrbitStageStreamState: ObservableObject {
             if !sameSession {
                 resetPaginationMetadata()
             }
-            let unchanged = sameSession
+            let unchanged = !force && sameSession
                 && lhs.revision == rhs.revision
                 && lhs.agent?.statusLabel == rhs.agent?.statusLabel
                 && lhs.agent?.isRunning == rhs.agent?.isRunning
@@ -170,10 +239,10 @@ public final class OrbitStageStreamState: ObservableObject {
         }
     }
 
-    func setIsLoadingOlderTurns(_ next: Bool) {
-        if isLoadingOlderTurns != next {
-            isLoadingOlderTurns = next
-        }
+    func cancelOlderTurnsLoading() {
+        olderTurnsLoadGeneration &+= 1
+        cancelOlderHistoryWait()
+        if isLoadingOlderTurns { isLoadingOlderTurns = false }
     }
 
     func beginLoadingOlderTurns() -> UInt64 {
@@ -186,6 +255,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     func endLoadingOlderTurns(generation: UInt64) {
         guard olderTurnsLoadGeneration == generation else { return }
+        cancelOlderHistoryWait()
         if isLoadingOlderTurns {
             isLoadingOlderTurns = false
         }
@@ -215,7 +285,9 @@ public final class OrbitStageStreamState: ObservableObject {
         guard let current = agentStage else {
             return .fallbackRequired
         }
-        guard current.hostId == hostId else {
+        guard current.hostId == hostId, delta.hostId == hostId,
+              delta.agent.map({ $0.agentId == current.agent?.agentId }) ?? true,
+              delta.revision >= current.revision else {
             return .ignored
         }
 
@@ -224,13 +296,15 @@ public final class OrbitStageStreamState: ObservableObject {
         let prevOldestSeq = effectiveOldestLoadedSeq
 
         var mergedTurns = current.turns
-        let replaceHeadCount = min(Int(delta.replaceHeadCount), mergedTurns.count)
+        let replaceHeadCount = Int(delta.replaceHeadCount)
+        guard replaceHeadCount <= mergedTurns.count else { return .fallbackRequired }
         if replaceHeadCount > 0 || !delta.prependedTurns.isEmpty {
             mergedTurns.replaceSubrange(0..<replaceHeadCount, with: delta.prependedTurns)
         }
 
         if !delta.tailChangedTurns.isEmpty {
-            let tailFrom = min(Int(delta.tailReplaceFromTurnIndex), mergedTurns.count)
+            let tailFrom = Int(delta.tailReplaceFromTurnIndex)
+            guard tailFrom <= mergedTurns.count else { return .fallbackRequired }
             mergedTurns.replaceSubrange(tailFrom..<mergedTurns.count, with: delta.tailChangedTurns)
         }
 
@@ -281,7 +355,6 @@ public final class OrbitStageStreamState: ObservableObject {
         let effectiveOlder = delta.hasOlderHistory || delta.hasOlderTurns || delta.windowStartTurnIndex > 0 || outlineProvesOlder
         hasOlderHistory = effectiveOlder
         stageHasOlderTurns = delta.hasOlderTurns || delta.hasOlderHistory
-        isLoadingOlderTurns = false
 
         if netAddedTurns > 0 || headKeyChanged || !delta.prependedTurns.isEmpty || oldestSeqAdvanced {
             lastPrependAddedTurnCount = netAddedTurns
@@ -302,11 +375,17 @@ public final class OrbitStageStreamState: ObservableObject {
         newWindowStart: UInt32,
         hostId: String
     ) -> Int {
-        guard let current = agentStage, current.hostId == hostId else {
+        guard let current = agentStage, current.hostId == hostId,
+              newWindowStart < windowStartTurnIndex,
+              slice.count == Int(windowStartTurnIndex - newWindowStart) else {
             return 0
         }
         let existingKeys = Set(current.turns.map(\.key))
         let uniquePrefix = slice.filter { !existingKeys.contains($0.key) }
+        guard uniquePrefix.count == slice.count, Set(slice.map(\.key)).count == slice.count,
+              slice.enumerated().allSatisfy({ $0.element.turnIndex == newWindowStart + UInt32($0.offset) }) else {
+            return 0
+        }
 
         var mergedTurns = uniquePrefix
         mergedTurns.append(contentsOf: current.turns)
@@ -336,7 +415,6 @@ public final class OrbitStageStreamState: ObservableObject {
         let effectiveOlder = newWindowStart > 0 || hasOlderHistory || outlineProvesOlder
         stageHasOlderTurns = newWindowStart > 0 || hasOlderHistory
         hasOlderHistory = effectiveOlder
-        isLoadingOlderTurns = false
 
         if !uniquePrefix.isEmpty {
             lastPrependAddedTurnCount = uniquePrefix.count
@@ -347,6 +425,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     private func resetPaginationMetadata() {
         olderTurnsLoadGeneration &+= 1
+        cancelOlderHistoryWait()
         isLoadingOlderTurns = false
         stageHasOlderTurns = false
         windowStartTurnIndex = 0
@@ -374,7 +453,7 @@ public final class OrbitStageStreamState: ObservableObject {
         }
     }
 
-    private static func earliestSeq(in turn: FfiStageTurn) -> UInt64 {
+    static func earliestSeq(in turn: FfiStageTurn) -> UInt64 {
         var best: UInt64 = turn.anchorSeq > 0 ? turn.anchorSeq : UInt64.max
         func record(_ seq: UInt64) {
             if seq > 0 && seq < best { best = seq }
@@ -467,14 +546,23 @@ extension OrbitIosStore {
             return .skipped
         }
 
+        let selectionGeneration = stageSelectionGeneration
+        func scopeIsCurrent() -> Bool {
+            !Task.isCancelled && isScopeCurrent(scope) && selectedAgentId == agentId
+                && stageSelectionGeneration == selectionGeneration
+        }
         let loadGeneration = stageState.beginLoadingOlderTurns()
         defer {
             stageState.endLoadingOlderTurns(generation: loadGeneration)
+            if isScopeCurrent(scope), selectedAgentId == agentId, stageSelectionGeneration == selectionGeneration {
+                scheduleStageReloadAfterPrepend(hostId: hostId, agentId: agentId)
+            }
         }
 
         // Path 1: Local cached turn window slice (`windowStartTurnIndex > 0`) — zero network roundtrip.
         if stageState.windowStartTurnIndex > 0 {
             let currentWindowStart = stageState.windowStartTurnIndex
+            let currentAuxRevision = stageState.auxRevision
             let start = currentWindowStart > localPageSize ? (currentWindowStart - localPageSize) : 0
             let count = currentWindowStart - start
             if count > 0 {
@@ -484,11 +572,19 @@ extension OrbitIosStore {
                     startTurnIndex: start,
                     count: count
                 )
-                guard !Task.isCancelled, isScopeCurrent(scope), selectedAgentId == agentId else {
+                guard scopeIsCurrent() else {
                     return .skipped
+                }
+                guard stageState.windowStartTurnIndex == currentWindowStart,
+                      stageState.agentStage?.revision == stage.revision,
+                      stageState.auxRevision == currentAuxRevision,
+                      slice.count == Int(count) else {
+                    return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory)
                 }
                 let prevFirstKey = stage.turns.first?.key ?? ""
                 let added = stageState.applyPrependedTurnSlice(slice, newWindowStart: start, hostId: hostId)
+                guard added > 0 else { return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory) }
+                refreshStageProjection()
                 let nextFirstKey = stageState.agentStage?.turns.first?.key ?? ""
                 return .prepended(
                     turnsAdded: added,
@@ -516,57 +612,58 @@ extension OrbitIosStore {
             )
         }
 
-        let prevRevision = stage.revision
-        let prevOldestSeq = stageState.effectiveOldestLoadedSeq
-
-        // Path 2: Probe `fetchStagePrependDelta` immediately in case local replica already expanded.
-        if let immediateDelta = await fetchStagePrependDelta(buildPrependRequest(from: stage)) {
-            guard !Task.isCancelled, isScopeCurrent(scope), selectedAgentId == agentId else {
-                return .skipped
+        func probeHistory(allowFallback: Bool) async -> OrbitOlderStageLoadResult? {
+            guard scopeIsCurrent(), let current = stageState.agentStage else { return .skipped }
+            let window = stageState.windowStartTurnIndex
+            let request = buildPrependRequest(from: current)
+            let oldest = stageState.effectiveOldestLoadedSeq
+            guard let delta = await fetchStagePrependDelta(request) else { return nil }
+            guard scopeIsCurrent() else { return .skipped }
+            guard stageState.agentStage?.revision == request.sinceRevision,
+                  stageState.windowStartTurnIndex == window,
+                  (stageState.auxRevision > 0 ? stageState.auxRevision : nil) == request.sinceAuxRevision else {
+                return nil
             }
-            if !immediateDelta.fallbackFull {
-                let hasLocalWindow = immediateDelta.windowStartTurnIndex > 0 && stageState.windowStartTurnIndex == 0
-                if hasLocalWindow {
-                    stageState.windowStartTurnIndex = immediateDelta.windowStartTurnIndex
-                    stageState.setHasOlderHistory(true)
-                    stageState.endLoadingOlderTurns(generation: loadGeneration)
-                    return await loadOlderStagePrependParity(
-                        localPageSize: localPageSize,
-                        remoteEventStep: remoteEventStep
-                    )
+            let progressed = !delta.prependedTurns.isEmpty
+                || (oldest > 0 && delta.oldestLoadedSeq > 0 && delta.oldestLoadedSeq < oldest)
+            let reachedEnd = !delta.hasOlderHistory && !delta.hasOlderTurns && !stageState.outlineProvesOlder
+            if delta.fallbackFull {
+                guard allowFallback else { return nil }
+                reloadExpandedStageWindow(hostId: hostId, agentId: agentId, additionalTurns: localPageSize)
+                return .fallbackDispatched
+            }
+            guard progressed || reachedEnd else { return nil }
+            switch stageState.applyPrependDelta(delta, hostId: hostId) {
+            case let .applied(added, headChanged, seqAdvanced, hasOlder):
+                refreshStageProjection()
+                updateActivePendingDecisions()
+                syncLiveActivityFromFleetState(stageAgent: delta.agent)
+                if added > 0 || headChanged || seqAdvanced {
+                    return .prepended(turnsAdded: added, headKeyChanged: headChanged,
+                                      oldestSeqAdvanced: seqAdvanced, hasOlderHistory: hasOlder)
                 }
-                let hasImmediateHeadProgress = !immediateDelta.prependedTurns.isEmpty
-                    || (prevOldestSeq > 0 && immediateDelta.oldestLoadedSeq > 0 && immediateDelta.oldestLoadedSeq < prevOldestSeq)
-                if hasImmediateHeadProgress {
-                    if case let .applied(added, headChanged, seqAdvanced, hasOlder) = stageState.applyPrependDelta(immediateDelta, hostId: hostId) {
-                        return .prepended(
-                            turnsAdded: added,
-                            headKeyChanged: headChanged,
-                            oldestSeqAdvanced: seqAdvanced,
-                            hasOlderHistory: hasOlder
-                        )
-                    }
-                }
+                return hasOlder ? .noProgress(hasOlderHistory: true) : .noMoreHistory
+            case .fallbackRequired:
+                reloadExpandedStageWindow(hostId: hostId, agentId: agentId, additionalTurns: localPageSize)
+                return .fallbackDispatched
+            case .ignored:
+                return nil
             }
         }
 
-        guard !Task.isCancelled, isScopeCurrent(scope), selectedAgentId == agentId else {
-            return .skipped
+        if let immediate = await probeHistory(allowFallback: false) { return immediate }
+        guard scopeIsCurrent() else { return .skipped }
+        // Install the continuation before dispatch so an immediate replica notification is retained.
+        let notifications = stageState.olderHistoryNotifications(hostId: hostId, agentId: agentId)
+        let timeout = Task { [weak stageState] in
+            do { try await Task.sleep(nanoseconds: 4_800_000_000) } catch { return }
+            stageState?.cancelOlderHistoryWait()
         }
-
-        // Path 3: Request remote/replica older timeline page (`48` events = ~1 screen granularity).
-        let dispatched: Bool = await Task.detached(priority: .userInitiated) {
-            coreRef.loadOlderAgentTimeline(
-                hostId: hostId,
-                agentId: agentId,
-                limitEvents: remoteEventStep
-            )
+        defer { timeout.cancel() }
+        let dispatched = await Task.detached(priority: .userInitiated) {
+            coreRef.loadOlderAgentTimeline(hostId: hostId, agentId: agentId, limitEvents: remoteEventStep)
         }.value
-
-        guard !Task.isCancelled, isScopeCurrent(scope), selectedAgentId == agentId else {
-            return .skipped
-        }
-
+        guard scopeIsCurrent() else { return .skipped }
         if !dispatched {
             if stageState.effectiveOldestLoadedSeq <= 1 && !stageState.outlineProvesOlder {
                 stageState.setHasOlderHistory(false)
@@ -575,58 +672,11 @@ extension OrbitIosStore {
             }
             return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory)
         }
-
-        // Await the arriving history page cleanly via bounded `fetchStagePrependDelta` checks
-        // (up to ~4.8s), returning immediately as soon as the core updates revision/oldestSeq.
-        let maxAttempts = 48
-        for _ in 0..<maxAttempts {
-            guard !Task.isCancelled else {
-                return .skipped
-            }
-            do {
-                try await Task.sleep(nanoseconds: 100_000_000)
-            } catch {
-                return .skipped
-            }
-            guard !Task.isCancelled, isScopeCurrent(scope), selectedAgentId == agentId else {
-                return .skipped
-            }
-            guard let liveStage = stageState.agentStage else {
-                return .skipped
-            }
-            guard let delta = await fetchStagePrependDelta(buildPrependRequest(from: liveStage)) else {
-                guard !Task.isCancelled else {
-                    return .skipped
-                }
-                continue
-            }
-            guard !Task.isCancelled, isScopeCurrent(scope), selectedAgentId == agentId else {
-                return .skipped
-            }
-            if delta.fallbackFull {
-                stageState.endLoadingOlderTurns(generation: loadGeneration)
-                loadOlderStageTurns()
-                return .fallbackDispatched
-            }
-            let revisionAdvanced = delta.revision > prevRevision
-            let oldestAdvanced = prevOldestSeq > 0 && delta.oldestLoadedSeq > 0 && delta.oldestLoadedSeq < prevOldestSeq
-            let hasPrepended = !delta.prependedTurns.isEmpty
-            let reachedEnd = !delta.hasOlderHistory && !delta.hasOlderTurns && !stageState.outlineProvesOlder
-            if revisionAdvanced || oldestAdvanced || hasPrepended || reachedEnd {
-                if case let .applied(added, headChanged, seqAdvanced, hasOlder) = stageState.applyPrependDelta(delta, hostId: hostId) {
-                    if added > 0 || headChanged || seqAdvanced {
-                        return .prepended(
-                            turnsAdded: added,
-                            headKeyChanged: headChanged,
-                            oldestSeqAdvanced: seqAdvanced,
-                            hasOlderHistory: hasOlder
-                        )
-                    }
-                    return hasOlder ? .noProgress(hasOlderHistory: true) : .noMoreHistory
-                }
-            }
+        for await _ in notifications {
+            if let result = await probeHistory(allowFallback: true) { return result }
         }
-
+        guard scopeIsCurrent() else { return .skipped }
+        if let result = await probeHistory(allowFallback: true) { return result }
         return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory)
     }
 }
@@ -635,35 +685,90 @@ extension OrbitIosStore {
 @MainActor
 public final class OrbitTerminalState: ObservableObject {
     @Published public internal(set) var terminalScreen: FfiTerminalScreen? = nil
-    /// Per-terminalId rolling scrollback text history (up to 5,000 lines per session).
-    @Published public internal(set) var scrollbackByTerminalId: [String: [String]] = [:]
+    /// Rolling scrollback keyed by host and terminal identity.
+    @Published public private(set) var scrollbackByTerminalId: [String: [String]] = [:]
 
     private let maxScrollbackLines = 5000
+    private var terminalRecency: [String] = []
+    private var screenHostId: String?
+    private var screenDelta: (slot: UInt8, terminalId: String?, revision: UInt64)?
+    private(set) var screenGeneration: UInt64 = 0
 
     public init() {}
 
-    public func scrollbackLines(for terminalId: String?) -> [String] {
+    private func scrollbackKey(_ terminalId: String, hostId: String?) -> String {
+        "\(hostId ?? "")::\(terminalId)"
+    }
+
+    public func scrollbackLines(for terminalId: String?, hostId: String? = nil) -> [String] {
         guard let tid = terminalId, !tid.isEmpty else { return [] }
-        return scrollbackByTerminalId[tid] ?? []
+        let key = scrollbackKey(tid, hostId: hostId ?? screenHostId)
+        return scrollbackByTerminalId[key] ?? []
     }
 
-    func clearScrollback(for terminalId: String) {
-        if scrollbackByTerminalId[terminalId] != nil {
-            scrollbackByTerminalId.removeValue(forKey: terminalId)
-        }
+    func clearScrollback(for terminalId: String, hostId: String? = nil) {
+        let key = scrollbackKey(terminalId, hostId: hostId ?? screenHostId)
+        terminalRecency.removeAll { $0 == key }
+        scrollbackByTerminalId.removeValue(forKey: key)
     }
 
-    func setTerminalScreen(_ next: FfiTerminalScreen?, terminalId: String? = nil, coreScrollback: [String]? = nil) {
-        if let screen = next, let tid = terminalId, !tid.isEmpty {
-            if let coreScrollback, !coreScrollback.isEmpty {
-                ingestCoreScrollback(coreScrollback, screen: screen, terminalId: tid)
-            } else {
-                ingestScreenIntoScrollback(screen, terminalId: tid)
+    func purge(hostId: String) {
+        let prefix = "\(hostId)::"
+        terminalRecency.removeAll { $0.hasPrefix(prefix) }
+        let remaining = scrollbackByTerminalId.filter { !$0.key.hasPrefix(prefix) }
+        if remaining != scrollbackByTerminalId { scrollbackByTerminalId = remaining }
+        if screenHostId == hostId { setTerminalScreen(nil) }
+    }
+
+    func deltaRevision(hostId: String, slot: UInt8, terminalId: String?) -> UInt64 {
+        guard screenHostId == hostId, let screenDelta, screenDelta.slot == slot,
+              screenDelta.terminalId == terminalId else { return 0 }
+        return screenDelta.revision
+    }
+
+    func applyDelta(_ delta: FfiTerminalScreenDelta, hostId: String, terminalId: String?) {
+        let revision = deltaRevision(hostId: hostId, slot: delta.slot, terminalId: terminalId)
+        guard delta.reset || revision != 0 else { return }
+        guard delta.reset || revision != delta.revision else { return }
+        var rows = delta.reset ? [] : terminalScreen?.rowsData ?? []
+        if delta.reset {
+            rows = delta.changedRows.sorted { $0.rowIndex < $1.rowIndex }
+        } else {
+            for row in delta.changedRows {
+                let index = Int(row.rowIndex)
+                if rows.indices.contains(index) { rows[index] = row }
             }
         }
-        if terminalScreen != next {
-            terminalScreen = next
+        let scrollback = delta.scrollbackLines ?? (delta.reset ? [] : terminalScreen?.scrollbackLines ?? [])
+        let screen = FfiTerminalScreen(
+            cols: delta.cols, rows: delta.rows, cursorRow: delta.cursorRow, cursorCol: delta.cursorCol,
+            rowsData: rows, scrollbackLines: scrollback
+        )
+        setTerminalScreen(screen, terminalId: terminalId, hostId: hostId, coreScrollback: scrollback)
+        screenDelta = (delta.slot, terminalId, delta.revision)
+    }
+
+    func setTerminalScreen(
+        _ next: FfiTerminalScreen?, terminalId: String? = nil,
+        hostId: String? = nil, coreScrollback: [String]? = nil
+    ) {
+        screenGeneration &+= 1
+        screenDelta = nil
+        screenHostId = next == nil ? nil : hostId
+        if let screen = next, let tid = terminalId, !tid.isEmpty {
+            let key = scrollbackKey(tid, hostId: hostId)
+            terminalRecency.removeAll { $0 == key }
+            terminalRecency.append(key)
+            if terminalRecency.count > 8 {
+                scrollbackByTerminalId.removeValue(forKey: terminalRecency.removeFirst())
+            }
+            if let coreScrollback {
+                ingestCoreScrollback(coreScrollback, screen: screen, terminalId: key)
+            } else {
+                ingestScreenIntoScrollback(screen, terminalId: key)
+            }
         }
+        if terminalScreen != next { terminalScreen = next }
     }
 
     private func ingestCoreScrollback(_ coreScrollback: [String], screen: FfiTerminalScreen, terminalId tid: String) {

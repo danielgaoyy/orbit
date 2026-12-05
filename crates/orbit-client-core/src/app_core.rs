@@ -34082,6 +34082,30 @@ impl CoalescingSubscriber {
     }
 }
 
+// Keep the rate-limit timestamp for one interval after either a leading or trailing emit.
+// A new pending timer or a newer emit owns the slot if activity resumes before cleanup.
+async fn evict_idle_coalescer_key<K: Eq + std::hash::Hash>(
+    state: &Mutex<CoalescingState>,
+    key: &K,
+    slots: fn(&mut CoalescingState) -> &mut HashMap<K, CoalesceSlot<CoreNotification>>,
+    interval: Duration,
+) {
+    tokio::time::sleep(interval).await;
+    if let Ok(mut guard) = state.lock() {
+        let slots = slots(&mut guard);
+        let now = tokio::time::Instant::now();
+        if slots.get(key).is_some_and(|slot| {
+            !slot.timer_scheduled
+                && slot.pending.is_none()
+                && slot
+                    .last_emit
+                    .is_none_or(|last| now.saturating_duration_since(last) >= interval)
+        }) {
+            slots.remove(key);
+        }
+    }
+}
+
 impl CoreEventSubscriber for CoalescingSubscriber {
     fn on_notification(&self, event: CoreNotification) {
         match event {
@@ -34153,7 +34177,16 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                     }
                 }
 
+                let interval = meta_interval;
                 if emit_now {
+                    let state = Arc::downgrade(&self.state);
+                    let idle_key = key.clone();
+                    self.runtime_handle.spawn(async move {
+                        if let Some(state) = state.upgrade() {
+                            evict_idle_coalescer_key(&state, &idle_key, |g| &mut g.hosts, interval)
+                                .await;
+                        }
+                    });
                     self.downstream.on_notification(event);
                 } else if let Some(wait) = schedule_after {
                     let state = Arc::clone(&self.state);
@@ -34170,6 +34203,7 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                         if let Some(ev) = ready {
                             downstream.on_notification(ev);
                         }
+                        evict_idle_coalescer_key(&state, &key, |g| &mut g.hosts, interval).await;
                     });
                 }
             }
@@ -34202,7 +34236,16 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                     }
                 }
 
+                let interval = meta_interval;
                 if emit_now {
+                    let state = Arc::downgrade(&self.state);
+                    let idle_key = key.clone();
+                    self.runtime_handle.spawn(async move {
+                        if let Some(state) = state.upgrade() {
+                            evict_idle_coalescer_key(&state, &idle_key, |g| &mut g.git, interval)
+                                .await;
+                        }
+                    });
                     self.downstream.on_notification(event);
                 } else if let Some(wait) = schedule_after {
                     let state = Arc::clone(&self.state);
@@ -34219,6 +34262,7 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                         if let Some(ev) = ready {
                             downstream.on_notification(ev);
                         }
+                        evict_idle_coalescer_key(&state, &key, |g| &mut g.git, interval).await;
                     });
                 }
             }
@@ -34250,7 +34294,21 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                     }
                 }
 
+                let interval = self.interval;
                 if emit_now {
+                    let state = Arc::downgrade(&self.state);
+                    let idle_key = key.clone();
+                    self.runtime_handle.spawn(async move {
+                        if let Some(state) = state.upgrade() {
+                            evict_idle_coalescer_key(
+                                &state,
+                                &idle_key,
+                                |g| &mut g.timelines,
+                                interval,
+                            )
+                            .await;
+                        }
+                    });
                     self.downstream.on_notification(event);
                 } else if let Some(wait) = schedule_after {
                     let state = Arc::clone(&self.state);
@@ -34267,6 +34325,8 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                         if let Some(ev) = ready {
                             downstream.on_notification(ev);
                         }
+                        evict_idle_coalescer_key(&state, &key, |g| &mut g.timelines, interval)
+                            .await;
                     });
                 }
             }
@@ -34330,7 +34390,21 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                     }
                 }
 
+                let interval = self.interval;
                 if emit_now {
+                    let state = Arc::downgrade(&self.state);
+                    let idle_key = key.clone();
+                    self.runtime_handle.spawn(async move {
+                        if let Some(state) = state.upgrade() {
+                            evict_idle_coalescer_key(
+                                &state,
+                                &idle_key,
+                                |g| &mut g.terminals,
+                                interval,
+                            )
+                            .await;
+                        }
+                    });
                     if self.include_terminal_raw_bytes {
                         self.downstream.on_notification(event);
                     } else {
@@ -34357,6 +34431,8 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                         if let Some(ev) = ready {
                             downstream.on_notification(ev);
                         }
+                        evict_idle_coalescer_key(&state, &key, |g| &mut g.terminals, interval)
+                            .await;
                     });
                 }
             }
@@ -39598,6 +39674,24 @@ mod tests {
             .collect();
         assert_eq!(fleet_revs, vec![1, 20]);
         assert_eq!(host_revs, vec![1, 20]);
+        drop(got);
+
+        sub.on_notification(CoreNotification::HostChanged {
+            revision: 1,
+            host_id: "leading_only".into(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // Both the trailing-flush slot and the one-shot leading slot must expire.
+            if sub.state.lock().expect("coalescing lock").hosts.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "idle coalescing keys were retained"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

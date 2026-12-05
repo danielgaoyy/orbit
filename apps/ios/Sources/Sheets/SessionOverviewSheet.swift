@@ -34,6 +34,30 @@ struct SessionOverviewPanel: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var expandedTaskIds: Set<String> = []
+    @State private var renameTarget: RenameTarget?
+    @State private var isRenamePresented = false
+    @State private var renameTitle = ""
+    @State private var renameHandle = ""
+    @State private var pendingOutlineJump: OutlineItem?
+    @State private var outlineError: String?
+
+    private struct RenameTarget {
+        let hostId: String
+        let agentId: String
+    }
+
+    private struct OutlineItem: Identifiable, Equatable {
+        let turnKey: String?
+        let seq: UInt64?
+        let index: Int
+        let preview: String
+
+        var id: String {
+            if let seq, seq > 0 { return "seq-\(seq)" }
+            return turnKey ?? "prompt-\(index)"
+        }
+    }
+
 
     init(store: OrbitIosStore, onNavigateAction: (() -> Void)? = nil) {
         self.store = store
@@ -45,23 +69,26 @@ struct SessionOverviewPanel: View {
         stageState.agentStage?.insights
     }
 
-    private var turnOutlineItems: [(turnKey: String, index: Int, preview: String)] {
-        let turns = stageState.agentStage?.turns ?? []
-        return turns.enumerated().compactMap { idx, turn in
-            if case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt {
-                let source = OrbitAgentLogic.resolvedUserPromptText(
-                    displayText: displayText,
-                    slashDirective: slashDirective,
-                    rawText: text
-                )
-                let clean = source
-                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty {
-                    return (turn.key, idx + 1, clean)
-                }
+    private var turnOutlineItems: [OutlineItem] {
+        guard let stage = stageState.agentStage else { return [] }
+        if !stage.insights.outlinePrompts.isEmpty {
+            return stage.insights.outlinePrompts.enumerated().map { index, prompt in
+                OutlineItem(turnKey: nil, seq: prompt.seq, index: index + 1, preview: prompt.preview)
             }
-            return nil
+        }
+        return stage.turns.enumerated().compactMap { index, turn in
+            guard case let .userPrompt(seq, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt else {
+                return nil
+            }
+            let source = OrbitAgentLogic.resolvedUserPromptText(
+                displayText: displayText, slashDirective: slashDirective, rawText: text
+            )
+            let preview = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !preview.isEmpty else { return nil }
+            return OutlineItem(
+                turnKey: turn.key, seq: seq,
+                index: Int(stageState.windowStartTurnIndex) + index + 1, preview: preview
+            )
         }
     }
 
@@ -74,6 +101,7 @@ struct SessionOverviewPanel: View {
     }
 
     var body: some View {
+        let outline = turnOutlineItems
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
                 if let agent = store.activeAgent {
@@ -86,8 +114,8 @@ struct SessionOverviewPanel: View {
 
                 quickActionsSection
 
-                if !turnOutlineItems.isEmpty {
-                    turnOutlineSection
+                if !outline.isEmpty {
+                    turnOutlineSection(outline)
                 }
 
                 if !backgroundTasks.isEmpty {
@@ -105,6 +133,97 @@ struct SessionOverviewPanel: View {
         .onAppear {
             store.refreshActiveSessionUsage()
         }
+        .alert(OrbitL10n.tr("Rename Session"), isPresented: $isRenamePresented, presenting: renameTarget) { target in
+            TextField(OrbitL10n.tr("Title"), text: $renameTitle)
+            TextField(OrbitL10n.tr("Handle"), text: $renameHandle)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(OrbitL10n.tr("Save")) { saveRename(target) }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(OrbitL10n.tr("Enter a new display name or handle."))
+        }
+        .task(id: pendingOutlineJump) {
+            guard let item = pendingOutlineJump else { return }
+            await jumpToOutlineItem(item)
+        }
+        .onChange(of: store.hostSelectionEpoch) { _ in resetSessionActions() }
+        .onChange(of: store.selectedAgentId) { _ in resetSessionActions() }
+    }
+
+    private func resetSessionActions() {
+        pendingOutlineJump = nil
+        outlineError = nil
+        isRenamePresented = false
+        renameTarget = nil
+    }
+
+    private func saveRename(_ target: RenameTarget) {
+        guard target.hostId == store.selectedHostId, target.agentId == store.selectedAgentId else { return }
+        let title = renameTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handle = renameHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+        guard !title.isEmpty || !handle.isEmpty else { return }
+        store.updateAgentIdentity(
+            hostId: target.hostId,
+            agentId: target.agentId,
+            handle: handle.isEmpty ? nil : handle,
+            title: title.isEmpty ? nil : title,
+            lockHandle: !handle.isEmpty,
+            lockTitle: !title.isEmpty
+        )
+    }
+
+    private func jumpToOutlineItem(_ item: OutlineItem) async {
+        guard let hostId = store.selectedHostId, let agentId = store.selectedAgentId else {
+            outlineError = OrbitL10n.tr("No session selected")
+            pendingOutlineJump = nil
+            return
+        }
+        let generation = store.stageSelectionGeneration
+        func isCurrent() -> Bool {
+            !Task.isCancelled && pendingOutlineJump == item && store.stageSelectionGeneration == generation
+                && store.selectedHostId == hostId && store.selectedAgentId == agentId
+        }
+
+        while isCurrent() {
+            if let stage = stageState.agentStage, stage.hostId == hostId, stage.agent?.agentId == agentId,
+               let turn = stage.turns.first(where: { turn in
+                   if let key = item.turnKey { return turn.key == key }
+                   guard let seq = item.seq, seq > 0 else { return false }
+                   if case let .userPrompt(promptSeq, _, _, _, _, _, _, _, _)? = turn.userPrompt {
+                       return promptSeq == seq
+                   }
+                   return turn.anchorSeq == seq
+               }) {
+                store.keepStageScrolledToTop = false
+                store.jumpToTurnKey = turn.key
+                pendingOutlineJump = nil
+                onNavigateAction?()
+                return
+            }
+
+            guard let seq = item.seq, seq > 0,
+                  seq < stageState.effectiveOldestLoadedSeq,
+                  stageState.effectiveHasOlderHistory else { break }
+            let oldest = stageState.effectiveOldestLoadedSeq
+            let result = await store.loadOlderStagePrependParity(localPageSize: 40, remoteEventStep: 200)
+            guard isCurrent() else { return }
+            if stageState.effectiveOldestLoadedSeq < oldest { continue }
+            if result == .fallbackDispatched || (result == .skipped && stageState.isLoadingOlderTurns) {
+                for _ in 0..<20 {
+                    do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                    guard isCurrent() else { return }
+                    if stageState.effectiveOldestLoadedSeq < oldest { break }
+                }
+                if stageState.effectiveOldestLoadedSeq < oldest { continue }
+            }
+            break
+        }
+
+        guard isCurrent() else { return }
+        pendingOutlineJump = nil
+        outlineError = OrbitL10n.tr("Could not load this turn. Tap it to retry.")
     }
 
     private func sessionUsageCard(_ usage: SessionUsage) -> some View {
@@ -168,31 +287,33 @@ struct SessionOverviewPanel: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    store.summarizeAgent(agent.agentId)
+                    store.summarizeAgent(agent.agentId, hostId: store.selectedHostId)
                 } label: {
                     Image(systemName: "sparkles")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.accentViolet)
                         .frame(width: 30, height: 30)
                         .background(palette.accentViolet.opacity(0.12), in: Circle())
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("AI Summarize Session")
 
                 if let hid = store.selectedHostId {
                     Button {
-                        store.renameTarget = .agent(
-                            hostId: hid,
-                            agentId: agent.agentId,
-                            currentTitle: agent.title,
-                            currentHandle: agent.handle
-                        )
+                        renameTarget = RenameTarget(hostId: hid, agentId: agent.agentId)
+                        renameTitle = agent.title
+                        renameHandle = agent.handle ?? ""
+                        isRenamePresented = true
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
                             .frame(width: 30, height: 30)
                             .background(palette.subtleFill, in: Circle())
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Rename Session")
@@ -241,20 +362,26 @@ struct SessionOverviewPanel: View {
         }
     }
 
-    private var turnOutlineSection: some View {
+    private func turnOutlineSection(_ items: [OutlineItem]) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
             Text(OrbitL10n.tr("Turn Outline"))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
 
-            VStack(spacing: 0) {
-                ForEach(Array(turnOutlineItems.enumerated()), id: \.element.turnKey) { idx, item in
+            if let outlineError {
+                Text(outlineError)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.warning)
+                    .padding(.horizontal, 4)
+            }
+
+            LazyVStack(spacing: 0) {
+                ForEach(items) { item in
                     Button {
                         store.hapticLight()
-                        store.keepStageScrolledToTop = false
-                        store.jumpToTurnKey = item.turnKey
-                        onNavigateAction?()
+                        outlineError = nil
+                        pendingOutlineJump = item
                     } label: {
                         HStack(spacing: OrbitSpacing.sm) {
                             Text("#\(item.index)")
@@ -269,9 +396,13 @@ struct SessionOverviewPanel: View {
 
                             Spacer(minLength: OrbitSpacing.xs)
 
-                            Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
+                            if pendingOutlineJump == item {
+                                OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
+                            } else {
+                                Image(systemName: "arrow.up.forward")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
                         }
                         .padding(.horizontal, OrbitSpacing.md)
                         .frame(minHeight: OrbitSpacing.hitTarget)
@@ -279,7 +410,7 @@ struct SessionOverviewPanel: View {
                     }
                     .buttonStyle(.plain)
 
-                    if idx < turnOutlineItems.count - 1 {
+                    if item.id != items.last?.id {
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
                     }
                 }
@@ -396,7 +527,7 @@ struct SessionOverviewPanel: View {
                         badge: ws.boardRevision > 0 ? "v\(ws.boardRevision)" : nil
                     ) {
                         onNavigateAction?()
-                        store.openWorkspaceBoard(workspaceId: ws.workspaceId)
+                        store.openWorkspaceBoard(workspaceId: ws.workspaceId, hostId: store.selectedHostId)
                     }
                 }
             }

@@ -1,6 +1,60 @@
 import SwiftUI
 import UIKit
 
+@MainActor
+public final class OrbitStageDockMetrics: ObservableObject {
+    public static let shared = OrbitStageDockMetrics()
+    @Published public var bottomDockHeight: CGFloat = 0
+}
+
+/// Stage avatar rendering uses the generated roster and parser without reparsing paths on scroll.
+struct CachedSubagentAvatarView: View {
+    let seed: String
+    var size: CGFloat = 24
+    var assetOverride: OrbitSubagentAvatarAsset? = nil
+    var statusDotColor: Color? = nil
+
+    @Environment(\.orbitPalette) private var palette
+
+    private static let pathsByAssetId: [String: [CGPath]] = Dictionary(
+        uniqueKeysWithValues: OrbitSubagentAvatarRoster.all.map { ($0.id, OrbitSvgPathBuilder.compiledPaths(for: $0)) }
+    )
+
+    var body: some View {
+        let asset = assetOverride ?? OrbitSubagentAvatarRoster.asset(forSeed: seed)
+        let paths = Self.pathsByAssetId[asset.id] ?? OrbitSvgPathBuilder.compiledPaths(for: asset)
+        ZStack(alignment: .bottomTrailing) {
+            Canvas { context, canvasSize in
+                let scale = min(canvasSize.width, canvasSize.height) / 64
+                context.scaleBy(x: scale, y: scale)
+                for (layer, path) in zip(asset.layers, paths) {
+                    context.fill(Path(path), with: .color(Color(hex: layer.fillHex).opacity(layer.opacity)))
+                }
+            }
+            .frame(width: size, height: size)
+            .background(Color(hex: palette.isDark ? asset.darkBgHex : asset.lightBgHex), in: Circle())
+            .clipShape(Circle())
+            .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))
+
+            if let statusDotColor {
+                let dotSize = max(7, size * 0.34)
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: dotSize, height: dotSize)
+                    .overlay(Circle().stroke(palette.canvas, lineWidth: 1.25))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel(asset.name)
+    }
+}
+
+private extension OrbitSvgPathBuilder {
+    static func compiledPaths(for asset: OrbitSubagentAvatarAsset) -> [CGPath] {
+        asset.layers.map { cgPath(from: $0.pathData).cgPath }
+    }
+}
+
 // MARK: - Appearance Mode
 
 public enum OrbitAppearanceMode: String, CaseIterable, Identifiable, Sendable {

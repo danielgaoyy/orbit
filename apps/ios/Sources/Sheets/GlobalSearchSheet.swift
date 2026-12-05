@@ -9,6 +9,17 @@ struct GlobalSearchSheet: View {
     @State private var queryText: String = ""
     @State private var selectedHostFilter: String? = nil
     @State private var debounceTask: Task<Void, Never>? = nil
+    @State private var isDebouncing = false
+
+    private var isSearching: Bool {
+        isDebouncing || store.isSearchingGlobal
+    }
+
+    private var displayedHits: [ConversationSearchHit] {
+        guard !isSearching, store.searchHostId == selectedHostFilter,
+              store.globalSearchQuery == queryText else { return [] }
+        return store.globalSearchHits
+    }
     @FocusState private var isSearchFieldFocused: Bool
 
     var body: some View {
@@ -30,14 +41,23 @@ struct GlobalSearchSheet: View {
             }
             .onAppear {
                 if !store.globalSearchQuery.isEmpty {
-                    queryText = store.globalSearchQuery
+                    let restored = store.globalSearchQuery
+                    if queryText == restored {
+                        triggerSearch(restored, immediate: true)
+                    } else {
+                        queryText = restored
+                    }
                 } else if !store.drawerSearchQuery.isEmpty {
                     queryText = store.drawerSearchQuery
-                    triggerSearch(store.drawerSearchQuery)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     isSearchFieldFocused = true
                 }
+            }
+            .onDisappear {
+                debounceTask?.cancel()
+                debounceTask = nil
+                isDebouncing = false
             }
         }
     }
@@ -68,12 +88,11 @@ struct GlobalSearchSheet: View {
                     triggerSearch(next, immediate: false)
                 }
 
-                if store.isSearchingGlobal {
+                if isSearching {
                     OrbitSpinnerRingView(color: palette.fgSecondary, size: 13)
                 } else if !queryText.isEmpty {
                     Button {
                         queryText = ""
-                        store.performGlobalSearch(query: "")
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(OrbitTypography.iconSmall)
@@ -102,9 +121,9 @@ struct GlobalSearchSheet: View {
                 }
             }
 
-            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isSearchingGlobal {
+            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSearching {
                 HStack(spacing: 6) {
-                    Text("\(store.globalSearchHits.count)")
+                    Text("\(displayedHits.count)")
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                     Text("hits")
@@ -133,10 +152,9 @@ struct GlobalSearchSheet: View {
         let selected = selectedHostFilter == hostId
         return Button {
             store.hapticLight()
+            guard selectedHostFilter != hostId else { return }
             selectedHostFilter = hostId
-            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                triggerSearch(queryText, immediate: true)
-            }
+            triggerSearch(queryText, immediate: true)
         } label: {
             Text(title)
                 .font(OrbitTypography.meta(selected ? .semibold : .medium))
@@ -167,7 +185,10 @@ struct GlobalSearchSheet: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if store.globalSearchHits.isEmpty && !store.isSearchingGlobal {
+        } else if isSearching {
+            ProgressView(OrbitL10n.tr("Searching…"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if displayedHits.isEmpty {
             VStack(spacing: OrbitSpacing.sm) {
                 Spacer()
                 Text(OrbitL10n.tr("No matching results"))
@@ -179,7 +200,7 @@ struct GlobalSearchSheet: View {
         } else {
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(spacing: OrbitSpacing.sm) {
-                    ForEach(Array(store.globalSearchHits.enumerated()), id: \.offset) { _, hit in
+                    ForEach(Array(displayedHits.enumerated()), id: \.offset) { _, hit in
                         hitCard(hit)
                     }
                 }
@@ -265,16 +286,29 @@ struct GlobalSearchSheet: View {
 
     private func triggerSearch(_ text: String, immediate: Bool = false) {
         debounceTask?.cancel()
-        if immediate {
-            store.performGlobalSearch(query: text, hostId: selectedHostFilter)
+        debounceTask = nil
+        let hostId = selectedHostFilter
+        if immediate || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            isDebouncing = false
+            store.performGlobalSearch(query: text, hostId: hostId)
             return
         }
-        debounceTask = Task {
-            try? await Task.sleep(nanoseconds: 240_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                store.performGlobalSearch(query: text, hostId: selectedHostFilter)
-            }
+
+        // Invalidate the last submitted request as soon as the field changes.
+        if store.globalSearchQuery == text {
+            store.searchGeneration &+= 1
+        } else {
+            store.globalSearchQuery = text
+        }
+        store.isSearchingGlobal = false
+        let generation = store.searchGeneration
+        isDebouncing = true
+        debounceTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 240_000_000) } catch { return }
+            guard !Task.isCancelled, queryText == text, selectedHostFilter == hostId else { return }
+            isDebouncing = false
+            guard store.searchGeneration == generation else { return }
+            store.performGlobalSearch(query: text, hostId: hostId)
         }
     }
 }

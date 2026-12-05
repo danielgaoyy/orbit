@@ -210,23 +210,25 @@ extension OrbitIosStore {
 
     public func loadLocalComposerDraft(draftKey: String) async throws -> String? {
         guard let core else { return nil }
-        return try await Task.detached(priority: .utility) {
-            try core.getComposerDraft(draftKey: draftKey)
-        }.value
+        return try await runLocalDraftIO { try core.getComposerDraft(draftKey: draftKey) }
     }
 
     public func saveLocalComposerDraft(draftKey: String, draftJson: String) async throws {
         guard let core else { return }
-        try await Task.detached(priority: .utility) {
-            try core.setComposerDraft(draftKey: draftKey, draftJson: draftJson)
-        }.value
+        try await runLocalDraftIO { try core.setComposerDraft(draftKey: draftKey, draftJson: draftJson) }
     }
 
     public func deleteLocalComposerDraft(draftKey: String) async throws {
         guard let core else { return }
-        try await Task.detached(priority: .utility) {
-            try core.deleteComposerDraft(draftKey: draftKey)
-        }.value
+        try await runLocalDraftIO { try core.deleteComposerDraft(draftKey: draftKey) }
+    }
+
+    private func runLocalDraftIO<Value>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            localComposerDraftIOQueue.async {
+                continuation.resume(with: Result { try operation() })
+            }
+        }
     }
 
     public func markAgentReadOnCore(hostId: String, agentId: String) {

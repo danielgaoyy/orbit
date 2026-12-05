@@ -116,6 +116,7 @@ private struct GitDiffWorkspacePanel: View {
     @State private var isLoadingDiff: Bool = false
     @State private var isReverifyingDiff: Bool = false
     @State private var diffUnverified: Bool = false
+    @State private var diffVerificationError: String?
 
     // Scoped Collab Metadata (PR, Stashes, Conflicts, Rebase)
     @State private var scopedPrStatus: GitPrStatus? = nil
@@ -124,8 +125,9 @@ private struct GitDiffWorkspacePanel: View {
     @State private var scopedRebaseStatus: GitRebaseStatus? = nil
     @State private var refreshTask: Task<Void, Never>? = nil
 
-    // Inline Panels (Zero Sheet-on-Sheet Stacking)
-    private enum ActiveInlinePanel: Equatable {
+    private enum ActiveInlinePanel: Hashable, Identifiable {
+        var id: Self { self }
+
         case commit
         case push
         case pr
@@ -362,11 +364,18 @@ private struct GitDiffWorkspacePanel: View {
                 errorBanner(err)
             }
 
-            // Inline Collapsible Mutation Panels (Push / Discard / Commit / Stash / PR)
-            if let panel = activePanel {
-                inlineActionPanel(panel)
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.bottom, OrbitSpacing.sm)
+            if diffUnverified && !effectiveDiffFiles.isEmpty {
+                HStack {
+                    Text(diffVerificationError ?? OrbitL10n.tr("Diff could not be verified"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.warning)
+                    Spacer()
+                    Button(OrbitL10n.tr("Retry")) {
+                        Task { await refreshScopedGitReview(triggerRemote: true) }
+                    }
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                }
+                .padding(.horizontal, OrbitSpacing.lg)
             }
 
             OrbitHairline()
@@ -453,26 +462,42 @@ private struct GitDiffWorkspacePanel: View {
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) { newBranchName = "" }
         }
-        .confirmationDialog(
-            OrbitL10n.tr("Drop this stash permanently?"),
-            isPresented: Binding(
-                get: { dropConfirmEntry != nil },
-                set: { if !$0 { dropConfirmEntry = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let entry = dropConfirmEntry {
-                Button(OrbitL10n.tr("Drop Stash"), role: .destructive) {
-                    dropConfirmEntry = nil
-                    Task { await dropStashScoped(entry) }
+        .sheet(item: $activePanel) { panel in
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: OrbitSpacing.sm) {
+                    if let err = displayedError {
+                        errorBanner(err)
+                    }
+                    inlineActionPanel(panel)
                 }
+                .padding(OrbitSpacing.lg)
             }
-            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
-                dropConfirmEntry = nil
-            }
-        } message: {
-            if let entry = dropConfirmEntry {
-                Text(entry.message.isEmpty ? entry.stashRef : "\(entry.stashRef): \(entry.message)")
+            .scrollDismissesKeyboard(.interactively)
+            .background(palette.groupedCanvas.ignoresSafeArea())
+            .presentationDetents([.large])
+            .interactiveDismissDisabled(isMutating)
+            .environment(\.orbitPalette, palette)
+            .confirmationDialog(
+                OrbitL10n.tr("Drop this stash permanently?"),
+                isPresented: Binding(
+                    get: { dropConfirmEntry != nil },
+                    set: { if !$0 { dropConfirmEntry = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let entry = dropConfirmEntry {
+                    Button(OrbitL10n.tr("Drop Stash"), role: .destructive) {
+                        dropConfirmEntry = nil
+                        Task { await dropStashScoped(entry) }
+                    }
+                }
+                Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                    dropConfirmEntry = nil
+                }
+            } message: {
+                if let entry = dropConfirmEntry {
+                    Text(entry.message.isEmpty ? entry.stashRef : "\(entry.stashRef): \(entry.message)")
+                }
             }
         }
     }
@@ -1405,10 +1430,12 @@ private struct GitDiffWorkspacePanel: View {
                             .foregroundStyle(palette.fgMuted)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if diffUnverified && effectiveDiffFiles.isEmpty {
-                    unverifiedDiffState
                 } else if effectiveDiffFiles.isEmpty {
-                    cleanTreeZeroState
+                    if diffUnverified || !hasConfirmedDiff {
+                        unverifiedDiffState
+                    } else {
+                        cleanTreeZeroState
+                    }
                 } else if filteredDiffFiles.isEmpty {
                     filteredZeroState
                 } else {
@@ -1484,6 +1511,14 @@ private struct GitDiffWorkspacePanel: View {
         }
     }
 
+    private var hasConfirmedDiff: Bool {
+        switch store.gitReviewScope {
+        case .workingTree: return confirmedUnstagedReview != nil
+        case .staged: return confirmedStagedReview != nil
+        case .all: return confirmedUnstagedReview != nil && confirmedStagedReview != nil
+        }
+    }
+
     private var unverifiedDiffState: some View {
         VStack(spacing: OrbitSpacing.sm) {
             Spacer()
@@ -1493,7 +1528,7 @@ private struct GitDiffWorkspacePanel: View {
             Text(OrbitL10n.tr("Diff could not be verified"))
                 .font(OrbitTypography.body(.medium))
                 .foregroundStyle(palette.fgPrimary)
-            Text(OrbitL10n.tr("Pull down or tap Retry to refresh git status from host."))
+            Text(diffVerificationError ?? OrbitL10n.tr("Tap Retry to refresh git status from the host."))
                 .font(OrbitTypography.subhead(.regular))
                 .foregroundStyle(palette.fgMuted)
                 .multilineTextAlignment(.center)
@@ -1586,19 +1621,32 @@ private struct GitDiffWorkspacePanel: View {
     // MARK: - Scoped Race-Guarded Git Review Fetch & Mutations (H-41, H-47)
 
     private func refreshScopedGitReview(triggerRemote: Bool) async {
-        guard let scope = store.captureHostScope() else { return }
+        guard let scope = store.captureHostScope() else {
+            diffUnverified = true
+            diffVerificationError = OrbitL10n.tr("No host connected")
+            return
+        }
         let cwd = store.activeCwd
         scopedCwd = cwd
         activeScope = scope
         reviewGeneration &+= 1
         let expectedGen = reviewGeneration
         let targetScope = store.gitReviewScope
-
-        if confirmedUnstagedReview == nil && confirmedStagedReview == nil {
-            isLoadingDiff = true
+        let modes: [Bool]
+        switch targetScope {
+        case .workingTree: modes = [false]
+        case .staged: modes = [true]
+        case .all: modes = [false, true]
         }
-        diffUnverified = false
 
+        func isCurrent() -> Bool {
+            !Task.isCancelled && expectedGen == reviewGeneration && store.isScopeCurrent(scope)
+                && store.activeCwd == cwd && store.gitReviewScope == targetScope
+        }
+
+        isLoadingDiff = true
+        diffUnverified = false
+        diffVerificationError = nil
         defer {
             if expectedGen == reviewGeneration {
                 isLoadingDiff = false
@@ -1606,73 +1654,80 @@ private struct GitDiffWorkspacePanel: View {
             }
         }
 
+        var baselines: [Bool: FfiGitReview] = [:]
         if triggerRemote {
-            _ = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            let dispatch = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                let baseline = Dictionary(uniqueKeysWithValues: modes.map { staged in
+                    (staged, core.gitReviewForMode(hostId: hid, cwd: cwd, path: nil, staged: staged))
+                })
                 core.fetchGitStatus(hostId: hid, cwd: cwd)
-                switch targetScope {
-                case .staged:
-                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: true)
-                case .workingTree:
-                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: false)
-                case .all:
-                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: true)
-                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: false)
+                for staged in modes {
+                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: staged)
                 }
+                return baseline
+            }
+            guard isCurrent() else { return }
+            switch dispatch {
+            case let .success(value): baselines = value
+            case let .failure(error):
+                diffUnverified = true
+                diffVerificationError = error
+                return
+            case .stale: return
             }
         }
 
-        // Bounded re-verification loop: guards `statusReverifyPending`, `diffInFlight`, and `cwdIdentityEpoch`
-        // so post-mutation diffs never flash blank or revert to stale snapshots.
         for attempt in 0..<8 {
-            guard !Task.isCancelled, expectedGen == reviewGeneration, store.isScopeCurrent(scope) else { return }
-
-            let fetchUnstaged = (targetScope == .workingTree || targetScope == .all)
-            let fetchStaged = (targetScope == .staged || targetScope == .all)
-
+            guard isCurrent() else { return }
             var anyPending = false
-            var anyUnverifiedError = false
 
-            if fetchUnstaged {
+            for staged in modes {
                 let outcome = await store.fetchGitReviewForMode(
-                    hostId: scope.hostId,
-                    cwd: cwd,
-                    path: nil,
-                    staged: false
+                    hostId: scope.hostId, cwd: cwd, path: nil, staged: staged
                 )
-                guard !Task.isCancelled, expectedGen == reviewGeneration, store.isScopeCurrent(scope) else { return }
-                if case let .success(snap) = outcome {
-                    let result = applyGuardedSnapshot(snap, staged: false)
-                    if result.pending { anyPending = true }
-                    if result.unverifiedError { anyUnverifiedError = true }
+                guard isCurrent() else { return }
+                switch outcome {
+                case let .success(snapshot):
+                    if let baseline = baselines[staged],
+                       snapshot.lastDiffErrorRevision > baseline.lastDiffErrorRevision,
+                       snapshot.diffRevision <= baseline.diffRevision {
+                        diffUnverified = true
+                        return
+                    }
+                    let statusIsFresh = snapshot.statusRevision > (baselines[staged]?.statusRevision ?? 0)
+                    if statusIsFresh && !snapshot.isGitRepo && !snapshot.statusReverifyPending {
+                        diffUnverified = true
+                        diffVerificationError = OrbitL10n.tr("This directory is not a git repository.")
+                        return
+                    }
+                    let diffIsFresh = snapshot.diffRevision > (baselines[staged]?.diffRevision ?? 0)
+                    guard statusIsFresh, diffIsFresh else {
+                        anyPending = true
+                        continue
+                    }
+                    let result = applyGuardedSnapshot(snapshot, staged: staged)
+                    if result.unverifiedError {
+                        diffUnverified = true
+                        return
+                    }
+                    anyPending = anyPending || result.pending
+                case let .failure(error):
+                    diffUnverified = true
+                    diffVerificationError = error
+                    return
+                case .stale: return
                 }
             }
 
-            if fetchStaged {
-                let outcome = await store.fetchGitReviewForMode(
-                    hostId: scope.hostId,
-                    cwd: cwd,
-                    path: nil,
-                    staged: true
-                )
-                guard !Task.isCancelled, expectedGen == reviewGeneration, store.isScopeCurrent(scope) else { return }
-                if case let .success(snap) = outcome {
-                    let result = applyGuardedSnapshot(snap, staged: true)
-                    if result.pending { anyPending = true }
-                    if result.unverifiedError { anyUnverifiedError = true }
-                }
-            }
-
-            if !anyPending {
-                diffUnverified = anyUnverifiedError
-                return
-            }
-
+            if !anyPending { return }
             isReverifyingDiff = true
             if attempt < 7 {
-                try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled else { break }
+                do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
             }
         }
+        guard isCurrent() else { return }
+        diffUnverified = true
+        diffVerificationError = OrbitL10n.tr("Timed out waiting for the host to verify the diff.")
     }
 
     private func applyGuardedSnapshot(_ snap: FfiGitReview, staged: Bool) -> (pending: Bool, unverifiedError: Bool) {

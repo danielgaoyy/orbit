@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 // MARK: - Path & File Target Logic
 
@@ -2575,3 +2578,78 @@ public enum OrbitExternalLinkLogic {
     }
 }
 
+
+public enum OrbitDockLayoutLogic {
+    public static func computeTrailingDockClearance(dockHeight: CGFloat, veilHeight: CGFloat) -> CGFloat {
+        max(0, dockHeight) + max(0, veilHeight)
+    }
+
+    public static func shouldRestoreBottomAnchorAfterDockGrowth(
+        wasPinnedToBottom: Bool, oldDockHeight: CGFloat, newDockHeight: CGFloat
+    ) -> Bool {
+        wasPinnedToBottom && newDockHeight > oldDockHeight
+    }
+
+    public static func computeUnobscuredStageViewportHeight(totalHeight: CGFloat, dockHeight: CGFloat) -> CGFloat {
+        max(0, totalHeight - max(0, dockHeight))
+    }
+
+    public static func computeScrollToBottomPillVisibility(
+        hasRows: Bool, isBottomAnchorMounted: Bool,
+        unobscuredViewportHeight: CGFloat, minimumViewportHeight: CGFloat
+    ) -> Bool {
+        hasRows && !isBottomAnchorMounted && unobscuredViewportHeight >= minimumViewportHeight
+    }
+
+    public static func computeAutocompleteListHeight(
+        rowCount: Int, rowHeight: CGFloat, padding: CGFloat, maxHeight: CGFloat
+    ) -> (height: CGFloat, scrollEnabled: Bool) {
+        guard rowCount > 0 else { return (0, false) }
+        let contentHeight = CGFloat(rowCount) * max(0, rowHeight) + max(0, padding)
+        let cap = max(0, maxHeight)
+        return (min(contentHeight, cap), contentHeight > cap)
+    }
+}
+
+public enum OrbitAttachmentReadinessLogic {
+    public enum Attachment: Equatable {
+        case uploading, failed, ready
+    }
+
+    public struct Readiness: Equatable {
+        public let hasUploading: Bool
+        public let hasFailed: Bool
+        public var canSubmit: Bool { !hasUploading && !hasFailed }
+    }
+
+    public static func evaluateReadiness(attachments: [Attachment]) -> Readiness {
+        Readiness(hasUploading: attachments.contains(.uploading), hasFailed: attachments.contains(.failed))
+    }
+}
+
+public enum OrbitDraftMutationOrderLogic {
+    public static func isCurrent(generation: UInt64, latestGeneration: UInt64?) -> Bool {
+        generation == latestGeneration
+    }
+}
+
+public enum OrbitTokenReplacementLogic {
+    /// A UIKit-compatible UTF-16 range covering the complete mention around the caret.
+    public static func mentionRange(in text: String, caretUTF16Offset: Int) -> NSRange? {
+        guard caretUTF16Offset >= 0, caretUTF16Offset <= text.utf16.count,
+              let trigger = OrbitComposerLogic.findActiveTrigger(in: text, cursorUtf16Offset: caretUTF16Offset),
+              trigger.kind == .mention else { return nil }
+        let utf16 = text.utf16
+        let offset = utf16.index(utf16.startIndex, offsetBy: caretUTF16Offset)
+        guard let caret = String.Index(offset, within: text) else { return nil }
+        let delimiters = "[]{}()<>\"'`,;!?"
+        guard !trigger.query.contains(where: { delimiters.contains($0) }) else { return nil }
+
+        var end = caret
+        while end < text.endIndex, !text[end].isWhitespace, !delimiters.contains(text[end]) {
+            end = text.index(after: end)
+        }
+        let endOffset = end.utf16Offset(in: text)
+        return NSRange(location: trigger.rangeLocationUtf16, length: endOffset - trigger.rangeLocationUtf16)
+    }
+}

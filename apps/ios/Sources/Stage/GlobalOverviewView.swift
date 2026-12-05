@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// Personal Agent Global Overview — *Orbital Quiet Precision* humanized fleet triage screen:
@@ -9,20 +10,26 @@ struct GlobalOverviewView: View {
     @ObservedObject var store: OrbitIosStore
 
     @Environment(\.orbitPalette) private var palette
-    @StateObject private var voiceController = OrbitVoiceDictationController()
-    @FocusState private var isPromptFocused: Bool
+    private struct FleetSnapshot {
+        var visibleSessions: [(host: FfiHostCard, agent: FfiAgentCard)] = []
+        var runningCount = 0
+    }
+
+    @State private var fleet = FleetSnapshot()
+
+    private func updateFleet() {
+        let sessions = store.liveFleetSessions
+        fleet = FleetSnapshot(
+            visibleSessions: Array(sessions.prefix(12)),
+            runningCount: sessions.lazy.filter { $0.agent.isForegroundRunning }.count
+        )
+    }
 
     private var onlineHostCount: Int {
         store.hosts.filter { OrbitFormatters.isHostOnline($0.connectionState) }.count
     }
 
-    private var liveSessions: [(host: FfiHostCard, agent: FfiAgentCard)] {
-        store.liveFleetSessions
-    }
-
-    private var runningCount: Int {
-        liveSessions.filter { $0.agent.isForegroundRunning }.count
-    }
+    private var runningCount: Int { fleet.runningCount }
 
     private var pendingDecisions: [OrbitGlobalPendingDecision] {
         store.globalPendingDecisions
@@ -45,7 +52,7 @@ struct GlobalOverviewView: View {
             }
         }
         for item in pendingDecisions { add(item.agentId) }
-        for pair in liveSessions.prefix(12) { add(pair.agent.agentId) }
+        for pair in fleet.visibleSessions { add(pair.agent.agentId) }
         return OrbitSubagentAvatarRoster.assign(seeds: seeds)
     }
 
@@ -106,15 +113,22 @@ struct GlobalOverviewView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.canvas.ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            personalAgentPromptDock
+            PersonalAgentOverviewPromptDock(store: store)
         }
         .onAppear {
+            updateFleet()
             store.refreshRouterAndMesh()
         }
-        .onDisappear {
-            if voiceController.isRecording {
-                voiceController.stopRecording(discard: false)
-            }
+        .onReceive(
+            store.$hosts.removeDuplicates().combineLatest(
+                store.$hostDetailsByHostId.map { $0.mapValues(\.agents) }.removeDuplicates()
+            )
+            .dropFirst()
+            .receive(on: RunLoop.main)
+        ) { _ in
+            // Published values arrive before assignment. On the next run loop the
+            // store can sort the committed fleet through its normal projection.
+            updateFleet()
         }
     }
 
@@ -241,7 +255,7 @@ struct GlobalOverviewView: View {
             store.markAgentReadOnCore(hostId: item.hostId, agentId: item.agentId)
         } label: {
             HStack(alignment: .top, spacing: OrbitSpacing.md) {
-                OrbitSubagentAvatarView(
+                CachedSubagentAvatarView(
                     seed: item.agentId,
                     size: 28,
                     assetOverride: avatar,
@@ -340,7 +354,7 @@ struct GlobalOverviewView: View {
             }
             .padding(.horizontal, 2)
 
-            if liveSessions.isEmpty {
+            if fleet.visibleSessions.isEmpty {
                 VStack(spacing: OrbitSpacing.sm) {
                     Text(OrbitL10n.tr("No active sessions right now"))
                         .font(OrbitTypography.subhead(.medium))
@@ -354,7 +368,7 @@ struct GlobalOverviewView: View {
                 .orbitGroupedInsetCard()
             } else {
                 let avatars = avatarAssignments
-                let visibleSessions = Array(liveSessions.prefix(12).enumerated())
+                let visibleSessions = Array(fleet.visibleSessions.enumerated())
                 VStack(spacing: 0) {
                     ForEach(visibleSessions, id: \.offset) { idx, pair in
                         if idx > 0 {
@@ -399,7 +413,7 @@ struct GlobalOverviewView: View {
             store.markAgentReadOnCore(hostId: host.hostId, agentId: agent.agentId)
         } label: {
             HStack(spacing: OrbitSpacing.md) {
-                OrbitSubagentAvatarView(
+                CachedSubagentAvatarView(
                     seed: agent.agentId,
                     size: 26,
                     assetOverride: avatar,
@@ -431,7 +445,7 @@ struct GlobalOverviewView: View {
                 if !crewChildren.isEmpty {
                     HStack(spacing: -5) {
                         ForEach(crewChildren.prefix(3), id: \.agentId) { child in
-                            OrbitSubagentAvatarView(
+                            CachedSubagentAvatarView(
                                 seed: child.agentId,
                                 size: 18,
                                 statusDotColor: child.isAwaitingPermission
@@ -463,14 +477,22 @@ struct GlobalOverviewView: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    // MARK: - 4. Docked Personal Agent Prompt Bar (Codex-Style Single Right Circle)
+private struct PersonalAgentOverviewPromptDock: View {
+    let store: OrbitIosStore
+
+    @Environment(\.orbitPalette) private var palette
+    @StateObject private var voiceController = OrbitVoiceDictationController()
+    @FocusState private var isPromptFocused: Bool
+    @State private var prompt = ""
+    @State private var isMounted = false
 
     private var canSubmitOverviewPrompt: Bool {
-        !store.personalAgentDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var personalAgentPromptDock: some View {
+    var body: some View {
         VStack(spacing: 0) {
             if voiceController.isRecording {
                 OrbitVoiceRecordingStrip(controller: voiceController) {
@@ -484,7 +506,7 @@ struct GlobalOverviewView: View {
             HStack(spacing: OrbitSpacing.sm) {
                 TextField(
                     "",
-                    text: $store.personalAgentDraftPrompt,
+                    text: $prompt,
                     prompt: Text(OrbitL10n.tr("Ask your Personal Agent…"))
                         .foregroundColor(palette.fgMuted.opacity(0.7)),
                     axis: .vertical
@@ -517,7 +539,10 @@ struct GlobalOverviewView: View {
                 } else if canSubmitOverviewPrompt {
                     Button {
                         isPromptFocused = false
-                        store.submitPersonalAgentOverviewPrompt(store.personalAgentDraftPrompt)
+                        voiceController.invalidate()
+                        let submission = prompt
+                        prompt = ""
+                        store.submitPersonalAgentOverviewPrompt(submission)
                     } label: {
                         ZStack {
                             Circle()
@@ -536,9 +561,10 @@ struct GlobalOverviewView: View {
                         isPromptFocused = false
                         store.hapticLight()
                         voiceController.toggleRecording(
-                            currentDraft: store.personalAgentDraftPrompt,
+                            currentDraft: prompt,
                             onTranscriptChanged: { updated in
-                                store.personalAgentDraftPrompt = updated
+                                prompt = updated
+                                if !isMounted { store.personalAgentDraftPrompt = updated }
                             },
                             onPermissionDenied: { msg in
                                 store.showToast(msg)
@@ -574,6 +600,15 @@ struct GlobalOverviewView: View {
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.top, OrbitSpacing.sm)
             .padding(.bottom, OrbitSpacing.sm)
+        }
+        .onAppear {
+            prompt = store.personalAgentDraftPrompt
+            isMounted = true
+        }
+        .onDisappear {
+            isMounted = false
+            if prompt != store.personalAgentDraftPrompt { store.personalAgentDraftPrompt = prompt }
+            if voiceController.isRecording { voiceController.stopRecording(discard: false) }
         }
     }
 }

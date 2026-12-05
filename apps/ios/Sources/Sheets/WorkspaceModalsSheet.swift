@@ -199,7 +199,7 @@ struct SpawnPeerSheet: View {
 
                     Button {
                         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleanPrompt.isEmpty else { return }
+                        guard !cleanPrompt.isEmpty, let targetHostId = effectiveHostId else { return }
                         let allowWorktree = OrbitComposerLogic.canCreateWorktreeSession(
                             isWorktreeMode: useWorktree,
                             isGitRepo: isWorkspaceGitRepo
@@ -213,7 +213,7 @@ struct SpawnPeerSheet: View {
                             handle: handle,
                             initialPrompt: cleanPrompt,
                             useWorktree: allowWorktree,
-                            hostId: effectiveHostId
+                            hostId: targetHostId
                         )
                         dismiss()
                     } label: {
@@ -540,6 +540,10 @@ struct CreateWorkspaceSheet: View {
     }
 
     private func submitCreate() {
+        guard let targetHostId = effectiveHostId else {
+            errorMessage = OrbitL10n.tr("No host connected")
+            return
+        }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Preserve existing create-and-move session flow when `moveAgentId != nil`
@@ -551,13 +555,13 @@ struct CreateWorkspaceSheet: View {
                 missionGoal: missionGoal,
                 useWorktree: false,
                 moveAgentId: moveId,
-                hostId: effectiveHostId
+                hostId: targetHostId
             )
             dismiss()
             return
         }
 
-        guard let scope = store.captureHostScope(hostId: effectiveHostId) else {
+        guard let scope = store.captureHostScope(hostId: targetHostId) else {
             errorMessage = OrbitL10n.tr("No host connected")
             return
         }
@@ -662,6 +666,14 @@ private func evaluateWorktreeHandoffGuards(
 struct WorktreeHandoffSheet: View {
     @ObservedObject var store: OrbitIosStore
     let workspaceId: String
+    @State private var targetHostId: String?
+
+    init(store: OrbitIosStore, workspaceId: String, hostId: String? = nil) {
+        self.store = store
+        self.workspaceId = workspaceId
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self._targetHostId = State(initialValue: (explicit?.isEmpty == false) ? explicit : store.selectedHostId)
+    }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
@@ -679,12 +691,17 @@ struct WorktreeHandoffSheet: View {
     @State private var previewGeneration: UInt64 = 0
     @State private var hasInitializedDefaults: Bool = false
 
+    private var hostDetail: FfiHostDetail? {
+        guard let targetHostId else { return nil }
+        return store.detail(forHostId: targetHostId)
+    }
+
     private var workspace: FfiWorkspaceSummary? {
-        store.currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
+        hostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
     }
 
     private var worktreePeers: [FfiAgentCard] {
-        (store.currentHostDetail?.agents ?? []).filter {
+        (hostDetail?.agents ?? []).filter {
             $0.workspaceId == workspaceId
                 && !($0.worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
@@ -726,7 +743,7 @@ struct WorktreeHandoffSheet: View {
     private var previewRequestKey: PreviewRequestKey {
         PreviewRequestKey(
             initialized: hasInitializedDefaults,
-            hostId: store.selectedHostId ?? "",
+            hostId: targetHostId ?? "",
             hostEpoch: store.hostSelectionEpoch,
             workspaceId: workspaceId,
             sourceAgentId: effectiveSourceAgentId ?? "",
@@ -869,7 +886,7 @@ struct WorktreeHandoffSheet: View {
             }
             .onAppear {
                 if !hasInitializedDefaults {
-                    if let active = store.activeAgent,
+                    if targetHostId == store.selectedHostId, let active = store.activeAgent,
                        active.workspaceId == workspaceId,
                        worktreePeers.contains(where: { $0.agentId == active.agentId }) {
                         selectedSourceAgentId = active.agentId
@@ -1077,7 +1094,7 @@ struct WorktreeHandoffSheet: View {
 
     @MainActor
     private func loadPreviewAsync() async {
-        guard let scope = store.captureHostScope(), !isExecuting else { return }
+        guard let targetHostId, let scope = store.captureHostScope(hostId: targetHostId), !isExecuting else { return }
         previewGeneration &+= 1
         let expectedGen = previewGeneration
         isLoading = true
@@ -1113,7 +1130,7 @@ struct WorktreeHandoffSheet: View {
     }
 
     private func runExecute() {
-        guard let scope = store.captureHostScope(), guards.canExecute else { return }
+        guard let targetHostId, let scope = store.captureHostScope(hostId: targetHostId), guards.canExecute else { return }
         // Invalidate any in-flight preview and freeze execution parameters
         previewGeneration &+= 1
         isLoading = false

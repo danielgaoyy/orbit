@@ -7,6 +7,7 @@ struct OrbitMobileApp: App {
     @StateObject private var store = OrbitIosStore()
     @AppStorage("orbit.appearance") private var appearanceRaw: String = OrbitAppearanceMode.system.rawValue
     @State private var debugAppearanceOverride: OrbitAppearanceMode?
+    @State private var didEnterBackground = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var appearanceMode: OrbitAppearanceMode {
@@ -47,8 +48,12 @@ struct OrbitMobileApp: App {
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
             case .active:
-                store.onForeground()
+                if didEnterBackground {
+                    didEnterBackground = false
+                    store.onForeground()
+                }
             case .background:
+                didEnterBackground = true
                 store.onBackground()
             case .inactive:
                 break

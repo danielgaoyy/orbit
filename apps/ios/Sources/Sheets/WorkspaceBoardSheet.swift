@@ -111,7 +111,7 @@ struct WorkspaceBoardPanel: View {
     @State private var isEditingRawBoard = false
     @State private var rawBoardDraft = ""
     @State private var editBaseRevision: UInt64 = 0
-    @State private var editingHostId: String = ""
+    @State private var editingScope: BoardScope?
     @State private var isSavingBoard = false
     @State private var saveGeneration: UInt64 = 0
     @State private var saveErrorMessage: String? = nil
@@ -136,6 +136,15 @@ struct WorkspaceBoardPanel: View {
             return trimmed
         }
         return store.selectedHostId ?? ""
+    }
+
+    private struct BoardScope: Equatable {
+        let hostId: String
+        let workspaceId: String
+    }
+
+    private var boardScope: BoardScope {
+        BoardScope(hostId: currentHostId, workspaceId: workspaceId)
     }
 
     private var targetHostDetail: FfiHostDetail? {
@@ -285,14 +294,17 @@ struct WorkspaceBoardPanel: View {
             persistCurrentDraftIfEditing()
             saveGeneration &+= 1
         }
-        .onChange(of: store.hostSelectionEpoch) { _ in
-            guard hostId == nil else { return }
-            // Persist unfinished draft under origin host before resetting state on host switch (H-47)
+        .onChange(of: boardScope) { _ in
+            // Persist the draft in the workspace it was opened from before rebinding the editor.
             persistCurrentDraftIfEditing()
             saveGeneration &+= 1
             isSavingBoard = false
             isEditingRawBoard = false
-            editingHostId = ""
+            editingScope = nil
+            isEditingGoal = false
+            goalDraft = workspace?.missionGoal ?? ""
+            showLegacyOverwriteConfirm = false
+            showConflictOverwriteConfirm = false
             showCasConflictBanner = false
             showRemoteComparison = false
             saveErrorMessage = nil
@@ -681,7 +693,8 @@ struct WorkspaceBoardPanel: View {
                         beginEditing()
                     }
                     .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.primary)
+                    .foregroundStyle(board == nil ? palette.fgMuted : palette.primary)
+                    .disabled(board == nil)
                 }
             }
 
@@ -760,15 +773,22 @@ struct WorkspaceBoardPanel: View {
                                 .strokeBorder(palette.hairline, lineWidth: 0.5)
                         )
                         .disabled(isSavingBoard)
-                        .onChange(of: rawBoardDraft) { updated in
-                            let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
-                            OrbitBoardDraftStore.shared.save(
-                                hostId: targetHost,
-                                workspaceId: workspaceId,
-                                content: updated,
-                                baseRevision: editBaseRevision
-                            )
+                        .onChange(of: rawBoardDraft) { _ in
+                            persistCurrentDraftIfEditing()
                         }
+                }
+            } else if board == nil {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Waiting for the board document…"))
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                    Spacer()
+                    Button(OrbitL10n.tr("Retry")) {
+                        store.fetchWorkspaceBoardAndEvents(workspaceId, hostId: currentHostId)
+                    }
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(palette.primary)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                 }
             } else if parsedSections.isEmpty {
                 let raw = board?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1056,31 +1076,31 @@ struct WorkspaceBoardPanel: View {
             editBaseRevision = saved.baseRevision
         } else {
             rawBoardDraft = board?.content ?? ""
-            editBaseRevision = board?.revision ?? workspace?.boardRevision ?? 0
+            editBaseRevision = board?.revision ?? 0
         }
     }
 
     private func persistCurrentDraftIfEditing() {
-        guard isEditingRawBoard else { return }
-        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
+        guard isEditingRawBoard, let editingScope else { return }
         OrbitBoardDraftStore.shared.save(
-            hostId: targetHost,
-            workspaceId: workspaceId,
+            hostId: editingScope.hostId,
+            workspaceId: editingScope.workspaceId,
             content: rawBoardDraft,
             baseRevision: editBaseRevision
         )
     }
 
     private func beginEditing() {
+        let target = boardScope
+        guard !target.hostId.isEmpty, let board else { return }
         OrbitHaptics.trigger(.selection)
-        let hostId = currentHostId
-        editingHostId = hostId
-        if let saved = OrbitBoardDraftStore.shared.draft(hostId: hostId, workspaceId: workspaceId) {
+        editingScope = target
+        if let saved = OrbitBoardDraftStore.shared.draft(hostId: target.hostId, workspaceId: target.workspaceId) {
             rawBoardDraft = saved.content
             editBaseRevision = saved.baseRevision
         } else {
-            rawBoardDraft = board?.content ?? ""
-            editBaseRevision = board?.revision ?? workspace?.boardRevision ?? 0
+            rawBoardDraft = board.content
+            editBaseRevision = board.revision
         }
         saveErrorMessage = nil
         showCasConflictBanner = false
@@ -1090,10 +1110,11 @@ struct WorkspaceBoardPanel: View {
 
     private func cancelEditingAndClearDraft() {
         OrbitHaptics.trigger(.selection)
-        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
-        OrbitBoardDraftStore.shared.clear(hostId: targetHost, workspaceId: workspaceId)
+        if let editingScope {
+            OrbitBoardDraftStore.shared.clear(hostId: editingScope.hostId, workspaceId: editingScope.workspaceId)
+        }
         isEditingRawBoard = false
-        editingHostId = ""
+        editingScope = nil
         showCasConflictBanner = false
         showRemoteComparison = false
         saveErrorMessage = nil
@@ -1108,13 +1129,7 @@ struct WorkspaceBoardPanel: View {
         )
         rawBoardDraft = merged
         editBaseRevision = casConflictRevision
-        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
-        OrbitBoardDraftStore.shared.save(
-            hostId: targetHost,
-            workspaceId: workspaceId,
-            content: merged,
-            baseRevision: casConflictRevision
-        )
+        persistCurrentDraftIfEditing()
         showCasConflictBanner = false
         showRemoteComparison = false
     }
@@ -1123,19 +1138,14 @@ struct WorkspaceBoardPanel: View {
         OrbitHaptics.trigger(.selection)
         rawBoardDraft = casConflictRemoteContent
         editBaseRevision = casConflictRevision
-        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
-        OrbitBoardDraftStore.shared.save(
-            hostId: targetHost,
-            workspaceId: workspaceId,
-            content: casConflictRemoteContent,
-            baseRevision: casConflictRevision
-        )
+        persistCurrentDraftIfEditing()
         showCasConflictBanner = false
         showRemoteComparison = false
     }
 
     private func submitBoardSave(forceOverwrite: Bool) async {
-        guard isEditingRawBoard, !isSavingBoard, let scope = store.captureHostScope(hostId: currentHostId) else {
+        guard isEditingRawBoard, !isSavingBoard, let target = editingScope, target == boardScope,
+              let scope = store.captureHostScope(hostId: target.hostId) else {
             return
         }
         if !forceOverwrite && !boardCasSupported {
@@ -1161,14 +1171,14 @@ struct WorkspaceBoardPanel: View {
 
         let outcome = await store.updateWorkspaceBoardCas(
             hostId: targetHost,
-            workspaceId: workspaceId,
+            workspaceId: target.workspaceId,
             content: draftToSave,
             section: nil,
             expectedRevision: expectedRev,
             updatedBy: "user"
         )
 
-        guard expectedGen == saveGeneration, store.isScopeCurrent(scope) else {
+        guard expectedGen == saveGeneration, store.isScopeCurrent(scope), target == boardScope else {
             return
         }
 
@@ -1187,15 +1197,15 @@ struct WorkspaceBoardPanel: View {
                 return
             }
             if res.ok {
-                OrbitBoardDraftStore.shared.clear(hostId: targetHost, workspaceId: workspaceId)
+                OrbitBoardDraftStore.shared.clear(hostId: targetHost, workspaceId: target.workspaceId)
                 isEditingRawBoard = false
-                editingHostId = ""
+                editingScope = nil
                 showCasConflictBanner = false
                 showRemoteComparison = false
                 saveErrorMessage = nil
                 OrbitHaptics.trigger(.success)
                 store.showToast(OrbitL10n.fmt("Board saved (v%llu)", res.board.revision))
-                store.fetchWorkspaceBoardAndEvents(workspaceId, hostId: targetHost)
+                store.fetchWorkspaceBoardAndEvents(target.workspaceId, hostId: targetHost)
             } else {
                 saveErrorMessage = OrbitL10n.tr("Could not save BOARD.md. Please try again.")
                 OrbitHaptics.trigger(.warning)

@@ -8,11 +8,10 @@ struct ComposerSlashCommandPanel: View {
 
     @Environment(\.orbitPalette) private var palette
 
-    private var listHeight: CGFloat {
-        min(CGFloat(commands.count) * 44 + 4, maxHeight)
-    }
-
     var body: some View {
+        let layout = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: commands.count, rowHeight: 44, padding: 4, maxHeight: maxHeight
+        )
         List(commands) { cmd in
             Button {
                 onSelect(cmd)
@@ -46,8 +45,9 @@ struct ComposerSlashCommandPanel: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 44)
-        .scrollDisabled(commands.count <= 5)
-        .frame(height: listHeight)
+        .scrollDismissesKeyboard(.never)
+        .scrollDisabled(!layout.scrollEnabled)
+        .frame(height: layout.height)
         .background(palette.elevated)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
@@ -70,11 +70,10 @@ struct ComposerMentionPanel: View {
 
     @Environment(\.orbitPalette) private var palette
 
-    private var listHeight: CGFloat {
-        min(CGFloat(candidates.count) * 44 + 4, maxHeight)
-    }
-
     var body: some View {
+        let layout = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+            rowCount: candidates.count, rowHeight: 44, padding: 4, maxHeight: maxHeight
+        )
         List(candidates) { item in
             Button {
                 onSelect(item)
@@ -91,8 +90,9 @@ struct ComposerMentionPanel: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 44)
-        .scrollDisabled(candidates.count <= 5)
-        .frame(height: listHeight)
+        .scrollDismissesKeyboard(.never)
+        .scrollDisabled(!layout.scrollEnabled)
+        .frame(height: layout.height)
         .background(palette.elevated)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(

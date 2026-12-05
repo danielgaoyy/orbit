@@ -168,6 +168,11 @@ struct StageTurnView: View, Equatable {
     var hostDisplayNames: [String: String] = [:]
     let actions: StageTurnActions
 
+    private func reportHostName(sourceHostId: String?) -> String? {
+        guard hostDisplayNames.count > 1 else { return nil }
+        return (sourceHostId ?? selectedHostId).flatMap { hostDisplayNames[$0] }
+    }
+
     static func == (lhs: StageTurnView, rhs: StageTurnView) -> Bool {
         lhs.turn.key == rhs.turn.key
             && lhs.turn.turnIndex == rhs.turn.turnIndex
@@ -350,7 +355,7 @@ struct StageTurnView: View, Equatable {
                                 sourceTitle: resolvedSourceTitle,
                                 event: resolvedEvent,
                                 text: resolvedBody,
-                                hostDisplayNames: hostDisplayNames,
+                                hostName: reportHostName(sourceHostId: resolvedSourceHostId),
                                 actions: actions
                             )
                         } else {
@@ -671,7 +676,7 @@ struct StageTurnView: View, Equatable {
                                     sourceTitle: resolvedSourceTitle,
                                     event: resolvedEvent,
                                     text: resolvedBody,
-                                    hostDisplayNames: hostDisplayNames,
+                                    hostName: reportHostName(sourceHostId: resolvedSourceHostId),
                                     actions: actions
                                 )
                                 PersonalAgentReportDetailDisclosure(
@@ -3507,17 +3512,16 @@ struct PersonalAgentReportHeaderView: View {
     let sourceTitle: String?
     let event: String?
     let text: String
-    let hostDisplayNames: [String: String]
+    let hostName: String?
     let actions: StageTurnActions
 
     @Environment(\.orbitPalette) private var palette
 
     private var label: String {
         let name = sourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = (name?.isEmpty == false) ? name! : (sourceAgentId ?? "Worker")
+        let resolved = name.flatMap { $0.isEmpty ? nil : $0 } ?? sourceAgentId ?? "Worker"
         let base = String(format: OrbitL10n.tr("From \"%@\""), resolved)
-        let targetHost = sourceHostId ?? selectedHostId
-        if hostDisplayNames.count > 1, let hid = targetHost, let hostName = hostDisplayNames[hid], !hostName.isEmpty {
+        if let hostName, !hostName.isEmpty {
             return "\(base) · \(hostName)"
         }
         return base

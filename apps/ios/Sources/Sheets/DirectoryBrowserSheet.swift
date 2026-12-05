@@ -10,7 +10,14 @@ struct DirectoryBrowserSheet: View {
     @State private var filterQuery = ""
     @State private var showHiddenDirectories = false
     @State private var didRequestInitialListing = false
-    @State private var pendingRequestedPath: String? = nil
+    @State private var pendingPathRequest: ManualPathRequest?
+
+    private struct ManualPathRequest: Equatable {
+        let id = UUID()
+        let path: String
+        let scope: OrbitHostRequestScope
+        let baseline: FfiDirectoryListing?
+    }
     @State private var manualPathError: String? = nil
     @State private var activeRequestScope: OrbitHostRequestScope? = nil
     @FocusState private var isPathFieldFocused: Bool
@@ -170,12 +177,7 @@ struct DirectoryBrowserSheet: View {
                         Button {
                             manualPathError = nil
                             store.clearError()
-                            let trimmed = manualPathInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let retryTarget: String? = (!trimmed.isEmpty && trimmed != "~")
-                                ? trimmed
-                                : (currentPath == "~" ? nil : currentPath)
-                            pendingRequestedPath = retryTarget
-                            browseDirectoryScoped(retryTarget)
+                            submitManualPath()
                         } label: {
                             Text(OrbitL10n.tr("Retry"))
                                 .font(OrbitTypography.meta(.semibold))
@@ -243,34 +245,49 @@ struct DirectoryBrowserSheet: View {
                 }
             }
         }
-        .onChange(of: store.directoryBrowserHostId) { _ in
+        .onChange(of: targetHostId) { _ in
             activeRequestScope = store.captureHostScope(hostId: targetHostId)
-            pendingRequestedPath = nil
+            pendingPathRequest = nil
             manualPathError = nil
             filterQuery = ""
             isEditingPath = false
             manualPathInput = initialTargetCwd
             browseDirectoryScoped(initialTargetCwd == "~" ? nil : initialTargetCwd)
         }
-        .onChange(of: listing?.currentPath) { newPath in
-            if let scope = activeRequestScope, !store.isScopeCurrent(scope) {
+        .onChange(of: listing) { snapshot in
+            guard let scope = activeRequestScope, store.isScopeCurrent(scope),
+                  scope.hostId == targetHostId, let snapshot, !snapshot.currentPath.isEmpty else { return }
+
+            if let request = pendingPathRequest {
+                guard request.scope == scope, snapshot != request.baseline else { return }
+                pendingPathRequest = nil
+                if !Self.isRequestedPathSatisfied(requested: request.path, resolved: snapshot.currentPath) {
+                    manualPathError = OrbitL10n.fmt("Directory not found: %@", request.path)
+                    manualPathInput = request.path
+                    isEditingPath = true
+                    return
+                }
+            } else if isEditingPath {
                 return
             }
-            if let path = newPath, !path.isEmpty {
-                if let requested = pendingRequestedPath {
-                    pendingRequestedPath = nil
-                    if !Self.isRequestedPathSatisfied(requested: requested, resolved: path) {
-                        manualPathError = OrbitL10n.fmt("Directory not found: %@", requested)
-                        manualPathInput = requested
-                        isEditingPath = true
-                        return
-                    }
-                }
-                manualPathError = nil
-                manualPathInput = path
-                isEditingPath = false
-            }
+            finishManualPath(snapshot.currentPath)
         }
+        .task(id: pendingPathRequest?.id) {
+            guard let request = pendingPathRequest else { return }
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+            guard pendingPathRequest?.id == request.id else { return }
+            pendingPathRequest = nil
+            guard store.isScopeCurrent(request.scope), targetHostId == request.scope.hostId else { return }
+            manualPathError = OrbitL10n.tr("The host did not confirm this directory. Try again.")
+            isEditingPath = true
+        }
+    }
+
+    private func finishManualPath(_ path: String) {
+        pendingPathRequest = nil
+        manualPathError = nil
+        manualPathInput = path
+        isEditingPath = false
     }
 
     private static func isRequestedPathSatisfied(requested: String, resolved: String) -> Bool {
@@ -309,6 +326,7 @@ struct DirectoryBrowserSheet: View {
     }
 
     private func browseDirectoryScoped(_ path: String?) {
+        pendingPathRequest = nil
         activeRequestScope = store.captureHostScope(hostId: targetHostId)
         store.listRemoteDirectory(path, hostId: targetHostId)
     }
@@ -337,7 +355,7 @@ struct DirectoryBrowserSheet: View {
                     Button {
                         submitManualPath()
                     } label: {
-                        Text(OrbitL10n.tr("Go"))
+                        Text(OrbitL10n.tr(pendingPathRequest == nil ? "Go" : "Waiting…"))
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.onPrimary)
                             .padding(.horizontal, OrbitSpacing.md)
@@ -345,8 +363,10 @@ struct DirectoryBrowserSheet: View {
                             .background(palette.primary, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .disabled(pendingPathRequest != nil)
 
                     Button {
+                        pendingPathRequest = nil
                         isEditingPath = false
                         isPathFieldFocused = false
                         manualPathInput = currentPath
@@ -522,16 +542,28 @@ struct DirectoryBrowserSheet: View {
     }
 
     private func submitManualPath() {
+        guard pendingPathRequest == nil else { return }
         let trimmed = manualPathInput.trimmingCharacters(in: .whitespacesAndNewlines)
         OrbitHaptics.trigger(.selection)
         filterQuery = ""
         manualPathError = nil
-        pendingRequestedPath = (trimmed.isEmpty || trimmed == "~") ? nil : trimmed
-        browseDirectoryScoped(trimmed.isEmpty ? nil : trimmed)
-        isPathFieldFocused = false
-        if pendingRequestedPath == nil {
-            isEditingPath = false
+        guard let scope = store.captureHostScope(hostId: targetHostId) else {
+            manualPathError = OrbitL10n.tr("No host connected")
+            return
         }
+        isPathFieldFocused = false
+
+        activeRequestScope = scope
+        let pathToFetch = trimmed.isEmpty || trimmed == "~" ? nil : trimmed
+        if let pathToFetch, let path = listing?.currentPath,
+           OrbitFormatters.arePathsEquivalent(pathToFetch, path)
+            || (pathToFetch.hasPrefix("/") && (pathToFetch as NSString).standardizingPath == path) {
+            // This path is already confirmed by the listing on screen. Refresh it in the background.
+            finishManualPath(path)
+        } else {
+            pendingPathRequest = ManualPathRequest(path: trimmed, scope: scope, baseline: listing)
+        }
+        store.listRemoteDirectory(pathToFetch, hostId: scope.hostId)
     }
 
     // MARK: - Grouped Folders Section

@@ -21,7 +21,8 @@ struct WorkspacePeerStripView: View {
     }
 
     private var conflictCount: Int {
-        store.activeWorkspaceConflictEvents.count
+        guard let workspace = activeWorkspace else { return 0 }
+        return store.cachedWorkspaceConflictCount(for: workspace.workspaceId, hostId: store.selectedHostId)
     }
 
     private var isCuratedWorkspace: Bool {
@@ -44,7 +45,13 @@ struct WorkspacePeerStripView: View {
         )
     }
 
+    private struct WorkspaceScope: Equatable {
+        let hostId: String?
+        let workspaceId: String?
+    }
+
     var body: some View {
+        let scope = WorkspaceScope(hostId: store.selectedHostId, workspaceId: activeWorkspace?.workspaceId)
         if shouldRenderStrip, let agent = activeAgent {
             VStack(spacing: 0) {
                 if let parentId = agent.parentAgentId, !parentId.isEmpty {
@@ -59,6 +66,10 @@ struct WorkspacePeerStripView: View {
                 OrbitHairline()
             }
             .background(palette.canvas)
+            .task(id: scope) {
+                guard let hostId = scope.hostId, let workspaceId = scope.workspaceId else { return }
+                store.scheduleWorkspaceEventsRefresh(for: workspaceId, hostId: hostId)
+            }
         }
     }
 
@@ -126,7 +137,8 @@ struct WorkspacePeerStripView: View {
     // MARK: - Workspace Switcher + Peer Tabs + Board & +Peer
 
     private func workspaceStripRow(agent: FfiAgentCard) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let conflictCount = conflictCount
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 // 1. Workspace Switcher Pill (Curated title or `待归类`)
                 Button {

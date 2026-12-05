@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private enum ShellPresentedModal: Identifiable, Equatable {
     case destination(OrbitSheetDestination, presentationId: UInt64)
@@ -48,6 +49,11 @@ private enum ShellPresentedModal: Identifiable, Equatable {
     }
 }
 
+private struct ShellStoreSheetRequest: Equatable {
+    let destination: OrbitSheetDestination?
+    let pending: OrbitSheetDestination?
+}
+
 struct AdaptiveWorkspaceShell: View {
     @ObservedObject var store: OrbitIosStore
     @Binding var appearanceRaw: String
@@ -56,27 +62,25 @@ struct AdaptiveWorkspaceShell: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var nextPresentationId: UInt64 = 1
-    @State private var activePresentationId: UInt64 = 0
-    @State private var presentedBottomSheetId: UInt64 = 0
-    @State private var presentedFullScreenId: UInt64 = 0
+    @State private var presentedModal: ShellPresentedModal?
+    @State private var appearedPresentationId: UInt64?
+    @State private var dismissingPresentationId: UInt64?
+    @State private var lastStoreSheetRequest = ShellStoreSheetRequest(destination: nil, pending: nil)
+    @State private var lastSubagentInspectorTarget: OrbitSubagentInspectorTarget?
     @State private var activeBottomSheet: ShellPresentedModal? = nil
     @State private var activeFullScreenModal: ShellPresentedModal? = nil
     @State private var queuedModal: ShellPresentedModal? = nil
 
     @State private var isBriefingRailVisible: Bool = true
-    @State private var isDrawerScrimBlocking: Bool = false
-    @State private var scrimReleaseTask: Task<Void, Never>? = nil
-    @State private var scrimReleaseGeneration: UInt64 = 0
-
-    @State private var renamePrimaryField: String = ""
-    @State private var renameSecondaryField: String = ""
-    @GestureState private var drawerDragTranslation: CGFloat = 0
 
     private var appearanceMode: OrbitAppearanceMode {
         OrbitAppearanceMode.fromStorage(appearanceRaw)
     }
 
     var body: some View {
+        let bottomSheetId = presentedModal?.isFullScreenCover == false ? presentedModal?.presentationId : nil
+        let fullScreenId = presentedModal?.isFullScreenCover == true ? presentedModal?.presentationId : nil
+
         GeometryReader { geo in
             let width = geo.size.width
             let isSplitLayout = UIDevice.current.userInterfaceIdiom == .pad && width >= 700
@@ -96,103 +100,56 @@ struct AdaptiveWorkspaceShell: View {
 
                 toastAndErrorOverlay
             }
-            .overlay(alignment: .bottom) {
-                bottomArchiveUndoOverlay
+            .overlay {
+                if let undo = store.pendingArchiveUndo {
+                    ArchiveUndoPlacement(viewportHeight: geo.size.height) {
+                        bottomArchiveUndoOverlay(undo)
+                    }
+                    .transition(.opacity)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
                 store.updateContainerWidth(width)
-                syncIncomingStoreSheet(store.activeSheet)
+                syncIncomingStoreSheet()
                 syncIncomingSubagentInspector(store.subagentInspectorTarget)
-                scrimReleaseTask?.cancel()
-                scrimReleaseTask = nil
-                scrimReleaseGeneration &+= 1
-                isDrawerScrimBlocking = store.isDrawerOpen
+                syncShellModalPresentationFlag()
             }
             .onChange(of: geo.size.width) { newWidth in
                 store.updateContainerWidth(newWidth)
             }
             .onDisappear {
-                scrimReleaseTask?.cancel()
-                scrimReleaseTask = nil
-                scrimReleaseGeneration &+= 1
-                isDrawerScrimBlocking = store.isDrawerOpen
                 if store.isShellModalPresented {
                     store.isShellModalPresented = false
                 }
             }
         }
         .background(palette.canvas.ignoresSafeArea())
-        .onChange(of: store.activeSheet) { newDestination in
-            syncIncomingStoreSheet(newDestination)
+        .onChange(of: storeSheetRequest) { _ in
+            syncIncomingStoreSheet()
         }
-        .onChange(of: store.subagentInspectorTarget) { newTarget in
-            syncIncomingSubagentInspector(newTarget)
+        .onChange(of: store.subagentInspectorTarget) { _ in
+            syncIncomingSubagentInspector(store.subagentInspectorTarget)
         }
-        .sheet(item: $activeBottomSheet, onDismiss: {
-            let closedId = presentedBottomSheetId
-            presentedBottomSheetId = 0
-            handleModalDismissed(closedPresentationId: closedId)
+        .sheet(item: modalBinding(isFullScreen: false, presentationId: bottomSheetId), onDismiss: {
+            handleModalDismissed(closedPresentationId: bottomSheetId)
         }) { modal in
             modalContent(for: modal)
                 .environment(\.orbitPalette, palette)
                 .preferredColorScheme(appearanceMode.preferredColorScheme)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
-                .onAppear {
-                    presentedBottomSheetId = modal.presentationId
-                }
+                .onAppear { modalDidAppear(modal) }
         }
-        .fullScreenCover(item: $activeFullScreenModal, onDismiss: {
-            let closedId = presentedFullScreenId
-            presentedFullScreenId = 0
-            handleModalDismissed(closedPresentationId: closedId)
+        .fullScreenCover(item: modalBinding(isFullScreen: true, presentationId: fullScreenId), onDismiss: {
+            handleModalDismissed(closedPresentationId: fullScreenId)
         }) { modal in
             modalContent(for: modal)
                 .environment(\.orbitPalette, palette)
                 .preferredColorScheme(appearanceMode.preferredColorScheme)
-                .onAppear {
-                    presentedFullScreenId = modal.presentationId
-                }
+                .onAppear { modalDidAppear(modal) }
         }
-        .onChange(of: store.renameTarget) { target in
-            if target != nil {
-                if store.activeSheet != nil {
-                    store.activeSheet = nil
-                }
-                if store.subagentInspectorTarget != nil {
-                    store.subagentInspectorTarget = nil
-                }
-                if activeBottomSheet != nil {
-                    activeBottomSheet = nil
-                }
-                if activeFullScreenModal != nil {
-                    activeFullScreenModal = nil
-                }
-                queuedModal = nil
-                syncShellModalPresentationFlag()
-            }
-            switch target {
-            case let .agent(_, _, currentTitle, currentHandle):
-                renamePrimaryField = currentTitle
-                renameSecondaryField = currentHandle ?? ""
-            case let .workspace(_, _, currentTitle):
-                renamePrimaryField = currentTitle
-                renameSecondaryField = ""
-            case let .project(_, currentName):
-                renamePrimaryField = currentName
-                renameSecondaryField = ""
-            case nil:
-                break
-            }
-        }
-        .modifier(OrbitRenameAlertModifier(
-            store: store,
-            title: renameAlertTitle,
-            primaryField: $renamePrimaryField,
-            secondaryField: $renameSecondaryField,
-            onCommit: { commitRename() }
-        ))
+        .modifier(renameAlert(isEnabled: presentedModal == nil && queuedModal == nil))
     }
 
     // MARK: - Serialized Single-Modal Router (H-34, H-36, H-48, H-51)
@@ -203,35 +160,71 @@ struct AdaptiveWorkspaceShell: View {
         return id
     }
 
+    private var storeSheetRequest: ShellStoreSheetRequest {
+        ShellStoreSheetRequest(destination: store.activeSheet, pending: store.pendingSheetDestination)
+    }
+
     private func syncShellModalPresentationFlag() {
-        let presented = activeBottomSheet != nil || activeFullScreenModal != nil || queuedModal != nil
+        let presented = presentedModal != nil || queuedModal != nil
         if store.isShellModalPresented != presented {
             store.isShellModalPresented = presented
         }
     }
 
+    private func modalBinding(isFullScreen: Bool, presentationId: UInt64?) -> Binding<ShellPresentedModal?> {
+        Binding(
+            get: { isFullScreen ? activeFullScreenModal : activeBottomSheet },
+            set: { modal in
+                guard modal == nil, let presentationId, presentedModal?.presentationId == presentationId else { return }
+                dismissingPresentationId = presentationId
+                if let presentedModal { clearPresentationBinding(for: presentedModal) }
+            }
+        )
+    }
+
+    private func modalDidAppear(_ modal: ShellPresentedModal) {
+        guard presentedModal?.presentationId == modal.presentationId else { return }
+        appearedPresentationId = modal.presentationId
+        if dismissingPresentationId == modal.presentationId {
+            DispatchQueue.main.async {
+                guard dismissingPresentationId == modal.presentationId else { return }
+                clearPresentationBinding(for: modal)
+            }
+        }
+    }
+
+    private func beginDismissal() {
+        guard dismissingPresentationId == nil, let modal = presentedModal else { return }
+        dismissingPresentationId = modal.presentationId
+        // If SwiftUI has not mounted the presentation yet, clearing the item now can
+        // prevent both the presentation and its onDismiss callback.
+        if appearedPresentationId == modal.presentationId {
+            clearPresentationBinding(for: modal)
+        }
+    }
+
+    private func clearPresentationBinding(for modal: ShellPresentedModal) {
+        if modal.isFullScreenCover {
+            activeFullScreenModal = nil
+        } else {
+            activeBottomSheet = nil
+        }
+    }
+
     private func routeModal(_ modal: ShellPresentedModal) {
-        activePresentationId = modal.presentationId
-        if activeBottomSheet == nil && activeFullScreenModal == nil {
+        if presentedModal == nil && dismissingPresentationId == nil {
             presentImmediately(modal)
         } else {
             queuedModal = modal
-            if activeBottomSheet != nil {
-                activeBottomSheet = nil
-            }
-            if activeFullScreenModal != nil {
-                activeFullScreenModal = nil
-            }
-            syncShellModalPresentationFlag()
+            beginDismissal()
         }
     }
 
     private func presentImmediately(_ modal: ShellPresentedModal) {
+        presentedModal = modal
         if modal.isFullScreenCover {
-            presentedFullScreenId = modal.presentationId
             activeFullScreenModal = modal
         } else {
-            presentedBottomSheetId = modal.presentationId
             activeBottomSheet = modal
         }
         syncShellModalPresentationFlag()
@@ -258,94 +251,82 @@ struct AdaptiveWorkspaceShell: View {
                 store.subagentInspectorTarget = nil
             }
         }
+        lastStoreSheetRequest = storeSheetRequest
+        lastSubagentInspectorTarget = store.subagentInspectorTarget
     }
 
-    private func syncIncomingStoreSheet(_ destination: OrbitSheetDestination?) {
-        if let dest = destination {
-            if activeBottomSheet?.storeDestination == dest || activeFullScreenModal?.storeDestination == dest {
+    private func syncIncomingStoreSheet() {
+        let request = storeSheetRequest
+        guard request != lastStoreSheetRequest else { return }
+        lastStoreSheetRequest = ShellStoreSheetRequest(destination: request.destination, pending: nil)
+        if request.pending != nil {
+            store.pendingSheetDestination = nil
+        }
+
+        if let dest = request.destination ?? request.pending {
+            if queuedModal?.storeDestination == dest
+                || (dismissingPresentationId == nil && presentedModal?.storeDestination == dest) {
                 return
             }
-            if queuedModal?.storeDestination == dest {
-                return
-            }
-            let pid = allocatePresentationId()
-            routeModal(.destination(dest, presentationId: pid))
+            routeModal(.destination(dest, presentationId: allocatePresentationId()))
         } else {
-            if let pending = store.pendingSheetDestination {
-                store.pendingSheetDestination = nil
-                let pid = allocatePresentationId()
-                routeModal(.destination(pending, presentationId: pid))
-                return
-            }
-            if activeBottomSheet?.storeDestination != nil {
-                activeBottomSheet = nil
-            }
-            if activeFullScreenModal?.storeDestination != nil {
-                activeFullScreenModal = nil
+            if presentedModal?.storeDestination != nil {
+                beginDismissal()
             }
             if queuedModal?.storeDestination != nil {
                 queuedModal = nil
             }
-            syncShellModalPresentationFlag()
         }
     }
 
     private func syncIncomingSubagentInspector(_ target: OrbitSubagentInspectorTarget?) {
+        guard target != lastSubagentInspectorTarget else { return }
+        lastSubagentInspectorTarget = target
         if let target {
-            if activeBottomSheet?.subagentInspectorTarget == target || queuedModal?.subagentInspectorTarget == target {
+            if queuedModal?.subagentInspectorTarget == target
+                || (dismissingPresentationId == nil && presentedModal?.subagentInspectorTarget == target) {
                 return
             }
-            let pid = allocatePresentationId()
-            routeModal(.subagentInspector(target, presentationId: pid))
+            routeModal(.subagentInspector(target, presentationId: allocatePresentationId()))
         } else {
-            if activeBottomSheet?.subagentInspectorTarget != nil {
-                activeBottomSheet = nil
+            if presentedModal?.subagentInspectorTarget != nil {
+                beginDismissal()
             }
             if queuedModal?.subagentInspectorTarget != nil {
                 queuedModal = nil
             }
-            syncShellModalPresentationFlag()
         }
     }
 
-    private func handleModalDismissed(closedPresentationId: UInt64) {
-        if let next = queuedModal {
+    private func handleModalDismissed(closedPresentationId: UInt64?) {
+        guard let closedPresentationId, let closed = presentedModal,
+              closed.presentationId == closedPresentationId else { return }
+        dismissingPresentationId = closedPresentationId
+        clearPresentationBinding(for: closed)
+
+        DispatchQueue.main.async {
+            guard dismissingPresentationId == closedPresentationId else { return }
+            // A request can reach the Store before SwiftUI delivers its onChange.
+            syncIncomingStoreSheet()
+            syncIncomingSubagentInspector(store.subagentInspectorTarget)
+
+            let next = queuedModal
             queuedModal = nil
-            DispatchQueue.main.async {
-                guard activePresentationId == next.presentationId else {
-                    syncShellModalPresentationFlag()
-                    return
-                }
+            presentedModal = nil
+            appearedPresentationId = nil
+            dismissingPresentationId = nil
+            if let next {
                 presentImmediately(next)
-            }
-            return
-        }
-        if let pending = store.pendingSheetDestination {
-            store.pendingSheetDestination = nil
-            let pid = allocatePresentationId()
-            activePresentationId = pid
-            let next = ShellPresentedModal.destination(pending, presentationId: pid)
-            DispatchQueue.main.async {
-                guard activePresentationId == pid else {
-                    syncShellModalPresentationFlag()
-                    return
-                }
-                presentImmediately(next)
-            }
-            return
-        }
-        syncShellModalPresentationFlag()
-        // If no modal is presented or queued, clear any stale subagentInspectorTarget even if
-        // a queued destination sheet was cancelled mid-dismiss (NEW-P2-4).
-        if activeBottomSheet == nil && activeFullScreenModal == nil {
-            if store.subagentInspectorTarget != nil {
-                store.subagentInspectorTarget = nil
-            }
-            // Monotonic presentationId guard: only clear activeSheet when closing the current presentation.
-            if closedPresentationId == 0 || closedPresentationId == activePresentationId {
-                if store.activeSheet != nil {
+            } else {
+                if let destination = closed.storeDestination, store.activeSheet == destination {
                     store.activeSheet = nil
                 }
+                if let target = closed.subagentInspectorTarget, store.subagentInspectorTarget == target {
+                    store.subagentInspectorTarget = nil
+                }
+                lastStoreSheetRequest = storeSheetRequest
+                lastSubagentInspectorTarget = store.subagentInspectorTarget
+                syncShellModalPresentationFlag()
             }
         }
     }
@@ -420,21 +401,15 @@ struct AdaptiveWorkspaceShell: View {
         }
     }
 
-    private var renameAlertTitle: String {
-        switch store.renameTarget {
-        case .agent: return OrbitL10n.tr("Rename Conversation")
-        case .workspace: return OrbitL10n.tr("Rename Workspace")
-        case .project: return OrbitL10n.tr("Rename Project")
-        case nil: return OrbitL10n.tr("Rename")
-        }
+    private func renameAlert(isEnabled: Bool) -> OrbitRenameAlertModifier {
+        OrbitRenameAlertModifier(store: store, isEnabled: isEnabled, onCommit: commitRename)
     }
 
-    private func commitRename() {
-        guard let target = store.renameTarget else { return }
-        let title = renamePrimaryField.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func commitRename(target: OrbitRenameTarget, primaryField: String, secondaryField: String) {
+        let title = primaryField.trimmingCharacters(in: .whitespacesAndNewlines)
         switch target {
         case let .agent(hid, aid, _, _):
-            let handle = renameSecondaryField
+            let handle = secondaryField
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
             store.updateAgentIdentity(
@@ -471,7 +446,6 @@ struct AdaptiveWorkspaceShell: View {
                 store.renameProject(projectId: pid, newName: title)
             }
         }
-        store.renameTarget = nil
     }
 
     // MARK: - iPad Responsive Split Workspace (>= 700pt) + Wide PA Briefing Rail (>= 1024pt)
@@ -490,6 +464,7 @@ struct AdaptiveWorkspaceShell: View {
         return HStack(spacing: 0) {
             if !store.isPadSidebarCollapsed {
                 FleetDrawerView(store: store, isCompactOverlay: false)
+                    .equatable()
                     .frame(width: OrbitSpacing.sidebarWidth)
                     .transition(.move(edge: .leading).combined(with: .opacity))
                 OrbitHairline(axis: .vertical)
@@ -551,74 +526,14 @@ struct AdaptiveWorkspaceShell: View {
 
     // MARK: - iPhone Full-Screen Stage + Interactive Left-Edge Drawer (H-05)
 
-    private func compactDrawerWidth(for availableWidth: CGFloat) -> CGFloat {
-        min(336, max(280, floor(availableWidth * 0.82)))
-    }
-
-    private func compactDrawerProgress(drawerWidth: CGFloat) -> CGFloat {
-        let base: CGFloat = store.isDrawerOpen ? drawerWidth : 0
-        let current = min(drawerWidth, max(0, base + drawerDragTranslation))
-        return current / drawerWidth
-    }
-
-    private func compactDrawerOffset(drawerWidth: CGFloat) -> CGFloat {
-        -drawerWidth * (1.0 - compactDrawerProgress(drawerWidth: drawerWidth))
-    }
-
-    private func updateDrawerScrimBlocking(isOpen: Bool) {
-        scrimReleaseTask?.cancel()
-        scrimReleaseTask = nil
-        scrimReleaseGeneration &+= 1
-        let generation = scrimReleaseGeneration
-
-        if isOpen {
-            isDrawerScrimBlocking = true
-        } else if reduceMotion || UIAccessibility.isReduceMotionEnabled {
-            isDrawerScrimBlocking = false
-        } else {
-            // Keep scrim blocking hits briefly across the close glide so rapid taps
-            // never bleed through onto Stage controls underneath (H-05), while guaranteeing
-            // termination via a generation-guarded cancellable Task.
-            isDrawerScrimBlocking = true
-            scrimReleaseTask = Task { @MainActor in
-                do {
-                    try await Task.sleep(nanoseconds: 280_000_000)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled, scrimReleaseGeneration == generation else { return }
-                scrimReleaseTask = nil
-                if !store.isDrawerOpen {
-                    isDrawerScrimBlocking = false
-                }
-            }
-        }
-    }
-
-    private func releaseDrawerScrimBlockingImmediately() {
-        scrimReleaseTask?.cancel()
-        scrimReleaseTask = nil
-        scrimReleaseGeneration &+= 1
-        if !store.isDrawerOpen {
-            isDrawerScrimBlocking = false
-        }
-    }
-
-    private func closeCompactDrawer() {
-        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-            store.isDrawerOpen = false
-        }
-    }
-
     private func compactDrawerShell(availableWidth: CGFloat) -> some View {
-        let drawerWidth = compactDrawerWidth(for: availableWidth)
-        let progress = compactDrawerProgress(drawerWidth: drawerWidth)
-        let drawerOffset = compactDrawerOffset(drawerWidth: drawerWidth)
-        let stageOffset = drawerWidth * progress
-        let isCloseGlideShieldActive = isDrawerScrimBlocking && scrimReleaseTask != nil
-        let scrimHitBlocking = store.isDrawerOpen || progress > 0.01 || isCloseGlideShieldActive
-
-        return ZStack(alignment: .leading) {
+        let drawerWidth = min(336, max(280, floor(availableWidth * 0.82)))
+        return CompactDrawerTransition(
+            isOpen: $store.isDrawerOpen,
+            drawerWidth: drawerWidth,
+            reduceMotion: reduceMotion,
+            onOpen: { store.composerState.requestBlur() }
+        ) {
             WorkspaceStagePane(
                 store: store,
                 showSidebarButton: true,
@@ -639,115 +554,20 @@ struct AdaptiveWorkspaceShell: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.canvas.ignoresSafeArea())
-            .overlay(alignment: .leading) {
-                if !store.isDrawerOpen && !isCloseGlideShieldActive {
-                    Color.clear
-                        .frame(width: 20)
-                        .padding(.vertical, 64)
-                        .contentShape(Rectangle())
-                        .gesture(edgeOpenGesture)
-                }
-            }
-            .onChange(of: store.isDrawerOpen) { open in
-                if open {
-                    store.composerState.requestBlur()
-                }
-                updateDrawerScrimBlocking(isOpen: open)
-            }
-            .onChange(of: drawerDragTranslation) { translation in
-                if !store.isDrawerOpen && translation == 0 && scrimReleaseTask == nil && isDrawerScrimBlocking {
-                    isDrawerScrimBlocking = false
-                }
-            }
-            .overlay {
-                Color.black
-                    .opacity((palette.isDark ? 0.44 : 0.22) * Double(progress))
+        } drawer: {
+            HStack(spacing: 0) {
+                FleetDrawerView(store: store, isCompactOverlay: true)
+                    .equatable()
+                    .frame(width: drawerWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(palette.drawer.ignoresSafeArea())
+
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 0.5)
                     .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .allowsHitTesting(scrimHitBlocking)
-                    .onTapGesture {
-                        if store.isDrawerOpen {
-                            closeCompactDrawer()
-                        } else {
-                            releaseDrawerScrimBlockingImmediately()
-                        }
-                    }
-                    .gesture(drawerCloseGesture)
             }
-            .offset(x: stageOffset)
-
-            // Warm always-mounted overlay drawer (eliminates cold frame-1 mount hitch)
-            compactDrawerPanel(drawerWidth: drawerWidth)
-                .offset(x: drawerOffset)
-                .opacity((progress > 0.001 || isCloseGlideShieldActive || store.isDrawerOpen) ? 1 : 0)
-                .allowsHitTesting(progress > 0.01)
-                .accessibilityHidden(!store.isDrawerOpen)
         }
-    }
-
-    private func compactDrawerPanel(drawerWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            FleetDrawerView(store: store, isCompactOverlay: true)
-                .frame(width: drawerWidth)
-                .frame(maxHeight: .infinity)
-                .background(palette.drawer.ignoresSafeArea())
-
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(width: 0.5)
-                .ignoresSafeArea()
-        }
-    }
-
-    private var edgeOpenGesture: some Gesture {
-        DragGesture(minimumDistance: 20, coordinateSpace: .global)
-            .updating($drawerDragTranslation) { value, state, _ in
-                let isLeftEdge = value.startLocation.x < 24
-                let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.6
-                if isLeftEdge && isHorizontal && value.translation.width > 0 {
-                    state = value.translation.width
-                }
-            }
-            .onEnded { value in
-                let isLeftEdge = value.startLocation.x < 24
-                let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.6
-                guard isLeftEdge && isHorizontal else { return }
-                let shouldOpen = value.translation.width > 72 || value.predictedEndTranslation.width > 140
-                OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                    store.isDrawerOpen = shouldOpen
-                }
-                if shouldOpen {
-                    OrbitHaptics.trigger(.selection)
-                }
-            }
-    }
-
-    private var drawerCloseGesture: some Gesture {
-        DragGesture(minimumDistance: 16, coordinateSpace: .global)
-            .updating($drawerDragTranslation) { value, state, _ in
-                let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.6
-                if isHorizontal && value.translation.width < 0 {
-                    state = value.translation.width
-                }
-            }
-            .onEnded { value in
-                let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.6
-                guard isHorizontal else {
-                    if !store.isDrawerOpen && scrimReleaseTask == nil {
-                        isDrawerScrimBlocking = false
-                    }
-                    return
-                }
-                let shouldClose = value.translation.width < -64 || value.predictedEndTranslation.width < -130
-                OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                    if shouldClose {
-                        store.isDrawerOpen = false
-                    }
-                }
-                if !store.isDrawerOpen && !shouldClose && scrimReleaseTask == nil {
-                    isDrawerScrimBlocking = false
-                }
-            }
     }
 
     // MARK: - Modal Routing
@@ -786,6 +606,7 @@ struct AdaptiveWorkspaceShell: View {
             WorkspaceBoardSheet(store: store, workspaceId: workspaceId, hostId: hostId)
         case .sessionOverview:
             SessionOverviewSheet(store: store)
+                .modifier(renameAlert(isEnabled: true))
         case .sideQuestion:
             SideQuestionSheet(store: store)
         case let .workspaceFiles(initialPath):
@@ -818,46 +639,41 @@ struct AdaptiveWorkspaceShell: View {
 
     // MARK: - Subtle Toast & Error Banner (Top) + Archive Undo (Bottom Non-Blocking)
 
-    @ViewBuilder
-    private var bottomArchiveUndoOverlay: some View {
-        if let undo = store.pendingArchiveUndo {
-            HStack(spacing: OrbitSpacing.sm) {
-                Image(systemName: "archivebox")
-                    .font(OrbitTypography.iconSmall)
-                    .foregroundStyle(palette.fgSecondary)
-                Text("Archived \"\(undo.title)\"")
-                    .font(OrbitTypography.subhead(.medium))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(1)
-                Button("Undo") {
-                    store.undoPendingArchive()
-                }
-                .font(OrbitTypography.subhead(.semibold))
-                .foregroundStyle(palette.primary)
-                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: 36)
-                .contentShape(Rectangle())
-                Button {
-                    store.dismissArchiveUndo()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(OrbitTypography.iconMicro)
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+    private func bottomArchiveUndoOverlay(_ undo: OrbitPendingArchiveUndo) -> some View {
+        HStack(spacing: OrbitSpacing.sm) {
+            Image(systemName: "archivebox")
+                .font(OrbitTypography.iconSmall)
+                .foregroundStyle(palette.fgSecondary)
+            Text("Archived \"\(undo.title)\"")
+                .font(OrbitTypography.subhead(.medium))
+                .foregroundStyle(palette.fgPrimary)
+                .lineLimit(1)
+            Button("Undo") {
+                store.undoPendingArchive()
             }
-            .padding(.horizontal, OrbitSpacing.md)
-            .padding(.vertical, OrbitSpacing.xs)
-            .orbitGlassSurface(
-                in: Capsule(),
-                fallbackFill: palette.elevated,
-                fallbackBorder: palette.hairline,
-                fallbackShadowOpacity: 0.14
-            )
-            .padding(.bottom, 76)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .font(OrbitTypography.subhead(.semibold))
+            .foregroundStyle(palette.primary)
+            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: 36)
+            .contentShape(Rectangle())
+            Button {
+                store.dismissArchiveUndo()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(OrbitTypography.iconMicro)
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
+        .padding(.horizontal, OrbitSpacing.md)
+        .padding(.vertical, OrbitSpacing.xs)
+        .orbitGlassSurface(
+            in: Capsule(),
+            fallbackFill: palette.elevated,
+            fallbackBorder: palette.hairline,
+            fallbackShadowOpacity: 0.14
+        )
     }
 
     @ViewBuilder
@@ -1264,6 +1080,316 @@ private func workspaceHeaderMoreMenuItems(
                 }
             }
             .tint(nil)
+        }
+    }
+}
+
+@MainActor
+private struct ArchiveUndoPlacement<Banner: View>: View {
+    @ObservedObject private var dockMetrics = OrbitStageDockMetrics.shared
+    let viewportHeight: CGFloat
+    let banner: Banner
+
+    init(viewportHeight: CGFloat, @ViewBuilder banner: () -> Banner) {
+        self.viewportHeight = viewportHeight
+        self.banner = banner()
+    }
+
+    var body: some View {
+        let clearance = max(76, dockMetrics.bottomDockHeight + 12)
+        let placeAtTop = viewportHeight < clearance + 120
+        banner
+            .padding(placeAtTop ? .top : .bottom, placeAtTop ? OrbitSpacing.sm : clearance)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: placeAtTop ? .top : .bottom)
+    }
+}
+
+// The two panes are built by the shell. Interactive translation only invalidates this wrapper.
+@MainActor
+private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
+    @Binding var isOpen: Bool
+    let drawerWidth: CGFloat
+    let reduceMotion: Bool
+    let onOpen: () -> Void
+    let stage: Stage
+    let drawer: Drawer
+
+    @Environment(\.orbitPalette) private var palette
+    @GestureState private var drawerDragTranslation: CGFloat
+    @State private var edgeOpeningTranslation: CGFloat = 0
+    @State private var isDrawerScrimBlocking = false
+    @State private var scrimReleaseTask: Task<Void, Never>?
+    @State private var scrimReleaseGeneration: UInt64 = 0
+
+    init(
+        isOpen: Binding<Bool>,
+        drawerWidth: CGFloat,
+        reduceMotion: Bool,
+        onOpen: @escaping () -> Void,
+        @ViewBuilder stage: () -> Stage,
+        @ViewBuilder drawer: () -> Drawer
+    ) {
+        _isOpen = isOpen
+        self.drawerWidth = drawerWidth
+        self.reduceMotion = reduceMotion
+        self.onOpen = onOpen
+        self.stage = stage()
+        self.drawer = drawer()
+        _drawerDragTranslation = GestureState(
+            wrappedValue: 0,
+            resetTransaction: Transaction(animation: OrbitMotion.resolve(OrbitMotion.drawerSpring, reduceMotion: reduceMotion))
+        )
+    }
+
+    private var progress: CGFloat {
+        let distance = isOpen ? drawerWidth + drawerDragTranslation : edgeOpeningTranslation
+        return min(1, max(0, distance / drawerWidth))
+    }
+
+    var body: some View {
+        let currentProgress = progress
+        let generation = scrimReleaseGeneration
+        return ZStack(alignment: .leading) {
+            stage
+                .overlay {
+                    Rectangle()
+                        .fill(Color.black)
+                        .opacity((palette.isDark ? 0.44 : 0.22) * Double(currentProgress))
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    if isOpen || isDrawerScrimBlocking || currentProgress > 0.01 {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if isOpen { closeDrawer() }
+                            }
+                            .gesture(closeGesture)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .offset(x: drawerWidth * currentProgress)
+
+            drawer
+                .offset(x: drawerWidth * (currentProgress - 1))
+                .opacity(currentProgress > 0 || isDrawerScrimBlocking ? 1 : 0)
+                .allowsHitTesting(isOpen)
+                .accessibilityHidden(!isOpen)
+        }
+        .modifier(CompactDrawerProgressObserver(progress: currentProgress) {
+            releaseScrim(generation: generation)
+        })
+        .animation(OrbitMotion.resolve(OrbitMotion.drawerSpring, reduceMotion: reduceMotion), value: isOpen)
+        .background {
+            DrawerEdgePanBridge(
+                isEnabled: !isOpen && !isDrawerScrimBlocking,
+                onChanged: { edgeOpeningTranslation = $0 },
+                onEnded: finishEdgeOpening
+            )
+            .allowsHitTesting(false)
+        }
+        .onAppear {
+            isDrawerScrimBlocking = isOpen
+        }
+        .onChange(of: isOpen) { open in
+            if open {
+                cancelScrimRelease()
+                isDrawerScrimBlocking = true
+                onOpen()
+            } else if reduceMotion {
+                cancelScrimRelease()
+                isDrawerScrimBlocking = false
+            } else {
+                armScrimRelease()
+            }
+        }
+        .onChange(of: reduceMotion) { reduced in
+            if reduced && !isOpen {
+                cancelScrimRelease()
+                isDrawerScrimBlocking = false
+            }
+        }
+        .onDisappear { cancelScrimRelease() }
+    }
+
+    private func finishEdgeOpening(translation: CGFloat, velocity: CGFloat, cancelled: Bool) {
+        let shouldOpen = !cancelled && (translation > 72 || translation + velocity * 0.18 > 140)
+        if !shouldOpen && edgeOpeningTranslation > 0 && !reduceMotion {
+            isDrawerScrimBlocking = true
+            armScrimRelease()
+        }
+        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+            edgeOpeningTranslation = 0
+            if shouldOpen { isOpen = true }
+        }
+        if shouldOpen { OrbitHaptics.trigger(.selection) }
+    }
+
+    private func closeDrawer() {
+        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+            isOpen = false
+        }
+    }
+
+    private var closeGesture: some Gesture {
+        DragGesture(minimumDistance: 16, coordinateSpace: .global)
+            .updating($drawerDragTranslation) { value, state, _ in
+                guard isOpen else { return }
+                let dx = value.translation.width
+                if dx < 0 && abs(dx) > abs(value.translation.height) * 1.6 {
+                    state = dx
+                }
+            }
+            .onEnded { value in
+                guard isOpen else { return }
+                let dx = value.translation.width
+                guard dx < 0 && abs(dx) > abs(value.translation.height) * 1.6 else { return }
+                if dx < -64 || value.predictedEndTranslation.width < -130 {
+                    closeDrawer()
+                }
+            }
+    }
+
+    private func armScrimRelease() {
+        // The progress observer releases on completion. A no-op or interrupted animation can
+        // skip interpolation, so retain a fallback beyond the spring's settling time.
+        scrimReleaseTask?.cancel()
+        let generation = scrimReleaseGeneration
+        scrimReleaseTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 650_000_000)
+            } catch {
+                return
+            }
+            releaseScrim(generation: generation)
+        }
+    }
+
+    private func releaseScrim(generation: UInt64) {
+        guard !isOpen, edgeOpeningTranslation == 0, generation == scrimReleaseGeneration else { return }
+        cancelScrimRelease()
+        isDrawerScrimBlocking = false
+    }
+
+    private func cancelScrimRelease() {
+        scrimReleaseTask?.cancel()
+        scrimReleaseTask = nil
+        scrimReleaseGeneration &+= 1
+    }
+}
+
+private struct CompactDrawerProgressObserver: AnimatableModifier {
+    var progress: CGFloat
+    let onClosed: () -> Void
+
+    var animatableData: CGFloat {
+        get { progress }
+        set {
+            progress = newValue
+            if newValue == 0 {
+                DispatchQueue.main.async { [onClosed] in onClosed() }
+            }
+        }
+    }
+
+    func body(content: Content) -> some View { content }
+}
+
+// Install the recognizer on the window via a non-interactive probe. No clear view covers Stage.
+private struct DrawerEdgePanBridge: UIViewRepresentable {
+    let isEnabled: Bool
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat, Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> WindowProbe {
+        let view = WindowProbe()
+        view.isUserInteractionEnabled = false
+        let coordinator = context.coordinator
+        coordinator.probe = view
+        view.onWindowChange = { [weak coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: WindowProbe, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onChanged = onChanged
+        coordinator.onEnded = onEnded
+        if coordinator.pan.isEnabled != isEnabled {
+            coordinator.pan.isEnabled = isEnabled
+        }
+    }
+
+    static func dismantleUIView(_ view: WindowProbe, coordinator: Coordinator) {
+        coordinator.attach(to: nil)
+        view.onWindowChange = nil
+    }
+
+    final class WindowProbe: UIView {
+        var onWindowChange: ((UIWindow?) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var probe: WindowProbe?
+        var onChanged: ((CGFloat) -> Void)?
+        var onEnded: ((CGFloat, CGFloat, Bool) -> Void)?
+        lazy var pan: UIPanGestureRecognizer = {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = false
+            return pan
+        }()
+
+        func attach(to window: UIWindow?) {
+            guard pan.view !== window else { return }
+            pan.view?.removeGestureRecognizer(pan)
+            window?.addGestureRecognizer(pan)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let probe, let window = probe.window else { return false }
+            let point = touch.location(in: probe)
+            let windowPoint = touch.location(in: window)
+            return windowPoint.x < 24 && probe.bounds.contains(point)
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            let velocity = pan.velocity(in: pan.view)
+            return velocity.x > abs(velocity.y) * 1.6
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer is UIPanGestureRecognizer
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            let translation = max(0, pan.translation(in: pan.view).x)
+            switch pan.state {
+            case .began, .changed:
+                onChanged?(translation)
+            case .ended:
+                onEnded?(translation, pan.velocity(in: pan.view).x, false)
+            case .cancelled, .failed:
+                onEnded?(translation, 0, true)
+            default:
+                break
+            }
         }
     }
 }
@@ -1882,33 +2008,74 @@ private struct StandaloneGroupButton: View {
 
 private struct OrbitRenameAlertModifier: ViewModifier {
     @ObservedObject var store: OrbitIosStore
-    let title: String
-    @Binding var primaryField: String
-    @Binding var secondaryField: String
-    let onCommit: () -> Void
+    let isEnabled: Bool
+    let onCommit: (OrbitRenameTarget, String, String) -> Void
+
+    @State private var editingTarget: OrbitRenameTarget?
+    @State private var primaryField = ""
+    @State private var secondaryField = ""
+
+    private var requestedTarget: OrbitRenameTarget? {
+        isEnabled ? store.renameTarget : nil
+    }
+
+    private var title: String {
+        switch editingTarget {
+        case .agent: return OrbitL10n.tr("Rename Conversation")
+        case .workspace: return OrbitL10n.tr("Rename Workspace")
+        case .project: return OrbitL10n.tr("Rename Project")
+        case nil: return OrbitL10n.tr("Rename")
+        }
+    }
 
     func body(content: Content) -> some View {
-        content.alert(
-            title,
-            isPresented: Binding(
-                get: { store.renameTarget != nil },
-                set: { if !$0 { store.renameTarget = nil } }
-            )
-        ) {
-            TextField("Title", text: $primaryField)
-            if case .agent = store.renameTarget {
-                TextField("Peer @handle (optional)", text: $secondaryField)
+        content
+            .onAppear { prepareFields(for: requestedTarget) }
+            .onChange(of: requestedTarget, perform: prepareFields)
+            .alert(
+                title,
+                isPresented: Binding(
+                    get: { editingTarget != nil && editingTarget == requestedTarget },
+                    set: { if !$0 { clearRequest() } }
+                )
+            ) {
+                TextField("Title", text: $primaryField)
+                if case .agent = editingTarget {
+                    TextField("Peer @handle (optional)", text: $secondaryField)
+                }
+                Button("Save") {
+                    if let target = editingTarget {
+                        onCommit(target, primaryField, secondaryField)
+                    }
+                    clearRequest()
+                }
+                Button("Cancel", role: .cancel, action: clearRequest)
+            } message: {
+                if case .agent = editingTarget {
+                    Text("Title appears in the sidebar; optional @handle labels peer tabs.")
+                } else {
+                    Text("Enter a new display name.")
+                }
             }
-            Button("Save", action: onCommit)
-            Button("Cancel", role: .cancel) {
-                store.renameTarget = nil
-            }
-        } message: {
-            if case .agent = store.renameTarget {
-                Text("Title appears in the sidebar; optional @handle labels peer tabs.")
-            } else {
-                Text("Enter a new display name.")
-            }
+    }
+
+    private func prepareFields(for target: OrbitRenameTarget?) {
+        switch target {
+        case let .agent(_, _, title, handle):
+            primaryField = title
+            secondaryField = handle ?? ""
+        case let .workspace(_, _, title), let .project(_, title):
+            primaryField = title
+            secondaryField = ""
+        case nil:
+            break
+        }
+        editingTarget = target
+    }
+
+    private func clearRequest() {
+        if let editingTarget, editingTarget == requestedTarget {
+            store.renameTarget = nil
         }
     }
 }

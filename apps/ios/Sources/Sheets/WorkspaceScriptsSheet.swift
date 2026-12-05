@@ -16,6 +16,7 @@ public struct WorkspaceScriptsSheet: View {
     @State private var busyScriptName: String? = nil
     @State private var errorMessage: String? = nil
     @State private var refreshGeneration: UInt64 = 0
+    @State private var toggleRequestId: UUID?
 
     public init(
         store: OrbitIosStore,
@@ -38,7 +39,12 @@ public struct WorkspaceScriptsSheet: View {
     }
 
     private var scripts: [FfiWorkspaceScriptInfo] {
-        store.workspaceScripts(hostId: effectiveHostId, workspaceId: workspaceId)
+        scriptSnapshot ?? []
+    }
+
+    private var scriptSnapshot: [FfiWorkspaceScriptInfo]? {
+        guard let hostId = effectiveHostId else { return nil }
+        return store.hostDetailsByHostId[hostId]?.workspaceScripts?[workspaceId]
     }
 
     private var resolvedWorkspaceTitle: String {
@@ -68,27 +74,26 @@ public struct WorkspaceScriptsSheet: View {
                                 .foregroundStyle(palette.danger)
                                 .lineLimit(3)
                             Spacer()
-                            Button {
-                                errorMessage = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.fgMuted)
+                            Button(OrbitL10n.tr("Refresh")) {
+                                Task { await refreshScripts() }
                             }
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.primary)
                             .buttonStyle(.plain)
+                            .disabled(isLoading)
                         }
                         .padding(OrbitSpacing.md)
                         .background(palette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
-                    if scripts.isEmpty {
+                    if isLoading || (scripts.isEmpty && scriptSnapshot != nil && errorMessage == nil) {
                         VStack(spacing: OrbitSpacing.sm) {
                             if isLoading {
                                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 18)
                                 Text(OrbitL10n.tr("Loading dev scripts…"))
                                     .font(OrbitTypography.subhead(.regular))
                                     .foregroundStyle(palette.fgMuted)
-                            } else {
+                            } else if errorMessage == nil {
                                 Image(systemName: "terminal")
                                     .font(.system(size: 26, weight: .medium))
                                     .foregroundStyle(palette.fgMuted)
@@ -104,7 +109,8 @@ public struct WorkspaceScriptsSheet: View {
                         .padding(OrbitSpacing.xl)
                         .frame(maxWidth: .infinity)
                         .orbitGroupedInsetCard(cornerRadius: 14)
-                    } else {
+                    }
+                    if !scripts.isEmpty {
                         LazyVStack(spacing: OrbitSpacing.sm) {
                             ForEach(scripts, id: \.name) { script in
                                 scriptCard(script)
@@ -138,7 +144,15 @@ public struct WorkspaceScriptsSheet: View {
                 }
             }
             .task(id: "\(effectiveHostId ?? "")::\(workspaceId)::\(store.hostSelectionEpoch)") {
+                toggleRequestId = nil
+                busyScriptName = nil
                 await refreshScripts()
+            }
+            .onDisappear {
+                refreshGeneration &+= 1
+                toggleRequestId = nil
+                busyScriptName = nil
+                isLoading = false
             }
         }
     }
@@ -214,10 +228,14 @@ public struct WorkspaceScriptsSheet: View {
                 } label: {
                     Group {
                         if isBusy {
-                            OrbitSpinnerRingView(
-                                color: script.status == .running ? palette.danger : palette.onPrimary,
-                                size: 12
-                            )
+                            HStack(spacing: OrbitSpacing.xs) {
+                                OrbitSpinnerRingView(
+                                    color: script.status == .running ? palette.danger : palette.onPrimary,
+                                    size: 12
+                                )
+                                Text(OrbitL10n.tr("Queued"))
+                                    .font(OrbitTypography.meta(.semibold))
+                            }
                         } else {
                             Text(script.status == .running ? OrbitL10n.tr("Stop") : OrbitL10n.tr("Start"))
                                 .font(OrbitTypography.meta(.semibold))
@@ -293,10 +311,17 @@ public struct WorkspaceScriptsSheet: View {
     // MARK: - Scoped RPC Actions (H-45, H-47)
 
     private func refreshScripts() async {
-        guard let scope = store.captureHostScope(hostId: hostId) else { return }
+        guard let scope = store.captureHostScope(hostId: effectiveHostId) else {
+            errorMessage = OrbitL10n.tr("No host connected")
+            return
+        }
+        let targetWorkspace = workspaceId
+        let baseline = scriptSnapshot
+        let replyBaseline = store.hostReplySignal.replySeq(for: scope.hostId)
         refreshGeneration &+= 1
         let expectedGen = refreshGeneration
         isLoading = true
+        errorMessage = nil
         defer {
             if expectedGen == refreshGeneration {
                 isLoading = false
@@ -305,53 +330,87 @@ public struct WorkspaceScriptsSheet: View {
 
         let outcome = await store.requestWorkspaceScripts(
             hostId: scope.hostId,
-            workspaceId: workspaceId
+            workspaceId: targetWorkspace
         )
-        guard expectedGen == refreshGeneration, store.isScopeCurrent(scope) else { return }
+        guard !Task.isCancelled, expectedGen == refreshGeneration, store.isScopeCurrent(scope),
+              effectiveHostId == scope.hostId else { return }
 
         switch outcome {
-        case .stale:
-            return
-        case let .failure(err):
-            errorMessage = err
+        case .stale: return
+        case let .failure(error):
+            errorMessage = error
         case .success:
-            errorMessage = nil
-            store.reloadHostDetail(scope.hostId)
+            // The RPC only queues the request. Observe either a changed snapshot or a host reply after dispatch.
+            for attempt in 0..<20 {
+                if let snapshot = scriptSnapshot,
+                   snapshot != baseline || (attempt >= 1 && store.hostReplySignal.replySeq(for: scope.hostId) > replyBaseline) {
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+                guard expectedGen == refreshGeneration, store.isScopeCurrent(scope),
+                      effectiveHostId == scope.hostId else { return }
+            }
+            if let snapshot = scriptSnapshot,
+               snapshot != baseline || store.hostReplySignal.replySeq(for: scope.hostId) > replyBaseline {
+                return
+            }
+            errorMessage = OrbitL10n.tr("The host did not confirm the script list. Pull down to retry.")
         }
     }
 
     private func toggleScript(_ script: FfiWorkspaceScriptInfo) async {
-        guard busyScriptName == nil, let scope = store.captureHostScope(hostId: hostId) else { return }
+        guard busyScriptName == nil, let scope = store.captureHostScope(hostId: effectiveHostId) else { return }
+        let targetWorkspace = workspaceId
         let stopping = (script.status == .running)
+        let requestId = UUID()
+        toggleRequestId = requestId
         busyScriptName = script.name
         errorMessage = nil
         defer {
-            if busyScriptName == script.name {
+            if toggleRequestId == requestId {
+                toggleRequestId = nil
                 busyScriptName = nil
             }
         }
 
-        let outcome: OrbitScopedOutcome<Void> = stopping
-            ? await store.stopWorkspaceScript(hostId: scope.hostId, workspaceId: workspaceId, scriptName: script.name)
-            : await store.startWorkspaceScript(hostId: scope.hostId, workspaceId: workspaceId, scriptName: script.name)
-
-        guard store.isScopeCurrent(scope) else { return }
-
-        switch outcome {
-        case .stale:
-            return
-        case let .failure(err):
-            errorMessage = err
-            OrbitHaptics.trigger(.warning)
-        case .success:
-            OrbitHaptics.trigger(stopping ? .action : .success)
-            store.showToast(
-                stopping
-                    ? OrbitL10n.fmt("Stopped %@", script.name)
-                    : OrbitL10n.fmt("Started %@", script.name)
-            )
-            await refreshScripts()
+        func isCurrent() -> Bool {
+            !Task.isCancelled && toggleRequestId == requestId && store.isScopeCurrent(scope)
+                && effectiveHostId == scope.hostId
         }
+
+        let outcome = stopping
+            ? await store.stopWorkspaceScript(hostId: scope.hostId, workspaceId: targetWorkspace, scriptName: script.name)
+            : await store.startWorkspaceScript(hostId: scope.hostId, workspaceId: targetWorkspace, scriptName: script.name)
+
+        guard isCurrent() else { return }
+        switch outcome {
+        case .stale: return
+        case let .failure(error):
+            errorMessage = error
+            OrbitHaptics.trigger(.warning)
+            return
+        case .success:
+            break
+        }
+
+        let expectedStatus: FfiWorkspaceScriptStatus = stopping ? .stopped : .running
+        for _ in 0..<30 {
+            if let updated = scripts.first(where: { $0.name == script.name }), updated != script {
+                if updated.status == expectedStatus {
+                    OrbitHaptics.trigger(stopping ? .action : .success)
+                    store.showToast(stopping ? OrbitL10n.fmt("Stopped %@", script.name) : OrbitL10n.fmt("Started %@", script.name))
+                    return
+                }
+                if updated.status == .failed {
+                    errorMessage = updated.lastError ?? OrbitL10n.fmt("Script failed: %@", script.name)
+                    OrbitHaptics.trigger(.warning)
+                    return
+                }
+            }
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+            guard isCurrent() else { return }
+        }
+        errorMessage = OrbitL10n.fmt("The action for %@ was queued. The host has not confirmed it.", script.name)
     }
 
     private static func formatStatusSummary(_ script: FfiWorkspaceScriptInfo) -> String {

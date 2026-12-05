@@ -12,6 +12,8 @@ struct QrPairSheet: View {
     @State private var inlineErrorMessage: String?
     @State private var cameraState: QrCameraState = .checking
     @State private var scanGeneration: Int = 0
+    @State private var isImportingLink = false
+    @State private var rejectedScan: String?
     @FocusState private var isUriFieldFocused: Bool
 
     enum QrCameraState: Equatable {
@@ -57,6 +59,12 @@ struct QrPairSheet: View {
                 .background(palette.danger.opacity(0.12))
             }
 
+            if isImportingLink {
+                ProgressView("Importing device link…")
+                    .font(OrbitTypography.meta(.medium))
+                    .padding(.vertical, OrbitSpacing.sm)
+            }
+
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
@@ -81,6 +89,7 @@ struct QrPairSheet: View {
                     }
                     .padding(OrbitSpacing.lg)
                 }
+                .disabled(isImportingLink)
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: isUriFieldFocused) { focused in
                     if focused {
@@ -94,6 +103,7 @@ struct QrPairSheet: View {
             }
         }
         .background(palette.canvas.ignoresSafeArea())
+        .interactiveDismissDisabled(isImportingLink)
         .onAppear {
             inlineErrorMessage = nil
             evaluateCameraAvailability()
@@ -121,7 +131,7 @@ struct QrPairSheet: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(trimmedManualUri.isEmpty)
+        .disabled(trimmedManualUri.isEmpty || isImportingLink)
         .padding(.top, OrbitSpacing.xs)
     }
 
@@ -162,13 +172,50 @@ struct QrPairSheet: View {
             inlineErrorMessage = "Enter a valid orbit://pair or orbit://sync-login URI."
             return
         }
+        submitUri(uri)
+    }
+
+    private func submitUri(_ uri: String, fromCamera: Bool = false) {
+        guard !isImportingLink else { return }
+        store.clearError()
         inlineErrorMessage = nil
-        if store.handleScannedOrPastedUri(uri) {
-            manualUri = ""
-            dismiss()
+        if !fromCamera { manualUri = uri }
+        if uri.lowercased().hasPrefix("orbit://sync-login") {
+            isImportingLink = true
+            isUriFieldFocused = false
+            Task { @MainActor in
+                let result = await store.importCloudSyncDeviceLinkAsync(uri: uri)
+                isImportingLink = false
+                if result.ok {
+                    finishPairing()
+                } else {
+                    showPairingFailure(result.error ?? "Could not import the device link.", uri: uri, fromCamera: fromCamera)
+                }
+            }
+        } else if store.pairHost(uri: uri) {
+            finishPairing()
         } else {
-            inlineErrorMessage = store.lastError ?? "Could not pair with this URI. Check host reachability and secret."
+            showPairingFailure(
+                store.lastError ?? "Could not pair with this URI. Check host reachability and secret.",
+                uri: uri,
+                fromCamera: fromCamera
+            )
         }
+    }
+
+    private func finishPairing() {
+        manualUri = ""
+        detectedClipboardPairUri = nil
+        dismiss()
+    }
+
+    private func showPairingFailure(_ message: String, uri: String, fromCamera: Bool) {
+        inlineErrorMessage = message
+        if fromCamera {
+            rejectedScan = uri
+            if manualUri.isEmpty { manualUri = uri }
+        }
+        scanGeneration &+= 1
     }
 
     // MARK: - Header
@@ -191,6 +238,7 @@ struct QrPairSheet: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isImportingLink)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .frame(height: 52)
@@ -260,10 +308,7 @@ struct QrPairSheet: View {
             }
 
             Button {
-                if store.handleScannedOrPastedUri(uri) {
-                    detectedClipboardPairUri = nil
-                    dismiss()
-                }
+                submitUri(uri)
             } label: {
                 HStack(spacing: OrbitSpacing.xs) {
                     Image(systemName: "link.badge.plus")
@@ -355,12 +400,8 @@ struct QrPairSheet: View {
 
                 case .ready:
                     ZStack {
-                        QrScannerRepresentable(scanGeneration: scanGeneration) { scannedCode in
-                            if store.handleScannedOrPastedUri(scannedCode) {
-                                dismiss()
-                            } else {
-                                scanGeneration &+= 1
-                            }
+                        QrScannerRepresentable(scanGeneration: scanGeneration, rejectedCode: rejectedScan) { scannedCode in
+                            submitUri(scannedCode, fromCamera: true)
                         } onFailure: { reason in
                             cameraState = .unavailable(reason: reason)
                         }
@@ -482,12 +523,14 @@ struct QrPairSheet: View {
 
 private struct QrScannerRepresentable: UIViewControllerRepresentable {
     let scanGeneration: Int
+    let rejectedCode: String?
     let onCodeScanned: (String) -> Void
     let onFailure: (String) -> Void
 
     func makeUIViewController(context: Context) -> QrScannerViewController {
         let controller = QrScannerViewController()
         controller.lastScanGeneration = scanGeneration
+        controller.rejectedCode = rejectedCode
         controller.onCodeScanned = onCodeScanned
         controller.onFailure = onFailure
         return controller
@@ -496,6 +539,7 @@ private struct QrScannerRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: QrScannerViewController, context: Context) {
         uiViewController.onCodeScanned = onCodeScanned
         uiViewController.onFailure = onFailure
+        uiViewController.rejectedCode = rejectedCode
         uiViewController.resumeScanningIfNeeded(generation: scanGeneration)
     }
 }
@@ -503,6 +547,7 @@ private struct QrScannerRepresentable: UIViewControllerRepresentable {
 private final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCodeScanned: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
+    var rejectedCode: String?
     var lastScanGeneration: Int = 0
 
     private let captureSession = AVCaptureSession()
@@ -585,7 +630,8 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
             if let readable = obj as? AVMetadataMachineReadableCodeObject,
                readable.type == .qr,
                let stringValue = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-               stringValue.lowercased().hasPrefix("orbit://") {
+               stringValue.lowercased().hasPrefix("orbit://"),
+               stringValue != rejectedCode {
                 hasDeliveredScan = true
                 sessionQueue.async { [weak self] in
                     self?.captureSession.stopRunning()

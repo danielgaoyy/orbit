@@ -1,9 +1,9 @@
 import SwiftUI
 
 /// Dedicated inline Plan Review Card matching Desktop's `PlanReviewCard` safety contract:
-/// - Renders the proposed plan Markdown in Preview or inline Edit mode
+/// - Previews the proposed plan and edits Markdown in a sheet
 /// - Surfaces plan file path and requested `allowedPrompts`
-/// - Actions: Approve & Build (with execution mode switch), Request Revisions (feedback drawer), Dismiss
+/// - Actions: Approve & Build (with execution mode switch), Request Revisions, Dismiss
 /// - Never included in blind batch approvals.
 struct PlanReviewCardView: View {
     @ObservedObject var store: OrbitIosStore
@@ -11,18 +11,32 @@ struct PlanReviewCardView: View {
     let queuePosition: Int
     let totalQueued: Int
     let isSubmitting: Bool
+    let viewportBudget: CGFloat
+    @Binding var isEditorPresented: Bool
     let onStepQueue: (Int) -> Void
     let onResolvePlan: (PlanApprovalAction, String?, String?, FfiSessionMode?) -> Void
 
     @Environment(\.orbitPalette) private var palette
-    @State private var isEditMode: Bool = false
-    @State private var editedMarkdown: String = ""
-    @State private var isFeedbackOpen: Bool = false
-    @State private var feedbackText: String = ""
+    private enum Editor: String, Identifiable {
+        case markdown
+        case feedback
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .markdown: return OrbitL10n.tr("Edit Plan")
+            case .feedback: return OrbitL10n.tr("Request Revisions")
+            }
+        }
+    }
+
+    @State private var editor: Editor?
+    @State private var editedMarkdown = ""
+    @State private var draft = ""
     @State private var targetMode: FfiSessionMode = .acceptEdits
     @State private var didSelectTargetMode: Bool = false
     @State private var isExpanded: Bool = false
-    @State private var parsedPreviewBlocks: [FfiRichBlock] = []
+    @State private var preview: (text: String, blocks: [FfiRichBlock])?
 
     private var isModified: Bool {
         let orig = plan.planMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,17 +69,19 @@ struct PlanReviewCardView: View {
 
                 Spacer(minLength: 4)
 
-                // Preview / Edit pill toggle
-                HStack(spacing: 2) {
-                    segmentChip(title: OrbitL10n.tr("Preview"), selected: !isEditMode) {
-                        isEditMode = false
-                    }
-                    segmentChip(title: OrbitL10n.tr("Edit"), selected: isEditMode) {
-                        isEditMode = true
-                    }
+                Button {
+                    draft = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
+                    openEditor(.markdown)
+                } label: {
+                    Text(OrbitL10n.tr("Edit"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 28)
+                        .background(palette.subtleFill, in: Capsule())
                 }
-                .padding(2)
-                .background(palette.subtleFill, in: Capsule())
+                .buttonStyle(.plain)
+                .disabled(isSubmitting)
 
                 Button {
                     withAnimation(OrbitMotion.ui) {
@@ -79,6 +95,7 @@ struct PlanReviewCardView: View {
                         .background(palette.subtleFill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? OrbitL10n.tr("Collapse Plan") : OrbitL10n.tr("Expand Plan"))
 
                 if totalQueued > 1 {
                     HStack(spacing: 2) {
@@ -103,46 +120,30 @@ struct PlanReviewCardView: View {
                 }
             }
 
-            // Plan Markdown Body (Preview or Edit)
-            if isEditMode {
-                TextEditor(text: $editedMarkdown)
-                    .font(OrbitTypography.code(.regular))
-                    .foregroundStyle(palette.fgPrimary)
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .frame(height: isExpanded ? 260 : 160)
-                    .background(palette.recessed)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.hairline, lineWidth: 0.5)
-                    )
-            } else {
-                let bodyText = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
-                ScrollView(.vertical, showsIndicators: true) {
-                    RichMarkdownView(
-                        blocks: parsedPreviewBlocks,
-                        fallbackText: bodyText
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(OrbitSpacing.sm + 2)
-                }
-                .task(id: bodyText) {
-                    let markdown = bodyText
-                    let parsed = await Task.detached(priority: .userInitiated) {
-                        parseMarkdownPreview(markdown: markdown, streaming: false)
-                    }.value
-                    guard !Task.isCancelled else { return }
-                    parsedPreviewBlocks = parsed
-                }
-                .frame(maxHeight: isExpanded ? 280 : 170)
-                .background(palette.recessed)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+            let bodyText = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
+            OrbitBoundedDockScroll(
+                maxHeight: min(isExpanded ? 172 : 104, viewportBudget * (isExpanded ? 0.65 : 0.40))
+            ) {
+                RichMarkdownView(
+                    blocks: preview?.text == bodyText ? preview?.blocks ?? [] : [],
+                    fallbackText: bodyText
                 )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(OrbitSpacing.sm + 2)
             }
+            .task(id: bodyText) {
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    parseMarkdownPreview(markdown: bodyText, streaming: false)
+                }.value
+                guard !Task.isCancelled else { return }
+                preview = (bodyText, parsed)
+            }
+            .background(palette.recessed)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+            )
 
             // Requested Allowed Prompts
             if !plan.allowedPrompts.isEmpty {
@@ -165,40 +166,29 @@ struct PlanReviewCardView: View {
                 }
             }
 
-            // Execution Mode Switcher
-            HStack(spacing: OrbitSpacing.xs) {
-                Text(OrbitL10n.tr("Execution Mode"))
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(palette.fgMuted)
-                Spacer(minLength: 4)
-                modePill(.acceptEdits, label: OrbitL10n.tr("Accept Edits"))
-                modePill(.default, label: OrbitL10n.tr("Always Ask"))
-                modePill(.auto, label: OrbitL10n.tr("Auto (Guardian)"))
-            }
-
-            // Optional Feedback Drawer for Request Revisions
-            if isFeedbackOpen {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField(
-                        OrbitL10n.tr("Describe requested changes to this plan…"),
-                        text: $feedbackText,
-                        axis: .vertical
-                    )
-                    .font(OrbitTypography.subhead(.regular))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(2...4)
-                    .padding(8)
-                    .background(palette.recessed)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(palette.borderDefault, lineWidth: 0.5)
-                    )
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: OrbitSpacing.xs) {
+                    Text(OrbitL10n.tr("Execution Mode"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgMuted)
+                    modePill(.acceptEdits, label: OrbitL10n.tr("Accept Edits"))
+                    modePill(.default, label: OrbitL10n.tr("Always Ask"))
+                    modePill(.auto, label: OrbitL10n.tr("Auto (Guardian)"))
+                    Button {
+                        didSelectTargetMode = false
+                    } label: {
+                        Text(OrbitL10n.tr("Restore previous"))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 24)
+                            .background(didSelectTargetMode ? palette.subtleFill : palette.activeRowFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(didSelectTargetMode ? [] : .isSelected)
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            // Action Buttons
             HStack(spacing: OrbitSpacing.sm) {
                 Button {
                     onResolvePlan(.dismiss, nil, nil, nil)
@@ -206,85 +196,41 @@ struct PlanReviewCardView: View {
                     Text(OrbitL10n.tr("Dismiss"))
                         .font(OrbitTypography.subhead(.medium))
                         .foregroundStyle(palette.fgSecondary)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 10)
                         .frame(minHeight: OrbitSpacing.hitTarget)
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
-                if isFeedbackOpen {
-                    HStack(spacing: OrbitSpacing.xs) {
-                        Button {
-                            withAnimation(OrbitMotion.ui) {
-                                isFeedbackOpen = false
-                                feedbackText = ""
-                            }
-                        } label: {
-                            Text(OrbitL10n.tr("Cancel"))
-                                .font(OrbitTypography.subhead(.medium))
-                                .foregroundStyle(palette.fgSecondary)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: OrbitSpacing.hitTarget)
-                                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        let canSend = !feedbackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isModified
-                        Button {
-                            let cleanFb = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            onResolvePlan(
-                                .requestChanges,
-                                isModified ? editedMarkdown : nil,
-                                cleanFb.isEmpty ? nil : cleanFb,
-                                nil
-                            )
-                        } label: {
-                            Text(OrbitL10n.tr("Send Revisions"))
-                                .font(OrbitTypography.subhead(.semibold))
-                                .foregroundStyle(canSend ? palette.onPrimary : palette.fgMuted)
-                                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                                .background(canSend ? palette.primary : palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canSend)
-                    }
-                } else {
-                    Button {
-                        withAnimation(OrbitMotion.ui) {
-                            isFeedbackOpen = true
-                        }
-                    } label: {
-                        Text(OrbitL10n.tr("Request Revisions"))
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        onResolvePlan(
-                            .approveAndBuild,
-                            isModified ? editedMarkdown : nil,
-                            nil,
-                            didSelectTargetMode ? targetMode : nil
-                        )
-                    } label: {
-                        Text(OrbitL10n.tr("Approve & Build"))
-                            .font(OrbitTypography.subhead(.semibold))
-                            .foregroundStyle(palette.onPrimary)
-                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                            .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+                Button {
+                    draft = ""
+                    openEditor(.feedback)
+                } label: {
+                    Text(OrbitL10n.tr("Request Revisions"))
+                        .font(OrbitTypography.subhead(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
+                .buttonStyle(.plain)
+
+                Button {
+                    onResolvePlan(
+                        .approveAndBuild,
+                        isModified ? editedMarkdown : nil,
+                        nil,
+                        didSelectTargetMode ? targetMode : nil
+                    )
+                } label: {
+                    Text(OrbitL10n.tr("Approve & Build"))
+                        .font(OrbitTypography.subhead(.semibold))
+                        .foregroundStyle(palette.onPrimary)
+                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                        .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
+            .multilineTextAlignment(.center)
             .disabled(isSubmitting)
             .opacity(isSubmitting ? 0.6 : 1.0)
         }
@@ -296,32 +242,100 @@ struct PlanReviewCardView: View {
                 .strokeBorder(palette.accentSky.opacity(0.35), lineWidth: 0.75)
         )
         .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.08), radius: 8, y: 2)
-        .onAppear {
-            editedMarkdown = plan.planMarkdown
-            didSelectTargetMode = false
-            targetMode = store.selectedMode == .plan
-                ? store.defaultPermissionMode
-                : OrbitFormatters.normalizePermissionMode(store.selectedMode)
+        .onAppear(perform: resetPlan)
+        .onDisappear {
+            if editor != nil { isEditorPresented = false }
         }
         .onChange(of: plan.requestId) { _ in
-            editedMarkdown = plan.planMarkdown
-            didSelectTargetMode = false
-            isEditMode = false
-            isFeedbackOpen = false
-            feedbackText = ""
+            editor = nil
+            resetPlan()
+        }
+        .sheet(item: $editor, onDismiss: { isEditorPresented = false }) { editor in
+            editorSheet(editor)
+                .environment(\.orbitPalette, palette)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
         }
     }
 
-    private func segmentChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? palette.fgPrimary : palette.fgMuted)
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(selected ? palette.elevated : Color.clear, in: Capsule())
+    private func resetPlan() {
+        editedMarkdown = plan.planMarkdown
+        didSelectTargetMode = false
+        targetMode = store.selectedMode == .plan
+            ? store.defaultPermissionMode
+            : OrbitFormatters.normalizePermissionMode(store.selectedMode)
+        isExpanded = false
+    }
+
+    private func openEditor(_ next: Editor) {
+        isEditorPresented = true
+        editor = next
+    }
+
+    private func editorSheet(_ current: Editor) -> some View {
+        let cleanDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canConfirm = !cleanDraft.isEmpty || (current == .feedback && isModified)
+        return VStack(alignment: .leading, spacing: OrbitSpacing.md) {
+            Text(current.title)
+                .font(OrbitTypography.subhead(.semibold))
+                .foregroundStyle(palette.fgPrimary)
+                .accessibilityAddTraits(.isHeader)
+
+            // TextEditor scrolls within the space left by the keyboard and fixed action bar.
+            TextEditor(text: $draft)
+                .font(current == .markdown ? OrbitTypography.code(.regular) : OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgPrimary)
+                .scrollContentBackground(.hidden)
+                .padding(OrbitSpacing.xs)
+                .frame(maxHeight: .infinity)
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityLabel(current.title)
+                .overlay(alignment: .topLeading) {
+                    if current == .feedback && draft.isEmpty {
+                        Text(OrbitL10n.tr("Describe requested changes to this plan…"))
+                            .font(OrbitTypography.subhead(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .padding(12)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+
+            HStack(spacing: OrbitSpacing.sm) {
+                Button {
+                    editor = nil
+                } label: {
+                    Text(OrbitL10n.tr("Cancel"))
+                        .font(OrbitTypography.subhead(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .background(palette.subtleFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    editor = nil
+                    if current == .markdown {
+                        editedMarkdown = draft
+                    } else {
+                        onResolvePlan(.requestChanges, isModified ? editedMarkdown : nil,
+                                      cleanDraft.isEmpty ? nil : cleanDraft, nil)
+                    }
+                } label: {
+                    Text(current == .markdown ? OrbitL10n.tr("Save") : OrbitL10n.tr("Send Revisions"))
+                        .font(OrbitTypography.subhead(.semibold))
+                        .foregroundStyle(canConfirm ? palette.onPrimary : palette.fgMuted)
+                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                        .background(canConfirm ? palette.primary : palette.subtleFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canConfirm || isSubmitting)
+            }
+            .layoutPriority(1)
         }
-        .buttonStyle(.plain)
+        .padding(OrbitSpacing.lg)
+        .background(palette.canvas.ignoresSafeArea())
     }
 
     private func modePill(_ mode: FfiSessionMode, label: String) -> some View {
@@ -346,15 +360,51 @@ struct PlanReviewCardView: View {
     }
 }
 
+private struct OrbitDockContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// Shrinks to short content while reserving scrolling for content that exceeds the viewport budget.
+struct OrbitBoundedDockScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    private let content: () -> Content
+    @State private var contentHeight: CGFloat?
+
+    init(maxHeight: CGFloat, @ViewBuilder content: @escaping () -> Content) {
+        self.maxHeight = maxHeight
+        self.content = content
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            content()
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(key: OrbitDockContentHeightKey.self, value: geo.size.height)
+                    }
+                }
+        }
+        .onPreferenceChange(OrbitDockContentHeightKey.self) { contentHeight = $0 }
+        .transformPreference(OrbitDockContentHeightKey.self) { $0 = 0 }
+        .scrollDismissesKeyboard(.interactively)
+        .frame(height: max(0, min(maxHeight, contentHeight ?? maxHeight)))
+    }
+}
+
 /// Calm collapsible Session Plan Shelf docked above the composer (matching Desktop `ComposerPlanShelf`).
 struct SessionPlanShelfView: View {
     @ObservedObject var store: OrbitIosStore
+    let viewportCap: CGFloat
     @ObservedObject private var stageState: OrbitStageStreamState
     @Environment(\.orbitPalette) private var palette
     @State private var isExpanded: Bool = false
 
-    init(store: OrbitIosStore) {
+    init(store: OrbitIosStore, viewportCap: CGFloat) {
         self.store = store
+        self.viewportCap = viewportCap
         self._stageState = ObservedObject(wrappedValue: store.stageState)
     }
 
@@ -372,7 +422,8 @@ struct SessionPlanShelfView: View {
 
     private var shouldShowShelf: Bool {
         guard !planSteps.isEmpty else { return false }
-        let hasPendingDecisions = !(stageState.agentStage?.pendingPermissions.isEmpty ?? true)
+        let hasPendingDecisions = stageState.pendingPlanApproval != nil
+            || !(stageState.agentStage?.pendingPermissions.isEmpty ?? true)
             || !(stageState.agentStage?.pendingQuestions.isEmpty ?? true)
         if hasPendingDecisions { return false }
         return completedCount < planSteps.count || store.isActiveAgentTurnBusy
@@ -419,22 +470,24 @@ struct SessionPlanShelfView: View {
 
                 if isExpanded {
                     OrbitHairline()
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(planSteps, id: \.id) { step in
-                            HStack(alignment: .top, spacing: 8) {
-                                stepStatusIcon(step.status)
-                                    .padding(.top, 2)
-                                Text(step.title)
-                                    .font(OrbitTypography.meta(step.status == .inProgress ? .semibold : .regular))
-                                    .foregroundStyle(step.status == .completed ? palette.fgMuted : palette.fgPrimary)
-                                    .strikethrough(step.status == .completed || step.status == .skipped)
-                                    .lineLimit(2)
-                                Spacer(minLength: 0)
+                    OrbitBoundedDockScroll(maxHeight: min(172, viewportCap)) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(planSteps, id: \.id) { step in
+                                HStack(alignment: .top, spacing: 8) {
+                                    stepStatusIcon(step.status)
+                                        .padding(.top, 2)
+                                    Text(step.title)
+                                        .font(OrbitTypography.meta(step.status == .inProgress ? .semibold : .regular))
+                                        .foregroundStyle(step.status == .completed ? palette.fgMuted : palette.fgPrimary)
+                                        .strikethrough(step.status == .completed || step.status == .skipped)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 0)
+                                }
                             }
                         }
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, OrbitSpacing.sm)
                     }
-                    .padding(.horizontal, OrbitSpacing.md)
-                    .padding(.vertical, OrbitSpacing.sm)
                 }
             }
             .background(palette.elevated)

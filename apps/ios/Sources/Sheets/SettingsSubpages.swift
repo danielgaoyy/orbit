@@ -2277,6 +2277,9 @@ struct OrbitSettingsPermissionsGuardianPage: View {
 
     @Environment(\.orbitPalette) private var palette
 
+    @State private var loadedHostId: String?
+    @State private var guardianLoadError: String?
+    @State private var loadGeneration: UInt64 = 0
     @State private var guardianSnapshot: GuardianConfigSnapshotView? = nil
     @State private var rules: [PermissionRuleRecord] = []
     @State private var loading: Bool = false
@@ -2301,6 +2304,9 @@ struct OrbitSettingsPermissionsGuardianPage: View {
                     }
 
                     // 1. Guardian Policy (NO duplicate Default Permission Mode — exclusively in General H-55!)
+                    if let error = guardianLoadError {
+                        OrbitSettingsErrorCard(message: error)
+                    }
                     guardianSection
 
                     // 2. Recent Guardian Audits
@@ -2326,9 +2332,13 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: "\(hostId)::\(rootEpoch)") {
             scopeNonce &+= 1
-            guardianSnapshot = (hostId == store.selectedHostId) ? store.guardianConfigSnapshot : nil
-            rules = (hostId == store.selectedHostId) ? store.permissionRules : []
+            if loadedHostId != hostId {
+                loadedHostId = hostId
+                guardianSnapshot = (hostId == store.selectedHostId) ? store.guardianConfigSnapshot : nil
+                rules = (hostId == store.selectedHostId) ? store.permissionRules : []
+            }
             errorText = nil
+            guardianLoadError = nil
             await loadAll()
         }
         .sheet(isPresented: $isAddRulePresented) {
@@ -2640,29 +2650,42 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         let target = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         let capturedNonce = scopeNonce
+        loadGeneration &+= 1
+        let generation = loadGeneration
         loading = true
         errorText = nil
+        guardianLoadError = nil
         let cwdParam: String? = (target == store.selectedHostId && store.activeCwd != "~") ? store.activeCwd : nil
 
-        let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid -> (GuardianConfigSnapshotView?, [PermissionRuleRecord]) in
-            let guardian = try? core.getGuardianConfig(hostId: hid)
-            let fetchedRules = try core.listPermissionRules(hostId: hid, projectCwd: cwdParam)
+        let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid in
+            let guardian = Result { try core.getGuardianConfig(hostId: hid) }
+            let fetchedRules = Result { try core.listPermissionRules(hostId: hid, projectCwd: cwdParam) }
             return (guardian, fetchedRules)
         }
-        guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
+        guard scopeNonce == capturedNonce, loadGeneration == generation else { return }
         loading = false
+        guard !Task.isCancelled else { return }
         switch outcome {
-        case let .success(pair):
-            guardianSnapshot = pair.0
-            rules = pair.1
-            if target == store.selectedHostId {
-                store.guardianConfigSnapshot = pair.0
-                store.permissionRules = pair.1
+        case let .success((guardian, fetchedRules)):
+            switch guardian {
+            case let .success(snapshot):
+                guardianSnapshot = snapshot
+                if target == store.selectedHostId { store.guardianConfigSnapshot = snapshot }
+            case let .failure(error):
+                guardianLoadError = OrbitL10n.fmt("Could not load Guardian policy: %@", OrbitErrorFormatter.humanize(error))
+            }
+            switch fetchedRules {
+            case let .success(confirmedRules):
+                rules = confirmedRules
+                if target == store.selectedHostId { store.permissionRules = confirmedRules }
+            case let .failure(error):
+                errorText = OrbitErrorFormatter.humanize(error)
             }
         case .stale:
             break
-        case let .failure(msg):
-            errorText = msg
+        case let .failure(error):
+            guardianLoadError = OrbitL10n.fmt("Could not load Guardian policy: %@", error)
+            errorText = error
         }
     }
 

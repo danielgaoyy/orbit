@@ -10124,6 +10124,19 @@ for _ in range(200):
             .expect("r3 ok");
         assert!(r3);
 
+        // Wait until the Python child finishes draining the 320 KiB filler prefix and appends
+        // `PERM_REJECT_P1` to `child_log` before signalling `gate_close_stdin`.
+        for _ in 0..100 {
+            if std::fs::read_to_string(&child_log)
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l == "PERM_REJECT_P1")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
         // Now ask child to close stdin (`os.close(0)`) and stay alive.
         std::fs::write(&gate_close_stdin, "close\n").expect("close gate");
         c.write_stdin_line("WAKE_TO_CLOSE").await.expect("wake");

@@ -635,9 +635,6 @@ internal fun StagePromptBubbleRow(
 }
 
 /**
- * Delegated incoming agent dispatch rendered as a right-aligned prompt bubble with a calm
- * `"From <source>"` provenance pill (`H-12`).
-/**
  * Left-aligned recessed hairline directive card for incoming inter-agent / Personal Agent
  * direct messages (never right-aligned human user bubbles).
  */

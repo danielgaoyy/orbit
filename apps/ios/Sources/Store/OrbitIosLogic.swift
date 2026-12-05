@@ -903,6 +903,11 @@ public enum OrbitComposerLogic {
                         || prev == 0x7B /* '{' */
                 }
                 if !validBoundary {
+                    // A path separator may belong to a mention such as @Sources/App.swift.
+                    if kind == .slash {
+                        idx -= 1
+                        continue
+                    }
                     return nil
                 }
 

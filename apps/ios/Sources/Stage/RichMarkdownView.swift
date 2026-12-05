@@ -36,8 +36,23 @@ final class OrbitStyledTextCache: @unchecked Sendable {
         let layoutDirection: UIUserInterfaceLayoutDirection
     }
 
-    private let textMeasurements: NSCache<NSObject, NSValue> = {
-        let cache = NSCache<NSObject, NSValue>()
+    private final class MeasurementCacheKey: NSObject {
+        let value: MeasurementKey
+
+        init(_ value: MeasurementKey) {
+            self.value = value
+        }
+
+        override var hash: Int { value.hashValue }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? MeasurementCacheKey else { return false }
+            return value == other.value
+        }
+    }
+
+    private let textMeasurements: NSCache<MeasurementCacheKey, NSValue> = {
+        let cache = NSCache<MeasurementCacheKey, NSValue>()
         cache.countLimit = 4096
         cache.totalCostLimit = 8 * 1024 * 1024
         return cache
@@ -140,7 +155,7 @@ final class OrbitStyledTextCache: @unchecked Sendable {
     }
 
     func measuredSize(forKey key: MeasurementKey, build: () -> CGSize) -> CGSize {
-        let nsKey = key as NSObject
+        let nsKey = MeasurementCacheKey(key)
         if let hit = textMeasurements.object(forKey: nsKey) {
             return hit.cgSizeValue
         }

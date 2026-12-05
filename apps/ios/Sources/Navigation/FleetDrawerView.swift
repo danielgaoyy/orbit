@@ -45,7 +45,7 @@ struct FleetDrawerView: View, Equatable {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !chrome.state.hostCount == 0 {
+            if chrome.state.hostCount != 0 {
                 drawerTopBar
                 if trimmedSearchQuery.isEmpty {
                     pinnedTopGlobalNavSection

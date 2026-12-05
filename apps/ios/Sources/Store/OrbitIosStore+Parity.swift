@@ -1125,8 +1125,8 @@ extension OrbitIosStore {
 
 // MARK: - Drawer presentation
 
-public struct OrbitSidebarConversationRow: Equatable {
-    public enum StatusDot: Equatable { case warning, danger, running, unread }
+public struct OrbitSidebarConversationRow: Equatable, Sendable {
+    public enum StatusDot: Equatable, Sendable { case warning, danger, running, unread }
 
     public let conversation: FfiSidebarConversation
     public let modelLabel: String
@@ -1146,7 +1146,7 @@ public struct OrbitSidebarConversationRow: Equatable {
 }
 
 public struct OrbitSidebarDisplayRow: Identifiable, Equatable {
-    public enum Section: String { case attention, pinned, projects, searchConversations, searchProjects, search }
+    public enum Section: String, Sendable { case attention, pinned, projects, searchConversations, searchProjects, search }
     public enum Kind: Equatable {
         case attentionRow(OrbitSidebarConversationRow)
         case sectionHeader(count: Int?)

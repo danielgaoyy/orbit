@@ -161,7 +161,7 @@ public struct HostDaemonUpgradeState: Equatable {
     public var error: String? = nil
 }
 
-public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable {
+public enum OrbitSlashDirective: String, CaseIterable, Identifiable, Equatable, Sendable {
     case plan
     case goal
     case review
@@ -391,7 +391,7 @@ public enum OrbitSidebarThreadFilter: String, CaseIterable, Identifiable, Equata
     }
 }
 
-public enum ComposerContextItem: Identifiable, Equatable, Hashable {
+public enum ComposerContextItem: Identifiable, Equatable, Hashable, Sendable {
     case file(path: String)
     case gitDiff(staged: Bool, label: String)
     case terminalOutput(label: String, content: String)
@@ -477,7 +477,7 @@ public enum ComposerContextItem: Identifiable, Equatable, Hashable {
     }
 }
 
-public struct QuotedDiffSnippet: Identifiable, Equatable, Hashable {
+public struct QuotedDiffSnippet: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let path: String
     public let lineNumber: UInt32?
@@ -493,7 +493,7 @@ public struct QuotedDiffSnippet: Identifiable, Equatable, Hashable {
     }
 }
 
-public struct QueuedPromptItem: Identifiable, Equatable {
+public struct QueuedPromptItem: Identifiable, Equatable, Sendable {
     public let id: String
     public var text: String
     public var slashDirective: OrbitSlashDirective?
@@ -1402,8 +1402,8 @@ public final class OrbitIosStore: ObservableObject {
         ])
         #endif
 
-        coreWriteQueue.async {
-            payload.instance.connectAllHosts()
+        coreWriteQueue.async { [instance = payload.instance] in
+            instance.connectAllHosts()
         }
 
         if let queuedPair = self.pendingLaunchPairUri {

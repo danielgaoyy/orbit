@@ -118,7 +118,7 @@ final class OrbitPerfProbe {
 
     func record(event: String, detail: [String: Any] = [:]) {
         stateLock.lock()
-        guard enabled, let handle = fileHandle else {
+        guard enabled, fileHandle != nil else {
             stateLock.unlock()
             return
         }

@@ -702,6 +702,31 @@ public enum OrbitL10n {
     }
 }
 
+public enum OrbitErrorFormatter {
+    public static func humanize(_ error: Error) -> String {
+        localizeFallback(OrbitErrorFormattingLogic.humanize(error))
+    }
+
+    public static func humanize(_ raw: String) -> String {
+        localizeFallback(OrbitErrorFormattingLogic.humanize(raw))
+    }
+
+    private static func localizeFallback(_ message: String) -> String {
+        switch message {
+        case "An unexpected error occurred.":
+            return OrbitL10n.tr("An unexpected error occurred.")
+        case "Invalid pairing URI. Check the link and try again.":
+            return OrbitL10n.tr("Invalid pairing URI. Check the link and try again.")
+        case "Host unreachable. Check that the Orbit daemon is running and reachable.":
+            return OrbitL10n.tr("Host unreachable. Check that the Orbit daemon is running and reachable.")
+        case "Request timed out. Please check your connection and try again.":
+            return OrbitL10n.tr("Request timed out. Please check your connection and try again.")
+        default:
+            return message
+        }
+    }
+}
+
 public struct OrbitHairline: View {
     @Environment(\.orbitPalette) private var palette
     public var axis: Axis = .horizontal

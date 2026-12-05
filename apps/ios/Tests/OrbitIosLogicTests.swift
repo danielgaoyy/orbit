@@ -118,6 +118,13 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(OrbitPathLogic.compactPath("/var/log/orbit.log"), "/var/log/orbit.log")
     }
 
+    func testCanonicalPathsKeepDifferentHomeDirectoriesSeparate() throws {
+        try checkFalse(OrbitPathLogic.areCanonicalPathsEqual("/home/alice/repo", "/home/bob/repo"))
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("/home/alice/repo/", "/home/alice/repo"))
+        try checkFalse(OrbitPathLogic.areCanonicalPathsEqual("", ""))
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("~", "~"))
+    }
+
     func testPathShortPathRetainsTrailingOrientation() throws {
         try checkEqual(OrbitPathLogic.shortPath("/Users/murphy/go/src/orbit/apps/ios/Sources"), ".../ios/Sources")
         try checkEqual(OrbitPathLogic.shortPath("/Users/murphy/project"), "~/project")
@@ -862,7 +869,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
     func testAuditP1AndP2LogicHelpersAndTerminalScrollbackRingBuffer() throws {
         // 1. Humanized FFI error formatting
         let rawErr = "FfiOrbitError.Core(detail: \"failed to reach ws://192.168.1.5:6868: Connection refused (os error 61)\")"
-        let friendly = OrbitErrorFormatter.humanize(rawErr)
+        let friendly = OrbitErrorFormattingLogic.humanize(rawErr)
         try checkFalse(friendly.contains("FfiOrbitError"), "Raw UniFFI wrapper must be stripped")
         try checkTrue(friendly.lowercased().contains("reach") || friendly.lowercased().contains("offline") || friendly.lowercased().contains("connection"))
 
@@ -1143,6 +1150,16 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkTrue(allocation.decisionBudget + allocation.planShelfBudget <= viewport - composer - veil)
     }
 
+    func testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 240, composerHeight: 144, veilHeight: 36,
+            hasDecisions: true, hasPlanShelf: true
+        )
+        try checkEqual(allocation.decisionBudget, 60)
+        try checkTrue(allocation.decisionBudget + allocation.planShelfBudget <= 60)
+        try checkEqual(allocation.autocompleteBudget, 0)
+    }
+
     func testDockBudgetsAllocateSpaceForPlanShelfAlone() throws {
         let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
             viewportHeight: 320, composerHeight: 96, veilHeight: 12,
@@ -1314,6 +1331,7 @@ enum OrbitLogicCliMain {
         let suite = OrbitIosLogicTests()
         let cases: [(String, () throws -> Void)] = [
             ("testPathNormalizeAndCompactHomePrefixes", suite.testPathNormalizeAndCompactHomePrefixes),
+            ("testCanonicalPathsKeepDifferentHomeDirectoriesSeparate", suite.testCanonicalPathsKeepDifferentHomeDirectoriesSeparate),
             ("testPathShortPathRetainsTrailingOrientation", suite.testPathShortPathRetainsTrailingOrientation),
             ("testPathStripWorkspacePrefixInsideAndOutsideCwd", suite.testPathStripWorkspacePrefixInsideAndOutsideCwd),
             ("testPathShortFileLabelAndResolveWorkspaceFilePath", suite.testPathShortFileLabelAndResolveWorkspaceFilePath),
@@ -1365,6 +1383,7 @@ enum OrbitLogicCliMain {
             ("testModalQueueSuppressesAdjacentDuplicates", suite.testModalQueueSuppressesAdjacentDuplicates),
             ("testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal", suite.testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal),
             ("testDockBudgetsKeepDecisionsScrollableInCompactViewport", suite.testDockBudgetsKeepDecisionsScrollableInCompactViewport),
+            ("testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom", suite.testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom),
             ("testDockBudgetsAllocateSpaceForPlanShelfAlone", suite.testDockBudgetsAllocateSpaceForPlanShelfAlone),
             ("testDockBudgetsAllocateSpaceForDecisionsAlone", suite.testDockBudgetsAllocateSpaceForDecisionsAlone),
             ("testDockBudgetsHandleZeroHeight", suite.testDockBudgetsHandleZeroHeight),

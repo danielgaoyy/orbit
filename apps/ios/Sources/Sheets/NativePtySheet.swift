@@ -209,7 +209,7 @@ struct NativePtySheet: View {
 
     private var matchesStoreTarget: Bool {
         currentHostId == store.selectedHostId
-            && OrbitFormatters.arePathsEquivalent(currentRootCwd, store.activeCwd)
+            && OrbitPathLogic.areCanonicalPathsEqual(currentRootCwd, store.activeCwd)
     }
 
     private func captureTargetScope() -> OrbitHostRequestScope? {
@@ -810,7 +810,7 @@ struct NativePtySheet: View {
                     if matchesStoreTarget {
                         store.ensureTerminalReady(cols: grid.cols, rows: grid.rows)
                     } else if let matching = terminals.first(where: {
-                        OrbitFormatters.arePathsEquivalent($0.cwd, currentRootCwd)
+                        OrbitPathLogic.areCanonicalPathsEqual($0.cwd, currentRootCwd)
                     }) {
                         attachTerminalToActiveSlot(matching.terminalId)
                     } else {

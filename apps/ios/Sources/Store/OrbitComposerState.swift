@@ -644,7 +644,7 @@ extension OrbitIosStore {
     public func submitComposerWithDeliveryBehavior(_ requested: OrbitComposerDeliveryBehavior) {
         guard checkComposerAttachments(attachedContexts) else { return }
         guard let hid = selectedHostId else {
-            activeSheet = .qrPair
+            presentSheetSafely(.qrPair)
             return
         }
 

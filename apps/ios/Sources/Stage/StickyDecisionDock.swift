@@ -478,7 +478,7 @@ struct StickyDecisionDock: View {
                 if activeBackgroundTaskCount > 0 {
                     Button {
                         store.hapticLight()
-                        store.activeSheet = .sessionOverview
+                        store.presentSheetSafely(.sessionOverview)
                     } label: {
                         HStack(spacing: 5) {
                             OrbitSpinnerRingView(color: palette.primary, size: 11)
@@ -501,7 +501,7 @@ struct StickyDecisionDock: View {
                 if activeGoalCount > 0 || armedTimerCount > 0 {
                     Button {
                         store.hapticLight()
-                        store.activeSheet = .automations
+                        store.presentSheetSafely(.automations)
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: activeGoalCount > 0 ? "target" : "timer")

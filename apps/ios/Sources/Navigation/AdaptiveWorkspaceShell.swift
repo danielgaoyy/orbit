@@ -513,19 +513,21 @@ struct AdaptiveWorkspaceShell: View {
 
             if isInspectorOpen {
                 OrbitHairline(axis: .vertical)
-                PadMultiTabInspectorView(store: store)
+                AnyView(PadMultiTabInspectorView(store: store))
                     .frame(width: OrbitSpacing.inspectorWidth)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             } else if showPersistentBriefingRail {
                 OrbitHairline(axis: .vertical)
-                PersonalAgentBriefingRailView(
-                    store: store,
-                    onClose: {
-                        OrbitHaptics.trigger(.selection)
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
-                            isBriefingRailVisible = false
+                AnyView(
+                    PersonalAgentBriefingRailView(
+                        store: store,
+                        onClose: {
+                            OrbitHaptics.trigger(.selection)
+                            OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
+                                isBriefingRailVisible = false
+                            }
                         }
-                    }
+                    )
                 )
                 .frame(width: OrbitSpacing.briefingRailWidth)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -582,20 +584,21 @@ struct AdaptiveWorkspaceShell: View {
 
     // MARK: - Modal Routing
 
-    @ViewBuilder
-    private func modalContent(for modal: ShellPresentedModal) -> some View {
+    private func modalContent(for modal: ShellPresentedModal) -> AnyView {
         switch modal {
         case let .destination(destination, _):
-            sheetContent(for: destination)
+            return sheetContent(for: destination)
         case let .workspaceScripts(hostId, workspaceId, title, _):
-            WorkspaceScriptsSheet(
-                store: store,
-                hostId: hostId,
-                workspaceId: workspaceId,
-                workspaceTitle: title
+            return AnyView(
+                WorkspaceScriptsSheet(
+                    store: store,
+                    hostId: hostId,
+                    workspaceId: workspaceId,
+                    workspaceTitle: title
+                )
             )
         case let .subagentInspector(target, _):
-            SubagentInspectorSheet(store: store, target: target)
+            return AnyView(SubagentInspectorSheet(store: store, target: target))
         }
     }
 
@@ -609,51 +612,54 @@ struct AdaptiveWorkspaceShell: View {
         }
     }
 
-    @ViewBuilder
-    private func sheetContent(for destination: OrbitSheetDestination) -> some View {
+    private func sheetContent(for destination: OrbitSheetDestination) -> AnyView {
         switch destination {
         case let .gitDiff(hostId, rootCwd):
-            GitDiffSheet(store: store, targetHostId: hostId, targetRootCwd: rootCwd)
+            return AnyView(GitDiffSheet(store: store, targetHostId: hostId, targetRootCwd: rootCwd))
         case let .pty(hostId, rootCwd):
-            NativePtySheet(store: store, targetHostId: hostId, targetRootCwd: rootCwd)
+            return AnyView(NativePtySheet(store: store, targetHostId: hostId, targetRootCwd: rootCwd))
         case .qrPair:
-            QrPairSheet(store: store)
+            return AnyView(QrPairSheet(store: store))
         case .directoryBrowser:
-            DirectoryBrowserSheet(store: store)
+            return AnyView(DirectoryBrowserSheet(store: store))
         case .settings:
-            SettingsAndQuotasSheet(store: store, appearanceRaw: $appearanceRaw)
+            return AnyView(SettingsAndQuotasSheet(store: store, appearanceRaw: $appearanceRaw))
         case let .workspaceBoard(workspaceId, hostId):
-            WorkspaceBoardSheet(store: store, workspaceId: workspaceId, hostId: hostId)
+            return AnyView(WorkspaceBoardSheet(store: store, workspaceId: workspaceId, hostId: hostId))
         case .sessionOverview:
-            SessionOverviewSheet(store: store)
-                .modifier(renameAlert(isEnabled: true))
+            return AnyView(
+                SessionOverviewSheet(store: store)
+                    .modifier(renameAlert(isEnabled: true))
+            )
         case .sideQuestion:
-            SideQuestionSheet(store: store)
+            return AnyView(SideQuestionSheet(store: store))
         case let .workspaceFiles(initialPath, hostId, rootCwd):
-            WorkspaceFilesSheet(store: store, initialPath: initialPath, targetHostId: hostId, targetRootCwd: rootCwd)
+            return AnyView(WorkspaceFilesSheet(store: store, initialPath: initialPath, targetHostId: hostId, targetRootCwd: rootCwd))
         case .automations:
-            AutomationsSheet(store: store)
+            return AnyView(AutomationsSheet(store: store))
         case .archivedThreads:
-            ArchivedThreadsSheet(store: store)
+            return AnyView(ArchivedThreadsSheet(store: store))
         case let .spawnPeer(workspaceId, hostId):
-            SpawnPeerSheet(store: store, workspaceId: workspaceId, hostId: hostId)
+            return AnyView(SpawnPeerSheet(store: store, workspaceId: workspaceId, hostId: hostId))
         case let .createWorkspace(hostId, projectRoot, projectName, isGitRepo, moveAgentId):
-            CreateWorkspaceSheet(
-                store: store,
-                hostId: hostId,
-                projectRoot: projectRoot,
-                projectName: projectName,
-                isGitRepo: isGitRepo,
-                moveAgentId: moveAgentId
+            return AnyView(
+                CreateWorkspaceSheet(
+                    store: store,
+                    hostId: hostId,
+                    projectRoot: projectRoot,
+                    projectName: projectName,
+                    isGitRepo: isGitRepo,
+                    moveAgentId: moveAgentId
+                )
             )
         case let .worktreeHandoff(workspaceId):
-            WorktreeHandoffSheet(store: store, workspaceId: workspaceId)
+            return AnyView(WorktreeHandoffSheet(store: store, workspaceId: workspaceId))
         case .globalSearch:
-            GlobalSearchSheet(store: store)
+            return AnyView(GlobalSearchSheet(store: store))
         case .personalRouter:
-            PersonalRouterAndMeshSheet(store: store)
+            return AnyView(PersonalRouterAndMeshSheet(store: store))
         case .transcriptExport:
-            TranscriptExportSheet(store: store)
+            return AnyView(TranscriptExportSheet(store: store))
         }
     }
 
@@ -918,7 +924,7 @@ private struct WorkspaceHeaderTitleTrigger: View {
             .accessibilityLabel("\(ctx.primaryTitle), \(ctx.subtitleText(for: host))")
         } else {
             Button {
-                store.activeSheet = .qrPair
+                store.presentSheetSafely(.qrPair)
             } label: {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Orbit")
@@ -1132,11 +1138,12 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
     let reduceMotion: Bool
     let onOpen: () -> Void
     let stage: Stage
-    let drawer: Drawer
+    let drawer: () -> Drawer
 
     @Environment(\.orbitPalette) private var palette
     @GestureState private var drawerDragTranslation: CGFloat
     @State private var edgeOpeningTranslation: CGFloat = 0
+    @State private var isDrawerMounted = false
     @State private var isDrawerScrimBlocking = false
     @State private var scrimReleaseTask: Task<Void, Never>?
     @State private var scrimReleaseGeneration: UInt64 = 0
@@ -1147,14 +1154,14 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
         reduceMotion: Bool,
         onOpen: @escaping () -> Void,
         @ViewBuilder stage: () -> Stage,
-        @ViewBuilder drawer: () -> Drawer
+        @ViewBuilder drawer: @escaping () -> Drawer
     ) {
         _isOpen = isOpen
         self.drawerWidth = drawerWidth
         self.reduceMotion = reduceMotion
         self.onOpen = onOpen
         self.stage = stage()
-        self.drawer = drawer()
+        self.drawer = drawer
         _drawerDragTranslation = GestureState(
             wrappedValue: 0,
             resetTransaction: Transaction(animation: OrbitMotion.resolve(OrbitMotion.drawerSpring, reduceMotion: reduceMotion))
@@ -1193,11 +1200,13 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
                 }
                 .offset(x: drawerWidth * currentProgress)
 
-            drawer
-                .offset(x: drawerWidth * (currentProgress - 1))
-                .opacity(currentProgress > 0 || isDrawerScrimBlocking ? 1 : 0)
-                .allowsHitTesting(isOpen)
-                .accessibilityHidden(!isOpen)
+            if isDrawerMounted || isOpen || currentProgress > 0 || isDrawerScrimBlocking {
+                drawer()
+                    .offset(x: drawerWidth * (currentProgress - 1))
+                    .opacity(currentProgress > 0 || isDrawerScrimBlocking ? 1 : 0)
+                    .allowsHitTesting(isOpen)
+                    .accessibilityHidden(!isOpen)
+            }
         }
         .modifier(CompactDrawerProgressObserver(progress: currentProgress) {
             releaseScrim(generation: generation)
@@ -1206,16 +1215,21 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
         .background {
             DrawerEdgePanBridge(
                 isEnabled: !isOpen && !isDrawerScrimBlocking,
-                onChanged: { edgeOpeningTranslation = $0 },
+                onChanged: { translation in
+                    if translation > 0 { isDrawerMounted = true }
+                    edgeOpeningTranslation = translation
+                },
                 onEnded: finishEdgeOpening
             )
             .allowsHitTesting(false)
         }
         .onAppear {
+            isDrawerMounted = isDrawerMounted || isOpen
             isDrawerScrimBlocking = isOpen
         }
         .onChange(of: isOpen) { open in
             if open {
+                isDrawerMounted = true
                 cancelScrimRelease()
                 isDrawerScrimBlocking = true
                 onOpen()
@@ -1438,7 +1452,7 @@ private struct WorkspaceStagePane: View {
                 canShowInlineInspector: canShowInlineInspector
             )
             NavigationStack {
-                applyNavigationHeader(StreamStageView(store: store), ctx: ctx)
+                applyNavigationHeader(AnyView(StreamStageView(store: store)), ctx: ctx)
                     .navigationBarTitleDisplayMode(.inline)
                     .animation(nil, value: store.selectedAgentId)
                     .toolbar {
@@ -1479,7 +1493,7 @@ private struct WorkspaceStagePane: View {
                 )
                 .animation(nil, value: store.selectedAgentId)
                 OrbitHairline()
-                StreamStageView(store: store)
+                AnyView(StreamStageView(store: store))
             }
         }
     }
@@ -1680,7 +1694,7 @@ private struct WorkspaceStagePane: View {
                         }
                     } else {
                         Button {
-                            store.activeSheet = .qrPair
+                            store.presentSheetSafely(.qrPair)
                         } label: {
                             Label("Pair Host", systemImage: "qrcode.viewfinder")
                         }

@@ -702,7 +702,9 @@ public final class OrbitIosStore: ObservableObject {
     public let terminalState = OrbitTerminalState()
 
     // Fleet & Host State
-    @Published public private(set) var hosts: [FfiHostCard] = []
+    @Published public private(set) var hosts: [FfiHostCard] = [] {
+        didSet { refreshCachedActiveScheduleCount() }
+    }
     @Published public private(set) var projects: [FfiClientProject] = []
     @Published public private(set) var projectOrder: [String] = []
     @Published public private(set) var totalPendingApprovals: UInt32 = 0
@@ -717,6 +719,8 @@ public final class OrbitIosStore: ObservableObject {
     public private(set) var hostSelectionEpoch: UInt64 = 0
     @Published public private(set) var currentHostDetail: FfiHostDetail?
     @Published public private(set) var hostDetailsByHostId: [String: FfiHostDetail] = [:]
+    @Published public private(set) var cachedActiveScheduleCount = 0
+    private var activeScheduleCountsByHostId: [String: Int] = [:]
     public private(set) var agentStageHostId: String? {
         get { stageState.agentStageHostId }
         set { stageState.setAgentStageHostId(newValue) }
@@ -1600,18 +1604,18 @@ public final class OrbitIosStore: ObservableObject {
         }
         if let detail = detail(forHostId: hid),
            let inspected = detail.gitReposByCwd.first(where: {
-               OrbitFormatters.arePathsEquivalent($0.key, rawTarget)
+               OrbitPathLogic.areCanonicalPathsEqual($0.key, rawTarget)
                    || Self.canonicalizeSymlinkPath($0.key) == canonTarget
            })?.value {
             return inspected.isGitRepo || !inspected.nestedGitRepos.isEmpty
         }
-        if let review = gitReview,
-           (OrbitFormatters.arePathsEquivalent(review.cwd, rawTarget)
+        if let review = gitReview, review.hostId == hid,
+           (OrbitPathLogic.areCanonicalPathsEqual(review.cwd, rawTarget)
             || Self.canonicalizeSymlinkPath(review.cwd) == canonTarget) {
             return review.isGitRepo
         }
         if let repo = detail(forHostId: hid)?.discoveredProjects.first(where: {
-            OrbitFormatters.arePathsEquivalent($0.path, rawTarget)
+            OrbitPathLogic.areCanonicalPathsEqual($0.path, rawTarget)
                 || Self.canonicalizeSymlinkPath($0.path) == canonTarget
         }) {
             return (repo.gitBranch?.isEmpty == false)
@@ -1690,16 +1694,18 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public var activeGitBranch: String? {
-        if let branch = gitReview?.branch, !branch.isEmpty {
+        if let review = gitReview, review.hostId == selectedHostId,
+           OrbitPathLogic.areCanonicalPathsEqual(review.cwd, activeCwd),
+           let branch = review.branch, !branch.isEmpty {
             return branch
         }
         if let repo = currentHostDetail?.discoveredProjects.first(where: {
-            OrbitFormatters.arePathsEquivalent($0.path, activeCwd)
+            OrbitPathLogic.areCanonicalPathsEqual($0.path, activeCwd)
         }), let branch = repo.gitBranch, !branch.isEmpty {
             return branch
         }
         if let ws = currentHostDetail?.workspaces.first(where: {
-            OrbitFormatters.arePathsEquivalent($0.cwd, activeCwd)
+            OrbitPathLogic.areCanonicalPathsEqual($0.cwd, activeCwd)
         }), let branch = ws.gitBranch, !branch.isEmpty {
             return branch
         }
@@ -2330,16 +2336,12 @@ public final class OrbitIosStore: ObservableObject {
 
         if args.contains("-orbitOpenPadDiff") {
             pendingLaunchPadDiff = true
-            if canShowInlineDiffInspector {
-                isPadDiffInspectorVisible = true
-            } else {
-                isPadDiffInspectorVisible = false
-                activeSheet = .gitDiff(hostId: selectedHostId, rootCwd: activeCwd)
+            if containerWidth > 0 {
+                updateContainerWidth(containerWidth)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self = self else { return }
-                self.pendingLaunchPadDiff = false
-                self.openGitDiff()
+                guard let self, !self.pendingLaunchPadDiff else { return }
+                self.refreshGitReview()
             }
         }
 
@@ -2462,11 +2464,11 @@ public final class OrbitIosStore: ObservableObject {
                 case "diff", "gitdiff":
                     self.openGitDiff(preferSheet: true)
                 case "pty", "terminal":
-                    self.activeSheet = .pty(hostId: self.selectedHostId, rootCwd: self.activeCwd)
+                    self.presentSheetSafely(.pty(hostId: self.selectedHostId, rootCwd: self.activeCwd))
                 case "model", "models", "modelpicker":
                     self.isModelPickerPresented = true
                 case "pair", "qr":
-                    self.activeSheet = .qrPair
+                    self.presentSheetSafely(.qrPair)
                 case "directory":
                     self.openDirectoryBrowser()
                 case "files":
@@ -2480,11 +2482,11 @@ public final class OrbitIosStore: ObservableObject {
                 case "sidequestion", "btw":
                     self.openSideQuestion()
                 case "automations", "schedules":
-                    self.activeSheet = .automations
+                    self.presentSheetSafely(.automations)
                 case "archived":
-                    self.activeSheet = .archivedThreads
+                    self.presentSheetSafely(.archivedThreads)
                 case "settings", "quotas":
-                    self.activeSheet = .settings
+                    self.presentSheetSafely(.settings)
                 default:
                     break
                 }
@@ -3431,29 +3433,48 @@ public final class OrbitIosStore: ObservableObject {
         sidebarUpstreamReads += 1
         let nextEpoch = (hostDetailFetchEpochs[hostId] ?? 0) &+ 1
         hostDetailFetchEpochs[hostId] = nextEpoch
+        let previousDetail = hostDetailsByHostId[hostId]
+        let prevCurrent = selectedHostId == hostId ? currentHostDetail : nil
+        let selectionEpoch = hostSelectionEpoch
         coreReadQueue.async { [weak self] in
             let detail = core.hostDetail(hostId: hostId)
+            var previous = previousDetail
+            var previousCurrent = prevCurrent
+            previous?.revision = detail?.revision ?? 0
+            previousCurrent?.revision = detail?.revision ?? 0
+            let didChange = previous != detail
+            let currentDidChange = previousCurrent != detail
+            let activeScheduleCount = detail?.schedules.reduce(0) { count, schedule in
+                count + (schedule.status == .active ? 1 : 0)
+            } ?? 0
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer { self.finishSidebarUpstreamRead() }
                 guard let detail, self.core === core, self.hostDetailFetchEpochs[hostId] == nextEpoch else { return }
-                self.applyReloadedHostDetail(hostId: hostId, detail: detail)
+                // A host switch seeds currentHostDetail from the host cache.
+                let didChangeForSelection = self.hostSelectionEpoch == selectionEpoch ? currentDidChange : didChange
+                self.applyReloadedHostDetail(
+                    hostId: hostId,
+                    detail: detail,
+                    didChange: didChange,
+                    currentDidChange: didChangeForSelection,
+                    activeScheduleCount: activeScheduleCount
+                )
             }
         }
     }
 
-    private func applyReloadedHostDetail(hostId: String, detail: FfiHostDetail) {
+    private func applyReloadedHostDetail(
+        hostId: String, detail: FfiHostDetail, didChange: Bool, currentDidChange: Bool, activeScheduleCount: Int
+    ) {
         #if DEBUG
         OrbitPerfProbe.shared.record(event: "apply_host_detail", detail: [
             "host_id": hostId,
             "agents": detail.agents.count
         ])
         #endif
-        var previous = hostDetailsByHostId[hostId]
-        previous?.revision = detail.revision
-        let didChange = previous != detail
         if didChange {
-            let oldEvents = previous?.workspaceEvents ?? [:]
+            let oldEvents = hostDetailsByHostId[hostId]?.workspaceEvents ?? [:]
             for workspaceId in Set(oldEvents.keys).union(detail.workspaceEvents.keys)
                 where oldEvents[workspaceId] != detail.workspaceEvents[workspaceId] {
                 let key = WorkspaceEventsKey(hostId: hostId, workspaceId: workspaceId)
@@ -3461,6 +3482,10 @@ public final class OrbitIosStore: ObservableObject {
                 workspaceConflictCounts[key] = events.reduce(0) { $0 + ($1.kind == .conflictWarning ? 1 : 0) }
             }
             hostDetailsByHostId[hostId] = detail
+        }
+        if activeScheduleCountsByHostId[hostId] != activeScheduleCount {
+            activeScheduleCountsByHostId[hostId] = activeScheduleCount
+            refreshCachedActiveScheduleCount()
         }
         defer {
             if didChange {
@@ -3505,9 +3530,8 @@ public final class OrbitIosStore: ObservableObject {
         }
 
         if selectedHostId == hostId {
-            var previousCurrent = currentHostDetail
-            previousCurrent?.revision = detail.revision
-            if previousCurrent != detail { currentHostDetail = detail }
+            let previousCurrent = currentHostDetail
+            if currentDidChange { currentHostDetail = detail }
             if (previousCurrent?.activeTerminalId != detail.activeTerminalId
                 || previousCurrent?.activeTerminalSlot != detail.activeTerminalSlot), activeSheet?.isPty == true {
                 terminalState.setTerminalScreen(nil)
@@ -3647,7 +3671,7 @@ public final class OrbitIosStore: ObservableObject {
 
         if (isPadDiffInspectorVisible || activeSheet?.isGitDiff == true),
            (detail.host.connectionState == .onlineDirect || detail.host.connectionState == .onlineRelay),
-           (gitReview == nil || !OrbitFormatters.arePathsEquivalent(gitReview?.cwd ?? "", activeCwd)) {
+           (gitReview == nil || !OrbitPathLogic.areCanonicalPathsEqual(gitReview?.cwd ?? "", activeCwd)) {
             refreshGitReview()
         }
 
@@ -4229,7 +4253,7 @@ public final class OrbitIosStore: ObservableObject {
         }
         isDrawerOpen = false
         if let cwd = cwd, !cwd.isEmpty {
-            let changedCwd = switchedHost || !OrbitFormatters.arePathsEquivalent(activeCwd, cwd)
+            let changedCwd = switchedHost || !OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd)
             updateActiveWorkspaceCwd(cwd)
             if changedCwd, let core {
                 let dims = lastTerminalDimensions
@@ -4755,9 +4779,17 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    private func refreshCachedActiveScheduleCount() {
+        let count = hosts.reduce(0) { $0 + (activeScheduleCountsByHostId[$1.hostId] ?? 0) }
+        if cachedActiveScheduleCount != count { cachedActiveScheduleCount = count }
+    }
+
     private func purgeHostCaches(_ hostId: String) {
         hostDetailFetchEpochs[hostId, default: 0] &+= 1
         hostDetailsByHostId.removeValue(forKey: hostId)
+        if activeScheduleCountsByHostId.removeValue(forKey: hostId) != nil {
+            refreshCachedActiveScheduleCount()
+        }
         pendingHostDetailRefreshIds.remove(hostId)
         openProviderTimelineByHost.removeValue(forKey: hostId)
         dirtyProviderTimelines = dirtyProviderTimelines.filter { $0.hostId != hostId }
@@ -4992,7 +5024,7 @@ public final class OrbitIosStore: ObservableObject {
                 )
                 hapticLight()
             } else {
-                activeSheet = .qrPair
+                presentSheetSafely(.qrPair)
             }
             return
         }
@@ -5106,7 +5138,7 @@ public final class OrbitIosStore: ObservableObject {
                 )
                 hapticLight()
             } else {
-                activeSheet = .qrPair
+                presentSheetSafely(.qrPair)
             }
             return
         }
@@ -5362,7 +5394,7 @@ public final class OrbitIosStore: ObservableObject {
     public func submitComposer() {
         guard checkComposerAttachments(attachedContexts) else { return }
         guard let hid = selectedHostId else {
-            activeSheet = .qrPair
+            presentSheetSafely(.qrPair)
             return
         }
 
@@ -5853,7 +5885,7 @@ public final class OrbitIosStore: ObservableObject {
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
         let stagedModeSnap = gitStagedMode
-        let shouldRefreshGitDiff = gitReview == nil || !OrbitFormatters.arePathsEquivalent(gitReview?.cwd ?? "", cwdSnap)
+        let shouldRefreshGitDiff = gitReview == nil || !OrbitPathLogic.areCanonicalPathsEqual(gitReview?.cwd ?? "", cwdSnap)
         let inputs = buildFfiComposerInputs(contexts: contexts, quotes: quotes)
         let needsGitDiff = explicitDirective == .review
             || OrbitComposerLogic.matchesLeadingSlashCommand(rawInput, command: "/review")
@@ -6293,20 +6325,14 @@ public final class OrbitIosStore: ObservableObject {
         if abs(containerWidth - width) > 0.5 {
             containerWidth = width
         }
-        if canShowInlineDiffInspector {
-            if activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
-                activeSheet = nil
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                    isPadDiffInspectorVisible = true
-                }
-            } else if pendingLaunchPadDiff {
-                pendingLaunchPadDiff = false
+        if pendingLaunchPadDiff {
+            pendingLaunchPadDiff = false
+            openGitDiff()
+        } else if canShowInlineDiffInspector && activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
+            activeSheet = nil
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 isPadDiffInspectorVisible = true
             }
-        } else if pendingLaunchPadDiff && isPadDiffInspectorVisible {
-            pendingLaunchPadDiff = false
-            isPadDiffInspectorVisible = false
-            activeSheet = .gitDiff(hostId: selectedHostId, rootCwd: activeCwd)
         }
     }
 
@@ -6649,11 +6675,11 @@ public final class OrbitIosStore: ObservableObject {
                     if !targetCwd.isEmpty && targetCwd != "~" {
                         if let activeTid = detail.activeTerminalId,
                            let activeTerm = detail.terminals.first(where: { $0.terminalId == activeTid }),
-                           OrbitFormatters.arePathsEquivalent(activeTerm.cwd, targetCwd) {
+                           OrbitPathLogic.areCanonicalPathsEqual(activeTerm.cwd, targetCwd) {
                             return activeTid
                         }
                         return detail.terminals.first(where: {
-                            OrbitFormatters.arePathsEquivalent($0.cwd, targetCwd)
+                            OrbitPathLogic.areCanonicalPathsEqual($0.cwd, targetCwd)
                         })?.terminalId
                     } else {
                         return detail.activeTerminalId ?? detail.terminals.first?.terminalId
@@ -6895,6 +6921,7 @@ public final class OrbitIosStore: ObservableObject {
         projectReorderGeneration &+= 1
         currentHostDetail = nil
         hostDetailsByHostId = [:]
+        activeScheduleCountsByHostId = [:]
         sidebarAppliedQuery = ""
         scheduleSidebarProjection()
         let readQueue = coreReadQueue
@@ -7101,8 +7128,8 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         return groups.first(where: { g in
-            OrbitFormatters.arePathsEquivalent(g.primaryCwd, activeCwd)
-                || g.directories.contains(where: { OrbitFormatters.arePathsEquivalent($0, activeCwd) })
+            OrbitPathLogic.areCanonicalPathsEqual(g.primaryCwd, activeCwd)
+                || g.directories.contains(where: { OrbitPathLogic.areCanonicalPathsEqual($0, activeCwd) })
         })
     }
 
@@ -7115,8 +7142,8 @@ public final class OrbitIosStore: ObservableObject {
         let root = activeProjectRoot
         return detail.workspaces.filter { ws in
             ws.isCurated && (
-                OrbitFormatters.arePathsEquivalent(ws.projectRoot ?? ws.sourceCwd ?? ws.cwd, root)
-                    || OrbitFormatters.arePathsEquivalent(ws.cwd, root)
+                OrbitPathLogic.areCanonicalPathsEqual(ws.projectRoot ?? ws.sourceCwd ?? ws.cwd, root)
+                    || OrbitPathLogic.areCanonicalPathsEqual(ws.cwd, root)
             )
         }
     }
@@ -7193,7 +7220,7 @@ public final class OrbitIosStore: ObservableObject {
         let hid = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
         guard let hid, let map = detail(forHostId: hid)?.workspaceOrganizeStatus else { return nil }
         if let direct = map[root] { return direct }
-        return map.first(where: { OrbitFormatters.arePathsEquivalent($0.key, root) })?.value
+        return map.first(where: { OrbitPathLogic.areCanonicalPathsEqual($0.key, root) })?.value
     }
 
     public func toggleWorkspaceCollapsed(_ workspaceId: String) {
@@ -7367,7 +7394,7 @@ public final class OrbitIosStore: ObservableObject {
                 let fallback = projects.first(where: {
                     $0.hostId == hid && $0.directories.contains(where: { wsCwd.hasPrefix($0) })
                 })?.directories.first ?? "~"
-                if activeCwd.contains("/worktrees/") || OrbitFormatters.arePathsEquivalent(activeCwd, wsCwd) {
+                if activeCwd.contains("/worktrees/") || OrbitPathLogic.areCanonicalPathsEqual(activeCwd, wsCwd) {
                     activeCwd = fallback
                 }
             }
@@ -7588,7 +7615,7 @@ public final class OrbitIosStore: ObservableObject {
     public func gitReposInspection(for path: String) -> FfiGitReposInspection? {
         if let map = currentHostDetail?.gitReposByCwd {
             if let direct = map[path] { return direct }
-            if let matched = map.first(where: { OrbitFormatters.arePathsEquivalent($0.key, path) }) {
+            if let matched = map.first(where: { OrbitPathLogic.areCanonicalPathsEqual($0.key, path) }) {
                 return matched.value
             }
         }
@@ -7812,6 +7839,8 @@ public final class OrbitIosStore: ObservableObject {
         hostId: String? = nil,
         rootCwd: String? = nil
     ) {
+        let previousHost = selectedHostId
+        let previousCwd = OrbitPathLogic.normalizePath(activeCwd)
         let trimmedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedRoot = rootCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let targetHost = trimmedHost, !targetHost.isEmpty, targetHost != selectedHostId {
@@ -7823,9 +7852,16 @@ public final class OrbitIosStore: ObservableObject {
         if let root = trimmedRoot, !root.isEmpty {
             updateActiveWorkspaceCwd(root)
         }
+        let scopeChanged = selectedHostId != previousHost || OrbitPathLogic.normalizePath(activeCwd) != previousCwd
+        if initialPath == nil && (scopeChanged || trimmedRoot != nil) {
+            activeWorkspaceFilePath = nil
+            activeWorkspaceFileLine = nil
+            activeWorkspaceFileEndLine = nil
+        } else {
+            activeWorkspaceFileLine = line
+            activeWorkspaceFileEndLine = endLine ?? line
+        }
         refreshWorkspaceFiles()
-        activeWorkspaceFileLine = line
-        activeWorkspaceFileEndLine = endLine ?? line
         workspaceFileOpenNonce &+= 1
         if let p = initialPath, !p.isEmpty {
             let effectiveRoot = trimmedRoot.flatMap { $0.isEmpty ? nil : $0 } ?? activeCwd
@@ -7860,7 +7896,7 @@ public final class OrbitIosStore: ObservableObject {
         if let hostId, !hostId.isEmpty, selectedHostId != hostId {
             switchSelectedHostAtomicallyForNavigation(hostId, targetCwd: rootCwd)
         }
-        if let rootCwd, !rootCwd.isEmpty, !OrbitFormatters.arePathsEquivalent(activeCwd, rootCwd) {
+        if let rootCwd, !rootCwd.isEmpty, !OrbitPathLogic.areCanonicalPathsEqual(activeCwd, rootCwd) {
             updateActiveWorkspaceCwd(rootCwd)
         }
     }

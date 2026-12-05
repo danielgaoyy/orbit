@@ -630,7 +630,7 @@ struct FleetDrawerView: View, Equatable {
             }
             store.globalSearchQuery = q
             store.performGlobalSearch(query: q)
-            store.activeSheet = .globalSearch
+            store.presentSheetSafely(.globalSearch)
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "text.magnifyingglass")
@@ -887,7 +887,7 @@ struct FleetDrawerView: View, Equatable {
 
             Button {
                 if isCompactOverlay { store.isDrawerOpen = false }
-                store.activeSheet = .spawnPeer(workspaceId: workspace.workspaceId, hostId: project.hostId)
+                store.presentSheetSafely(.spawnPeer(workspaceId: workspace.workspaceId, hostId: project.hostId))
             } label: {
                 Label("Add Workspace Peer", systemImage: "person.badge.plus")
             }
@@ -904,9 +904,8 @@ struct FleetDrawerView: View, Equatable {
                 }
             }
 
-            let otherWorkspaces = project.workspaces.filter {
-                ($0.isCurated || $0.isMultiAgent) && $0.workspaceId != workspace.workspaceId
-            }
+            let otherWorkspaces = (sidebarState.curatedActiveWorkspacesByProjectId[project.id] ?? [])
+                .filter { $0.workspaceId != workspace.workspaceId }
             if !otherWorkspaces.isEmpty {
                 Menu {
                     ForEach(otherWorkspaces) { target in
@@ -1908,6 +1907,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
         .accessibilityIdentifier("orbit.drawer.agent.\(agent.agentId)")
         .contextMenu {
             if !hostId.isEmpty {
+                let workspaces = row.projectId.flatMap { store.sidebarState.curatedActiveWorkspacesByProjectId[$0] } ?? []
                 Button {
                     store.renameTarget = .agent(
                         hostId: hostId,
@@ -1937,7 +1937,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
                 }
 
                 Menu {
-                    ForEach((currentProject?.workspaces ?? []).filter { $0.isCurated || $0.isMultiAgent }) { ws in
+                    ForEach(workspaces) { ws in
                         Button {
                             store.moveAgentToWorkspace(
                                 agentId: agent.agentId,
@@ -1953,13 +1953,13 @@ private struct FleetDrawerConversationRow: View, Equatable {
                     }
                     Button {
                         if isCompactOverlay { store.isDrawerOpen = false }
-                        store.activeSheet = .createWorkspace(
+                        store.presentSheetSafely(.createWorkspace(
                             hostId: hostId,
                             projectRoot: row.effectiveProjectRoot,
                             projectName: row.projectName,
                             isGitRepo: currentProject?.isGitRepo ?? false,
                             moveAgentId: agent.agentId
-                        )
+                        ))
                     } label: {
                         Label("New Workspace…", systemImage: "plus.rectangle.on.folder")
                     }
@@ -2199,9 +2199,7 @@ private final class FleetDrawerChrome: ObservableObject {
             isAutomationsSelected = store.activeSheet == .automations
             hasRouterAgent = store.routerHostCandidates.contains { $0.routerEnabled && $0.activeRouterAgentId != nil }
             pendingApprovals = Int(store.totalPendingApprovals)
-            activeScheduleCount = store.hosts.reduce(0) { total, host in
-                total + (store.detail(forHostId: host.hostId)?.schedules.filter { $0.status == .active }.count ?? 0)
-            }
+            activeScheduleCount = store.cachedActiveScheduleCount
             archivedCount = store.archivedAgentsCount
             sort = store.sidebarProjectSort
             filter = store.sidebarThreadFilter
@@ -2227,6 +2225,7 @@ private final class FleetDrawerChrome: ObservableObject {
             changes(store.$activeSheet),
             changes(store.$routerHostCandidates),
             changes(store.$totalPendingApprovals),
+            changes(store.$cachedActiveScheduleCount),
             changes(store.$hostDetailsByHostId),
             changes(store.$currentHostDetail),
             changes(store.$sidebarProjectSort),

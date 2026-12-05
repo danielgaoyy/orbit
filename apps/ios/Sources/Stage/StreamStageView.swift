@@ -656,19 +656,21 @@ struct StreamStageView: View {
             actions: turnActions
         ))
         .fullScreenCover(item: $imageGalleryPresentation) { presentation in
-            PromptImageGalleryView(
-                presentation: presentation,
-                reader: { hostId, cwd, path in
-                    await turnActions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
-                },
-                onOpenFile: { path in
-                    turnActions.openWorkspaceFiles(initialPath: path, line: nil)
-                },
-                onDismiss: {
-                    imageGalleryPresentation = nil
-                }
+            AnyView(
+                PromptImageGalleryView(
+                    presentation: presentation,
+                    reader: { hostId, cwd, path in
+                        await turnActions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                    },
+                    onOpenFile: { path in
+                        turnActions.openWorkspaceFiles(initialPath: path, line: nil)
+                    },
+                    onDismiss: {
+                        imageGalleryPresentation = nil
+                    }
+                )
+                .environment(\.orbitPalette, palette)
             )
-            .environment(\.orbitPalette, palette)
         }
     }
 
@@ -873,7 +875,7 @@ struct StreamStageView: View {
     @ViewBuilder
     private var stageContent: some View {
         if store.isShowingGlobalOverview && !store.hosts.isEmpty {
-            GlobalOverviewView(store: store)
+            AnyView(GlobalOverviewView(store: store))
         } else if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
             VStack {
                 Spacer()
@@ -1165,7 +1167,7 @@ struct StreamStageView: View {
 
                 Button {
                     store.hapticLight()
-                    store.activeSheet = .qrPair
+                    store.presentSheetSafely(.qrPair)
                 } label: {
                     HStack(spacing: OrbitSpacing.sm) {
                         Image(systemName: "qrcode.viewfinder")
@@ -1190,7 +1192,7 @@ struct StreamStageView: View {
                         if let uri = store.readPairingUriFromClipboard() {
                             _ = store.pairHost(uri: uri)
                         } else {
-                            store.activeSheet = .qrPair
+                            store.presentSheetSafely(.qrPair)
                         }
                     } label: {
                         HStack(spacing: OrbitSpacing.xs) {
@@ -1217,7 +1219,7 @@ struct StreamStageView: View {
 
     private var activeProjectLabel: String {
         if let matched = store.launchpadProjects.first(where: {
-            OrbitFormatters.arePathsEquivalent($0.path, store.activeCwd)
+            OrbitPathLogic.areCanonicalPathsEqual($0.path, store.activeCwd)
         }) {
             return matched.name
         }
@@ -1235,7 +1237,7 @@ struct StreamStageView: View {
 
     private var activeLaunchpadProject: FfiLaunchpadProject? {
         store.launchpadProjects.first(where: {
-            OrbitFormatters.arePathsEquivalent($0.path, store.activeCwd)
+            OrbitPathLogic.areCanonicalPathsEqual($0.path, store.activeCwd)
         })
     }
 
@@ -1637,7 +1639,7 @@ struct StreamStageView: View {
                     .padding(.vertical, 12)
             } else {
                 ForEach(filteredLaunchpadProjects) { proj in
-                    let isSelected = OrbitFormatters.arePathsEquivalent(proj.path, store.activeCwd)
+                    let isSelected = OrbitPathLogic.areCanonicalPathsEqual(proj.path, store.activeCwd)
                     let subtitle = isPathProjectQuery ? compactParentDir(for: proj.path) : proj.branch
                     OrbitPopoverOptionRow(
                         title: proj.name,
@@ -1732,7 +1734,7 @@ struct StreamStageView: View {
 
                     ForEach(nestedRepos) { repo in
                         let isSelected = store.draftUseWorktree
-                            && OrbitFormatters.arePathsEquivalent(store.draftWorktreeRepoPath ?? "", repo.path)
+                            && OrbitPathLogic.areCanonicalPathsEqual(store.draftWorktreeRepoPath ?? "", repo.path)
                         OrbitPopoverOptionRow(
                             title: repo.name,
                             subtitle: repo.gitBranch ?? repo.relativePath,

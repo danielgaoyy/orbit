@@ -90,7 +90,7 @@ struct DirectoryBrowserSheet: View {
         guard let hostId = targetHostId else { return nil }
         return store.projects.first { proj in
             proj.hostId == hostId
-                && proj.directories.contains { OrbitFormatters.arePathsEquivalent($0, currentPath) }
+                && proj.directories.contains { OrbitPathLogic.areCanonicalPathsEqual($0, currentPath) }
         }
     }
 
@@ -263,7 +263,7 @@ struct DirectoryBrowserSheet: View {
         if normReq.isEmpty || normReq == "~" || normReq == "~/" {
             return true
         }
-        if OrbitFormatters.arePathsEquivalent(normReq, normResp) {
+        if OrbitPathLogic.areCanonicalPathsEqual(normReq, normResp) {
             return true
         }
         let cleanReq = normReq.hasSuffix("/") && normReq.count > 1 ? String(normReq.dropLast()) : normReq
@@ -279,7 +279,7 @@ struct DirectoryBrowserSheet: View {
         }
         if cleanReq.hasPrefix("/") {
             let standardizedReq = (cleanReq as NSString).standardizingPath
-            if standardizedReq == cleanResp || OrbitFormatters.arePathsEquivalent(standardizedReq, cleanResp) {
+            if standardizedReq == cleanResp || OrbitPathLogic.areCanonicalPathsEqual(standardizedReq, cleanResp) {
                 return true
             }
         }
@@ -657,7 +657,7 @@ struct DirectoryBrowserSheet: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(filteredRepos.enumerated()), id: \.element.path) { idx, repo in
-                    let isCurrent = OrbitFormatters.arePathsEquivalent(repo.path, currentPath)
+                    let isCurrent = OrbitPathLogic.areCanonicalPathsEqual(repo.path, currentPath)
                     Button {
                         OrbitHaptics.trigger(.selection)
                         store.startNewSessionDraft(cwd: repo.path, hostId: targetHostId)

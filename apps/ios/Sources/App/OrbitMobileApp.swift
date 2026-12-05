@@ -72,10 +72,16 @@ private struct OrbitThemedRootContainer: View {
     }
 
     var body: some View {
-        AdaptiveWorkspaceShell(
-            store: store,
-            appearanceRaw: $appearanceRaw
-        )
+        Group {
+            if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+                ZStack {
+                    resolvedPalette.canvas.ignoresSafeArea()
+                    OrbitSpinnerRingView(color: resolvedPalette.primary, size: 22)
+                }
+            } else {
+                AnyView(AdaptiveWorkspaceShell(store: store, appearanceRaw: $appearanceRaw))
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(resolvedPalette.canvas.ignoresSafeArea())
         .environment(\.orbitPalette, resolvedPalette)

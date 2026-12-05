@@ -140,7 +140,7 @@ struct WorkspaceFilesPanel: View {
 
     private var matchesStoreTarget: Bool {
         effectiveHostId == store.selectedHostId
-            && OrbitFormatters.arePathsEquivalent(effectiveCwd, store.activeCwd)
+            && OrbitPathLogic.areCanonicalPathsEqual(effectiveCwd, store.activeCwd)
     }
 
     private var workspacePaths: [String] {
@@ -315,7 +315,7 @@ struct WorkspaceFilesPanel: View {
     private var dirtyPaths: Set<String> {
         guard let review = store.gitReview,
               review.hostId == effectiveHostId,
-              OrbitFormatters.arePathsEquivalent(review.cwd, effectiveCwd) else {
+              OrbitPathLogic.areCanonicalPathsEqual(review.cwd, effectiveCwd) else {
             return []
         }
         return Set(review.changedFiles.map(\.path))
@@ -351,8 +351,10 @@ struct WorkspaceFilesPanel: View {
                 )
                 triggerFreshOpen(path: path, preferSourceForLineTarget: activeFocusStartLine != nil)
             } else if let path = activePreviewPath {
-                activeFocusStartLine = store.activeWorkspaceFileLine
-                activeFocusEndLine = store.activeWorkspaceFileEndLine ?? activeFocusStartLine
+                if !usesScopedPreview {
+                    activeFocusStartLine = store.activeWorkspaceFileLine
+                    activeFocusEndLine = store.activeWorkspaceFileEndLine ?? activeFocusStartLine
+                }
                 triggerFreshOpen(path: path, preferSourceForLineTarget: activeFocusStartLine != nil)
             }
         }

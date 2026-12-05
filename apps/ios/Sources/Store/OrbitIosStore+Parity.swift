@@ -1139,7 +1139,7 @@ extension OrbitIosStore {
             composerText = prompt
             submitComposer()
         } else {
-            activeSheet = .qrPair
+            presentSheetSafely(.qrPair)
         }
     }
 }
@@ -1227,6 +1227,7 @@ struct OrbitSidebarProjectionSnapshot: Equatable, Sendable {
     var rows: [OrbitSidebarDisplayRow] = []
     var projectsById: [String: FfiSidebarProjectGroup] = [:]
     var projectWorkspacesByProjectId: [String: OrbitProjectWorkspaceSplit] = [:]
+    var curatedActiveWorkspacesByProjectId: [String: [FfiSidebarWorkspaceGroup]] = [:]
     var projectsWithCuratedWorkspaces: Set<String> = []
     var workspacesByKey: [String: FfiSidebarWorkspaceGroup] = [:]
     var workspaceStatusByKey: [String: OrbitSidebarHeaderStatus] = [:]
@@ -1239,6 +1240,9 @@ public final class OrbitSidebarState: ObservableObject {
     public var rows: [OrbitSidebarDisplayRow] { snapshot.rows }
     public var projectsById: [String: FfiSidebarProjectGroup] { snapshot.projectsById }
     public var projectWorkspacesByProjectId: [String: OrbitProjectWorkspaceSplit] { snapshot.projectWorkspacesByProjectId }
+    var curatedActiveWorkspacesByProjectId: [String: [FfiSidebarWorkspaceGroup]] {
+        snapshot.curatedActiveWorkspacesByProjectId
+    }
     public var projectsWithCuratedWorkspaces: Set<String> { snapshot.projectsWithCuratedWorkspaces }
     var workspacesByKey: [String: FfiSidebarWorkspaceGroup] { snapshot.workspacesByKey }
     public var workspaceStatusByKey: [String: OrbitSidebarHeaderStatus] { snapshot.workspaceStatusByKey }
@@ -1268,9 +1272,7 @@ struct OrbitSidebarProjectionBuilder: Sendable {
     }
 
     static func pathKey(_ hostId: String, _ path: String) -> String {
-        var normalized = OrbitFormatters.compactPath(path)
-        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
-        return "\(hostId)::\(normalized)"
+        "\(hostId)::\(OrbitPathLogic.normalizePath(path))"
     }
 
     private static func headerStatus(_ conversations: [FfiSidebarConversation]) -> OrbitSidebarHeaderStatus {
@@ -1302,12 +1304,11 @@ struct OrbitSidebarProjectionBuilder: Sendable {
         snapshot.projectWorkspacesByProjectId = workspaceIndex(projects: projects, details: details)
         let orderByHost = Dictionary(grouping: projects, by: \.hostId).mapValues { $0.map(\.sortOrderKey) }
         var nextIndexByHost: [String: Int] = [:]
-        var curatedByProject: [String: [FfiSidebarWorkspaceGroup]] = [:]
         for project in projects {
             let curated = project.workspaces.filter { $0.isCurated || $0.isMultiAgent }
             if !curated.isEmpty {
                 snapshot.projectsWithCuratedWorkspaces.insert(project.id)
-                curatedByProject[project.id] = curated
+                snapshot.curatedActiveWorkspacesByProjectId[project.id] = curated
             }
             for workspace in curated {
                 let key = Self.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
@@ -1454,12 +1455,12 @@ struct OrbitSidebarProjectionBuilder: Sendable {
                 guard !collapsed else { continue }
                 let organize = details[project.hostId]?.workspaceOrganizeStatus
                 let progress = organize?[project.primaryCwd] ?? organize?.first {
-                    OrbitFormatters.arePathsEquivalent($0.key, project.primaryCwd)
+                    OrbitPathLogic.areCanonicalPathsEqual($0.key, project.primaryCwd)
                 }?.value
                 if let progress, progress.phase == .running {
                     append(.projects, "organize::\(project.id)", .organizingProgress(progress))
                 }
-                let curated = curatedByProject[project.id] ?? []
+                let curated = snapshot.curatedActiveWorkspacesByProjectId[project.id] ?? []
                 for workspace in curated {
                     let workspaceKey = Self.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
                     let collapsed = collapsedWorkspaceIds.contains(workspace.workspaceId)

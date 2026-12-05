@@ -207,7 +207,7 @@ private struct GitDiffWorkspacePanel: View {
 
     private var matchesStoreTarget: Bool {
         store.selectedHostId == currentTargetHostId
-            && OrbitFormatters.arePathsEquivalent(store.activeCwd, currentTargetCwd)
+            && OrbitPathLogic.areCanonicalPathsEqual(store.activeCwd, currentTargetCwd)
     }
 
     private func captureTargetScope() -> OrbitHostRequestScope? {
@@ -218,7 +218,7 @@ private struct GitDiffWorkspacePanel: View {
         guard let review = store.gitReview,
               !currentTargetHostId.isEmpty,
               review.hostId == currentTargetHostId,
-              OrbitFormatters.arePathsEquivalent(review.cwd, currentTargetCwd) else {
+              OrbitPathLogic.areCanonicalPathsEqual(review.cwd, currentTargetCwd) else {
             return nil
         }
         return review
@@ -1623,7 +1623,7 @@ private struct GitDiffWorkspacePanel: View {
         Task {
             do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
             guard store.isScopeCurrent(scope),
-                  OrbitFormatters.arePathsEquivalent(store.activeCwd, cwd) else { return }
+                  OrbitPathLogic.areCanonicalPathsEqual(store.activeCwd, cwd) else { return }
             _ = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
                 core.sendTerminalKeys(hostId: hid, keys: "git -C \(shellCwd) \(arguments)\r")
             }
@@ -1810,15 +1810,15 @@ private struct GitDiffWorkspacePanel: View {
               store.gitWriteMetadataGeneration == storeMetaGen,
               store.isScopeCurrent(scope),
               currentTargetHostId == scope.hostId,
-              OrbitFormatters.arePathsEquivalent(currentTargetCwd, expectedCwd),
-              OrbitFormatters.arePathsEquivalent(requestedCwd, expectedCwd) else { return }
+              OrbitPathLogic.areCanonicalPathsEqual(currentTargetCwd, expectedCwd),
+              OrbitPathLogic.areCanonicalPathsEqual(requestedCwd, expectedCwd) else { return }
         if case let .success(fetched) = outcome {
             scopedPrStatus = fetched.0
             scopedStashes = fetched.1
             scopedConflicts = fetched.2
             scopedRebaseStatus = fetched.3
             if store.selectedHostId == scope.hostId,
-               OrbitFormatters.arePathsEquivalent(store.activeCwd, expectedCwd) {
+               OrbitPathLogic.areCanonicalPathsEqual(store.activeCwd, expectedCwd) {
                 store.gitPrStatus = fetched.0
                 store.gitStashes = fetched.1
                 store.gitConflicts = fetched.2

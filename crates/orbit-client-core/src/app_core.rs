@@ -1825,6 +1825,7 @@ struct HostMemoryState {
     managed_skills: Vec<ManagedSkillRecord>,
     keep_awake_status: Option<KeepAwakeStatus>,
     workspace_scripts: HashMap<String, Vec<WorkspaceScriptInfo>>,
+    workspace_scripts_versions: HashMap<String, u64>,
     pending_permissions: Vec<PendingPermissionSummary>,
     provider_subagents: HashMap<String, Vec<ProviderSubagentDescriptor>>,
     provider_subagent_timelines: HashMap<(String, String), Vec<ProviderSubagentEvent>>,
@@ -1839,6 +1840,13 @@ struct HostMemoryState {
 }
 
 impl HostMemoryState {
+    fn bump_workspace_scripts_version(&mut self, workspace_id: String) {
+        self.workspace_scripts_versions
+            .entry(workspace_id)
+            .and_modify(|version| *version = version.saturating_add(1))
+            .or_insert(1);
+    }
+
     fn new(profile: SavedHostProfile) -> Self {
         let mut terminal_emulators = HashMap::new();
         terminal_emulators.insert(1, TerminalGridEmulator::new(100, 30));
@@ -2061,6 +2069,7 @@ impl HostMemoryState {
             managed_skills: Vec::new(),
             keep_awake_status: None,
             workspace_scripts: HashMap::new(),
+            workspace_scripts_versions: HashMap::new(),
             pending_permissions: Vec::new(),
             provider_subagents: HashMap::new(),
             provider_subagent_timelines: HashMap::new(),
@@ -8874,10 +8883,12 @@ impl OrbitAppCore {
                     scripts,
                     ..
                 } => {
+                    state.bump_workspace_scripts_version(workspace_id.clone());
                     state.workspace_scripts.insert(workspace_id, scripts);
                     notify_host = true;
                 }
                 WireMessage::WorkspaceScriptUpdated { script } => {
+                    state.bump_workspace_scripts_version(script.workspace_id.clone());
                     let list = state
                         .workspace_scripts
                         .entry(script.workspace_id.clone())
@@ -17787,24 +17798,56 @@ impl OrbitAppCore {
         host_id: &str,
         workspace_id: &str,
     ) -> Result<Vec<WorkspaceScriptInfo>, String> {
+        let prev_ver = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|hosts| {
+                hosts
+                    .get(host_id)?
+                    .workspace_scripts_versions
+                    .get(workspace_id)
+                    .copied()
+            })
+            .unwrap_or(0);
         let request_id = Uuid::new_v4();
+        let requested_workspace_id = workspace_id.to_string();
         let WireMessage::WorkspaceScriptsSnapshot { workspace_id, scripts, .. } = self
             .correlated_host_rpc(
                 host_id,
                 request_id,
-                WireMessage::ListWorkspaceScripts { request_id, workspace_id: workspace_id.to_string() },
+                WireMessage::ListWorkspaceScripts { request_id, workspace_id: requested_workspace_id.clone() },
                 Duration::from_secs(15),
-                move |m| matches!(m, WireMessage::WorkspaceScriptsSnapshot { request_id: rid, .. } if *rid == request_id),
+                move |m| matches!(m, WireMessage::WorkspaceScriptsSnapshot { request_id: rid, workspace_id, .. }
+                    if *rid == request_id && *workspace_id == requested_workspace_id),
             )
             .await?
         else {
             return Err("unexpected daemon reply for list_workspace_scripts".into());
         };
-        self.update_confirmed_host(host_id, |state| {
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(state) = hosts.get_mut(host_id)
+        {
+            let current_ver = state
+                .workspace_scripts_versions
+                .get(&workspace_id)
+                .copied()
+                .unwrap_or(0);
+            if current_ver != prev_ver {
+                return Ok(state
+                    .workspace_scripts
+                    .get(&workspace_id)
+                    .cloned()
+                    .unwrap_or(scripts));
+            }
+            state.bump_workspace_scripts_version(workspace_id.clone());
             state
                 .workspace_scripts
                 .insert(workspace_id, scripts.clone());
-        });
+        } else {
+            return Ok(scripts);
+        }
+        self.emit_confirmed_host_changed(host_id);
         Ok(scripts)
     }
 
@@ -35735,6 +35778,104 @@ mod tests {
         assert_eq!(listing.entries[0].path, entry.path);
         assert_eq!(state.connected_hosts[0].label, "Updated");
         assert!(!state.connected_hosts[0].enabled);
+    }
+
+    #[test]
+    fn confirmed_script_snapshot_preserves_newer_live_status() {
+        use orbit_protocol::{WorkspaceScriptKind, WorkspaceScriptStatus};
+
+        const HOST: &str = "script-test-host";
+        const WORKSPACE: &str = "workspace";
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let (session, mut out) = HostSessionHandle::new_test_channel();
+        let mut state = HostMemoryState::new(SavedHostProfile {
+            host_id: HOST.into(),
+            hostname: HOST.into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: "test-key".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "paired".into(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        state.session = Some(session.clone());
+        core.hosts
+            .write()
+            .expect("hosts")
+            .insert(HOST.into(), state);
+
+        let stopped = WorkspaceScriptInfo {
+            workspace_id: WORKSPACE.into(),
+            name: "serve".into(),
+            command: "serve".into(),
+            kind: WorkspaceScriptKind::Service,
+            status: WorkspaceScriptStatus::Stopped,
+            terminal_id: None,
+            port: None,
+            proxy_url: None,
+            last_error: None,
+        };
+        let running = WorkspaceScriptInfo {
+            status: WorkspaceScriptStatus::Running,
+            ..stopped.clone()
+        };
+
+        core.handle_inbound_wire(
+            HOST,
+            WireMessage::WorkspaceScriptsSnapshot {
+                request_id: Uuid::new_v4(),
+                workspace_id: WORKSPACE.into(),
+                scripts: vec![stopped.clone()],
+            },
+        );
+        assert_eq!(
+            core.hosts.read().expect("hosts")[HOST].workspace_scripts_versions[WORKSPACE],
+            1
+        );
+
+        let scripts = core.runtime.block_on(async {
+            let daemon = async {
+                let Some(crate::OutboundPayload::Wire(WireMessage::ListWorkspaceScripts {
+                    request_id,
+                    workspace_id,
+                })) = out.recv().await
+                else {
+                    panic!("expected list workspace scripts request");
+                };
+                assert_eq!(workspace_id, WORKSPACE);
+                session.inject_test_wire(WireMessage::WorkspaceScriptsSnapshot {
+                    request_id,
+                    workspace_id,
+                    scripts: vec![stopped],
+                });
+                // The inbound listener advances the cache before the RPC caller resumes.
+                core.handle_inbound_wire(
+                    HOST,
+                    WireMessage::WorkspaceScriptUpdated {
+                        script: running.clone(),
+                    },
+                );
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    core.list_workspace_scripts_confirmed(HOST, WORKSPACE),
+                    daemon
+                )
+            })
+            .await
+            .expect("correlated exchange");
+            result.expect("confirmed scripts")
+        });
+        assert_eq!(scripts.as_slice(), std::slice::from_ref(&running));
+        let hosts = core.hosts.read().expect("hosts");
+        assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], [running]);
+        assert_eq!(hosts[HOST].workspace_scripts_versions[WORKSPACE], 2);
     }
 
     #[test]

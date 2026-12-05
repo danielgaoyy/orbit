@@ -98,9 +98,9 @@ extension OrbitIosStore {
         let target = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let selected = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let target, !target.isEmpty, target != selected {
-            return "Working directory is required for non-selected host"
+            return OrbitL10n.tr("Working directory is required for non-selected host")
         }
-        return "Working directory is required"
+        return OrbitL10n.tr("Working directory is required")
     }
 
     /// Runs a blocking UniFFI core call off the main actor while guarding against host switches and task cancellation.
@@ -111,10 +111,10 @@ extension OrbitIosStore {
     ) async -> OrbitScopedOutcome<T> {
         guard !Task.isCancelled else { return .stale }
         guard let core else {
-            return .failure("Orbit core is not ready")
+            return .failure(OrbitL10n.tr("Orbit core is not ready"))
         }
         guard let scope = captureHostScope(hostId: hostId) else {
-            return .failure("No host selected")
+            return .failure(OrbitL10n.tr("No host selected"))
         }
         let capturedHostId = scope.hostId
         let detached = Task.detached(priority: priority) {

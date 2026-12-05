@@ -280,68 +280,72 @@ struct OmniComposerView: View {
                 }
         }
         .sheet(isPresented: $isExtraDirsSheetPresented) {
-            NavigationStack {
-                List {
-                    Section(OrbitL10n.tr("Add Extra Context Folder")) {
-                        HStack {
-                            TextField(OrbitL10n.tr("/path/to/extra-repo"), text: $extraDirDraft)
-                                .font(OrbitTypography.code(.regular))
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            Button(OrbitL10n.tr("Add")) {
-                                let clean = extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !clean.isEmpty {
-                                    store.addExtraDirectory(clean)
-                                    extraDirDraft = ""
-                                }
-                            }
-                            .disabled(extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-
-                    Section(OrbitL10n.fmt("Active Extra Directories (%d)", store.activeExtraDirs.count)) {
-                        if store.activeExtraDirs.isEmpty {
-                            Text(OrbitL10n.tr("No extra directories added for this session."))
-                                .foregroundStyle(palette.fgMuted)
-                        } else {
-                            ForEach(store.activeExtraDirs, id: \.self) { dir in
-                                HStack {
-                                    Text(dir)
-                                        .font(OrbitTypography.code(.regular))
-                                        .lineLimit(2)
-                                    Spacer()
-                                    Button(role: .destructive) {
-                                        store.removeExtraDirectory(dir)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .foregroundStyle(palette.danger)
+            AnyView(
+                NavigationStack {
+                    List {
+                        Section(OrbitL10n.tr("Add Extra Context Folder")) {
+                            HStack {
+                                TextField(OrbitL10n.tr("/path/to/extra-repo"), text: $extraDirDraft)
+                                    .font(OrbitTypography.code(.regular))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                Button(OrbitL10n.tr("Add")) {
+                                    let clean = extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !clean.isEmpty {
+                                        store.addExtraDirectory(clean)
+                                        extraDirDraft = ""
                                     }
-                                    .buttonStyle(.plain)
+                                }
+                                .disabled(extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+
+                        Section(OrbitL10n.fmt("Active Extra Directories (%d)", store.activeExtraDirs.count)) {
+                            if store.activeExtraDirs.isEmpty {
+                                Text(OrbitL10n.tr("No extra directories added for this session."))
+                                    .foregroundStyle(palette.fgMuted)
+                            } else {
+                                ForEach(store.activeExtraDirs, id: \.self) { dir in
+                                    HStack {
+                                        Text(dir)
+                                            .font(OrbitTypography.code(.regular))
+                                            .lineLimit(2)
+                                        Spacer()
+                                        Button(role: .destructive) {
+                                            store.removeExtraDirectory(dir)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .foregroundStyle(palette.danger)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                .navigationTitle(OrbitL10n.tr("Extra Directories"))
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(OrbitL10n.tr("Done")) { isExtraDirsSheetPresented = false }
+                    .navigationTitle(OrbitL10n.tr("Extra Directories"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(OrbitL10n.tr("Done")) { isExtraDirsSheetPresented = false }
+                        }
                     }
                 }
-            }
-            .environment(\.orbitPalette, palette)
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
+                .environment(\.orbitPalette, palette)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+            )
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.top, OrbitSpacing.sm)
         .padding(.bottom, OrbitSpacing.sm)
         .fullScreenCover(isPresented: $isCameraPickerPresented) {
-            CameraPickerView { image in
-                handleCapturedPhoto(image, scope: cameraPickerScope)
-            }
-            .ignoresSafeArea()
+            AnyView(
+                CameraPickerView { image in
+                    handleCapturedPhoto(image, scope: cameraPickerScope)
+                }
+                .ignoresSafeArea()
+            )
         }
         .onChange(of: isComposerModalPresented) { presented in
             store.isComposerModalPresented = presented
@@ -529,7 +533,7 @@ struct OmniComposerView: View {
         case "new":
             store.startNewSessionDraft()
         case "settings":
-            store.activeSheet = .settings
+            store.presentSheetSafely(.settings)
         default:
             break
         }
@@ -1009,7 +1013,7 @@ struct OmniComposerView: View {
                 if store.selectedHostId == nil && !store.hasDemoStageOverlay {
                     Button {
                         store.hapticLight()
-                        store.activeSheet = .qrPair
+                        store.presentSheetSafely(.qrPair)
                     } label: {
                         plusButtonLabel
                     }
@@ -1381,7 +1385,7 @@ struct OmniComposerView: View {
         case .voiceIdle:
             Button {
                 if store.selectedHostId == nil && !store.hasDemoStageOverlay && !store.isDemoChatMode {
-                    store.activeSheet = .qrPair
+                    store.presentSheetSafely(.qrPair)
                 } else {
                     composer.requestBlur()
                     store.hapticLight()

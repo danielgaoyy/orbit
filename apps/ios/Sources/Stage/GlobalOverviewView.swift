@@ -154,7 +154,7 @@ struct GlobalOverviewView: View {
 
                 Button {
                     store.hapticLight()
-                    store.activeSheet = .globalSearch
+                    store.presentSheetSafely(.globalSearch)
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(OrbitTypography.iconSmall)
@@ -167,7 +167,7 @@ struct GlobalOverviewView: View {
 
                 Button {
                     store.hapticLight()
-                    store.activeSheet = .personalRouter
+                    store.presentSheetSafely(.personalRouter)
                 } label: {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
                         .font(OrbitTypography.iconSmall)

@@ -1102,6 +1102,100 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
     }
 
+    func testModalQueuePresentsRequestsInDismissalOrder() throws {
+        let queuedB = OrbitModalQueueLogic.enqueue("B", into: [], currentlyPresented: "A", isDismissing: true)
+        let queuedBoth = OrbitModalQueueLogic.enqueue("C", into: queuedB, currentlyPresented: "A", isDismissing: true)
+
+        let first = OrbitModalQueueLogic.dequeue(from: queuedBoth)
+        try checkEqual(first.next, "B")
+        try checkEqual(first.remaining, ["C"])
+
+        let second = OrbitModalQueueLogic.dequeue(from: first.remaining)
+        try checkEqual(second.next, "C")
+        try checkEqual(second.remaining, [])
+        try checkNil(OrbitModalQueueLogic.dequeue(from: second.remaining).next)
+    }
+
+    func testModalQueueSuppressesAdjacentDuplicates() throws {
+        let duplicate = OrbitModalQueueLogic.enqueue("B", into: ["B"], currentlyPresented: "A", isDismissing: true)
+        try checkEqual(duplicate, ["B"])
+        let distinct = OrbitModalQueueLogic.enqueue("B", into: ["B", "C"], currentlyPresented: "A", isDismissing: true)
+        try checkEqual(distinct, ["B", "C", "B"])
+    }
+
+    func testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal() throws {
+        let presented = OrbitModalQueueLogic.enqueue("A", into: [], currentlyPresented: "A", isDismissing: false)
+        try checkEqual(presented, [])
+        let dismissing = OrbitModalQueueLogic.enqueue("A", into: [], currentlyPresented: "A", isDismissing: true)
+        try checkEqual(dismissing, ["A"])
+    }
+
+    func testDockBudgetsKeepDecisionsScrollableInCompactViewport() throws {
+        let viewport: CGFloat = 268
+        let composer: CGFloat = 72
+        let veil: CGFloat = 10
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: viewport, composerHeight: composer, veilHeight: veil,
+            hasDecisions: true, hasPlanShelf: true
+        )
+        try checkTrue(allocation.decisionBudget > 0)
+        try checkTrue(allocation.planShelfBudget >= 0)
+        try checkTrue(allocation.decisionBudget + allocation.planShelfBudget <= viewport - composer - veil)
+    }
+
+    func testDockBudgetsAllocateSpaceForPlanShelfAlone() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 320, composerHeight: 96, veilHeight: 12,
+            hasDecisions: false, hasPlanShelf: true
+        )
+        try checkEqual(allocation.decisionBudget, 0)
+        try checkTrue(allocation.planShelfBudget > 0 && allocation.planShelfBudget <= 212)
+        try checkTrue(allocation.autocompleteBudget > 0)
+    }
+
+    func testDockBudgetsAllocateSpaceForDecisionsAlone() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 320, composerHeight: 96, veilHeight: 12,
+            hasDecisions: true, hasPlanShelf: false
+        )
+        try checkEqual(allocation.planShelfBudget, 0)
+        try checkTrue(allocation.decisionBudget > 0 && allocation.decisionBudget <= 212)
+    }
+
+    func testDockBudgetsHandleZeroHeight() throws {
+        let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: 0, composerHeight: 72, veilHeight: 12,
+            hasDecisions: true, hasPlanShelf: true
+        )
+        try checkEqual(allocation.decisionBudget, 0)
+        try checkEqual(allocation.planShelfBudget, 0)
+        try checkTrue(allocation.autocompleteBudget.isFinite && allocation.autocompleteBudget >= 0)
+    }
+
+    func testRfc3339ParsesUtcFractionsAndLeapDay() throws {
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T00:00:00Z"), 0)
+        let milliseconds = OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T00:00:00.123Z")
+        let nanoseconds = OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T00:00:00.123456789Z")
+        try checkTrue(milliseconds.map { abs($0 - 0.123) < 1e-12 } ?? false)
+        try checkTrue(nanoseconds.map { abs($0 - 0.123456789) < 1e-12 } ?? false)
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("2024-02-29T12:00:00Z"), 1_709_208_000)
+    }
+
+    func testRfc3339AppliesSignedOffsetsAcrossDays() throws {
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("1970-01-01T07:00:00+08:00"), -3_600)
+        try checkEqual(OrbitDateLogic.parseRfc3339EpochSeconds("1969-12-31T19:30:00-05:30"), 3_600)
+    }
+
+    func testRfc3339RejectsInvalidDatesAndZones() throws {
+        for invalid in [
+            "2023-02-29T12:00:00Z", "2024-04-31T12:00:00Z", "2024-00-01T12:00:00Z",
+            "2024-13-01T12:00:00Z", "2024-01-00T12:00:00Z", "2024-01-01T24:00:00Z",
+            "2024-01-01T12:00:00+05:60", "2024-01-01T12:00:00.Z", "2024-01-01T12:00:00"
+        ] {
+            try checkNil(OrbitDateLogic.parseRfc3339EpochSeconds(invalid), invalid)
+        }
+    }
+
     func testDockClearanceVeilBudgetAndAnchorRestore() throws {
         // 36pt feather veil must be completely absorbed inside trailing clearance (never eating 16pt into content)
         try checkEqual(OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: 112, veilHeight: 36), 148)
@@ -1267,6 +1361,16 @@ enum OrbitLogicCliMain {
             ("testHostConnectionRefreshGating", suite.testHostConnectionRefreshGating),
             ("testFleetHealthSummaryPillGating", suite.testFleetHealthSummaryPillGating),
             ("testExternalLinkClassificationAndLaunchOrder", suite.testExternalLinkClassificationAndLaunchOrder),
+            ("testModalQueuePresentsRequestsInDismissalOrder", suite.testModalQueuePresentsRequestsInDismissalOrder),
+            ("testModalQueueSuppressesAdjacentDuplicates", suite.testModalQueueSuppressesAdjacentDuplicates),
+            ("testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal", suite.testModalQueueIgnoresCurrentlyPresentedItemUntilDismissal),
+            ("testDockBudgetsKeepDecisionsScrollableInCompactViewport", suite.testDockBudgetsKeepDecisionsScrollableInCompactViewport),
+            ("testDockBudgetsAllocateSpaceForPlanShelfAlone", suite.testDockBudgetsAllocateSpaceForPlanShelfAlone),
+            ("testDockBudgetsAllocateSpaceForDecisionsAlone", suite.testDockBudgetsAllocateSpaceForDecisionsAlone),
+            ("testDockBudgetsHandleZeroHeight", suite.testDockBudgetsHandleZeroHeight),
+            ("testRfc3339ParsesUtcFractionsAndLeapDay", suite.testRfc3339ParsesUtcFractionsAndLeapDay),
+            ("testRfc3339AppliesSignedOffsetsAcrossDays", suite.testRfc3339AppliesSignedOffsetsAcrossDays),
+            ("testRfc3339RejectsInvalidDatesAndZones", suite.testRfc3339RejectsInvalidDatesAndZones),
             ("testDockClearanceVeilBudgetAndAnchorRestore", suite.testDockClearanceVeilBudgetAndAnchorRestore),
             ("testAutocompleteHeightAndOverflowScrolling", suite.testAutocompleteHeightAndOverflowScrolling),
             ("testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering", suite.testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering),

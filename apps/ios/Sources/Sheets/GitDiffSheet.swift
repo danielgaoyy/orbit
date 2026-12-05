@@ -5,6 +5,8 @@ import UIKit
 
 struct GitDiffSheet: View {
     @ObservedObject var store: OrbitIosStore
+    var targetHostId: String? = nil
+    var targetRootCwd: String? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
 
@@ -12,6 +14,8 @@ struct GitDiffSheet: View {
         GitDiffWorkspacePanel(
             store: store,
             isModalSheet: true,
+            targetHostId: targetHostId,
+            targetRootCwd: targetRootCwd,
             onClose: { dismiss() }
         )
         .background(palette.canvas.ignoresSafeArea())
@@ -102,6 +106,8 @@ private struct GitDiffWorkspacePanel: View {
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var stageState: OrbitStageStreamState
     let isModalSheet: Bool
+    let targetHostId: String?
+    let targetRootCwd: String?
     let onClose: () -> Void
 
     @Environment(\.orbitPalette) private var palette
@@ -119,6 +125,7 @@ private struct GitDiffWorkspacePanel: View {
     @State private var diffVerificationError: String?
 
     // Scoped Collab Metadata (PR, Stashes, Conflicts, Rebase)
+    @State private var collabMetadataGeneration: UInt64 = 0
     @State private var scopedPrStatus: GitPrStatus? = nil
     @State private var scopedStashes: [GitStashEntry] = []
     @State private var scopedConflicts: [GitConflictFile] = []
@@ -169,19 +176,42 @@ private struct GitDiffWorkspacePanel: View {
     @State private var isBranchAlertPresented: Bool = false
     @State private var newBranchName: String = ""
 
-    init(store: OrbitIosStore, isModalSheet: Bool, onClose: @escaping () -> Void) {
+    init(
+        store: OrbitIosStore,
+        isModalSheet: Bool,
+        targetHostId: String? = nil,
+        targetRootCwd: String? = nil,
+        onClose: @escaping () -> Void
+    ) {
         self.store = store
         self._stageState = ObservedObject(wrappedValue: store.stageState)
         self.isModalSheet = isModalSheet
+        self.targetHostId = targetHostId
+        self.targetRootCwd = targetRootCwd
         self.onClose = onClose
     }
 
     private var currentTargetHostId: String {
-        activeScope?.hostId ?? store.selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let targetHostId, !targetHostId.isEmpty { return targetHostId }
+        return store.selectedHostId ?? ""
+    }
+
+    private var requestedCwd: String {
+        if let targetRootCwd, !targetRootCwd.isEmpty { return targetRootCwd }
+        return currentTargetHostId == store.selectedHostId ? store.activeCwd : "~"
     }
 
     private var currentTargetCwd: String {
-        scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        scopedCwd.isEmpty ? requestedCwd : scopedCwd
+    }
+
+    private var matchesStoreTarget: Bool {
+        store.selectedHostId == currentTargetHostId
+            && OrbitFormatters.arePathsEquivalent(store.activeCwd, currentTargetCwd)
+    }
+
+    private func captureTargetScope() -> OrbitHostRequestScope? {
+        store.captureHostScope(hostId: currentTargetHostId.isEmpty ? nil : currentTargetHostId)
     }
 
     private var matchedStoreGitReview: FfiGitReview? {
@@ -279,7 +309,7 @@ private struct GitDiffWorkspacePanel: View {
                 orderedPaths.append(entry.path)
             }
             let out = orderedPaths.compactMap { mergedByPath[$0] }
-            if out.isEmpty, let sessionDiffs = store.agentStage?.sessionTurnDiffs, !sessionDiffs.isEmpty {
+            if out.isEmpty, matchesStoreTarget, let sessionDiffs = store.agentStage?.sessionTurnDiffs, !sessionDiffs.isEmpty {
                 return sessionDiffs
             }
             return out
@@ -309,7 +339,7 @@ private struct GitDiffWorkspacePanel: View {
 
     private var displayedError: String? {
         if let err = localError, !err.isEmpty { return err }
-        if let err = store.gitWriteError, !err.isEmpty { return err }
+        if matchesStoreTarget, let err = store.gitWriteError, !err.isEmpty { return err }
         return nil
     }
 
@@ -381,63 +411,19 @@ private struct GitDiffWorkspacePanel: View {
             OrbitHairline()
             diffScrollBody
         }
-        .onAppear {
-            scopedCwd = store.activeCwd
-            activeScope = store.captureHostScope()
-            refreshTask?.cancel()
-            refreshTask = Task {
-                await refreshScopedGitReview(triggerRemote: true)
-                guard !Task.isCancelled else { return }
-                await refreshScopedCollabMetadata()
-            }
-        }
+        .onAppear { resetScopedReview() }
         .onDisappear {
+            collabMetadataGeneration &+= 1
+            reviewGeneration &+= 1
+            activeScope = nil
             refreshTask?.cancel()
             refreshTask = nil
         }
-        .onChange(of: store.hostSelectionEpoch) { _ in
-            // Strict cross-host isolation (H-47)
-            refreshTask?.cancel()
-            reviewGeneration &+= 1
-            activeScope = store.captureHostScope()
-            scopedCwd = store.activeCwd
-            confirmedUnstagedReview = nil
-            confirmedStagedReview = nil
-            lastConfirmedCwdEpoch = 0
-            scopedPrStatus = nil
-            scopedStashes = []
-            scopedConflicts = []
-            scopedRebaseStatus = nil
-            activePanel = nil
-            localError = nil
-            diffUnverified = false
-            isReverifyingDiff = false
-            refreshTask = Task {
-                await refreshScopedGitReview(triggerRemote: true)
-                guard !Task.isCancelled else { return }
-                await refreshScopedCollabMetadata()
-            }
-        }
-        .onChange(of: store.activeCwd) { newCwd in
+        .onChange(of: store.hostSelectionEpoch) { _ in resetScopedReview() }
+        .onChange(of: targetHostId) { _ in resetScopedReview() }
+        .onChange(of: requestedCwd) { newCwd in
             guard newCwd != scopedCwd else { return }
-            refreshTask?.cancel()
-            reviewGeneration &+= 1
-            scopedCwd = newCwd
-            confirmedUnstagedReview = nil
-            confirmedStagedReview = nil
-            lastConfirmedCwdEpoch = 0
-            scopedPrStatus = nil
-            scopedStashes = []
-            scopedConflicts = []
-            scopedRebaseStatus = nil
-            activePanel = nil
-            localError = nil
-            diffUnverified = false
-            refreshTask = Task {
-                await refreshScopedGitReview(triggerRemote: true)
-                guard !Task.isCancelled else { return }
-                await refreshScopedCollabMetadata()
-            }
+            resetScopedReview()
         }
         .onChange(of: store.gitReviewScope) { _ in
             refreshTask?.cancel()
@@ -446,7 +432,7 @@ private struct GitDiffWorkspacePanel: View {
             }
         }
         .alert(OrbitL10n.tr("Create & Checkout Branch"), isPresented: $isBranchAlertPresented) {
-            TextField("feat/my-branch", text: $newBranchName)
+            TextField(OrbitL10n.tr("feat/my-branch"), text: $newBranchName)
             Button(OrbitL10n.tr("Create")) {
                 let name = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty {
@@ -455,8 +441,7 @@ private struct GitDiffWorkspacePanel: View {
                         .replacingOccurrences(of: "\n", with: "")
                         .replacingOccurrences(of: "\r", with: "")
                     let shellEscaped = sanitized.replacingOccurrences(of: "'", with: "'\\''")
-                    onClose()
-                    store.runGitCommandInTerminal("git checkout -b '\(shellEscaped)'")
+                    runScopedGitCommandInTerminal("checkout -b '\(shellEscaped)'")
                 }
                 newBranchName = ""
             }
@@ -542,7 +527,7 @@ private struct GitDiffWorkspacePanel: View {
                         .font(OrbitTypography.iconMicro)
                         .foregroundStyle(palette.primary)
 
-                    Text(activeReview?.branch ?? store.activeGitBranch ?? "HEAD")
+                    Text(activeReview?.branch ?? (matchesStoreTarget ? store.activeGitBranch : nil) ?? "HEAD")
                         .font(OrbitTypography.code(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
@@ -748,7 +733,7 @@ private struct GitDiffWorkspacePanel: View {
                         isBranchAlertPresented = true
                     }
                     Button(OrbitL10n.tr("Checkout main")) {
-                        store.runGitCommandInTerminal("git checkout main")
+                        runScopedGitCommandInTerminal("checkout main")
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -1263,7 +1248,7 @@ private struct GitDiffWorkspacePanel: View {
                 .foregroundStyle(palette.direct)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("PR #\(number) · \(pr.title ?? "")")
+                Text(OrbitL10n.fmt("PR #%@ · %@", String(number), pr.title ?? ""))
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
@@ -1461,6 +1446,11 @@ private struct GitDiffWorkspacePanel: View {
                                             proxy.scrollTo("diff-hunk-\(file.path)-\(hunkOffset)", anchor: .top)
                                         }
                                     },
+                                    onOpenInFiles: {
+                                        store.openWorkspaceFiles(
+                                            initialPath: file.path, hostId: currentTargetHostId, rootCwd: currentTargetCwd
+                                        )
+                                    },
                                     onStageToggle: {
                                         Task {
                                             await stageOrUnstageScoped(
@@ -1610,7 +1600,7 @@ private struct GitDiffWorkspacePanel: View {
     }
 
     private var cleanTreeSubtitle: String {
-        let dir = OrbitFormatters.compactPath(scopedCwd.isEmpty ? store.activeCwd : scopedCwd)
+        let dir = OrbitFormatters.compactPath(currentTargetCwd)
         switch store.gitReviewScope {
         case .staged: return OrbitL10n.fmt("No staged changes in %@.", dir)
         case .workingTree: return OrbitL10n.fmt("No unstaged modifications in %@.", dir)
@@ -1620,15 +1610,57 @@ private struct GitDiffWorkspacePanel: View {
 
     // MARK: - Scoped Race-Guarded Git Review Fetch & Mutations (H-41, H-47)
 
+    private func runScopedGitCommandInTerminal(_ arguments: String) {
+        guard !currentTargetHostId.isEmpty else { return }
+        let hostId = currentTargetHostId
+        let cwd = currentTargetCwd
+        guard !cwd.isEmpty, !cwd.contains(where: \.isNewline) else { return }
+        let escapedCwd = cwd.replacingOccurrences(of: "'", with: "'\\''")
+        let shellCwd = cwd == "~" ? "~" : "'\(escapedCwd)'"
+        onClose()
+        store.openTerminal(inCwd: cwd, hostId: hostId)
+        guard let scope = store.captureHostScope(hostId: hostId) else { return }
+        Task {
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            guard store.isScopeCurrent(scope),
+                  OrbitFormatters.arePathsEquivalent(store.activeCwd, cwd) else { return }
+            _ = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
+                core.sendTerminalKeys(hostId: hid, keys: "git -C \(shellCwd) \(arguments)\r")
+            }
+        }
+    }
+
+    private func resetScopedReview() {
+        refreshTask?.cancel()
+        reviewGeneration &+= 1
+        collabMetadataGeneration &+= 1
+        activeScope = captureTargetScope()
+        scopedCwd = requestedCwd
+        confirmedUnstagedReview = nil
+        confirmedStagedReview = nil
+        lastConfirmedCwdEpoch = 0
+        scopedPrStatus = nil
+        scopedStashes = []
+        scopedConflicts = []
+        scopedRebaseStatus = nil
+        activePanel = nil
+        localError = nil
+        diffUnverified = false
+        isReverifyingDiff = false
+        refreshTask = Task {
+            await refreshScopedGitReview(triggerRemote: true)
+            guard !Task.isCancelled else { return }
+            await refreshScopedCollabMetadata()
+        }
+    }
+
     private func refreshScopedGitReview(triggerRemote: Bool) async {
-        guard let scope = store.captureHostScope() else {
+        guard let scope = activeScope, store.isScopeCurrent(scope) else {
             diffUnverified = true
             diffVerificationError = OrbitL10n.tr("No host connected")
             return
         }
-        let cwd = store.activeCwd
-        scopedCwd = cwd
-        activeScope = scope
+        let cwd = currentTargetCwd
         reviewGeneration &+= 1
         let expectedGen = reviewGeneration
         let targetScope = store.gitReviewScope
@@ -1641,7 +1673,8 @@ private struct GitDiffWorkspacePanel: View {
 
         func isCurrent() -> Bool {
             !Task.isCancelled && expectedGen == reviewGeneration && store.isScopeCurrent(scope)
-                && store.activeCwd == cwd && store.gitReviewScope == targetScope
+                && currentTargetHostId == scope.hostId && currentTargetCwd == cwd && requestedCwd == cwd
+                && store.gitReviewScope == targetScope
         }
 
         isLoadingDiff = true
@@ -1752,36 +1785,57 @@ private struct GitDiffWorkspacePanel: View {
         } else {
             confirmedUnstagedReview = snap
         }
-        store.applyGitReviewSnapshot(snap, stagedHint: staged)
+        if matchesStoreTarget {
+            store.applyGitReviewSnapshot(snap, stagedHint: staged)
+        }
         return (pending: false, unverifiedError: false)
     }
 
     private func refreshScopedCollabMetadata() async {
-        guard let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard let activeScope, store.isScopeCurrent(activeScope) else { return }
+        collabMetadataGeneration &+= 1
+        let gen = collabMetadataGeneration
+        let storeMetaGen = store.gitWriteMetadataGeneration
+        let expectedCwd = currentTargetCwd
+        guard let scope = store.captureHostScope(hostId: currentTargetHostId.isEmpty ? nil : currentTargetHostId) else { return }
         let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
-            let pr = try? core.gitPrStatus(hostId: hid, cwd: cwd)
-            let stashes = (try? core.gitStashList(hostId: hid, cwd: cwd))?.entries ?? []
-            let conflicts = (try? core.gitConflicts(hostId: hid, cwd: cwd))?.files ?? []
-            let rebase = try? core.gitRebaseStatus(hostId: hid, cwd: cwd)
+            let pr = try? core.gitPrStatus(hostId: hid, cwd: expectedCwd)
+            let stashes = (try? core.gitStashList(hostId: hid, cwd: expectedCwd))?.entries ?? []
+            let conflicts = (try? core.gitConflicts(hostId: hid, cwd: expectedCwd))?.files ?? []
+            let rebase = try? core.gitRebaseStatus(hostId: hid, cwd: expectedCwd)
             return (pr, stashes, conflicts, rebase)
         }
-        guard store.isScopeCurrent(scope) else { return }
+        guard !Task.isCancelled,
+              collabMetadataGeneration == gen,
+              store.gitWriteMetadataGeneration == storeMetaGen,
+              store.isScopeCurrent(scope),
+              currentTargetHostId == scope.hostId,
+              OrbitFormatters.arePathsEquivalent(currentTargetCwd, expectedCwd),
+              OrbitFormatters.arePathsEquivalent(requestedCwd, expectedCwd) else { return }
         if case let .success(fetched) = outcome {
             scopedPrStatus = fetched.0
             scopedStashes = fetched.1
             scopedConflicts = fetched.2
             scopedRebaseStatus = fetched.3
-            store.gitPrStatus = fetched.0
-            store.gitStashes = fetched.1
-            store.gitConflicts = fetched.2
-            store.gitRebaseStatus = fetched.3
+            if store.selectedHostId == scope.hostId,
+               OrbitFormatters.arePathsEquivalent(store.activeCwd, expectedCwd) {
+                store.gitPrStatus = fetched.0
+                store.gitStashes = fetched.1
+                store.gitConflicts = fetched.2
+                store.gitRebaseStatus = fetched.3
+            }
         }
     }
 
+    private func isCurrentGitTarget(_ scope: OrbitHostRequestScope, cwd: String) -> Bool {
+        !Task.isCancelled && activeScope == scope && store.isScopeCurrent(scope)
+            && currentTargetHostId == scope.hostId && currentTargetCwd == cwd && requestedCwd == cwd
+    }
+
     private func stageOrUnstageScoped(paths: [String], all: Bool, unstage: Bool) async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -1793,6 +1847,7 @@ private struct GitDiffWorkspacePanel: View {
                 _ = try core.gitStagePaths(hostId: hid, cwd: cwd, paths: paths, all: all)
             }
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -1806,12 +1861,13 @@ private struct GitDiffWorkspacePanel: View {
     }
 
     private func runGitPushScoped() async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
         let remote = pushRemoteInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let branch = pushBranchInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let setUpstream = pushSetUpstream
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -1823,6 +1879,7 @@ private struct GitDiffWorkspacePanel: View {
             branch: branch.isEmpty ? nil : branch,
             setUpstream: setUpstream
         )
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -1834,14 +1891,15 @@ private struct GitDiffWorkspacePanel: View {
             store.showToast(OrbitL10n.fmt("Pushed %@ to %@", res.branch, res.remote))
             activePanel = nil
             await refreshScopedGitReview(triggerRemote: true)
-            await refreshScopedCollabMetadata()
+            if isCurrentGitTarget(scope, cwd: cwd) { await refreshScopedCollabMetadata() }
         }
     }
 
     private func runGitDiscardScoped(path: String, includeUntracked: Bool) async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -1852,6 +1910,7 @@ private struct GitDiffWorkspacePanel: View {
             paths: [path],
             includeUntracked: includeUntracked
         )
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -1869,8 +1928,8 @@ private struct GitDiffWorkspacePanel: View {
     }
 
     private func generateCommitMessageScoped() async {
-        guard !isGeneratingCommitMsg, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isGeneratingCommitMsg, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
         let beforeDraft = commitMessage
         isGeneratingCommitMsg = true
         localError = nil
@@ -1879,6 +1938,7 @@ private struct GitDiffWorkspacePanel: View {
         let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
             try core.gitGenerateCommitMessage(hostId: hid, cwd: cwd)
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -1894,10 +1954,11 @@ private struct GitDiffWorkspacePanel: View {
 
     private func runGitCommitScoped() async {
         let cleanMsg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanMsg.isEmpty, !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !cleanMsg.isEmpty, !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
         let amend = commitAmend
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -1905,6 +1966,7 @@ private struct GitDiffWorkspacePanel: View {
         let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
             try core.gitCommit(hostId: hid, cwd: cwd, message: cleanMsg, amend: amend)
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -1918,16 +1980,17 @@ private struct GitDiffWorkspacePanel: View {
             commitAmend = false
             activePanel = nil
             await refreshScopedGitReview(triggerRemote: true)
-            await refreshScopedCollabMetadata()
+            if isCurrentGitTarget(scope, cwd: cwd) { await refreshScopedCollabMetadata() }
         }
     }
 
     private func saveStashScoped() async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
         let cleanMsg = stashMessageInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let includeUntracked = stashIncludeUntracked
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -1940,6 +2003,7 @@ private struct GitDiffWorkspacePanel: View {
                 includeUntracked: includeUntracked
             )
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -1951,14 +2015,15 @@ private struct GitDiffWorkspacePanel: View {
             store.showToast(OrbitL10n.tr("Saved stash"))
             stashMessageInput = ""
             await refreshScopedGitReview(triggerRemote: true)
-            await refreshScopedCollabMetadata()
+            if isCurrentGitTarget(scope, cwd: cwd) { await refreshScopedCollabMetadata() }
         }
     }
 
     private func applyStashScoped(_ entry: GitStashEntry, pop: Bool) async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -1970,6 +2035,7 @@ private struct GitDiffWorkspacePanel: View {
                 _ = try core.gitStashApply(hostId: hid, cwd: cwd, stashRef: entry.stashRef, expectedOid: entry.oid)
             }
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -1980,14 +2046,15 @@ private struct GitDiffWorkspacePanel: View {
             OrbitHaptics.trigger(.success)
             store.showToast(pop ? OrbitL10n.tr("Popped stash") : OrbitL10n.tr("Applied stash"))
             await refreshScopedGitReview(triggerRemote: true)
-            await refreshScopedCollabMetadata()
+            if isCurrentGitTarget(scope, cwd: cwd) { await refreshScopedCollabMetadata() }
         }
     }
 
     private func dropStashScoped(_ entry: GitStashEntry) async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -1995,6 +2062,7 @@ private struct GitDiffWorkspacePanel: View {
         let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
             _ = try core.gitStashDrop(hostId: hid, cwd: cwd, stashRef: entry.stashRef, expectedOid: entry.oid)
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -2009,12 +2077,13 @@ private struct GitDiffWorkspacePanel: View {
 
     private func createPrScoped() async {
         let cleanTitle = prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTitle.isEmpty, !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !cleanTitle.isEmpty, !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
         let cleanBase = prBaseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = prBodyInput
         let draft = prDraft
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -2029,6 +2098,7 @@ private struct GitDiffWorkspacePanel: View {
                 draft: draft
             )
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -2047,9 +2117,10 @@ private struct GitDiffWorkspacePanel: View {
     }
 
     private func resolveConflictScoped(file: GitConflictFile, resolution: GitConflictResolution) async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -2065,6 +2136,7 @@ private struct GitDiffWorkspacePanel: View {
                 expectedSha256: file.contentSha256
             )
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -2074,15 +2146,16 @@ private struct GitDiffWorkspacePanel: View {
         case .success:
             OrbitHaptics.trigger(.success)
             await refreshScopedGitReview(triggerRemote: true)
-            await refreshScopedCollabMetadata()
+            if isCurrentGitTarget(scope, cwd: cwd) { await refreshScopedCollabMetadata() }
         }
     }
 
     private func performRebaseActionScoped(_ action: String) async {
-        guard !isMutating, let scope = store.captureHostScope() else { return }
-        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        guard !isMutating, let scope = activeScope, store.isScopeCurrent(scope) else { return }
+        let cwd = currentTargetCwd
         let expectedStep = scopedRebaseStatus?.currentStep
 
+        collabMetadataGeneration &+= 1
         isMutating = true
         localError = nil
         defer { isMutating = false }
@@ -2099,6 +2172,7 @@ private struct GitDiffWorkspacePanel: View {
                 break
             }
         }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
         switch outcome {
         case .stale:
             return
@@ -2108,7 +2182,7 @@ private struct GitDiffWorkspacePanel: View {
         case .success:
             OrbitHaptics.trigger(.action)
             await refreshScopedGitReview(triggerRemote: true)
-            await refreshScopedCollabMetadata()
+            if isCurrentGitTarget(scope, cwd: cwd) { await refreshScopedCollabMetadata() }
         }
     }
 }
@@ -2123,6 +2197,7 @@ private struct DiffFileSectionCard: View {
     let isStagedScope: Bool
     let onToggleExpand: () -> Void
     let onJumpToHunk: (Int) -> Void
+    let onOpenInFiles: () -> Void
     let onStageToggle: () -> Void
     var onRequestDiscard: (() -> Void)? = nil
 
@@ -2200,7 +2275,7 @@ private struct DiffFileSectionCard: View {
 
                 Button {
                     OrbitHaptics.trigger(.selection)
-                    store.openWorkspaceFiles(initialPath: file.path)
+                    onOpenInFiles()
                 } label: {
                     Image(systemName: "doc.text")
                         .font(.system(size: 13, weight: .medium))

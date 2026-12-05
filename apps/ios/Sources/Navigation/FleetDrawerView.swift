@@ -497,15 +497,12 @@ struct FleetDrawerView: View, Equatable {
     // MARK: - Main Scrollable List (Zero Hairlines, Transparent Backing)
 
     private var drawerContentList: some View {
-        let projectsWithCuratedWorkspaces = Set<String>(sidebarState.projectsById.values.compactMap { project in
-            project.workspaces.contains { $0.isCurated || $0.isMultiAgent } ? project.id : nil
-        })
-        return List {
+        List {
             if chrome.state.hostCount == 0 {
                 unpairedDrawerContent
             } else {
                 ForEach(sidebarState.rows) { row in
-                    displayRow(row, projectsWithCuratedWorkspaces: projectsWithCuratedWorkspaces)
+                    displayRow(row)
                 }
             }
         }
@@ -554,11 +551,11 @@ struct FleetDrawerView: View, Equatable {
     }
 
     @ViewBuilder
-    private func displayRow(_ row: OrbitSidebarDisplayRow, projectsWithCuratedWorkspaces: Set<String>) -> some View {
+    private func displayRow(_ row: OrbitSidebarDisplayRow) -> some View {
         switch row.kind {
         case let .attentionRow(conversation), let .sessionRow(conversation):
             let isIndented = conversation.workspaceId != nil || (
-                row.section == .projects && conversation.projectId.map(projectsWithCuratedWorkspaces.contains) == true
+                row.section == .projects && conversation.projectId.map(sidebarState.projectsWithCuratedWorkspaces.contains) == true
             )
             FleetDrawerConversationRow(
                 store: store,
@@ -592,12 +589,16 @@ struct FleetDrawerView: View, Equatable {
             organizingProgressRow(status: status)
         case let .workspaceHeader(projectId, workspaceId, isCollapsed):
             if let project = sidebarState.projectsById[projectId],
-               let workspace = project.workspaces.first(where: { $0.workspaceId == workspaceId }) {
+               let workspace = sidebarState.workspacesByKey[
+                   OrbitSidebarProjectionBuilder.workspaceKey(projectId: projectId, workspaceId: workspaceId)
+               ] {
                 workspaceHeaderRow(workspace: workspace, project: project, isCollapsed: isCollapsed)
             }
         case let .emptyWorkspacePlaceholder(projectId, workspaceId):
             if let project = sidebarState.projectsById[projectId],
-               let workspace = project.workspaces.first(where: { $0.workspaceId == workspaceId }) {
+               let workspace = sidebarState.workspacesByKey[
+                   OrbitSidebarProjectionBuilder.workspaceKey(projectId: projectId, workspaceId: workspaceId)
+               ] {
                 emptyWorkspacePlaceholderRow(workspace: workspace, project: project)
             }
         case let .inboxHeader(projectId, agentIds, isCollapsed):
@@ -781,7 +782,7 @@ struct FleetDrawerView: View, Equatable {
         project: FfiSidebarProjectGroup,
         isCollapsed: Bool
     ) -> some View {
-        let extraDirs = Array(project.directories.dropFirst())
+        let extraDirs = project.directories.dropFirst()
 
         return HStack(spacing: 4) {
             Button {
@@ -820,18 +821,14 @@ struct FleetDrawerView: View, Equatable {
             }
             .buttonStyle(.plain)
 
-            let hasAwaitingPermission = workspace.conversations.contains { $0.agent.isAwaitingPermission }
-            let hasForegroundRunning = workspace.conversations.contains { $0.agent.isForegroundRunning || $0.agent.isAsyncWorkRunning }
-            let hasUnreadSettled = workspace.conversations.contains {
-                $0.agent.attentionLabel == "manual_unread"
-                    || $0.agent.attentionLabel == "error"
-                    || ($0.isUnread && !$0.agent.isSessionInFlight)
-            }
-            if hasAwaitingPermission || workspace.hasConflict {
+            let status = sidebarState.workspaceStatusByKey[
+                OrbitSidebarProjectionBuilder.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
+            ]
+            if status?.hasAwaitingPermission == true || workspace.hasConflict {
                 Circle().fill(palette.warning).frame(width: 6, height: 6)
-            } else if hasForegroundRunning {
+            } else if status?.hasForegroundRunning == true {
                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 11)
-            } else if hasUnreadSettled {
+            } else if status?.hasUnreadSettled == true {
                 Circle().fill(palette.accentSky).frame(width: 5.5, height: 5.5)
             }
 
@@ -851,7 +848,7 @@ struct FleetDrawerView: View, Equatable {
             Button {
                 store.startNewSessionDraft(
                     cwd: workspace.cwd,
-                    extraDirs: extraDirs,
+                    extraDirs: Array(extraDirs),
                     workspaceId: workspace.workspaceId,
                     hostId: project.hostId
                 )
@@ -873,7 +870,7 @@ struct FleetDrawerView: View, Equatable {
             Button {
                 store.startNewSessionDraft(
                     cwd: workspace.cwd,
-                    extraDirs: extraDirs,
+                    extraDirs: Array(extraDirs),
                     workspaceId: workspace.workspaceId,
                     hostId: project.hostId
                 )
@@ -1070,22 +1067,12 @@ struct FleetDrawerView: View, Equatable {
         isCollapsed: Bool
     ) -> some View {
         let hostId = project.hostId
-        let conversations = project.conversations
-        let extraDirs = Array(project.directories.dropFirst())
-        let hasCollapsedApproval = isCollapsed && conversations.contains { $0.agent.isAwaitingPermission }
-        let hasCollapsedRunning = isCollapsed && !hasCollapsedApproval && conversations.contains { $0.agent.isForegroundRunning || $0.agent.isAsyncWorkRunning }
-        let hasCollapsedUnread = isCollapsed
-            && !hasCollapsedApproval
-            && !hasCollapsedRunning
-            && conversations.contains {
-                $0.agent.attentionLabel == "manual_unread"
-                    || $0.agent.attentionLabel == "error"
-                    || ($0.isUnread && !$0.agent.isSessionInFlight)
-            }
+        let extraDirs = project.directories.dropFirst()
+        let meta = sidebarState.projectHeaderMetaById[project.id]
         let isActiveDraft = chrome.state.draftCwd.map { cwd in
-            chrome.state.selectedHostId == hostId && project.directories.contains {
-                OrbitFormatters.arePathsEquivalent($0, cwd)
-            }
+            chrome.state.selectedHostId == hostId && meta?.normalizedDirectoryKeys.contains(
+                OrbitSidebarProjectionBuilder.pathKey(hostId, cwd)
+            ) == true
         } ?? false
         let projectWorkspaces = sidebarState.projectWorkspacesByProjectId[project.id]
         let projectActiveWorkspaces = projectWorkspaces?.active ?? []
@@ -1143,15 +1130,15 @@ struct FleetDrawerView: View, Equatable {
             }
             .buttonStyle(.plain)
 
-            if hasCollapsedApproval {
+            if meta?.hasCollapsedApproval == true {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.warning)
                     .padding(.trailing, 2)
-            } else if hasCollapsedRunning {
+            } else if meta?.hasCollapsedRunning == true {
                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
                     .padding(.trailing, 2)
-            } else if hasCollapsedUnread {
+            } else if meta?.hasCollapsedUnread == true {
                 Circle()
                     .fill(palette.accentSky)
                     .frame(width: 7, height: 7)
@@ -1160,7 +1147,7 @@ struct FleetDrawerView: View, Equatable {
 
             Button {
                 OrbitHaptics.trigger(.selection)
-                store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs, hostId: hostId)
+                store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: Array(extraDirs), hostId: hostId)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 13.5, weight: .medium))
@@ -1192,7 +1179,7 @@ struct FleetDrawerView: View, Equatable {
             Section {
                 Button {
                     OrbitHaptics.trigger(.selection)
-                    store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs, hostId: hostId)
+                    store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: Array(extraDirs), hostId: hostId)
                 } label: {
                     Label(OrbitL10n.tr("New Session Here"), systemImage: "square.and.pencil")
                 }
@@ -1263,7 +1250,7 @@ struct FleetDrawerView: View, Equatable {
                                     Button {
                                         store.startNewSessionDraft(
                                             cwd: ws.cwd,
-                                            extraDirs: extraDirs,
+                                            extraDirs: Array(extraDirs),
                                             workspaceId: ws.workspaceId,
                                             hostId: hostId
                                         )
@@ -1374,22 +1361,23 @@ struct FleetDrawerView: View, Equatable {
                     Label(OrbitL10n.tr("Copy Path"), systemImage: "square.on.square")
                 }
 
-                let hostProjects = sidebarState.rows.compactMap { row -> FfiSidebarProjectGroup? in
-                    guard case let .projectHeader(projectId, _, _, _) = row.kind,
-                          let candidate = sidebarState.projectsById[projectId], candidate.hostId == hostId else { return nil }
-                    return candidate
-                }
-                if let index = hostProjects.firstIndex(where: { $0.id == project.id }) {
-                    if index > 0 {
+                if let meta {
+                    if meta.hostProjectIndex > 0 {
                         Button {
-                            store.moveProject(sortOrderKey: project.sortOrderKey, offset: -1, within: hostProjects, hostId: hostId)
+                            store.moveProject(
+                                offset: -1, hostProjectSortOrderKeys: meta.hostProjectSortOrderKeys,
+                                hostProjectIndex: meta.hostProjectIndex
+                            )
                         } label: {
                             Label(OrbitL10n.tr("Move Project Up"), systemImage: "arrow.up")
                         }
                     }
-                    if index + 1 < hostProjects.count {
+                    if meta.hostProjectIndex + 1 < meta.hostProjectSortOrderKeys.count {
                         Button {
-                            store.moveProject(sortOrderKey: project.sortOrderKey, offset: 1, within: hostProjects, hostId: hostId)
+                            store.moveProject(
+                                offset: 1, hostProjectSortOrderKeys: meta.hostProjectSortOrderKeys,
+                                hostProjectIndex: meta.hostProjectIndex
+                            )
                         } label: {
                             Label(OrbitL10n.tr("Move Project Down"), systemImage: "arrow.down")
                         }
@@ -1750,7 +1738,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
         } label: {
             HStack(alignment: .center, spacing: 10) {
                 if agent.parentAgentId != nil {
-                    OrbitSubagentAvatarView(
+                    CachedSubagentAvatarView(
                         seed: agent.agentId,
                         size: 22,
                         statusDotColor: palette.warning
@@ -1838,7 +1826,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
         } label: {
             HStack(alignment: .center, spacing: 10) {
                 if isCrewOrSubagent {
-                    OrbitSubagentAvatarView(
+                    CachedSubagentAvatarView(
                         seed: agent.agentId,
                         size: 22,
                         statusDotColor: avatarStatusDotColor

@@ -2584,7 +2584,125 @@ public enum OrbitExternalLinkLogic {
 }
 
 
+public enum OrbitModalQueueLogic {
+    public static func enqueue<T: Equatable>(
+        _ next: T, into queue: [T], currentlyPresented: T?, isDismissing: Bool
+    ) -> [T] {
+        if !isDismissing && currentlyPresented == next && queue.isEmpty { return queue }
+        if queue.last == next { return queue }
+        return queue + [next]
+    }
+
+    public static func dequeue<T>(from queue: [T]) -> (next: T?, remaining: [T]) {
+        (queue.first, Array(queue.dropFirst()))
+    }
+}
+
+public enum OrbitDateLogic {
+    public static func parseRfc3339EpochSeconds(_ raw: String) -> TimeInterval? {
+        var bytes = raw.utf8.makeIterator()
+        func digits(_ count: Int) -> Int? {
+            var value = 0
+            for _ in 0..<count {
+                guard let byte = bytes.next(), (48...57).contains(byte) else { return nil }
+                value = value * 10 + Int(byte - 48)
+            }
+            return value
+        }
+
+        guard let year = digits(4), bytes.next() == 45,
+              let month = digits(2), (1...12).contains(month), bytes.next() == 45,
+              let day = digits(2), let separator = bytes.next(), separator == 84 || separator == 116,
+              let hour = digits(2), hour < 24, bytes.next() == 58,
+              let minute = digits(2), minute < 60, bytes.next() == 58,
+              let second = digits(2), second < 60 else { return nil }
+        let leapYear = year.isMultiple(of: 4) && (!year.isMultiple(of: 100) || year.isMultiple(of: 400))
+        let monthLength: Int
+        switch month {
+        case 2: monthLength = leapYear ? 29 : 28
+        case 4, 6, 9, 11: monthLength = 30
+        default: monthLength = 31
+        }
+        guard (1...monthLength).contains(day) else { return nil }
+
+        var zone = bytes.next()
+        var fraction = 0.0
+        if zone == 46 {
+            var place = 0.1
+            zone = bytes.next()
+            guard let first = zone, (48...57).contains(first) else { return nil }
+            while let byte = zone, (48...57).contains(byte) {
+                fraction += Double(byte - 48) * place
+                place *= 0.1
+                zone = bytes.next()
+            }
+        }
+
+        let offset: Int
+        switch zone {
+        case 90, 122:
+            offset = 0
+        case 43, 45:
+            guard let hours = digits(2), hours < 24, bytes.next() == 58,
+                  let minutes = digits(2), minutes < 60 else { return nil }
+            offset = (hours * 3600 + minutes * 60) * (zone == 43 ? 1 : -1)
+        default:
+            return nil
+        }
+        guard bytes.next() == nil else { return nil }
+
+        // Hinnant's civil calendar conversion starts each year in March.
+        let adjustedYear = year - (month <= 2 ? 1 : 0)
+        let era = (adjustedYear >= 0 ? adjustedYear : adjustedYear - 399) / 400
+        let yearOfEra = adjustedYear - era * 400
+        let marchMonth = month + (month > 2 ? -3 : 9)
+        let dayOfYear = (153 * marchMonth + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        let days = era * 146_097 + dayOfEra - 719_468
+        return TimeInterval(days * 86_400 + hour * 3600 + minute * 60 + second - offset) + fraction
+    }
+}
+
+public struct OrbitDockBudgetAllocation: Equatable, Sendable {
+    public let decisionBudget: CGFloat
+    public let planShelfBudget: CGFloat
+    public let autocompleteBudget: CGFloat
+
+    public init(decisionBudget: CGFloat, planShelfBudget: CGFloat, autocompleteBudget: CGFloat) {
+        self.decisionBudget = decisionBudget
+        self.planShelfBudget = planShelfBudget
+        self.autocompleteBudget = autocompleteBudget
+    }
+}
+
 public enum OrbitDockLayoutLogic {
+    public static func allocateDockBudgets(
+        viewportHeight: CGFloat, composerHeight: CGFloat, veilHeight: CGFloat,
+        hasDecisions: Bool, hasPlanShelf: Bool
+    ) -> OrbitDockBudgetAllocation {
+        let height = max(0, viewportHeight)
+        let reservedStage = min(80, height * 0.25)
+        let available = max(0, height - reservedStage - max(0, composerHeight) - max(0, veilHeight))
+        let decision: CGFloat
+        let shelf: CGFloat
+        switch (hasDecisions, hasPlanShelf) {
+        case (true, true):
+            decision = min(available, max(min(112, available), available * 0.65))
+            shelf = max(0, min(height * 0.20, available - decision))
+        case (true, false):
+            decision = min(height * 0.46, available)
+            shelf = 0
+        case (false, true):
+            decision = 0
+            shelf = min(height * 0.22, available)
+        case (false, false):
+            decision = 0
+            shelf = 0
+        }
+        let autocomplete = max(64, min(height * 0.25, max(0, height - reservedStage - 120)))
+        return .init(decisionBudget: decision, planShelfBudget: shelf, autocompleteBudget: autocomplete)
+    }
+
     public static func computeTrailingDockClearance(dockHeight: CGFloat, veilHeight: CGFloat) -> CGFloat {
         max(0, dockHeight) + max(0, veilHeight)
     }

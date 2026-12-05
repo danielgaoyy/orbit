@@ -6873,6 +6873,18 @@ impl OrbitMobileCore {
         self.inner.list_directory(&host_id, path);
     }
 
+    pub fn list_directory_confirmed(
+        &self,
+        host_id: String,
+        path: Option<String>,
+    ) -> Result<FfiDirectoryListing, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        self.inner
+            .run_mobile_rpc(self.inner.list_directory_confirmed(&host_id, path))
+            .map(Into::into)
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
     pub fn connect_all_hosts(&self) {
         self.inner.connect_all_hosts();
     }
@@ -7996,6 +8008,23 @@ impl OrbitMobileCore {
     pub fn fetch_schedule_runs(&self, host_id: String, schedule_id: String, limit: Option<u32>) {
         self.inner
             .fetch_schedule_runs(&host_id, &schedule_id, limit);
+    }
+
+    pub fn fetch_schedule_runs_confirmed(
+        &self,
+        host_id: String,
+        schedule_id: String,
+        limit: Option<u32>,
+    ) -> Result<Vec<FfiScheduleRunRecord>, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let schedule_id = harmony_parity::normalize_required_id(&schedule_id, "schedule_id")?;
+        self.inner
+            .run_mobile_rpc(
+                self.inner
+                    .fetch_schedule_runs_confirmed(&host_id, &schedule_id, limit),
+            )
+            .map(|runs| runs.into_iter().map(Into::into).collect())
+            .map_err(|detail| FfiOrbitError::Core { detail })
     }
 
     pub fn schedule_runs(&self, host_id: String, schedule_id: String) -> Vec<FfiScheduleRunRecord> {

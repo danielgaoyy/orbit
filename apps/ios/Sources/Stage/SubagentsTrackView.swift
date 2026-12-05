@@ -98,7 +98,9 @@ struct SubagentInspectorSheet: View {
 
     private var nativeEvents: [FfiProviderSubagentEvent] {
         guard let subId = target.providerSubagentId else { return [] }
-        return store.providerSubagentEvents(parentAgentId: target.parentAgentId, subagentId: subId)
+        return store.providerSubagentEvents(
+            parentAgentId: target.parentAgentId, subagentId: subId, hostId: target.hostId
+        )
     }
 
     var body: some View {
@@ -170,9 +172,11 @@ struct SubagentInspectorSheet: View {
                         .foregroundStyle(palette.primary)
                 }
             }
-            .onAppear {
+            .task(id: target.id) {
                 if let subId = target.providerSubagentId {
-                    store.openProviderSubagentTimeline(parentAgentId: target.parentAgentId, subagentId: subId)
+                    store.openProviderSubagentTimeline(
+                        parentAgentId: target.parentAgentId, subagentId: subId, hostId: target.hostId
+                    )
                 }
             }
         }
@@ -613,9 +617,8 @@ struct SubagentsListSheet: View {
         .task(id: NativeTimelineScope(
             hostId: hostId, parentAgentId: sub.parentAgentId, subagentId: sub.subagentId, isExpanded: isExpanded
         )) {
-            guard isExpanded, let hostId, store.selectedHostId == hostId else { return }
-            store.openProviderSubagentTimeline(parentAgentId: sub.parentAgentId, subagentId: sub.subagentId)
-            store.scheduleProviderSubagentEventsRefresh(
+            guard isExpanded, let hostId else { return }
+            store.openProviderSubagentTimeline(
                 parentAgentId: sub.parentAgentId, subagentId: sub.subagentId, hostId: hostId
             )
         }

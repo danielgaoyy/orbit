@@ -6,6 +6,20 @@ private enum ShellPresentedModal: Identifiable, Equatable {
     case workspaceScripts(hostId: String, workspaceId: String, title: String, presentationId: UInt64)
     case subagentInspector(OrbitSubagentInspectorTarget, presentationId: UInt64)
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case let (.destination(left, _), .destination(right, _)):
+            return left == right
+        case let (.workspaceScripts(leftHost, leftWorkspace, leftTitle, _),
+                  .workspaceScripts(rightHost, rightWorkspace, rightTitle, _)):
+            return leftHost == rightHost && leftWorkspace == rightWorkspace && leftTitle == rightTitle
+        case let (.subagentInspector(left, _), .subagentInspector(right, _)):
+            return left == right
+        default:
+            return false
+        }
+    }
+
     var id: String {
         switch self {
         case let .destination(dest, pid):
@@ -51,7 +65,7 @@ private enum ShellPresentedModal: Identifiable, Equatable {
 
 private struct ShellStoreSheetRequest: Equatable {
     let destination: OrbitSheetDestination?
-    let pending: OrbitSheetDestination?
+    let pending: [OrbitSheetDestination]
 }
 
 struct AdaptiveWorkspaceShell: View {
@@ -65,11 +79,11 @@ struct AdaptiveWorkspaceShell: View {
     @State private var presentedModal: ShellPresentedModal?
     @State private var appearedPresentationId: UInt64?
     @State private var dismissingPresentationId: UInt64?
-    @State private var lastStoreSheetRequest = ShellStoreSheetRequest(destination: nil, pending: nil)
+    @State private var lastStoreSheetRequest = ShellStoreSheetRequest(destination: nil, pending: [])
     @State private var lastSubagentInspectorTarget: OrbitSubagentInspectorTarget?
     @State private var activeBottomSheet: ShellPresentedModal? = nil
     @State private var activeFullScreenModal: ShellPresentedModal? = nil
-    @State private var queuedModal: ShellPresentedModal? = nil
+    @State private var queuedModals: [ShellPresentedModal] = []
 
     @State private var isBriefingRailVisible: Bool = true
 
@@ -149,7 +163,7 @@ struct AdaptiveWorkspaceShell: View {
                 .preferredColorScheme(appearanceMode.preferredColorScheme)
                 .onAppear { modalDidAppear(modal) }
         }
-        .modifier(renameAlert(isEnabled: presentedModal == nil && queuedModal == nil))
+        .modifier(renameAlert(isEnabled: presentedModal == nil && queuedModals.isEmpty))
     }
 
     // MARK: - Serialized Single-Modal Router (H-34, H-36, H-48, H-51)
@@ -161,11 +175,11 @@ struct AdaptiveWorkspaceShell: View {
     }
 
     private var storeSheetRequest: ShellStoreSheetRequest {
-        ShellStoreSheetRequest(destination: store.activeSheet, pending: store.pendingSheetDestination)
+        ShellStoreSheetRequest(destination: store.activeSheet, pending: store.pendingSheetDestinations)
     }
 
     private func syncShellModalPresentationFlag() {
-        let presented = presentedModal != nil || queuedModal != nil
+        let presented = presentedModal != nil || !queuedModals.isEmpty
         if store.isShellModalPresented != presented {
             store.isShellModalPresented = presented
         }
@@ -215,8 +229,14 @@ struct AdaptiveWorkspaceShell: View {
         if presentedModal == nil && dismissingPresentationId == nil {
             presentImmediately(modal)
         } else {
-            queuedModal = modal
+            let next = OrbitModalQueueLogic.enqueue(
+                modal, into: queuedModals, currentlyPresented: presentedModal,
+                isDismissing: dismissingPresentationId != nil
+            )
+            guard next.count != queuedModals.count else { return }
+            queuedModals = next
             beginDismissal()
+            syncShellModalPresentationFlag()
         }
     }
 
@@ -230,6 +250,7 @@ struct AdaptiveWorkspaceShell: View {
         syncShellModalPresentationFlag()
         switch modal {
         case let .destination(dest, _):
+            reassertDestinationScope(dest)
             if store.activeSheet != dest {
                 store.activeSheet = dest
             }
@@ -258,24 +279,20 @@ struct AdaptiveWorkspaceShell: View {
     private func syncIncomingStoreSheet() {
         let request = storeSheetRequest
         guard request != lastStoreSheetRequest else { return }
-        lastStoreSheetRequest = ShellStoreSheetRequest(destination: request.destination, pending: nil)
-        if request.pending != nil {
-            store.pendingSheetDestination = nil
+        let previousDestination = lastStoreSheetRequest.destination
+        let pending = store.takePendingSheetDestinations()
+        lastStoreSheetRequest = ShellStoreSheetRequest(destination: request.destination, pending: [])
+        if request.destination != previousDestination {
+            if let destination = request.destination {
+                routeModal(.destination(destination, presentationId: allocatePresentationId()))
+            } else {
+                if presentedModal?.storeDestination != nil { beginDismissal() }
+                queuedModals.removeAll { $0.storeDestination != nil }
+                syncShellModalPresentationFlag()
+            }
         }
-
-        if let dest = request.destination ?? request.pending {
-            if queuedModal?.storeDestination == dest
-                || (dismissingPresentationId == nil && presentedModal?.storeDestination == dest) {
-                return
-            }
-            routeModal(.destination(dest, presentationId: allocatePresentationId()))
-        } else {
-            if presentedModal?.storeDestination != nil {
-                beginDismissal()
-            }
-            if queuedModal?.storeDestination != nil {
-                queuedModal = nil
-            }
+        for destination in pending {
+            routeModal(.destination(destination, presentationId: allocatePresentationId()))
         }
     }
 
@@ -283,18 +300,11 @@ struct AdaptiveWorkspaceShell: View {
         guard target != lastSubagentInspectorTarget else { return }
         lastSubagentInspectorTarget = target
         if let target {
-            if queuedModal?.subagentInspectorTarget == target
-                || (dismissingPresentationId == nil && presentedModal?.subagentInspectorTarget == target) {
-                return
-            }
             routeModal(.subagentInspector(target, presentationId: allocatePresentationId()))
         } else {
-            if presentedModal?.subagentInspectorTarget != nil {
-                beginDismissal()
-            }
-            if queuedModal?.subagentInspectorTarget != nil {
-                queuedModal = nil
-            }
+            if presentedModal?.subagentInspectorTarget != nil { beginDismissal() }
+            queuedModals.removeAll { $0.subagentInspectorTarget != nil }
+            syncShellModalPresentationFlag()
         }
     }
 
@@ -310,8 +320,8 @@ struct AdaptiveWorkspaceShell: View {
             syncIncomingStoreSheet()
             syncIncomingSubagentInspector(store.subagentInspectorTarget)
 
-            let next = queuedModal
-            queuedModal = nil
+            let (next, remaining) = OrbitModalQueueLogic.dequeue(from: queuedModals)
+            queuedModals = remaining
             presentedModal = nil
             appearedPresentationId = nil
             dismissingPresentationId = nil
@@ -589,13 +599,23 @@ struct AdaptiveWorkspaceShell: View {
         }
     }
 
+    private func reassertDestinationScope(_ destination: OrbitSheetDestination) {
+        switch destination {
+        case let .gitDiff(hostId, rootCwd), let .pty(hostId, rootCwd),
+             let .workspaceFiles(_, hostId, rootCwd):
+            store.reassertSheetScope(hostId: hostId, rootCwd: rootCwd)
+        default:
+            break
+        }
+    }
+
     @ViewBuilder
     private func sheetContent(for destination: OrbitSheetDestination) -> some View {
         switch destination {
-        case .gitDiff:
-            GitDiffSheet(store: store)
-        case .pty:
-            NativePtySheet(store: store)
+        case let .gitDiff(hostId, rootCwd):
+            GitDiffSheet(store: store, targetHostId: hostId, targetRootCwd: rootCwd)
+        case let .pty(hostId, rootCwd):
+            NativePtySheet(store: store, targetHostId: hostId, targetRootCwd: rootCwd)
         case .qrPair:
             QrPairSheet(store: store)
         case .directoryBrowser:
@@ -609,8 +629,8 @@ struct AdaptiveWorkspaceShell: View {
                 .modifier(renameAlert(isEnabled: true))
         case .sideQuestion:
             SideQuestionSheet(store: store)
-        case let .workspaceFiles(initialPath):
-            WorkspaceFilesSheet(store: store, initialPath: initialPath)
+        case let .workspaceFiles(initialPath, hostId, rootCwd):
+            WorkspaceFilesSheet(store: store, initialPath: initialPath, targetHostId: hostId, targetRootCwd: rootCwd)
         case .automations:
             AutomationsSheet(store: store)
         case .archivedThreads:
@@ -964,7 +984,7 @@ private func workspaceHeaderMoreMenuItems(
 
         Button {
             OrbitHaptics.trigger(.selection)
-            store.presentSheetSafely(.pty)
+            store.openTerminal()
         } label: {
             Text(OrbitL10n.tr("Terminal"))
             if ctx.terminalCount > 0 {

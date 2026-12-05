@@ -38,7 +38,16 @@ public enum OrbitScopedOutcome<Value> {
     }
 }
 
+public typealias OrbitScopedRpcOutcome<Value> = OrbitScopedOutcome<Value>
+
 extension OrbitScopedOutcome: Sendable where Value: Sendable {}
+
+#if compiler(<6)
+// Match UniFFI's Swift 6 conformances for the confirmed RPC value DTOs.
+extension FfiDirectoryListing: @unchecked Sendable {}
+extension FfiScheduleRunRecord: @unchecked Sendable {}
+extension FfiWorkspaceScriptInfo: @unchecked Sendable {}
+#endif
 
 // MARK: - HarmonyOS 1:1 Parity Store Bridge (Wave 0 / WS-CORE / H-62)
 
@@ -322,6 +331,14 @@ extension OrbitIosStore {
                 workspaceId: workspaceId,
                 title: title
             )
+        }
+    }
+
+    public func fetchWorkspaceScriptsConfirmed(
+        hostId: String? = nil, workspaceId: String
+    ) async -> OrbitScopedRpcOutcome<[FfiWorkspaceScriptInfo]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.fetchWorkspaceScriptsConfirmed(hostId: hid, workspaceId: workspaceId)
         }
     }
 

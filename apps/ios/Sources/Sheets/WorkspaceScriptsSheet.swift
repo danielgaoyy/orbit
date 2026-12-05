@@ -12,6 +12,8 @@ public struct WorkspaceScriptsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
 
+    @State private var confirmedScripts: [FfiWorkspaceScriptInfo]? = nil
+    @State private var hasConfirmedList = false
     @State private var isLoading: Bool = false
     @State private var busyScriptName: String? = nil
     @State private var errorMessage: String? = nil
@@ -39,7 +41,7 @@ public struct WorkspaceScriptsSheet: View {
     }
 
     private var scripts: [FfiWorkspaceScriptInfo] {
-        scriptSnapshot ?? []
+        confirmedScripts ?? scriptSnapshot ?? []
     }
 
     private var scriptSnapshot: [FfiWorkspaceScriptInfo]? {
@@ -86,7 +88,7 @@ public struct WorkspaceScriptsSheet: View {
                         .background(palette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
-                    if isLoading || (scripts.isEmpty && scriptSnapshot != nil && errorMessage == nil) {
+                    if isLoading || (scripts.isEmpty && hasConfirmedList && errorMessage == nil) {
                         VStack(spacing: OrbitSpacing.sm) {
                             if isLoading {
                                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 18)
@@ -144,9 +146,16 @@ public struct WorkspaceScriptsSheet: View {
                 }
             }
             .task(id: "\(effectiveHostId ?? "")::\(workspaceId)::\(store.hostSelectionEpoch)") {
+                confirmedScripts = nil
+                hasConfirmedList = false
                 toggleRequestId = nil
                 busyScriptName = nil
                 await refreshScripts()
+            }
+            .onChange(of: scriptSnapshot) { snapshot in
+                if hasConfirmedList, let snapshot {
+                    confirmedScripts = snapshot
+                }
             }
             .onDisappear {
                 refreshGeneration &+= 1
@@ -233,7 +242,7 @@ public struct WorkspaceScriptsSheet: View {
                                     color: script.status == .running ? palette.danger : palette.onPrimary,
                                     size: 12
                                 )
-                                Text(OrbitL10n.tr("Queued"))
+                                Text(OrbitL10n.tr("Waiting…"))
                                     .font(OrbitTypography.meta(.semibold))
                             }
                         } else {
@@ -311,15 +320,14 @@ public struct WorkspaceScriptsSheet: View {
     // MARK: - Scoped RPC Actions (H-45, H-47)
 
     private func refreshScripts() async {
+        refreshGeneration &+= 1
+        let expectedGen = refreshGeneration
         guard let scope = store.captureHostScope(hostId: effectiveHostId) else {
+            isLoading = false
             errorMessage = OrbitL10n.tr("No host connected")
             return
         }
         let targetWorkspace = workspaceId
-        let baseline = scriptSnapshot
-        let replyBaseline = store.hostReplySignal.replySeq(for: scope.hostId)
-        refreshGeneration &+= 1
-        let expectedGen = refreshGeneration
         isLoading = true
         errorMessage = nil
         defer {
@@ -328,7 +336,7 @@ public struct WorkspaceScriptsSheet: View {
             }
         }
 
-        let outcome = await store.requestWorkspaceScripts(
+        let outcome = await store.fetchWorkspaceScriptsConfirmed(
             hostId: scope.hostId,
             workspaceId: targetWorkspace
         )
@@ -339,22 +347,9 @@ public struct WorkspaceScriptsSheet: View {
         case .stale: return
         case let .failure(error):
             errorMessage = error
-        case .success:
-            // The RPC only queues the request. Observe either a changed snapshot or a host reply after dispatch.
-            for attempt in 0..<20 {
-                if let snapshot = scriptSnapshot,
-                   snapshot != baseline || (attempt >= 1 && store.hostReplySignal.replySeq(for: scope.hostId) > replyBaseline) {
-                    return
-                }
-                do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
-                guard expectedGen == refreshGeneration, store.isScopeCurrent(scope),
-                      effectiveHostId == scope.hostId else { return }
-            }
-            if let snapshot = scriptSnapshot,
-               snapshot != baseline || store.hostReplySignal.replySeq(for: scope.hostId) > replyBaseline {
-                return
-            }
-            errorMessage = OrbitL10n.tr("The host did not confirm the script list. Pull down to retry.")
+        case let .success(fetched):
+            confirmedScripts = fetched
+            hasConfirmedList = true
         }
     }
 
@@ -410,7 +405,7 @@ public struct WorkspaceScriptsSheet: View {
             do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
             guard isCurrent() else { return }
         }
-        errorMessage = OrbitL10n.fmt("The action for %@ was queued. The host has not confirmed it.", script.name)
+        errorMessage = OrbitL10n.fmt("Waiting for %@ to report its new status.", script.name)
     }
 
     private static func formatStatusSummary(_ script: FfiWorkspaceScriptInfo) -> String {

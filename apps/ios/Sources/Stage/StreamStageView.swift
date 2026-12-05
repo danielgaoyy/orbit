@@ -577,23 +577,25 @@ struct StreamStageView: View {
                         .allowsHitTesting(false)
 
                         let viewportHeight = stageGeo.size.height
-                        let reservedStageHeight = min(80, viewportHeight * 0.30)
-                        let dockBudget = max(0, viewportHeight - reservedStageHeight - composerHeight - 36)
+                        let budgets = OrbitDockLayoutLogic.allocateDockBudgets(
+                            viewportHeight: viewportHeight, composerHeight: composerHeight, veilHeight: 36,
+                            hasDecisions: StickyDecisionDock.hasContent(store: store),
+                            hasPlanShelf: SessionPlanShelfView.hasContent(store: store)
+                        )
                         VStack(spacing: 0) {
                             StickyDecisionDock(
                                 store: store,
-                                viewportHeight: viewportHeight,
-                                availableHeight: dockBudget,
+                                availableHeight: budgets.decisionBudget,
                                 isPlanEditorPresented: $isPlanEditorPresented
                             )
                             .id(sessionKey)
                             SessionPlanShelfView(
                                 store: store,
-                                viewportCap: min(viewportHeight * 0.20, max(0, dockBudget - 44))
+                                viewportCap: budgets.planShelfBudget
                             )
                             OmniComposerView(
                                 store: store,
-                                autocompleteHeightLimit: viewportHeight / 4
+                                autocompleteHeightLimit: budgets.autocompleteBudget
                             )
                                 .background {
                                     GeometryReader { geo in

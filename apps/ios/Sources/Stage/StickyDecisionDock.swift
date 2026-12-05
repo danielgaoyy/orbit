@@ -48,7 +48,6 @@ private enum StickyDecisionQueueEntry: Identifiable {
 struct StickyDecisionDock: View {
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var stageState: OrbitStageStreamState
-    let viewportHeight: CGFloat
     let availableHeight: CGFloat
     @Binding var isPlanEditorPresented: Bool
 
@@ -60,10 +59,9 @@ struct StickyDecisionDock: View {
     @State private var isSubagentsSheetPresented: Bool = false
 
     init(
-        store: OrbitIosStore, viewportHeight: CGFloat, availableHeight: CGFloat, isPlanEditorPresented: Binding<Bool>
+        store: OrbitIosStore, availableHeight: CGFloat, isPlanEditorPresented: Binding<Bool>
     ) {
         self.store = store
-        self.viewportHeight = viewportHeight
         self.availableHeight = availableHeight
         self._isPlanEditorPresented = isPlanEditorPresented
         self._stageState = ObservedObject(wrappedValue: store.stageState)
@@ -84,11 +82,29 @@ struct StickyDecisionDock: View {
         return store.activePendingSubagentApprovals
     }
 
-    /// Foreground-suppression rule (H-20): suppress non-critical background activity waves
-    /// (background tasks, goals, timers, running subagents without pending permissions) while
-    /// the foreground turn is actively streaming. Awaiting-permission subagents ALWAYS surface.
-    private var shouldSuppressBackgroundWaves: Bool {
-        store.isActiveAgentTurnBusy
+    @MainActor
+    static func hasContent(store: OrbitIosStore) -> Bool {
+        let stage = store.stageState.agentStage
+        if !(stage?.pendingPermissions.isEmpty ?? true) || !(stage?.pendingQuestions.isEmpty ?? true)
+            || store.stageState.pendingPlanApproval != nil
+            || !store.demoPendingPermissions.isEmpty || !store.demoPendingQuestions.isEmpty {
+            return true
+        }
+        guard !store.isDraftNewSession else { return false }
+        return !store.activePendingSubagentApprovals.isEmpty || hasBackgroundWaves(store: store)
+    }
+
+    /// Awaiting approvals surface independently of the foreground-suppression rule for activity waves.
+    @MainActor
+    private static func hasBackgroundWaves(store: OrbitIosStore) -> Bool {
+        guard !store.isDraftNewSession, !store.isActiveAgentTurnBusy else { return false }
+        if store.activeVisibleSubagentCount > 0 || !(store.stageState.agentStage?.insights.backgroundTasks.isEmpty ?? true) {
+            return true
+        }
+        guard let agentId = store.selectedAgentId else { return false }
+        return store.goalRuns.contains {
+            $0.agentId == agentId && ($0.status == .running || $0.status == .verifying)
+        } || store.conditionalTimers.contains { $0.agentId == agentId && $0.state == .armed }
     }
 
     private var managedSubagents: [FfiAgentCard] {
@@ -124,11 +140,6 @@ struct StickyDecisionDock: View {
         return store.conditionalTimers.filter {
             $0.agentId == aid && $0.state == .armed
         }.count
-    }
-
-    private var showBackgroundWaveStrip: Bool {
-        guard !store.isDraftNewSession, !shouldSuppressBackgroundWaves else { return false }
-        return totalSubagentCount > 0 || activeBackgroundTaskCount > 0 || activeGoalCount > 0 || armedTimerCount > 0
     }
 
     private var combinedQueue: [StickyDecisionQueueEntry] {
@@ -192,10 +203,10 @@ struct StickyDecisionDock: View {
         let hasPendingApprovals = !pendingSubagentApprovals.isEmpty
         let queue = combinedQueue
         let hasDecisionQueue = !queue.isEmpty
-        let hasBackgroundWaves = showBackgroundWaveStrip
+        let hasBackgroundWaves = Self.hasBackgroundWaves(store: store)
         let hostId = store.selectedHostId
         let agentId = store.selectedAgentId
-        let heightBudget = min(availableHeight, viewportHeight * 0.46)
+        let heightBudget = availableHeight
         return VStack(spacing: 0) {
             if hasPendingApprovals || hasBackgroundWaves || hasDecisionQueue {
                 OrbitBoundedDockScroll(maxHeight: heightBudget) {

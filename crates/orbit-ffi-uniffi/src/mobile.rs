@@ -1212,9 +1212,17 @@ impl OrbitMobileCore {
         label: Option<String>,
         enabled: Option<bool>,
     ) -> Result<(), FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let registration_id =
+            harmony_parity::normalize_required_id(&registration_id, "registration_id")?;
         self.inner
-            .update_connected_host(&host_id, &registration_id, label, enabled);
-        Ok(())
+            .run_mobile_rpc(self.inner.update_connected_host_confirmed(
+                &host_id,
+                &registration_id,
+                label,
+                enabled,
+            ))
+            .map_err(|detail| FfiOrbitError::Core { detail })
     }
 
     pub fn search_messages_remote(

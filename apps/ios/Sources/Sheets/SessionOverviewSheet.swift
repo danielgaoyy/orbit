@@ -14,11 +14,11 @@ struct SessionOverviewSheet: View {
                 store: store,
                 onNavigateAction: { dismiss() }
             )
-            .navigationTitle("Session Overview")
+            .navigationTitle(OrbitL10n.tr("Session Overview"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                    Button(OrbitL10n.tr("Done")) { dismiss() }
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.primary)
                 }
@@ -67,6 +67,11 @@ struct SessionOverviewPanel: View {
 
     private var insights: FfiSessionInsights? {
         stageState.agentStage?.insights
+    }
+
+    private var isOutlinePartial: Bool {
+        stageState.effectiveHasOlderHistory
+            || (stageState.agentStage?.insights.outlinePrompts.isEmpty == true && stageState.windowStartTurnIndex > 0)
     }
 
     private var turnOutlineItems: [OutlineItem] {
@@ -235,11 +240,11 @@ struct SessionOverviewPanel: View {
 
             let totalInputTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
             HStack(spacing: OrbitSpacing.md) {
-                usageMetric(label: "Turns", value: "\(usage.turns)")
+                usageMetric(label: OrbitL10n.tr("Turns"), value: "\(usage.turns)")
                 OrbitHairline(axis: .vertical).frame(height: 26)
-                usageMetric(label: "In / Out", value: "\(formatTokenCount(totalInputTokens)) / \(formatTokenCount(usage.outputTokens))")
+                usageMetric(label: OrbitL10n.tr("In / Out"), value: "\(formatTokenCount(totalInputTokens)) / \(formatTokenCount(usage.outputTokens))")
                 OrbitHairline(axis: .vertical).frame(height: 26)
-                usageMetric(label: "Est. Cost", value: String(format: "$%.3f", usage.estimatedCostUsd))
+                usageMetric(label: OrbitL10n.tr("Est. Cost"), value: String(format: "$%.3f", usage.estimatedCostUsd))
             }
             .padding(OrbitSpacing.md)
             .frame(maxWidth: .infinity)
@@ -279,7 +284,7 @@ struct SessionOverviewPanel: View {
             HStack(spacing: 8) {
                 OrbitProviderIcon(provider: agent.provider, size: 15)
 
-                Text(agent.title.isEmpty ? "Untitled Session" : agent.title)
+                Text(agent.title.isEmpty ? OrbitL10n.tr("Untitled Session") : agent.title)
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(2)
@@ -298,7 +303,7 @@ struct SessionOverviewPanel: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("AI Summarize Session")
+                .accessibilityLabel(OrbitL10n.tr("AI Summarize Session"))
 
                 if let hid = store.selectedHostId {
                     Button {
@@ -316,7 +321,7 @@ struct SessionOverviewPanel: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Rename Session")
+                    .accessibilityLabel(OrbitL10n.tr("Rename Session"))
                 }
             }
 
@@ -369,6 +374,14 @@ struct SessionOverviewPanel: View {
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
 
+            if isOutlinePartial {
+                Text(OrbitL10n.tr("Showing loaded history"))
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 4)
+                    .accessibilityHint(OrbitL10n.tr("Load older messages in the stage to view earlier prompts."))
+            }
+
             if let outlineError {
                 Text(outlineError)
                     .font(OrbitTypography.meta(.regular))
@@ -384,7 +397,7 @@ struct SessionOverviewPanel: View {
                         pendingOutlineJump = item
                     } label: {
                         HStack(spacing: OrbitSpacing.sm) {
-                            Text("#\(item.index)")
+                            Text(isOutlinePartial ? "…" : "#\(item.index)")
                                 .font(OrbitTypography.code(.semibold))
                                 .foregroundStyle(palette.primary)
                                 .frame(minWidth: 26, alignment: .leading)
@@ -446,16 +459,16 @@ struct SessionOverviewPanel: View {
         let btwCount = store.activeSideQuestions.count
 
         return VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text("Workspace Tools")
+            Text(OrbitL10n.tr("Workspace Tools"))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
                 actionRow(
-                    title: "Diff Review",
+                    title: OrbitL10n.tr("Diff Review"),
                     icon: "arrow.left.arrow.right",
-                    badge: diff.fileCount > 0 ? "\(diff.fileCount) files (+\(diff.additions) -\(diff.deletions))" : nil
+                    badge: diff.fileCount > 0 ? OrbitL10n.fmt("%d files (+%d -%d)", diff.fileCount, diff.additions, diff.deletions) : nil
                 ) {
                     onNavigateAction?()
                     store.openGitDiff()
@@ -464,7 +477,7 @@ struct SessionOverviewPanel: View {
                 OrbitHairline().padding(.leading, 44)
 
                 actionRow(
-                    title: "Files Explorer",
+                    title: OrbitL10n.tr("Files Explorer"),
                     icon: "folder",
                     badge: fileCount > 0 ? "\(fileCount)" : nil
                 ) {
@@ -475,9 +488,9 @@ struct SessionOverviewPanel: View {
                 OrbitHairline().padding(.leading, 44)
 
                 actionRow(
-                    title: "Terminal",
+                    title: OrbitL10n.tr("Terminal"),
                     icon: "terminal",
-                    badge: terminalCount > 0 ? "\(terminalCount) active" : nil
+                    badge: terminalCount > 0 ? OrbitL10n.fmt("%d active", terminalCount) : nil
                 ) {
                     onNavigateAction?()
                     store.openTerminal()
@@ -522,7 +535,7 @@ struct SessionOverviewPanel: View {
                     OrbitHairline().padding(.leading, 44)
 
                     actionRow(
-                        title: "Mission Board",
+                        title: OrbitL10n.tr("Mission Board"),
                         icon: "doc.richtext",
                         badge: ws.boardRevision > 0 ? "v\(ws.boardRevision)" : nil
                     ) {
@@ -584,7 +597,7 @@ struct SessionOverviewPanel: View {
 
     private var backgroundTasksSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text("Background Tasks (\(backgroundTasks.count))")
+            Text(OrbitL10n.fmt("Background Tasks (%d)", backgroundTasks.count))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
@@ -677,7 +690,7 @@ struct SessionOverviewPanel: View {
                         onNavigateAction?()
                         store.openWorkspaceFiles(initialPath: logPath)
                     } label: {
-                        Label("Open Log", systemImage: "doc.text")
+                        Label(OrbitL10n.tr("Open Log"), systemImage: "doc.text")
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.primary)
                     }
@@ -690,7 +703,7 @@ struct SessionOverviewPanel: View {
                     Button {
                         store.stopBackgroundTask(task)
                     } label: {
-                        Label("Stop Task", systemImage: "stop.circle")
+                        Label(OrbitL10n.tr("Stop Task"), systemImage: "stop.circle")
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.danger)
                     }
@@ -711,7 +724,7 @@ struct SessionOverviewPanel: View {
 
     private var touchedFilesSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text("Touched Files (\(touchedFiles.count))")
+            Text(OrbitL10n.fmt("Touched Files (%d)", touchedFiles.count))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 4)
@@ -779,9 +792,9 @@ struct SessionOverviewPanel: View {
 
     private func actionLabel(_ action: FfiSessionTouchedFileAction) -> String {
         switch action {
-        case .created: return "New"
-        case .edited: return "Edited"
-        case .read: return "Read"
+        case .created: return OrbitL10n.tr("New")
+        case .edited: return OrbitL10n.tr("Edited")
+        case .read: return OrbitL10n.tr("Read")
         }
     }
 }

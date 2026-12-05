@@ -29,6 +29,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
     private var elapsedTimer: Timer?
     private var finishingTask: Task<Void, Never>?
     private var baseDraftBeforeRecording = ""
+    private var currentScopeKey: (() -> String?)?
     private var onTranscriptChanged: ((String) -> Void)?
 
     public init() {}
@@ -47,6 +48,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
     public func toggleRecording(
         currentDraft: String,
         draftScopeKey: String? = nil,
+        currentScopeKey: (() -> String?)? = nil,
         onTranscriptChanged: @escaping (String) -> Void,
         onPermissionDenied: @escaping (String) -> Void
     ) {
@@ -56,6 +58,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
             startRecording(
                 currentDraft: currentDraft,
                 draftScopeKey: draftScopeKey,
+                currentScopeKey: currentScopeKey,
                 onTranscriptChanged: onTranscriptChanged,
                 onPermissionDenied: onPermissionDenied
             )
@@ -65,6 +68,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
     public func startRecording(
         currentDraft: String,
         draftScopeKey: String? = nil,
+        currentScopeKey: (() -> String?)? = nil,
         onTranscriptChanged: @escaping (String) -> Void,
         onPermissionDenied: @escaping (String) -> Void
     ) {
@@ -74,6 +78,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
         lifecycle = .starting
         errorMessage = nil
         boundDraftScopeKey = draftScopeKey
+        self.currentScopeKey = currentScopeKey
         baseDraftBeforeRecording = currentDraft
         self.onTranscriptChanged = onTranscriptChanged
 
@@ -103,7 +108,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
     public func stopRecording(discard: Bool = false) {
         guard lifecycle != .idle else { return }
         if discard {
-            let callback = onTranscriptChanged
+            let callback = isDraftScopeCurrent ? onTranscriptChanged : nil
             let originalDraft = baseDraftBeforeRecording
             invalidate()
             callback?(originalDraft)
@@ -121,7 +126,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
             let attempt = attemptId
             finishingTask = Task { @MainActor [weak self] in
                 do {
-                    try await Task.sleep(nanoseconds: 300_000_000)
+                    try await Task.sleep(nanoseconds: 1_500_000_000)
                 } catch {
                     return
                 }
@@ -151,6 +156,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
 
         lifecycle = .idle
         boundDraftScopeKey = nil
+        currentScopeKey = nil
         baseDraftBeforeRecording = ""
         onTranscriptChanged = nil
         audioLevel = 0
@@ -241,7 +247,15 @@ public final class OrbitVoiceDictationController: ObservableObject {
         }
     }
 
+    private var isDraftScopeCurrent: Bool {
+        boundDraftScopeKey == nil || currentScopeKey == nil || currentScopeKey?() == boundDraftScopeKey
+    }
+
     private func applyTranscript(_ spoken: String) {
+        guard isDraftScopeCurrent else {
+            invalidate()
+            return
+        }
         guard !spoken.isEmpty else { return }
         partialTranscript = spoken
         switch OrbitVoiceCommandLogic.classifyTranscript(spoken) {

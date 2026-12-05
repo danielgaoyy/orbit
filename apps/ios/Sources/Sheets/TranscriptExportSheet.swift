@@ -110,7 +110,11 @@ struct TranscriptExportSheet: View {
                                         .font(OrbitTypography.code(.semibold))
                                         .foregroundStyle(palette.fgPrimary)
                                         .lineLimit(1)
-                                    Text("\(info.turnCount) \(info.turnCount == 1 ? "turn" : "turns") · \(ByteCountFormatter.string(fromByteCount: Int64(info.byteLen), countStyle: .file))")
+                                    let turns = info.turnCount == 1
+                                        ? OrbitL10n.fmt("%llu turn", info.turnCount)
+                                        : OrbitL10n.fmt("%llu turns", info.turnCount)
+                                    let size = ByteCountFormatter.string(fromByteCount: Int64(info.byteLen), countStyle: .file)
+                                    Text("\(turns) · \(size)")
                                         .font(OrbitTypography.meta(.regular))
                                         .foregroundStyle(palette.fgMuted)
                                 }
@@ -221,6 +225,10 @@ struct TranscriptExportSheet: View {
                 }
             }
             .onAppear {
+                let activeDirectory = export?.url.deletingLastPathComponent()
+                Task.detached(priority: .utility) {
+                    Self.cleanStaleExports(excluding: activeDirectory)
+                }
                 runExport()
             }
             .onChange(of: exportScope) { _ in runExport() }
@@ -246,7 +254,29 @@ struct TranscriptExportSheet: View {
         .buttonStyle(.plain)
     }
 
+    nonisolated private static var exportsDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("orbit-exports", isDirectory: true)
+    }
+
+    nonisolated private static func cleanStaleExports(excluding activeDirectory: URL?) {
+        let manager = FileManager.default
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .contentModificationDateKey]
+        guard let entries = try? manager.contentsOfDirectory(
+            at: exportsDirectory, includingPropertiesForKeys: Array(resourceKeys), options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-300)
+        for directory in entries where directory != activeDirectory {
+            guard let values = try? directory.resourceValues(forKeys: resourceKeys),
+                  values.isDirectory == true,
+                  let modified = values.contentModificationDate, modified < cutoff else { continue }
+            try? manager.removeItem(at: directory)
+        }
+    }
+
     private func runExport() {
+        if let directory = export?.url.deletingLastPathComponent() {
+            try? FileManager.default.removeItem(at: directory)
+        }
         exportGeneration &+= 1
         let generation = exportGeneration
         let scope = exportScope
@@ -301,16 +331,19 @@ struct TranscriptExportSheet: View {
             do {
                 let url = try await Task.detached(priority: .userInitiated) {
                     // Keep the suggested filename while isolating each share from later exports.
-                    let dir = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("orbit-exports", isDirectory: true)
-                        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    let dir = Self.exportsDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
                     let name = (info.suggestedFilename as NSString).lastPathComponent
                     let safeName = name.isEmpty || name == "." || name == ".." || name == "/"
                         ? "orbit-transcript.md" : name
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                     let url = dir.appendingPathComponent(safeName)
-                    try Data(info.content.utf8).write(to: url, options: [.atomic])
-                    return url
+                    do {
+                        try Data(info.content.utf8).write(to: url, options: [.atomic])
+                        return url
+                    } catch {
+                        try? FileManager.default.removeItem(at: dir)
+                        throw error
+                    }
                 }.value
                 guard generation == exportGeneration, scope == exportScope else {
                     try? FileManager.default.removeItem(at: url.deletingLastPathComponent())

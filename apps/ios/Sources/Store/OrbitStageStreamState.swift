@@ -132,12 +132,14 @@ public final class OrbitStageStreamState: ObservableObject {
         )
     }
 
-    private var olderHistoryWake: (hostId: String, agentId: String, signal: AsyncStream<Void>.Continuation)?
+    private var olderHistoryWake: (token: UUID, hostId: String, agentId: String, signal: AsyncStream<Void>.Continuation)?
 
-    func olderHistoryNotifications(hostId: String, agentId: String) -> AsyncStream<Void> {
+    func olderHistoryNotifications(hostId: String, agentId: String) -> (stream: AsyncStream<Void>, token: UUID) {
+        finishOlderHistoryWait()
+        let token = UUID()
         let (stream, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        olderHistoryWake = (hostId, agentId, signal)
-        return stream
+        olderHistoryWake = (token, hostId, agentId, signal)
+        return (stream, token)
     }
 
     func signalOlderHistory(hostId: String, agentId: String) {
@@ -145,7 +147,12 @@ public final class OrbitStageStreamState: ObservableObject {
         wake.signal.yield(())
     }
 
-    func cancelOlderHistoryWait() {
+    func cancelOlderHistoryWait(token: UUID) {
+        guard olderHistoryWake?.token == token else { return }
+        finishOlderHistoryWait()
+    }
+
+    private func finishOlderHistoryWait() {
         olderHistoryWake?.signal.finish()
         olderHistoryWake = nil
     }
@@ -241,7 +248,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     func cancelOlderTurnsLoading() {
         olderTurnsLoadGeneration &+= 1
-        cancelOlderHistoryWait()
+        finishOlderHistoryWait()
         if isLoadingOlderTurns { isLoadingOlderTurns = false }
     }
 
@@ -255,7 +262,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     func endLoadingOlderTurns(generation: UInt64) {
         guard olderTurnsLoadGeneration == generation else { return }
-        cancelOlderHistoryWait()
+        finishOlderHistoryWait()
         if isLoadingOlderTurns {
             isLoadingOlderTurns = false
         }
@@ -425,7 +432,7 @@ public final class OrbitStageStreamState: ObservableObject {
 
     private func resetPaginationMetadata() {
         olderTurnsLoadGeneration &+= 1
-        cancelOlderHistoryWait()
+        finishOlderHistoryWait()
         isLoadingOlderTurns = false
         stageHasOlderTurns = false
         windowStartTurnIndex = 0
@@ -657,7 +664,7 @@ extension OrbitIosStore {
         let notifications = stageState.olderHistoryNotifications(hostId: hostId, agentId: agentId)
         let timeout = Task { [weak stageState] in
             do { try await Task.sleep(nanoseconds: 4_800_000_000) } catch { return }
-            stageState?.cancelOlderHistoryWait()
+            stageState?.cancelOlderHistoryWait(token: notifications.token)
         }
         defer { timeout.cancel() }
         let dispatched = await Task.detached(priority: .userInitiated) {
@@ -672,7 +679,7 @@ extension OrbitIosStore {
             }
             return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory)
         }
-        for await _ in notifications {
+        for await _ in notifications.stream {
             if let result = await probeHistory(allowFallback: true) { return result }
         }
         guard scopeIsCurrent() else { return .skipped }

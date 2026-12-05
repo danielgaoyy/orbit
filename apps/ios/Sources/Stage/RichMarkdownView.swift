@@ -26,6 +26,27 @@ final class OrbitStyledTextCache: @unchecked Sendable {
         return cache
     }()
 
+    private final class SegmentBox: NSObject {
+        let segments: [MarkdownRenderSegment]
+        init(_ segments: [MarkdownRenderSegment]) { self.segments = segments }
+    }
+
+    private let markdownSegments: NSCache<NSString, SegmentBox> = {
+        let cache = NSCache<NSString, SegmentBox>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    fileprivate func segments(
+        forKey key: String, build: () -> [MarkdownRenderSegment]
+    ) -> [MarkdownRenderSegment] {
+        let key = key as NSString
+        if let cached = markdownSegments.object(forKey: key) { return cached.segments }
+        let segments = build()
+        markdownSegments.setObject(SegmentBox(segments), forKey: key)
+        return segments
+    }
+
     struct MeasurementKey: Hashable {
         // NSAttributedString equality compares runs, including fonts and paragraph styles.
         let text: NSAttributedString
@@ -76,6 +97,7 @@ final class OrbitStyledTextCache: @unchecked Sendable {
         attributedStrings.removeAllObjects()
         swiftAttributedStrings.removeAllObjects()
         textMeasurements.removeAllObjects()
+        markdownSegments.removeAllObjects()
         colorLock.lock()
         hexColorMap.removeAll(keepingCapacity: false)
         colorLock.unlock()
@@ -617,47 +639,6 @@ enum OrbitStageLinkLogic {
 // MARK: - Native Auto-Sizing Selectable TextView (Genuine iOS Range Selection)
 
 struct OrbitSelectableTextView: UIViewRepresentable {
-    private static var didPrewarmTextSystem = false
-
-    @MainActor
-    static func prewarmTextSystemIfNeeded() {
-        guard !didPrewarmTextSystem else { return }
-        didPrewarmTextSystem = true
-        let sample = NSMutableAttributedString(
-            string: "Orbit ",
-            attributes: [.font: UIFont.systemFont(ofSize: 15, weight: .regular)]
-        )
-        sample.append(NSAttributedString(
-            string: "中文 ",
-            attributes: [.font: UIFont.systemFont(ofSize: 15, weight: .semibold)]
-        ))
-        sample.append(NSAttributedString(
-            string: "0123",
-            attributes: [.font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)]
-        ))
-        _ = sample.boundingRect(
-            with: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            context: nil
-        )
-        let warmView = UITextView(usingTextLayoutManager: false)
-        warmView.isEditable = false
-        warmView.isScrollEnabled = false
-        warmView.attributedText = sample
-        _ = warmView.sizeThatFits(CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
-        _ = UITextInputMode.activeInputModes
-        DispatchQueue.global(qos: .utility).async {
-            let checker = UITextChecker()
-            _ = checker.rangeOfMisspelledWord(
-                in: "hello",
-                range: NSRange(location: 0, length: 5),
-                startingAt: 0,
-                wrap: false,
-                language: "en_US"
-            )
-        }
-    }
-
     let attributedText: NSAttributedString
     var stretchesToProposedWidth: Bool = true
     var maxLines: Int = 0
@@ -890,6 +871,18 @@ struct RichMarkdownView: View {
     @State private var mathLightboxContent: OrbitLightboxContent? = nil
 
     private var segments: [MarkdownRenderSegment] {
+        let key: String
+        if blocks.isEmpty {
+            key = "fallback|\(fallbackText.utf8.count)|\(fallbackText.hashValue)"
+        } else if let rowKey, let blockVersion {
+            key = "row|\(rowKey.utf8.count):\(rowKey)|\(blockVersion)"
+        } else {
+            key = "blocks|\(blocks.count)|\(blocks.hashValue)"
+        }
+        return OrbitStyledTextCache.shared.segments(forKey: key) { buildSegments() }
+    }
+
+    private func buildSegments() -> [MarkdownRenderSegment] {
         guard !blocks.isEmpty else {
             return parseFallbackSegments(from: fallbackText)
         }

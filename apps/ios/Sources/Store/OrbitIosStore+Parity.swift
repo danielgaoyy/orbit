@@ -95,7 +95,7 @@ extension FfiPushPreferences {
 
 // MARK: - Global Overview Pending Decision Item
 
-public struct OrbitGlobalPendingDecision: Identifiable, Equatable {
+public struct OrbitGlobalPendingDecision: Identifiable, Equatable, Sendable {
     public let id: String
     public let hostId: String
     public let hostName: String
@@ -117,13 +117,13 @@ public struct OrbitGlobalPendingDecision: Identifiable, Equatable {
     }
 }
 
-struct OrbitDecisionSessionKey: Hashable {
+struct OrbitDecisionSessionKey: Hashable, Sendable {
     let hostId: String
     let agentId: String
 }
 
-struct OrbitDecisionTarget: Equatable {
-    struct Version: Equatable {
+struct OrbitDecisionTarget: Equatable, Sendable {
+    struct Version: Equatable, Sendable {
         let updatedAtRfc3339: String
         let isAwaitingPermission: Bool
     }
@@ -132,7 +132,7 @@ struct OrbitDecisionTarget: Equatable {
     let title: String
 }
 
-struct OrbitBackgroundDecisionEntry {
+struct OrbitBackgroundDecisionEntry: Sendable {
     let target: OrbitDecisionTarget
     let items: [OrbitGlobalPendingDecision]
 
@@ -190,11 +190,13 @@ extension OrbitIosStore {
     }
 
     nonisolated private static func buildDecisionItems(
-        hostId: String, hostName: String, agentId: String, agentTitle: String, stage: FfiAgentStage
+        hostId: String, hostName: String, agentId: String, agentTitle: String,
+        pendingPermissions: [FfiTimelineItem], pendingQuestions: [FfiTimelineItem],
+        pendingPlanApproval: FfiPendingPlanApproval?
     ) -> [OrbitGlobalPendingDecision] {
         var out: [OrbitGlobalPendingDecision] = []
         var seenKeys: Set<String> = []
-        for item in stage.pendingPermissions {
+        for item in pendingPermissions {
             guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _, planApproval, _, _) = item else { continue }
             let key = "\(hostId)::\(agentId)::\(rid)"
             guard seenKeys.insert(key).inserted else { continue }
@@ -202,7 +204,7 @@ extension OrbitIosStore {
                 if case let .generic(tn, args) = detail { return (tn, args) }
                 return (nil, nil)
             }()
-            let isPlan = planApproval != nil || OrbitPlanApprovalLogic.isPlanApprovalPermission(
+            let isPlan = planApproval != nil || pendingPlanApproval?.requestId == rid || OrbitPlanApprovalLogic.isPlanApprovalPermission(
                 title: title,
                 commandOrPath: cmdOrPath,
                 toolName: toolName,
@@ -226,7 +228,18 @@ extension OrbitIosStore {
                 riskLevel: risk
             ))
         }
-        for item in stage.pendingQuestions {
+        if let plan = pendingPlanApproval {
+            let key = "\(hostId)::\(agentId)::\(plan.requestId)"
+            if seenKeys.insert(key).inserted {
+                out.append(OrbitGlobalPendingDecision(
+                    id: key, hostId: hostId, hostName: hostName, agentId: agentId, agentTitle: agentTitle,
+                    requestId: plan.requestId, title: plan.planTitle ?? plan.title,
+                    commandOrPath: plan.planFilePath ?? "", toolName: nil, argumentsJson: nil,
+                    allowedDecisions: [], isPlanApproval: true, isQuestion: false, riskLevel: .high
+                ))
+            }
+        }
+        for item in pendingQuestions {
             guard case let .questionRequest(_, rid, questions, _, _) = item else { continue }
             let key = "\(hostId)::\(agentId)::q::\(rid)"
             guard seenKeys.insert(key).inserted else { continue }
@@ -257,7 +270,9 @@ extension OrbitIosStore {
             let hostName = hosts.first(where: { $0.hostId == hostId })?.displayName ?? hostId
             next = Self.buildDecisionItems(
                 hostId: hostId, hostName: hostName, agentId: agentId,
-                agentTitle: activeAgent?.title ?? stage.agent?.title ?? "Agent", stage: stage
+                agentTitle: activeAgent?.title ?? stage.agent?.title ?? "Agent",
+                pendingPermissions: stage.pendingPermissions, pendingQuestions: stage.pendingQuestions,
+                pendingPlanApproval: stage.pendingPlanApproval
             )
         } else {
             next = []
@@ -313,10 +328,14 @@ extension OrbitIosStore {
         Task { [weak self] in
             let fetched = await Task.detached(priority: .utility) {
                 return missing.map { key, target in
-                    let stage = core.agentStage(hostId: key.hostId, agentId: key.agentId)
+                    let delta = core.agentStageDeltaRequest(req: FfiAgentStageDeltaRequest(
+                        hostId: key.hostId, agentId: key.agentId, sinceRevision: 0, sinceAuxRevision: nil,
+                        turnLimit: 1, sinceWindowStartTurnIndex: nil
+                    ))
                     let items = Self.buildDecisionItems(
                         hostId: key.hostId, hostName: target.hostName, agentId: key.agentId,
-                        agentTitle: target.title, stage: stage
+                        agentTitle: target.title, pendingPermissions: delta.pendingPermissions,
+                        pendingQuestions: delta.pendingQuestions, pendingPlanApproval: delta.pendingPlanApproval
                     )
                     return (key, OrbitBackgroundDecisionEntry(target: target, items: items))
                 }
@@ -716,8 +735,10 @@ extension OrbitIosStore {
         }.value
 
         let safeName = (exported.suggestedFilename as NSString).lastPathComponent
-        let finalName = safeName.isEmpty ? "orbit-transcript.md" : safeName
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-exports", isDirectory: true)
+        let finalName = ["", ".", "..", "/"].contains(safeName) ? "orbit-transcript.md" : safeName
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-exports", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let fileURL = tempDir.appendingPathComponent(finalName)
         try Data(exported.content.utf8).write(to: fileURL, options: [.atomic])
@@ -1123,6 +1144,20 @@ extension OrbitIosStore {
     }
 }
 
+// UniFFI emits these conformances on Swift 6 and newer. These snapshots are
+// value-only records, including the nested fields carried between queues.
+#if compiler(<6)
+extension FfiFleetSidebar: @unchecked Sendable {}
+extension FfiFleetSidebarRequest: @unchecked Sendable {}
+extension FfiHostCard: @unchecked Sendable {}
+extension FfiHostDetail: @unchecked Sendable {}
+extension FfiSidebarConversation: @unchecked Sendable {}
+extension FfiSidebarProjectGroup: @unchecked Sendable {}
+extension FfiSidebarWorkspaceGroup: @unchecked Sendable {}
+extension FfiWorkspaceOrganizeStatus: @unchecked Sendable {}
+extension FfiWorkspaceSummary: @unchecked Sendable {}
+#endif
+
 // MARK: - Drawer presentation
 
 public struct OrbitSidebarConversationRow: Equatable, Sendable {
@@ -1145,9 +1180,9 @@ public struct OrbitSidebarConversationRow: Equatable, Sendable {
     public let workspaceId: String?
 }
 
-public struct OrbitSidebarDisplayRow: Identifiable, Equatable {
+public struct OrbitSidebarDisplayRow: Identifiable, Equatable, Sendable {
     public enum Section: String, Sendable { case attention, pinned, projects, searchConversations, searchProjects, search }
-    public enum Kind: Equatable {
+    public enum Kind: Equatable, Sendable {
         case attentionRow(OrbitSidebarConversationRow)
         case sectionHeader(count: Int?)
         case emptyProjectBanner(isFiltered: Bool)
@@ -1168,17 +1203,88 @@ public struct OrbitSidebarDisplayRow: Identifiable, Equatable {
     public let kind: Kind
 }
 
+public struct OrbitProjectWorkspaceSplit: Equatable, Sendable {
+    public let active: [FfiWorkspaceSummary]
+    public let archived: [FfiWorkspaceSummary]
+}
+
+public struct OrbitSidebarHeaderStatus: Equatable, Sendable {
+    public var hasAwaitingPermission = false
+    public var hasForegroundRunning = false
+    public var hasUnreadSettled = false
+}
+
+public struct OrbitSidebarProjectHeaderMeta: Equatable, Sendable {
+    public let hasCollapsedApproval: Bool
+    public let hasCollapsedRunning: Bool
+    public let hasCollapsedUnread: Bool
+    public let hostProjectSortOrderKeys: [String]
+    public let hostProjectIndex: Int
+    let normalizedDirectoryKeys: Set<String>
+}
+
+struct OrbitSidebarProjectionSnapshot: Equatable, Sendable {
+    var rows: [OrbitSidebarDisplayRow] = []
+    var projectsById: [String: FfiSidebarProjectGroup] = [:]
+    var projectWorkspacesByProjectId: [String: OrbitProjectWorkspaceSplit] = [:]
+    var projectsWithCuratedWorkspaces: Set<String> = []
+    var workspacesByKey: [String: FfiSidebarWorkspaceGroup] = [:]
+    var workspaceStatusByKey: [String: OrbitSidebarHeaderStatus] = [:]
+    var projectHeaderMetaById: [String: OrbitSidebarProjectHeaderMeta] = [:]
+}
+
 @MainActor
 public final class OrbitSidebarState: ObservableObject {
-    @Published public private(set) var rows: [OrbitSidebarDisplayRow] = []
-    @Published public private(set) var projectWorkspacesByProjectId:
-        [String: (active: [FfiWorkspaceSummary], archived: [FfiWorkspaceSummary])] = [:]
-    @Published public private(set) var projectsById: [String: FfiSidebarProjectGroup] = [:]
-    @Published public internal(set) var expandedMoreProjectIds: Set<String> = []
-    @Published public internal(set) var collapsedProjectIds: Set<String> = []
-    @Published public internal(set) var collapsedWorkspaceIds: Set<String> = []
-    @Published public internal(set) var collapsedInboxProjectIds: Set<String> = []
-    @Published public internal(set) var drawerSearchQuery: String = ""
+    @Published private(set) var snapshot = OrbitSidebarProjectionSnapshot()
+    public var rows: [OrbitSidebarDisplayRow] { snapshot.rows }
+    public var projectsById: [String: FfiSidebarProjectGroup] { snapshot.projectsById }
+    public var projectWorkspacesByProjectId: [String: OrbitProjectWorkspaceSplit] { snapshot.projectWorkspacesByProjectId }
+    public var projectsWithCuratedWorkspaces: Set<String> { snapshot.projectsWithCuratedWorkspaces }
+    var workspacesByKey: [String: FfiSidebarWorkspaceGroup] { snapshot.workspacesByKey }
+    public var workspaceStatusByKey: [String: OrbitSidebarHeaderStatus] { snapshot.workspaceStatusByKey }
+    public var projectHeaderMetaById: [String: OrbitSidebarProjectHeaderMeta] { snapshot.projectHeaderMetaById }
+
+    public internal(set) var expandedMoreProjectIds: Set<String> = []
+    public internal(set) var collapsedProjectIds: Set<String> = []
+    public internal(set) var collapsedWorkspaceIds: Set<String> = []
+    public internal(set) var collapsedInboxProjectIds: Set<String> = []
+    @Published public internal(set) var drawerSearchQuery = ""
+
+    public init() {}
+
+    func applySnapshot(_ snapshot: OrbitSidebarProjectionSnapshot) {
+        self.snapshot = snapshot
+    }
+}
+
+struct OrbitSidebarProjectionBuilder: Sendable {
+    let expandedMoreProjectIds: Set<String>
+    let collapsedProjectIds: Set<String>
+    let collapsedWorkspaceIds: Set<String>
+    let collapsedInboxProjectIds: Set<String>
+
+    static func workspaceKey(projectId: String, workspaceId: String) -> String {
+        "\(projectId)::\(workspaceId)"
+    }
+
+    static func pathKey(_ hostId: String, _ path: String) -> String {
+        var normalized = OrbitFormatters.compactPath(path)
+        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
+        return "\(hostId)::\(normalized)"
+    }
+
+    private static func headerStatus(_ conversations: [FfiSidebarConversation]) -> OrbitSidebarHeaderStatus {
+        var status = OrbitSidebarHeaderStatus()
+        for conversation in conversations {
+            let agent = conversation.agent
+            status.hasAwaitingPermission = status.hasAwaitingPermission || agent.isAwaitingPermission
+            status.hasForegroundRunning = status.hasForegroundRunning || agent.isForegroundRunning || agent.isAsyncWorkRunning
+            status.hasUnreadSettled = status.hasUnreadSettled || agent.attentionLabel == "manual_unread"
+                || agent.attentionLabel == "error" || (conversation.isUnread && !agent.isSessionInFlight)
+            if status.hasAwaitingPermission && status.hasForegroundRunning && status.hasUnreadSettled { break }
+        }
+        return status
+    }
 
     private struct ProjectMembership: Equatable {
         let projectId: String
@@ -1186,24 +1292,45 @@ public final class OrbitSidebarState: ObservableObject {
         let roots: Set<String>
         let workspaceIds: Set<String>
     }
-    private var indexedProjects: [ProjectMembership] = []
-    private var indexedWorkspaces: [String: [FfiWorkspaceSummary]] = [:]
-    private var indexedArchivedWorkspaces: [String: [FfiWorkspaceSummary]] = [:]
-
-    public init() {}
-
-    func updateRows(
+    func build(
         sidebar: FfiFleetSidebar?, hosts: [FfiHostCard], details: [String: FfiHostDetail],
         selectedHostId: String?, selectedAgentId: String?, query: String, isFiltered: Bool
-    ) {
+    ) -> OrbitSidebarProjectionSnapshot {
         let projects = (sidebar?.projects ?? []).filter { !($0.isHomeWorkspace && $0.conversations.isEmpty) }
-        let nextProjects = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        if projectsById != nextProjects { projectsById = nextProjects }
-        updateWorkspaceIndex(projects: projects, details: details)
+        var snapshot = OrbitSidebarProjectionSnapshot()
+        snapshot.projectsById = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        snapshot.projectWorkspacesByProjectId = workspaceIndex(projects: projects, details: details)
+        let orderByHost = Dictionary(grouping: projects, by: \.hostId).mapValues { $0.map(\.sortOrderKey) }
+        var nextIndexByHost: [String: Int] = [:]
+        var curatedByProject: [String: [FfiSidebarWorkspaceGroup]] = [:]
+        for project in projects {
+            let curated = project.workspaces.filter { $0.isCurated || $0.isMultiAgent }
+            if !curated.isEmpty {
+                snapshot.projectsWithCuratedWorkspaces.insert(project.id)
+                curatedByProject[project.id] = curated
+            }
+            for workspace in curated {
+                let key = Self.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
+                snapshot.workspacesByKey[key] = workspace
+                snapshot.workspaceStatusByKey[key] = Self.headerStatus(workspace.conversations)
+            }
+            let collapsed = collapsedProjectIds.contains(project.id)
+            let status = collapsed ? Self.headerStatus(project.conversations) : OrbitSidebarHeaderStatus()
+            let index = nextIndexByHost[project.hostId, default: 0]
+            nextIndexByHost[project.hostId] = index + 1
+            snapshot.projectHeaderMetaById[project.id] = OrbitSidebarProjectHeaderMeta(
+                hasCollapsedApproval: status.hasAwaitingPermission,
+                hasCollapsedRunning: !status.hasAwaitingPermission && status.hasForegroundRunning,
+                hasCollapsedUnread: !status.hasAwaitingPermission && !status.hasForegroundRunning && status.hasUnreadSettled,
+                hostProjectSortOrderKeys: orderByHost[project.hostId] ?? [],
+                hostProjectIndex: index,
+                normalizedDirectoryKeys: Set(project.directories.filter { !$0.isEmpty }.map { Self.pathKey(project.hostId, $0) })
+            )
+        }
         let names = Dictionary(hosts.map { ($0.hostId, $0.displayName) }, uniquingKeysWith: { first, _ in first })
         let pinnedKeys = Set((sidebar?.pinnedConversations ?? []).map { sessionKey($0) })
         let projectsByRoot = Dictionary(projects.flatMap { project in
-            ([project.primaryCwd] + project.directories).map { (pathKey(project.hostId, $0), project) }
+            ([project.primaryCwd] + project.directories).map { (Self.pathKey(project.hostId, $0), project) }
         }, uniquingKeysWith: { first, _ in first })
         var modelLabels: [OrbitDecisionSessionKey: String] = [:]
         var next: [OrbitSidebarDisplayRow] = []
@@ -1280,7 +1407,7 @@ public final class OrbitSidebarState: ObservableObject {
                 if seen.count == 1 { append(.searchConversations, "header", .sectionHeader(count: nil)) }
                 appendSession(.searchConversations, conv, project: project)
             }
-            for conv in pinned { addMatch(conv, project: projectsByRoot[pathKey(conv.hostId, conv.agent.cwd)], workspaceTitle: nil) }
+            for conv in pinned { addMatch(conv, project: projectsByRoot[Self.pathKey(conv.hostId, conv.agent.cwd)], workspaceTitle: nil) }
             for project in projects {
                 for workspace in project.workspaces {
                     for conv in workspace.conversations { addMatch(conv, project: project, workspaceTitle: workspace.title) }
@@ -1293,7 +1420,7 @@ public final class OrbitSidebarState: ObservableObject {
             func addProject(id: String, host: String, name: String, cwd: String, branch: String?) {
                 guard !cwd.isEmpty, OrbitSidebarLogic.matchesSearch(
                     query: cleanQuery, fields: [name, cwd, branch, names[host]]
-                ), seenPaths.insert(pathKey(host, cwd)).inserted else { return }
+                ), seenPaths.insert(Self.pathKey(host, cwd)).inserted else { return }
                 if seenPaths.count == 1 { append(.searchProjects, "header", .sectionHeader(count: nil)) }
                 append(.searchProjects, id, .searchProjectRow(hostId: host, name: name, cwd: cwd, branch: branch, hostDisplayName: names[host]))
             }
@@ -1311,11 +1438,11 @@ public final class OrbitSidebarState: ObservableObject {
         } else {
             if !attention.isEmpty {
                 append(.attention, "header", .sectionHeader(count: attention.count))
-                for conv in attention { appendSession(.attention, conv, project: projectsByRoot[pathKey(conv.hostId, conv.agent.cwd)]) }
+                for conv in attention { appendSession(.attention, conv, project: projectsByRoot[Self.pathKey(conv.hostId, conv.agent.cwd)]) }
             }
             if !pinned.isEmpty {
                 append(.pinned, "header", .sectionHeader(count: nil))
-                for conv in pinned { appendSession(.pinned, conv, project: projectsByRoot[pathKey(conv.hostId, conv.agent.cwd)]) }
+                for conv in pinned { appendSession(.pinned, conv, project: projectsByRoot[Self.pathKey(conv.hostId, conv.agent.cwd)]) }
             }
             if projects.isEmpty { append(.projects, "empty", .emptyProjectBanner(isFiltered: isFiltered)) }
 
@@ -1332,9 +1459,9 @@ public final class OrbitSidebarState: ObservableObject {
                 if let progress, progress.phase == .running {
                     append(.projects, "organize::\(project.id)", .organizingProgress(progress))
                 }
-                let curated = project.workspaces.filter { $0.isCurated || $0.isMultiAgent }
+                let curated = curatedByProject[project.id] ?? []
                 for workspace in curated {
-                    let workspaceKey = "\(project.id)::\(workspace.workspaceId)"
+                    let workspaceKey = Self.workspaceKey(projectId: project.id, workspaceId: workspace.workspaceId)
                     let collapsed = collapsedWorkspaceIds.contains(workspace.workspaceId)
                     append(.projects, "workspace::\(workspaceKey)", .workspaceHeader(
                         projectId: project.id, workspaceId: workspace.workspaceId, isCollapsed: collapsed
@@ -1373,23 +1500,17 @@ public final class OrbitSidebarState: ObservableObject {
                 }
             }
         }
-        if next != rows { rows = next }
+        snapshot.rows = next
+        return snapshot
     }
 
     private func sessionKey(_ conv: FfiSidebarConversation) -> OrbitDecisionSessionKey {
         OrbitDecisionSessionKey(hostId: conv.hostId, agentId: conv.agent.agentId)
     }
 
-    private func pathKey(_ hostId: String, _ path: String) -> String {
-        let compact = OrbitFormatters.compactPath(path)
-        let normalized = compact.count > 1 && compact.hasSuffix("/") ? String(compact.dropLast()) : compact
-        return "\(hostId)::\(normalized)"
-    }
-
-    private func updateWorkspaceIndex(projects: [FfiSidebarProjectGroup], details: [String: FfiHostDetail]) {
-        let active = details.mapValues(\.workspaces)
-        let archived = details.mapValues(\.archivedWorkspaces)
-        // Conversation streaming can change the nested project records without changing workspace membership.
+    private func workspaceIndex(
+        projects: [FfiSidebarProjectGroup], details: [String: FfiHostDetail]
+    ) -> [String: OrbitProjectWorkspaceSplit] {
         let membership = projects.map { project in
             ProjectMembership(
                 projectId: project.id, hostId: project.hostId,
@@ -1397,12 +1518,6 @@ public final class OrbitSidebarState: ObservableObject {
                 workspaceIds: Set(project.workspaceIds + project.workspaces.map(\.workspaceId))
             )
         }
-        guard membership != indexedProjects || active != indexedWorkspaces
-            || archived != indexedArchivedWorkspaces else { return }
-        indexedProjects = membership
-        indexedWorkspaces = active
-        indexedArchivedWorkspaces = archived
-
         var projectIdsByWorkspace: [String: Set<String>] = [:]
         var projectIdsByRoot: [String: Set<String>] = [:]
         var next: [String: (active: [FfiWorkspaceSummary], archived: [FfiWorkspaceSummary])] = [:]
@@ -1412,7 +1527,7 @@ public final class OrbitSidebarState: ObservableObject {
                 projectIdsByWorkspace["\(project.hostId)::\(workspaceId)", default: []].insert(project.projectId)
             }
             for path in project.roots where !path.isEmpty {
-                projectIdsByRoot[pathKey(project.hostId, path), default: []].insert(project.projectId)
+                projectIdsByRoot[Self.pathKey(project.hostId, path), default: []].insert(project.projectId)
             }
         }
         func index(_ items: [String: [FfiWorkspaceSummary]], archived: Bool) {
@@ -1420,7 +1535,7 @@ public final class OrbitSidebarState: ObservableObject {
                 for workspace in workspaces {
                     var ids = projectIdsByWorkspace["\(hostId)::\(workspace.workspaceId)"] ?? []
                     for path in [workspace.projectRoot, workspace.sourceCwd, workspace.cwd].compactMap({ $0 }) where !path.isEmpty {
-                        ids.formUnion(projectIdsByRoot[pathKey(hostId, path)] ?? [])
+                        ids.formUnion(projectIdsByRoot[Self.pathKey(hostId, path)] ?? [])
                     }
                     for id in ids {
                         if archived { next[id]?.archived.append(workspace) }
@@ -1429,13 +1544,8 @@ public final class OrbitSidebarState: ObservableObject {
                 }
             }
         }
-        index(active, archived: false)
-        index(archived, archived: true)
-        if next.count != projectWorkspacesByProjectId.count || next.contains(where: { id, value in
-            projectWorkspacesByProjectId[id]?.active != value.active ||
-                projectWorkspacesByProjectId[id]?.archived != value.archived
-        }) {
-            projectWorkspacesByProjectId = next
-        }
+        index(details.mapValues(\.workspaces), archived: false)
+        index(details.mapValues(\.archivedWorkspaces), archived: true)
+        return next.mapValues { OrbitProjectWorkspaceSplit(active: $0.active, archived: $0.archived) }
     }
 }

@@ -114,7 +114,7 @@ struct OmniComposerView: View {
     private var placeholderText: String {
         store.isActiveAgentPersonalAgent
             ? OrbitL10n.tr("Message Personal Agent…")
-            : "Ask anything, @ to mention, / for actions"
+            : OrbitL10n.tr("Ask anything, @ to mention, / for actions")
     }
 
     private var normalizedPermissionMode: FfiSessionMode {
@@ -132,6 +132,15 @@ struct OmniComposerView: View {
     private struct MentionCacheKey: Equatable {
         let query: String
         let draftScopeKey: String
+        let activeCwd: String
+        let workspaceId: String?
+    }
+
+    private func mentionKey(query: String) -> MentionCacheKey {
+        MentionCacheKey(
+            query: query, draftScopeKey: store.composerDraftScopeKey,
+            activeCwd: store.activeCwd, workspaceId: store.composerWorkspaceId
+        )
     }
 
     private struct MentionCache {
@@ -179,7 +188,7 @@ struct OmniComposerView: View {
               let trigger = rawActiveTrigger, trigger.kind == .mention else {
             return nil
         }
-        return MentionCacheKey(query: trigger.query, draftScopeKey: store.composerDraftScopeKey)
+        return mentionKey(query: trigger.query)
     }
 
     private var activeMentionTrigger: MentionCache? {
@@ -217,7 +226,7 @@ struct OmniComposerView: View {
             if store.gitReview == nil {
                 store.refreshGitReview()
             }
-            let key = MentionCacheKey(query: trig.query, draftScopeKey: store.composerDraftScopeKey)
+            let key = mentionKey(query: trig.query)
             if mentionCache?.key != key { mentionCache = nil }
             store.rankMentionCandidatesAsync(query: key.query, limit: 11) { candidates in
                 guard activeMentionKey == key else { return }
@@ -273,13 +282,13 @@ struct OmniComposerView: View {
         .sheet(isPresented: $isExtraDirsSheetPresented) {
             NavigationStack {
                 List {
-                    Section("Add Extra Context Folder") {
+                    Section(OrbitL10n.tr("Add Extra Context Folder")) {
                         HStack {
-                            TextField("/path/to/extra-repo", text: $extraDirDraft)
+                            TextField(OrbitL10n.tr("/path/to/extra-repo"), text: $extraDirDraft)
                                 .font(OrbitTypography.code(.regular))
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                            Button("Add") {
+                            Button(OrbitL10n.tr("Add")) {
                                 let clean = extraDirDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !clean.isEmpty {
                                     store.addExtraDirectory(clean)
@@ -290,9 +299,9 @@ struct OmniComposerView: View {
                         }
                     }
 
-                    Section("Active Extra Directories (\(store.activeExtraDirs.count))") {
+                    Section(OrbitL10n.fmt("Active Extra Directories (%d)", store.activeExtraDirs.count)) {
                         if store.activeExtraDirs.isEmpty {
-                            Text("No extra directories added for this session.")
+                            Text(OrbitL10n.tr("No extra directories added for this session."))
                                 .foregroundStyle(palette.fgMuted)
                         } else {
                             ForEach(store.activeExtraDirs, id: \.self) { dir in
@@ -313,7 +322,7 @@ struct OmniComposerView: View {
                         }
                     }
                 }
-                .navigationTitle("Extra Directories")
+                .navigationTitle(OrbitL10n.tr("Extra Directories"))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -401,6 +410,12 @@ struct OmniComposerView: View {
             promoteTrailingSpaceSlashDirectiveIfNeeded(in: newText)
             refreshAutocompleteCache()
         }
+        .onChange(of: store.activeCwd) { _ in
+            refreshAutocompleteCache()
+        }
+        .onChange(of: store.composerWorkspaceId) { _ in
+            refreshAutocompleteCache()
+        }
         .onChange(of: cursorOffset) { _ in
             refreshAutocompleteCache()
         }
@@ -474,7 +489,7 @@ struct OmniComposerView: View {
                 store.applyQuickWorkflow(.compact)
             } else {
                 store.hapticWarning()
-                store.showToast("Start an active session first to compact context", isWarning: true)
+                store.showToast(OrbitL10n.tr("Start an active session first to compact context"), isWarning: true)
             }
         case "orbit", "orbit-handoff", "orbit-committee", "orbit-advisor":
             if let dir = OrbitSlashDirective(rawValue: cmd.id) {
@@ -572,7 +587,7 @@ struct OmniComposerView: View {
                 composer.text = collapsed.text
                 cursorOffset = collapsed.cursor
                 store.requestComposerFocus()
-                store.showToast("No active terminal output yet")
+                store.showToast(OrbitL10n.tr("No active terminal output yet"))
             }
         default:
             break
@@ -612,7 +627,7 @@ struct OmniComposerView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint(isQueueExpanded ? "Collapse queued prompts" : "Expand queued prompts")
+                .accessibilityHint(OrbitL10n.tr(isQueueExpanded ? "Collapse queued prompts" : "Expand queued prompts"))
 
                 if isQueueExpanded && queuedList.count > 1 && !isPersonalAgent && canSafelyFlush {
                     Button {
@@ -625,7 +640,7 @@ struct OmniComposerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Flush All Queued Prompts")
+                    .accessibilityLabel(OrbitL10n.tr("Flush All Queued Prompts"))
                 }
             }
             .padding(.horizontal, OrbitSpacing.md)
@@ -712,19 +727,19 @@ struct OmniComposerView: View {
                             Button {
                                 store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx - 1)
                             } label: {
-                                Label("Move Up", systemImage: "arrow.up")
+                                Label(OrbitL10n.tr("Move Up"), systemImage: "arrow.up")
                             }
                         }
                         if idx + 1 < queuedList.count {
                             Button {
                                 store.reorderQueuedPrompts(fromIndex: idx, toOffset: idx + 2)
                             } label: {
-                                Label("Move Down", systemImage: "arrow.down")
+                                Label(OrbitL10n.tr("Move Down"), systemImage: "arrow.down")
                             }
                             Button {
                                 store.mergeQueuedPromptWithNext(item)
                             } label: {
-                                Label("Merge with Next", systemImage: "arrow.triangle.merge")
+                                Label(OrbitL10n.tr("Merge with Next"), systemImage: "arrow.triangle.merge")
                             }
                         }
                     } label: {
@@ -734,7 +749,7 @@ struct OmniComposerView: View {
                             .frame(width: 28, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Queue Options")
+                    .accessibilityLabel(OrbitL10n.tr("Queue Options"))
                 }
 
                 // Flat Desktop-parity right-side actions: Steer/Send + Edit + Remove
@@ -781,7 +796,7 @@ struct OmniComposerView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Edit Queued Prompt")
+                .accessibilityLabel(OrbitL10n.tr("Edit Queued Prompt"))
 
                 Button {
                     store.removeQueuedPrompt(item)
@@ -793,7 +808,7 @@ struct OmniComposerView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Remove Queued Prompt")
+                .accessibilityLabel(OrbitL10n.tr("Remove Queued Prompt"))
             }
             .padding(.leading, OrbitSpacing.md)
             .padding(.trailing, OrbitSpacing.xs)
@@ -922,7 +937,7 @@ struct OmniComposerView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Clear /\(directive.rawValue) directive")
+                    .accessibilityLabel(OrbitL10n.fmt("Clear /%@ directive", directive.rawValue))
 
                     Spacer(minLength: 0)
                 }
@@ -980,7 +995,7 @@ struct OmniComposerView: View {
                             data: data,
                             isImageHint: false
                         )
-                        store.showToast("Attached large paste as snippet")
+                        store.showToast(OrbitL10n.tr("Attached large paste as snippet"))
                     }
                 )
             }
@@ -999,7 +1014,7 @@ struct OmniComposerView: View {
                         plusButtonLabel
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Pair a Host to Attach Photos or Files")
+                    .accessibilityLabel(OrbitL10n.tr("Pair a Host to Attach Photos or Files"))
                 } else {
                     Menu {
                         Button {
@@ -1007,7 +1022,7 @@ struct OmniComposerView: View {
                             photoPickerScope = currentDraftScope
                             isPhotosPickerPresented = true
                         } label: {
-                            Label("Photos", systemImage: "photo.on.rectangle")
+                            Label(OrbitL10n.tr("Photos"), systemImage: "photo.on.rectangle")
                         }
 
                         Button {
@@ -1016,10 +1031,10 @@ struct OmniComposerView: View {
                                 cameraPickerScope = currentDraftScope
                                 isCameraPickerPresented = true
                             } else {
-                                store.showToast("Camera is unavailable on this device")
+                                store.showToast(OrbitL10n.tr("Camera is unavailable on this device"))
                             }
                         } label: {
-                            Label("Camera", systemImage: "camera")
+                            Label(OrbitL10n.tr("Camera"), systemImage: "camera")
                         }
 
                         Button {
@@ -1027,7 +1042,7 @@ struct OmniComposerView: View {
                             fileImporterScope = currentDraftScope
                             isFileImporterPresented = true
                         } label: {
-                            Label("Files", systemImage: "folder")
+                            Label(OrbitL10n.tr("Files"), systemImage: "folder")
                         }
 
                         Divider()
@@ -1038,8 +1053,8 @@ struct OmniComposerView: View {
                         } label: {
                             Label(
                                 store.activeExtraDirs.isEmpty
-                                    ? "Extra Directories"
-                                    : "Extra Directories (\(store.activeExtraDirs.count))",
+                                    ? OrbitL10n.tr("Extra Directories")
+                                    : OrbitL10n.fmt("Extra Directories (%d)", store.activeExtraDirs.count),
                                 systemImage: "folder.badge.plus"
                             )
                         }
@@ -1047,7 +1062,7 @@ struct OmniComposerView: View {
                         plusButtonLabel
                     }
                     .menuOrder(.fixed)
-                    .accessibilityLabel("Attach Photos, Camera, or Files")
+                    .accessibilityLabel(OrbitL10n.tr("Attach Photos, Camera, or Files"))
                 }
 
                 // [Agent Icon + Model + Effort ⌄] anchored native Popover (stationary, never jumps on busy)
@@ -1116,19 +1131,19 @@ struct OmniComposerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Access Permissions: \(OrbitFormatters.sessionModeLabel(normalizedPermissionMode))")
+                    .accessibilityLabel(OrbitL10n.fmt("Access Permissions: %@", OrbitFormatters.sessionModeLabel(normalizedPermissionMode)))
                     .orbitCompactPopover(
                         isPresented: $isPermissionPickerPresented,
                         arrowEdge: .bottom,
                         palette: palette
                     ) {
                         VStack(alignment: .leading, spacing: 6) {
-                            OrbitPopoverSectionHeader(title: "Access Permissions")
+                            OrbitPopoverSectionHeader(title: OrbitL10n.tr("Access Permissions"))
 
                             VStack(alignment: .leading, spacing: 2) {
                                 OrbitPopoverOptionRow(
-                                    title: "Always Ask",
-                                    subtitle: "Require approval before file edits and commands",
+                                    title: OrbitL10n.tr("Always Ask"),
+                                    subtitle: OrbitL10n.tr("Require approval before file edits and commands"),
                                     systemImage: "shield",
                                     isSelected: normalizedPermissionMode == .default
                                 ) {
@@ -1137,8 +1152,8 @@ struct OmniComposerView: View {
                                 }
 
                                 OrbitPopoverOptionRow(
-                                    title: "Accept Edits",
-                                    subtitle: "Auto-approve file edits, ask before commands",
+                                    title: OrbitL10n.tr("Accept Edits"),
+                                    subtitle: OrbitL10n.tr("Auto-approve file edits, ask before commands"),
                                     systemImage: "checkmark.shield",
                                     isSelected: normalizedPermissionMode == .acceptEdits
                                 ) {
@@ -1147,8 +1162,8 @@ struct OmniComposerView: View {
                                 }
 
                                 OrbitPopoverOptionRow(
-                                    title: "Plan Mode",
-                                    subtitle: "Draft and review a plan before making edits",
+                                    title: OrbitL10n.tr("Plan Mode"),
+                                    subtitle: OrbitL10n.tr("Draft and review a plan before making edits"),
                                     systemImage: "list.bullet.clipboard",
                                     isSelected: normalizedPermissionMode == .plan
                                 ) {
@@ -1157,8 +1172,8 @@ struct OmniComposerView: View {
                                 }
 
                                 OrbitPopoverOptionRow(
-                                    title: "Full Access",
-                                    subtitle: "Edit files and run commands without prompts",
+                                    title: OrbitL10n.tr("Full Access"),
+                                    subtitle: OrbitL10n.tr("Edit files and run commands without prompts"),
                                     systemImage: "shield.slash",
                                     isSelected: normalizedPermissionMode == .fullAccess
                                 ) {
@@ -1374,6 +1389,7 @@ struct OmniComposerView: View {
                     voiceController.toggleRecording(
                         currentDraft: composer.text,
                         draftScopeKey: scope.draftScopeKey,
+                        currentScopeKey: { [weak store] in store?.composerDraftScopeKey },
                         onTranscriptChanged: { updated in
                             guard currentDraftScope == scope else { return }
                             composer.text = updated
@@ -1592,7 +1608,7 @@ struct OmniComposerView: View {
                     )
                 } catch {
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
-                    store.showToast("Could not load photo: \(error.localizedDescription)", isWarning: true)
+                    store.showToast(OrbitL10n.fmt("Could not load photo: %@", error.localizedDescription), isWarning: true)
                 }
             }
         }
@@ -1626,7 +1642,7 @@ struct OmniComposerView: View {
         let urls: [URL]
         switch result {
         case let .failure(error):
-            store.showToast("File import failed: \(error.localizedDescription)", isWarning: true)
+            store.showToast(OrbitL10n.fmt("File import failed: %@", error.localizedDescription), isWarning: true)
             return
         case let .success(files):
             urls = files
@@ -1666,10 +1682,10 @@ struct OmniComposerView: View {
                     }
                 } catch FileImportError.tooLarge {
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
-                    store.showToast("\(filename) exceeds the 25 MiB limit", isWarning: true)
+                    store.showToast(OrbitL10n.fmt("%@ exceeds the 25 MiB limit", filename), isWarning: true)
                 } catch {
                     guard isCurrentAttachmentImport(id, in: scope) else { return }
-                    store.showToast("Could not read \(filename): \(error.localizedDescription)", isWarning: true)
+                    store.showToast(OrbitL10n.fmt("Could not read %@: %@", filename, error.localizedDescription), isWarning: true)
                 }
             }
         }
@@ -1731,7 +1747,7 @@ struct OmniComposerView: View {
                         removableChip(
                             icon: failedMsg != nil ? "exclamationmark.triangle" : ctx.icon,
                             label: filename,
-                            detail: failedMsg != nil ? "Retry" : OrbitAttachmentNormalizer.formatByteCount(sizeBytes),
+                            detail: failedMsg != nil ? OrbitL10n.tr("Retry") : OrbitAttachmentNormalizer.formatByteCount(sizeBytes),
                             isAccent: failedMsg != nil,
                             isLoading: isUploading
                         ) {
@@ -1743,11 +1759,11 @@ struct OmniComposerView: View {
                         }
                         .contextMenu {
                             if failedMsg != nil {
-                                Button("Retry Upload") {
+                                Button(OrbitL10n.tr("Retry Upload")) {
                                     store.retryAttachmentUpload(contextId: ctx.id)
                                 }
                             }
-                            Button("Remove", role: .destructive) {
+                            Button(OrbitL10n.tr("Remove"), role: .destructive) {
                                 store.removeContextItem(ctx)
                             }
                         }
@@ -1827,7 +1843,7 @@ struct OmniComposerView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Retry uploading \(filename)")
+                    .accessibilityLabel(OrbitL10n.fmt("Retry uploading %@", filename))
                 }
             }
             .overlay(
@@ -1844,7 +1860,7 @@ struct OmniComposerView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Remove \(filename)")
+            .accessibilityLabel(OrbitL10n.fmt("Remove %@", filename))
         }
     }
 
@@ -1892,7 +1908,7 @@ struct OmniComposerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Remove \(label)")
+        .accessibilityLabel(OrbitL10n.fmt("Remove %@", label))
     }
 }
 
@@ -1953,7 +1969,7 @@ private struct ComposerModelTriggerButton<PopoverContent: View>: View {
         }
         .buttonStyle(.plain)
         .layoutPriority(1)
-        .accessibilityLabel("Select Provider, Model, and Reasoning Effort")
+        .accessibilityLabel(OrbitL10n.tr("Select Provider, Model, and Reasoning Effort"))
         .popover(
             isPresented: $isPresented,
             attachmentAnchor: .rect(.bounds),

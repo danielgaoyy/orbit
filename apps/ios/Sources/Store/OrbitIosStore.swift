@@ -6,15 +6,15 @@ import UIKit
 // MARK: - Navigation & Composer Models
 
 public enum OrbitSheetDestination: Identifiable, Equatable {
-    case gitDiff
-    case pty
+    case gitDiff(hostId: String? = nil, rootCwd: String? = nil)
+    case pty(hostId: String? = nil, rootCwd: String? = nil)
     case qrPair
     case directoryBrowser
     case settings
     case workspaceBoard(workspaceId: String, hostId: String? = nil)
     case sessionOverview
     case sideQuestion
-    case workspaceFiles(initialPath: String?)
+    case workspaceFiles(initialPath: String? = nil, hostId: String? = nil, rootCwd: String? = nil)
     case automations
     case archivedThreads
     case spawnPeer(workspaceId: String, hostId: String? = nil)
@@ -26,15 +26,16 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
 
     public var id: String {
         switch self {
-        case .gitDiff: return "gitDiff"
-        case .pty: return "pty"
+        case let .gitDiff(hostId, rootCwd): return Self.scopedID("gitDiff", hostId, rootCwd)
+        case let .pty(hostId, rootCwd): return Self.scopedID("pty", hostId, rootCwd)
         case .qrPair: return "qrPair"
         case .directoryBrowser: return "directoryBrowser"
         case .settings: return "settings"
         case let .workspaceBoard(wsId, hid): return "workspaceBoard:\(hid ?? ""):\(wsId)"
         case .sessionOverview: return "sessionOverview"
         case .sideQuestion: return "sideQuestion"
-        case let .workspaceFiles(path): return "workspaceFiles:\(path ?? "")"
+        case let .workspaceFiles(path, hostId, rootCwd):
+            return Self.scopedID("workspaceFiles", hostId, rootCwd, path)
         case .automations: return "automations"
         case .archivedThreads: return "archivedThreads"
         case let .spawnPeer(wsId, hid): return "spawnPeer:\(hid ?? ""):\(wsId)"
@@ -44,6 +45,28 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
         case .personalRouter: return "personalRouter"
         case .transcriptExport: return "transcriptExport"
         }
+    }
+
+    private static func scopedID(_ kind: String, _ parts: String?...) -> String {
+        kind + parts.map { part in
+            guard let part else { return "|-" }
+            return "|\(part.utf8.count):\(part)"
+        }.joined()
+    }
+
+    public var isGitDiff: Bool {
+        if case .gitDiff = self { return true }
+        return false
+    }
+
+    public var isPty: Bool {
+        if case .pty = self { return true }
+        return false
+    }
+
+    public var isWorkspaceFiles: Bool {
+        if case .workspaceFiles = self { return true }
+        return false
     }
 
     public var defaultDetent: PresentationDetent {
@@ -100,7 +123,7 @@ public enum OrbitRenameTarget: Identifiable, Equatable {
     }
 }
 
-public struct SideQuestionStepItem: Identifiable, Equatable {
+public struct SideQuestionStepItem: Identifiable, Equatable, Sendable {
     public let id: String
     public var label: String
     public var status: String
@@ -599,11 +622,19 @@ private struct OrbitFailedAttachmentPayload {
 
 // MARK: - Side Question Stream Bridge
 
+#if compiler(<6)
+// UniFFI's Swift 5 event and block DTOs contain only value types.
+extension FfiSideQuestionEvent: @unchecked Sendable {}
+extension FfiRichBlock: @unchecked Sendable {}
+#endif
+
 private final class WeakSideQuestionListenerBridge: SideQuestionListener, @unchecked Sendable {
     weak var owner: OrbitIosStore?
     let scopeKey: String
     let entryId: String
     private let deliveryQueue = DispatchQueue(label: "dev.orbit.ios.side-question", qos: .userInitiated)
+    private var pendingDelta: (requestId: String, text: String)?
+    private var flushScheduled = false
 
     init(owner: OrbitIosStore, scopeKey: String, entryId: String) {
         self.owner = owner
@@ -613,10 +644,35 @@ private final class WeakSideQuestionListenerBridge: SideQuestionListener, @unche
 
     func onSideQuestionEvent(event: FfiSideQuestionEvent) {
         deliveryQueue.async { [self] in
-            let decoded = OrbitSideQuestionPayload.decode(event)
-            DispatchQueue.main.async { [weak owner, scopeKey, entryId] in
-                owner?.handleSideQuestionEvent(scopeKey: scopeKey, entryId: entryId, event: decoded)
+            if case let .delta(requestId, text) = event {
+                if pendingDelta?.requestId != requestId {
+                    flushDelta()
+                    pendingDelta = (requestId, "")
+                }
+                pendingDelta?.text.append(text)
+                guard !flushScheduled else { return }
+                flushScheduled = true
+                deliveryQueue.asyncAfter(deadline: .now() + .milliseconds(32)) { [weak self] in
+                    guard let self else { return }
+                    self.flushScheduled = false
+                    self.flushDelta()
+                }
+            } else {
+                flushDelta()
+                deliver(OrbitSideQuestionPayload.decode(event))
             }
+        }
+    }
+
+    private func flushDelta() {
+        guard let delta = pendingDelta else { return }
+        pendingDelta = nil
+        if !delta.text.isEmpty { deliver(.delta(delta.requestId, delta.text)) }
+    }
+
+    private func deliver(_ event: OrbitSideQuestionPayload) {
+        DispatchQueue.main.async { [weak owner, scopeKey, entryId] in
+            owner?.handleSideQuestionEvent(scopeKey: scopeKey, entryId: entryId, event: event)
         }
     }
 }
@@ -686,8 +742,6 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
     public let sidebarState = OrbitSidebarState()
-    public let hostReplySignal = OrbitHostReplySignal()
-    private var rawHostRevisionByHost: [String: UInt64] = [:]
     @Published public private(set) var sidebarView: FfiFleetSidebar?
     @Published public private(set) var slashCommands: [FfiSlashCommand] = []
 
@@ -808,7 +862,8 @@ public final class OrbitIosStore: ObservableObject {
         set { stageState.setActiveStageLoadError(newValue) }
     }
     @Published public var subagentInspectorTarget: OrbitSubagentInspectorTarget? = nil
-    @Published public var pendingSheetDestination: OrbitSheetDestination? = nil
+    @Published private(set) var pendingSheetDestinations: [OrbitSheetDestination] = []
+    public var pendingSheetDestination: OrbitSheetDestination? { pendingSheetDestinations.first }
     @Published public var isDemoChatMode: Bool = false
     @Published public var stageFindQuery: String = ""
     @Published public var isStageFindBarVisible: Bool = false
@@ -896,6 +951,7 @@ public final class OrbitIosStore: ObservableObject {
         didSet {
             guard oldValue != drawerSearchQuery else { return }
             sidebarState.drawerSearchQuery = drawerSearchQuery
+            sidebarProjectionGeneration &+= 1
             sidebarSearchTask?.cancel()
             sidebarSearchTask = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
@@ -1010,6 +1066,7 @@ public final class OrbitIosStore: ObservableObject {
         set { stageState.setStageHasOlderTurns(newValue) }
     }
     public var isLoadingOlderTurns: Bool { stageState.isLoadingOlderTurns }
+    private let sidebarReadQueue = DispatchQueue(label: "dev.orbit.ios.sidebar-read", qos: .userInitiated)
     private let coreReadQueue = DispatchQueue(label: "dev.orbit.ios.core-read", qos: .userInitiated)
     private let stageReadQueue = DispatchQueue(label: "dev.orbit.ios.stage-read", qos: .userInitiated)
     let coreWriteQueue = DispatchQueue(label: "dev.orbit.ios.core-write", qos: .userInitiated)
@@ -1041,8 +1098,12 @@ public final class OrbitIosStore: ObservableObject {
     var activePendingDecisionItems: [OrbitGlobalPendingDecision] = []
 
     private var fleetFetchEpoch: UInt64 = 0
+    private var projectReorderGeneration: UInt64 = 0
+    private var projectReorderRollback: (order: [String], sort: OrbitSidebarProjectSort)?
     private var sidebarSearchTask: Task<Void, Never>?
     private var sidebarProjectionTask: Task<Void, Never>?
+    private var sidebarProjectionGeneration: UInt64 = 0
+    private var sidebarProjectionInFlight = false
     private var sidebarRefreshInFlight = false
     private var sidebarRefreshDirty = false
     private var sidebarUpstreamReads = 0
@@ -1675,7 +1736,8 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     private func scheduleSidebarProjection() {
-        guard sidebarProjectionTask == nil, sidebarSearchTask == nil,
+        sidebarProjectionGeneration &+= 1
+        guard sidebarProjectionTask == nil, sidebarSearchTask == nil, !sidebarProjectionInFlight,
               !sidebarRefreshInFlight, sidebarUpstreamReads == 0 else { return }
         sidebarProjectionTask = Task { [weak self] in
             await Task.yield()
@@ -1696,11 +1758,38 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     private func projectSidebarRows() {
-        sidebarState.updateRows(
-            sidebar: sidebarView, hosts: hosts, details: hostDetailsByHostId,
-            selectedHostId: selectedHostId, selectedAgentId: selectedAgentId,
-            query: sidebarAppliedQuery, isFiltered: sidebarThreadFilter != .all
+        sidebarProjectionInFlight = true
+        let generation = sidebarProjectionGeneration
+        let builder = OrbitSidebarProjectionBuilder(
+            expandedMoreProjectIds: expandedMoreProjectIds,
+            collapsedProjectIds: collapsedProjectIds,
+            collapsedWorkspaceIds: collapsedWorkspaceIds,
+            collapsedInboxProjectIds: collapsedInboxProjectIds
         )
+        let sidebar = sidebarView
+        let hosts = hosts
+        let details = hostDetailsByHostId
+        let hostId = selectedHostId
+        let agentId = selectedAgentId
+        let query = sidebarAppliedQuery
+        let isFiltered = sidebarThreadFilter != .all
+        let previous = sidebarState.snapshot
+        sidebarReadQueue.async { [weak self] in
+            let next = builder.build(
+                sidebar: sidebar, hosts: hosts, details: details,
+                selectedHostId: hostId, selectedAgentId: agentId, query: query, isFiltered: isFiltered
+            )
+            let changed = next != previous
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sidebarProjectionInFlight = false
+                guard self.sidebarProjectionGeneration == generation else {
+                    self.scheduleSidebarProjection()
+                    return
+                }
+                if changed { self.sidebarState.applySnapshot(next) }
+            }
+        }
     }
 
     private func pullSidebar() {
@@ -1719,8 +1808,12 @@ public final class OrbitIosStore: ObservableObject {
             activeAgentId: selectedAgentId,
             activeCwd: activeCwd
         )
-        coreReadQueue.async { [weak self] in
+        let previousSidebar = sidebarView
+        sidebarReadQueue.async { [weak self] in
             let nextSidebar = core.fleetSidebarRequest(req: req)
+            var previous = previousSidebar
+            previous?.revision = nextSidebar.revision
+            let changed = previous != nextSidebar
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.sidebarRefreshInFlight = false
@@ -1729,9 +1822,7 @@ public final class OrbitIosStore: ObservableObject {
                    self.activeCwd == req.activeCwd,
                    self.sidebarProjectSort.ffiValue == req.sort, self.sidebarThreadFilter.ffiValue == req.filter {
                     self.sidebarAppliedQuery = req.query
-                    var previous = self.sidebarView
-                    previous?.revision = nextSidebar.revision
-                    if previous != nextSidebar { self.sidebarView = nextSidebar }
+                    if changed { self.sidebarView = nextSidebar }
                 } else {
                     self.sidebarRefreshDirty = true
                 }
@@ -2077,6 +2168,9 @@ public final class OrbitIosStore: ObservableObject {
             pendingForegroundAfterCoreReady = true
             return
         }
+        if let host = activeHost, host.connectionState != .disconnected, let agentId = selectedAgentId {
+            reloadAgentStage(hostId: host.hostId, agentId: agentId)
+        }
         coreWriteQueue.async { [weak self] in
             core.onAppForeground()
             DispatchQueue.main.async { [weak self] in
@@ -2170,7 +2264,7 @@ public final class OrbitIosStore: ObservableObject {
                         activeSheet = nil
                     }
                 } else {
-                    showToast(lastError ?? "Invalid pairing link.")
+                    showToast(lastError ?? OrbitL10n.tr("Invalid pairing link."))
                 }
                 return
             case .syncLogin:
@@ -2182,7 +2276,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         hapticWarning()
-        let msg = "Unrecognized Orbit link."
+        let msg = OrbitL10n.tr("Unrecognized Orbit link.")
         lastError = msg
         showToast(msg)
     }
@@ -2240,7 +2334,7 @@ public final class OrbitIosStore: ObservableObject {
                 isPadDiffInspectorVisible = true
             } else {
                 isPadDiffInspectorVisible = false
-                activeSheet = .gitDiff
+                activeSheet = .gitDiff(hostId: selectedHostId, rootCwd: activeCwd)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 guard let self = self else { return }
@@ -2368,7 +2462,7 @@ public final class OrbitIosStore: ObservableObject {
                 case "diff", "gitdiff":
                     self.openGitDiff(preferSheet: true)
                 case "pty", "terminal":
-                    self.activeSheet = .pty
+                    self.activeSheet = .pty(hostId: self.selectedHostId, rootCwd: self.activeCwd)
                 case "model", "models", "modelpicker":
                     self.isModelPickerPresented = true
                 case "pair", "qr":
@@ -2459,7 +2553,7 @@ public final class OrbitIosStore: ObservableObject {
             }
 
         case let .terminalChanged(_, hostId, slot):
-            if hostId == selectedHostId, activeSheet == .pty,
+            if hostId == selectedHostId, activeSheet?.isPty == true,
                slot == currentHostDetail?.activeTerminalSlot || currentHostDetail == nil {
                 scheduleCoalescedTerminalRefresh(hostId: hostId)
             }
@@ -2767,9 +2861,9 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     private func scheduleCoalescedGitAndFilesRefresh(hostId: String) {
-        let gitVisible = isPadDiffInspectorVisible || activeSheet == .gitDiff
+        let gitVisible = isPadDiffInspectorVisible || activeSheet?.isGitDiff == true
         let filesVisible = (isPadDiffInspectorVisible && padInspectorTab == .files)
-            || { if case .workspaceFiles = activeSheet { return true }; return false }()
+            || activeSheet?.isWorkspaceFiles == true
         if !gitVisible { isGitReviewStale = true }
         if !filesVisible { isWorkspaceFilesStale = true }
         guard gitVisible || filesVisible else { return }
@@ -2780,9 +2874,9 @@ public final class OrbitIosStore: ObservableObject {
                 self.pendingGitRefreshWorkItem = nil
                 guard self.selectedHostId == hostId, let core = self.core else { return }
                 let cwd = self.activeCwd
-                let needGit = self.isPadDiffInspectorVisible || self.activeSheet == .gitDiff
+                let needGit = self.isPadDiffInspectorVisible || self.activeSheet?.isGitDiff == true
                 let needFiles = (self.isPadDiffInspectorVisible && self.padInspectorTab == .files)
-                    || { if case .workspaceFiles = self.activeSheet { return true }; return false }()
+                    || self.activeSheet?.isWorkspaceFiles == true
                 self.gitFetchEpoch &+= 1
                 let epoch = self.gitFetchEpoch
                 self.coreReadQueue.async { [weak self] in
@@ -2817,7 +2911,7 @@ public final class OrbitIosStore: ObservableObject {
                 guard let hostId = self.pendingTerminalDeltaHostId else { return }
                 self.pendingTerminalDeltaHostId = nil
                 guard self.selectedHostId == hostId,
-                      self.activeSheet == .pty,
+                      self.activeSheet?.isPty == true,
                       let core = self.core else { return }
                 let slot = self.currentHostDetail?.activeTerminalSlot ?? 1
                 let terminalId = self.currentHostDetail?.activeTerminalId ?? self.currentHostDetail?.terminals.first?.terminalId
@@ -2839,7 +2933,7 @@ public final class OrbitIosStore: ObservableObject {
                         }
                         guard self.core === core,
                               self.terminalFetchEpoch == epoch, self.hostSelectionEpoch == hostEpoch,
-                              self.selectedHostId == hostId, self.activeSheet == .pty,
+                              self.selectedHostId == hostId, self.activeSheet?.isPty == true,
                               self.terminalState.screenGeneration == screenGeneration,
                               (self.currentHostDetail?.activeTerminalSlot ?? 1) == slot,
                               (self.currentHostDetail?.activeTerminalId ?? self.currentHostDetail?.terminals.first?.terminalId) == terminalId,
@@ -3035,6 +3129,7 @@ public final class OrbitIosStore: ObservableObject {
         sidebarUpstreamReads += 1
         fleetFetchEpoch &+= 1
         let epoch = fleetFetchEpoch
+        let reorderGeneration = projectReorderGeneration
         coreReadQueue.async { [weak self] in
             let snap = core.fleetOverview()
             Task { @MainActor [weak self] in
@@ -3046,7 +3141,10 @@ public final class OrbitIosStore: ObservableObject {
                 if self.hosts != snap.hosts { self.hosts = snap.hosts }
                 for hostId in removedHosts { self.purgeHostCaches(hostId) }
                 if self.projects != snap.projects { self.projects = snap.projects }
-                if self.projectOrder != snap.projectOrder { self.projectOrder = snap.projectOrder }
+                if self.projectReorderRollback == nil, self.projectReorderGeneration == reorderGeneration,
+                   self.projectOrder != snap.projectOrder {
+                    self.projectOrder = snap.projectOrder
+                }
                 if self.totalPendingApprovals != snap.totalPendingApprovals {
                     self.totalPendingApprovals = snap.totalPendingApprovals
                 }
@@ -3351,11 +3449,6 @@ public final class OrbitIosStore: ObservableObject {
             "agents": detail.agents.count
         ])
         #endif
-        let rawRevisionChanged = rawHostRevisionByHost[hostId] != detail.revision
-        if rawRevisionChanged {
-            rawHostRevisionByHost[hostId] = detail.revision
-            hostReplySignal.recordReply(hostId: hostId)
-        }
         var previous = hostDetailsByHostId[hostId]
         previous?.revision = detail.revision
         let didChange = previous != detail
@@ -3416,7 +3509,7 @@ public final class OrbitIosStore: ObservableObject {
             previousCurrent?.revision = detail.revision
             if previousCurrent != detail { currentHostDetail = detail }
             if (previousCurrent?.activeTerminalId != detail.activeTerminalId
-                || previousCurrent?.activeTerminalSlot != detail.activeTerminalSlot), activeSheet == .pty {
+                || previousCurrent?.activeTerminalSlot != detail.activeTerminalSlot), activeSheet?.isPty == true {
                 terminalState.setTerminalScreen(nil)
                 scheduleCoalescedTerminalRefresh(hostId: hostId)
             }
@@ -3542,7 +3635,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
 
-        if terminalScreen == nil, !detail.terminals.isEmpty, activeSheet == .pty {
+        if terminalScreen == nil, !detail.terminals.isEmpty, activeSheet?.isPty == true {
             scheduleCoalescedTerminalRefresh(hostId: hostId)
         }
 
@@ -3552,7 +3645,7 @@ public final class OrbitIosStore: ObservableObject {
             selectAgent(hostId: hostId, agentId: firstAgent.agentId)
         }
 
-        if (isPadDiffInspectorVisible || activeSheet == .gitDiff),
+        if (isPadDiffInspectorVisible || activeSheet?.isGitDiff == true),
            (detail.host.connectionState == .onlineDirect || detail.host.connectionState == .onlineRelay),
            (gitReview == nil || !OrbitFormatters.arePathsEquivalent(gitReview?.cwd ?? "", activeCwd)) {
             refreshGitReview()
@@ -4152,7 +4245,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         hapticLight()
-        presentSheetSafely(.pty)
+        presentSheetSafely(.pty(hostId: hid, rootCwd: activeCwd))
     }
 
     public func inspectGitDiff(inCwd cwd: String, hostId: String? = nil) {
@@ -4174,7 +4267,7 @@ public final class OrbitIosStore: ObservableObject {
         UIPasteboard.general.string = trimmed
         refreshPasteboardAvailability()
         hapticLight()
-        showToast("Copied path")
+        showToast(OrbitL10n.tr("Copied path"))
     }
 
     public func setDraftUseWorktree(_ useWorktree: Bool) {
@@ -4213,9 +4306,9 @@ public final class OrbitIosStore: ObservableObject {
         if changed, let hid = selectedHostId, let core {
             let staged = gitStagedMode
             let dirs = activeExtraDirs
-            let loadGitNow = isPadDiffInspectorVisible || activeSheet == .gitDiff
+            let loadGitNow = isPadDiffInspectorVisible || activeSheet?.isGitDiff == true
             let loadFilesNow = (isPadDiffInspectorVisible && padInspectorTab == .files)
-                || { if case .workspaceFiles = activeSheet { return true }; return false }()
+                || activeSheet?.isWorkspaceFiles == true
             if !loadGitNow { isGitReviewStale = true }
             if !loadFilesNow { isWorkspaceFilesStale = true }
             coreReadQueue.async { [weak self] in
@@ -4266,7 +4359,7 @@ public final class OrbitIosStore: ObservableObject {
         reloadHostDetail(hid)
         refreshSidebar()
         hapticLight()
-        showToast("Session archived")
+        showToast(OrbitL10n.tr("Session archived"))
     }
 
     public func undoPendingArchive() {
@@ -4284,7 +4377,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         hapticSuccess()
-        showToast("Restored \(undo.title)")
+        showToast(OrbitL10n.fmt("Restored %@", undo.title))
     }
 
     public func dismissArchiveUndo() {
@@ -4299,7 +4392,7 @@ public final class OrbitIosStore: ObservableObject {
         let trimmed = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let base = OrbitPathLogic.basename(cleanPath)
         let cleanName = trimmed.isEmpty ? (base.isEmpty ? cleanPath : base) : trimmed
-        mutateProject(successMessage: "Added project \(cleanName)") { core in
+        mutateProject(successMessage: OrbitL10n.fmt("Added project %@", cleanName)) { core in
             _ = try core.upsertProject(projectId: nil, hostId: hid, name: cleanName, directories: [cleanPath])
         }
     }
@@ -4309,7 +4402,7 @@ public final class OrbitIosStore: ObservableObject {
         guard !clean.isEmpty, let project = projects.first(where: {
             $0.projectId == projectId && (hostId == nil || $0.hostId == hostId)
         }) else { return }
-        mutateProject(successMessage: "Renamed project to \(clean)") { core in
+        mutateProject(successMessage: OrbitL10n.fmt("Renamed project to %@", clean)) { core in
             _ = try core.upsertProject(
                 projectId: project.projectId, hostId: project.hostId, name: clean, directories: project.directories
             )
@@ -4317,7 +4410,7 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func deleteProject(_ projectId: String, hostId: String? = nil) {
-        removeProject(projectId, hostId: hostId, message: "Removed project")
+        removeProject(projectId, hostId: hostId, message: OrbitL10n.tr("Removed project"))
     }
 
     private func mutateProject(
@@ -4347,7 +4440,7 @@ public final class OrbitIosStore: ObservableObject {
         UIPasteboard.general.string = trimmed
         refreshPasteboardAvailability()
         hapticLight()
-        showToast("Copied prompt")
+        showToast(OrbitL10n.tr("Copied prompt"))
     }
 
     public func copyThreadTranscript(hostId: String? = nil, agentId: String? = nil) {
@@ -4382,13 +4475,13 @@ public final class OrbitIosStore: ObservableObject {
             }.value
             guard let self, self.core === core else { return }
             guard !body.isEmpty else {
-                self.showToast("No transcript content yet")
+                self.showToast(OrbitL10n.tr("No transcript content yet"))
                 return
             }
             UIPasteboard.general.string = body
             self.refreshPasteboardAvailability()
             self.hapticLight()
-            self.showToast("Copied thread transcript")
+            self.showToast(OrbitL10n.tr("Copied thread transcript"))
         }
     }
 
@@ -4425,7 +4518,10 @@ public final class OrbitIosStore: ObservableObject {
         }
         refreshSidebar()
         hapticMedium()
-        showToast("Emptied \(targets.count) archived conversation\(targets.count == 1 ? "" : "s")")
+        showToast(OrbitL10n.fmt(
+            targets.count == 1 ? "Emptied %d archived conversation" : "Emptied %d archived conversations",
+            targets.count
+        ))
     }
 
     // MARK: - Projects & Remote Directory Browser
@@ -4458,9 +4554,22 @@ public final class OrbitIosStore: ObservableObject {
         core?.listDirectory(hostId: hid, path: path)
     }
 
+    public func listRemoteDirectoryConfirmed(
+        _ path: String?, hostId: String? = nil
+    ) async -> OrbitScopedRpcOutcome<FfiDirectoryListing> {
+        let scope = captureHostScope(hostId: hostId)
+        let outcome = await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listDirectoryConfirmed(hostId: hid, path: path)
+        }
+        if case .success = outcome, let scope, isScopeCurrent(scope) {
+            reloadHostDetail(scope.hostId)
+        }
+        return outcome
+    }
+
     public func pinProject(name: String, directories: [String], hostId: String? = nil) {
         guard let hid = hostId ?? selectedHostId, !hid.isEmpty, !directories.isEmpty else { return }
-        mutateProject(successMessage: "Pinned \(name)") { core in
+        mutateProject(successMessage: OrbitL10n.fmt("Pinned %@", name)) { core in
             _ = try core.upsertProject(projectId: nil, hostId: hid, name: name, directories: directories)
         }
     }
@@ -4501,7 +4610,7 @@ public final class OrbitIosStore: ObservableObject {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         guard let core else {
-            lastError = "Orbit core is not ready."
+            lastError = OrbitL10n.tr("Orbit core is not ready.")
             hapticWarning()
             return false
         }
@@ -4511,7 +4620,7 @@ public final class OrbitIosStore: ObservableObject {
             hapticSuccess()
             reloadFleet()
             selectHost(card.hostId)
-            showToast("Connected to \(card.displayName)")
+            showToast(OrbitL10n.fmt("Connected to %@", card.displayName))
             return true
         } catch {
             lastError = OrbitErrorFormatter.humanize(error)
@@ -4543,7 +4652,7 @@ public final class OrbitIosStore: ObservableObject {
                     self.hapticSuccess()
                     self.reloadFleet()
                     self.selectHost(card.hostId)
-                    self.showToast("Connected to \(card.displayName)")
+                    self.showToast(OrbitL10n.fmt("Connected to %@", card.displayName))
                     onComplete?(true)
                 }
             } catch {
@@ -4562,7 +4671,7 @@ public final class OrbitIosStore: ObservableObject {
 
     public func connectLocalSimulatorHost() -> Bool {
         guard let uri = localDaemonUri ?? core?.discoverLocalDaemonUri() else {
-            lastError = "No local Orbit daemon detected on this host."
+            lastError = OrbitL10n.tr("No local Orbit daemon detected on this host.")
             return false
         }
         return pairHost(uri: uri)
@@ -4600,7 +4709,7 @@ public final class OrbitIosStore: ObservableObject {
                         self.reloadHostDetail(hostId)
                     }
                     self.hapticSuccess()
-                    self.showToast("Updated host route settings")
+                    self.showToast(OrbitL10n.tr("Updated host route settings"))
                 }
             } catch {
                 let msg = OrbitErrorFormatter.humanize(error)
@@ -4625,7 +4734,7 @@ public final class OrbitIosStore: ObservableObject {
                 self.lastError = nil
                 self.reloadFleet()
                 self.hapticSuccess()
-                self.showToast("Shared relay across \(count) host\(count == 1 ? "" : "s")")
+                self.showToast(OrbitL10n.fmt(count == 1 ? "Shared relay across %d host" : "Shared relay across %d hosts", count))
             } catch {
                 self.lastError = OrbitErrorFormatter.humanize(error)
                 self.hapticWarning()
@@ -4640,7 +4749,7 @@ public final class OrbitIosStore: ObservableObject {
             purgeHostCaches(hostId)
             reloadFleet()
             hapticMedium()
-            showToast("Removed host")
+            showToast(OrbitL10n.tr("Removed host"))
         } catch {
             lastError = OrbitErrorFormatter.humanize(error)
         }
@@ -4648,8 +4757,6 @@ public final class OrbitIosStore: ObservableObject {
 
     private func purgeHostCaches(_ hostId: String) {
         hostDetailFetchEpochs[hostId, default: 0] &+= 1
-        rawHostRevisionByHost.removeValue(forKey: hostId)
-        hostReplySignal.clear(hostId: hostId)
         hostDetailsByHostId.removeValue(forKey: hostId)
         pendingHostDetailRefreshIds.remove(hostId)
         openProviderTimelineByHost.removeValue(forKey: hostId)
@@ -4686,7 +4793,6 @@ public final class OrbitIosStore: ObservableObject {
         backgroundDecisionCache = backgroundDecisionCache.filter { $0.key.hostId != hostId }
         sideQuestionHydrationTokens = sideQuestionHydrationTokens.filter { !$0.key.hasPrefix(prefix) }
         for key in Array(sideQuestionsByScope.keys) where key.hasPrefix(prefix) {
-            sideQuestionState.discardPending(scope: key)
             for entry in sideQuestionsByScope.removeValue(forKey: key) ?? [] {
                 activeSideQuestionListeners.removeValue(forKey: entry.id)
                 activeSideQuestionRequestIds.remove(entry.requestId)
@@ -4720,7 +4826,7 @@ public final class OrbitIosStore: ObservableObject {
             activeAgentExists: activeAgent != nil,
             supportsProviderSwitch: true
         ) else {
-            showToast("Wait for thread to finish loading before switching provider")
+            showToast(OrbitL10n.tr("Wait for thread to finish loading before switching provider"))
             return
         }
         if isDraftNewSession, let saved = draftSelectionsByHostProvider[draftModelKey(for: provider)] {
@@ -4753,7 +4859,7 @@ public final class OrbitIosStore: ObservableObject {
             activeAgentExists: activeAgent != nil,
             supportsProviderSwitch: true
         ) {
-            showToast("Wait for thread to finish loading before switching provider")
+            showToast(OrbitL10n.tr("Wait for thread to finish loading before switching provider"))
             return
         }
         selectedProvider = provider
@@ -4859,15 +4965,15 @@ public final class OrbitIosStore: ObservableObject {
         expectedHostId: String? = nil, expectedDraftScopeKey: String? = nil
     ) {
         guard matchesAttachmentScope(hostId: expectedHostId, draftScopeKey: expectedDraftScopeKey) else {
-            showToast("Conversation changed before the image could be attached.", isWarning: true)
+            showToast(OrbitL10n.tr("Conversation changed before the image could be attached."), isWarning: true)
             return
         }
         guard !uploadData.isEmpty else {
-            showToast("Selected image is empty")
+            showToast(OrbitL10n.tr("Selected image is empty"))
             return
         }
         guard !OrbitComposerLogic.attachmentExceedsLimit(uploadData.count, maxBytes: Self.maxAttachmentBytes) else {
-            showToast("Image exceeds 25 MB limit")
+            showToast(OrbitL10n.tr("Image exceeds 25 MB limit"))
             return
         }
 
@@ -4929,11 +5035,11 @@ public final class OrbitIosStore: ObservableObject {
 
     public func attachFile(filename: String, mimeType: String?, data: Data, isImageHint: Bool) {
         guard !data.isEmpty else {
-            showToast("\(filename) is empty")
+            showToast(OrbitL10n.fmt("%@ is empty", filename))
             return
         }
         guard !OrbitComposerLogic.attachmentExceedsLimit(data.count, maxBytes: Self.maxAttachmentBytes) else {
-            showToast("\(filename) exceeds 25 MB limit")
+            showToast(OrbitL10n.fmt("%@ exceeds 25 MB limit", filename))
             return
         }
 
@@ -4946,7 +5052,7 @@ public final class OrbitIosStore: ObservableObject {
                 }.value
                 guard let self else { return }
                 guard self.matchesAttachmentScope(hostId: hostId, draftScopeKey: scopeKey) else {
-                    self.showToast("Conversation changed before the image could be attached.", isWarning: true)
+                    self.showToast(OrbitL10n.tr("Conversation changed before the image could be attached."), isWarning: true)
                     return
                 }
                 if let normalized {
@@ -5109,7 +5215,7 @@ public final class OrbitIosStore: ObservableObject {
                     }
                 }
                 self.hapticWarning()
-                self.showToast("Upload failed (tap chip to retry): \(errorDetail)")
+                self.showToast(OrbitL10n.fmt("Upload failed (tap chip to retry): %@", errorDetail))
             }
         }
     }
@@ -5217,7 +5323,7 @@ public final class OrbitIosStore: ObservableObject {
             cwd: activeCwd,
             query: query,
             limit: limit,
-            workspaceId: activeWorkspace?.workspaceId,
+            workspaceId: composerWorkspaceId,
             activeAgentId: selectedAgentId
         )
     }
@@ -5234,7 +5340,7 @@ public final class OrbitIosStore: ObservableObject {
         mentionRankGen &+= 1
         let gen = mentionRankGen
         let cwd = activeCwd
-        let wsId = activeWorkspace?.workspaceId
+        let wsId = composerWorkspaceId
         let aid = selectedAgentId
         coreReadQueue.async { [weak self] in
             let ranked = core.rankMentionCandidatesWithWorkspace(
@@ -5246,7 +5352,8 @@ public final class OrbitIosStore: ObservableObject {
                 activeAgentId: aid
             )
             Task { @MainActor [weak self] in
-                guard let self, self.mentionRankGen == gen else { return }
+                guard let self, self.mentionRankGen == gen, self.selectedHostId == hid,
+                      self.selectedAgentId == aid, self.activeCwd == cwd, self.composerWorkspaceId == wsId else { return }
                 completion(ranked)
             }
         }
@@ -5317,7 +5424,7 @@ public final class OrbitIosStore: ObservableObject {
         guard hasText || hasAttachments else { return }
 
         if OrbitComposerLogic.matchesLeadingSlashCommand(draftText, command: "/btw") {
-            showToast("Side question (/btw) cannot be queued")
+            showToast(OrbitL10n.tr("Side question (/btw) cannot be queued"))
             return
         }
 
@@ -5344,7 +5451,7 @@ public final class OrbitIosStore: ObservableObject {
         hapticLight()
 
         guard let core else {
-            showToast("Queued next prompt")
+            showToast(OrbitL10n.tr("Queued next prompt"))
             return
         }
         let providerSnap = selectedProvider
@@ -5368,7 +5475,7 @@ public final class OrbitIosStore: ObservableObject {
                     guard let self else { return }
                     self.removeQueuedPrompt(item, inKey: key)
                     if preview.isBtw {
-                        self.showToast("Side question (/btw) cannot be queued")
+                        self.showToast(OrbitL10n.tr("Side question (/btw) cannot be queued"))
                     }
                 }
                 return
@@ -5384,7 +5491,7 @@ public final class OrbitIosStore: ObservableObject {
                 )
             }
             Task { @MainActor [weak self] in
-                self?.showToast("Queued next prompt")
+                self?.showToast(OrbitL10n.tr("Queued next prompt"))
             }
         }
     }
@@ -5462,7 +5569,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         hapticLight()
-        showToast("Merged queued prompts")
+        showToast(OrbitL10n.tr("Merged queued prompts"))
     }
 
     public func reorderQueuedPrompts(fromIndex: Int, toOffset: Int) {
@@ -5541,7 +5648,7 @@ public final class OrbitIosStore: ObservableObject {
             )
         }
         hapticMedium()
-        showToast("Flushed all queued prompts")
+        showToast(OrbitL10n.tr("Flushed all queued prompts"))
     }
 
     public func setFastMode(_ enabled: Bool) {
@@ -5554,7 +5661,7 @@ public final class OrbitIosStore: ObservableObject {
             publishLiveComposerDraft(immediate: true)
         }
         hapticLight()
-        showToast(enabled ? "Fast Mode enabled" : "Fast Mode disabled")
+        showToast(enabled ? OrbitL10n.tr("Fast Mode enabled") : OrbitL10n.tr("Fast Mode disabled"))
     }
 
     nonisolated private static func wireLocaleFromIosCode(_ code: String) -> String? {
@@ -5659,7 +5766,7 @@ public final class OrbitIosStore: ObservableObject {
                 contexts: nextItem.attachedContexts,
                 quotes: nextItem.quotedDiffSnippets
             )
-            showToast("Sent queued prompt")
+            showToast(OrbitL10n.tr("Sent queued prompt"))
         }
     }
 
@@ -5806,7 +5913,7 @@ public final class OrbitIosStore: ObservableObject {
                 if composed.isCompact {
                     guard let aid = agentId else {
                         self.hapticWarning()
-                        self.showToast("Start a session first to compact context")
+                        self.showToast(OrbitL10n.tr("Start a session first to compact context"))
                         return
                     }
                     self.coreWriteQueue.async { [weak self] in
@@ -5854,7 +5961,7 @@ public final class OrbitIosStore: ObservableObject {
                         isGitRepo: isGitRepoSnap
                     )
                     if useWorktreeSnap && !canWorktree {
-                        self.showToast("Git repository required for Worktree mode — using local folder")
+                        self.showToast(OrbitL10n.tr("Git repository required for Worktree mode — using local folder"))
                         self.draftUseWorktree = false
                     }
                     let effectiveCwd = (canWorktree && useWorktreeSnap && (worktreeRepoPathSnap?.isEmpty == false))
@@ -6069,7 +6176,7 @@ public final class OrbitIosStore: ObservableObject {
             try core.executeWorktreeHandoff(req: req)
         }.value
         hapticSuccess()
-        showToast(outcome.summary.isEmpty ? "Handoff completed" : outcome.summary)
+        showToast(outcome.summary.isEmpty ? OrbitL10n.tr("Handoff completed") : outcome.summary)
         refreshGitReview()
         return outcome
     }
@@ -6101,7 +6208,7 @@ public final class OrbitIosStore: ObservableObject {
                 return false
             }
             hapticMedium()
-            showToast("Decision: \(OrbitFormatters.decisionLabel(decision))")
+            showToast(OrbitL10n.fmt("Decision: %@", OrbitFormatters.decisionLabel(decision)))
             onComplete?(true, nil)
             return
         }
@@ -6143,7 +6250,7 @@ public final class OrbitIosStore: ObservableObject {
                 return false
             }
             hapticMedium()
-            showToast("Submitted response")
+            showToast(OrbitL10n.tr("Submitted response"))
             onComplete?(true, nil)
             return
         }
@@ -6175,7 +6282,7 @@ public final class OrbitIosStore: ObservableObject {
 
     public func togglePadSidebarCollapsed() {
         isPadSidebarCollapsed.toggle()
-        if canShowInlineDiffInspector && activeSheet == .gitDiff && !explicitDiffSheetRequested {
+        if canShowInlineDiffInspector && activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
             activeSheet = nil
             isPadDiffInspectorVisible = true
         }
@@ -6187,7 +6294,7 @@ public final class OrbitIosStore: ObservableObject {
             containerWidth = width
         }
         if canShowInlineDiffInspector {
-            if activeSheet == .gitDiff && !explicitDiffSheetRequested {
+            if activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
                 activeSheet = nil
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     isPadDiffInspectorVisible = true
@@ -6199,7 +6306,7 @@ public final class OrbitIosStore: ObservableObject {
         } else if pendingLaunchPadDiff && isPadDiffInspectorVisible {
             pendingLaunchPadDiff = false
             isPadDiffInspectorVisible = false
-            activeSheet = .gitDiff
+            activeSheet = .gitDiff(hostId: selectedHostId, rootCwd: activeCwd)
         }
     }
 
@@ -6210,7 +6317,7 @@ public final class OrbitIosStore: ObservableObject {
         }
         refreshGitReview()
         if !preferSheet && canShowInlineDiffInspector {
-            if activeSheet == .gitDiff {
+            if activeSheet?.isGitDiff == true {
                 activeSheet = nil
             }
             padInspectorTab = .diff
@@ -6219,7 +6326,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         } else {
             isPadDiffInspectorVisible = false
-            presentSheetSafely(.gitDiff)
+            presentSheetSafely(.gitDiff(hostId: selectedHostId, rootCwd: activeCwd))
         }
     }
 
@@ -6237,7 +6344,7 @@ public final class OrbitIosStore: ObservableObject {
             reloadHostDetail(hostId)
         }
         hapticLight()
-        showToast("Reconnecting to \(name)…")
+        showToast(OrbitL10n.fmt("Reconnecting to %@…", name))
     }
 
     public func reconnectActiveHost() {
@@ -6251,7 +6358,7 @@ public final class OrbitIosStore: ObservableObject {
         UIPasteboard.general.string = trimmed
         refreshPasteboardAvailability()
         hapticLight()
-        showToast("Copied response")
+        showToast(OrbitL10n.tr("Copied response"))
     }
 
     public func quoteAssistantReply(turnKey: String, text: String) {
@@ -6287,7 +6394,7 @@ public final class OrbitIosStore: ObservableObject {
         attachedContexts.append(item)
         requestComposerFocus()
         hapticLight()
-        showToast("Quoted into composer")
+        showToast(OrbitL10n.tr("Quoted into composer"))
     }
 
     public func pullToRefreshStage() async {
@@ -6510,7 +6617,7 @@ public final class OrbitIosStore: ObservableObject {
         let lineNo = line.newLine ?? line.oldLine
         let snippetId = "\(path):\(lineNo ?? 0):\(line.content.hashValue)"
         guard !quotedDiffSnippets.contains(where: { $0.id == snippetId }) else {
-            showToast("Line already quoted")
+            showToast(OrbitL10n.tr("Line already quoted"))
             return
         }
         let snippet = QuotedDiffSnippet(
@@ -6522,7 +6629,7 @@ public final class OrbitIosStore: ObservableObject {
         )
         quotedDiffSnippets.append(snippet)
         hapticLight()
-        showToast("Quoted \(snippet.chipLabel) into composer")
+        showToast(OrbitL10n.fmt("Quoted %@ into composer", snippet.chipLabel))
     }
 
     // MARK: - Native PTY Terminal
@@ -6718,13 +6825,13 @@ public final class OrbitIosStore: ObservableObject {
     public func copyTerminalOutput() -> Bool {
         guard let snapshot = captureTerminalSnapshotText(), !snapshot.isEmpty else {
             hapticWarning()
-            showToast("Terminal output is empty")
+            showToast(OrbitL10n.tr("Terminal output is empty"))
             return false
         }
         UIPasteboard.general.string = snapshot
         refreshPasteboardAvailability()
         hapticLight()
-        showToast("Copied terminal output")
+        showToast(OrbitL10n.tr("Copied terminal output"))
         return true
     }
 
@@ -6745,7 +6852,7 @@ public final class OrbitIosStore: ObservableObject {
         }
         attachedContexts.append(.terminalOutput(label: "@terminal", content: content))
         hapticLight()
-        showToast("Attached @terminal to composer")
+        showToast(OrbitL10n.tr("Attached @terminal to composer"))
     }
 
     // MARK: - Toast & Subtle Haptics
@@ -6784,17 +6891,21 @@ public final class OrbitIosStore: ObservableObject {
         agentStageHostId = nil
         agentStageScopeKey = nil
         sidebarView = nil
+        projectReorderRollback = nil
+        projectReorderGeneration &+= 1
         currentHostDetail = nil
         hostDetailsByHostId = [:]
         sidebarAppliedQuery = ""
-        projectSidebarRows()
+        scheduleSidebarProjection()
         let readQueue = coreReadQueue
         let stageQueue = stageReadQueue
+        let sidebarQueue = sidebarReadQueue
         let draftQueue = draftPersistQueue
         let sqliteDraftQueue = localComposerDraftIOQueue
         coreWriteQueue.async { [weak self] in
             readQueue.sync {}
             stageQueue.sync {}
+            sidebarQueue.sync {}
             draftQueue.sync {}
             sqliteDraftQueue.sync {}
             let result = Result { try Self.reinitializeLocalVault() }
@@ -6945,6 +7056,11 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     // MARK: - Mission Workspaces, Peers, Board, Events & Auto-Organize
+
+    var composerWorkspaceId: String? {
+        if let workspaceId = activeAgent?.workspaceId, !workspaceId.isEmpty { return workspaceId }
+        return draftWorkspaceId
+    }
 
     public var activeWorkspace: FfiWorkspaceSummary? {
         guard let detail = detail(forHostId: selectedHostId) else { return nil }
@@ -7150,7 +7266,7 @@ public final class OrbitIosStore: ObservableObject {
             updatedBy: "user"
         )
         hapticLight()
-        showToast("Board updated")
+        showToast(OrbitL10n.tr("Board updated"))
     }
 
     public func createMissionWorkspace(
@@ -7199,7 +7315,7 @@ public final class OrbitIosStore: ObservableObject {
                 }
             }
             hapticSuccess()
-            showToast("Created \"\(cleanTitle)\"")
+            showToast(OrbitL10n.fmt("Created \"%@\"", cleanTitle))
             return
         }
         core?.createMissionWorkspace(
@@ -7212,7 +7328,7 @@ public final class OrbitIosStore: ObservableObject {
             baseRef: nil
         )
         hapticSuccess()
-        showToast("Created workspace \"\(cleanTitle)\"")
+        showToast(OrbitL10n.fmt("Created workspace \"%@\"", cleanTitle))
     }
 
     public func renameWorkspace(hostId: String, workspaceId: String, title: String) {
@@ -7220,7 +7336,7 @@ public final class OrbitIosStore: ObservableObject {
         guard !clean.isEmpty else { return }
         core?.renameWorkspace(hostId: hostId, workspaceId: workspaceId, title: clean)
         hapticLight()
-        showToast("Renamed workspace")
+        showToast(OrbitL10n.tr("Renamed workspace"))
     }
 
     public func updateWorkspaceGoal(workspaceId: String, goal: String, hostId: String? = nil) {
@@ -7233,7 +7349,7 @@ public final class OrbitIosStore: ObservableObject {
             goal: goal.trimmingCharacters(in: .whitespacesAndNewlines)
         )
         hapticLight()
-        showToast("Updated mission goal")
+        showToast(OrbitL10n.tr("Updated mission goal"))
     }
 
     public func archiveWorkspace(_ workspaceId: String, keepAgentsUnclassified: Bool) {
@@ -7257,7 +7373,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         hapticMedium()
-        showToast(keepAgentsUnclassified ? "Dissolved workspace" : "Archived workspace")
+        showToast(keepAgentsUnclassified ? OrbitL10n.tr("Dissolved workspace") : OrbitL10n.tr("Archived workspace"))
     }
 
     public func mergeWorkspaces(
@@ -7274,7 +7390,7 @@ public final class OrbitIosStore: ObservableObject {
             targetWorkspaceId: targetWorkspaceId
         )
         hapticSuccess()
-        showToast("Merged workspaces")
+        showToast(OrbitL10n.tr("Merged workspaces"))
     }
 
     public func moveAgentToWorkspace(
@@ -7296,11 +7412,11 @@ public final class OrbitIosStore: ObservableObject {
         )
         hapticLight()
         if makeUnclassified {
-            showToast("Moved to Unassigned")
+            showToast(OrbitL10n.tr("Moved to Unassigned"))
         } else if let title = newWorkspaceTitle, !title.isEmpty {
-            showToast("Moved to \"\(title)\"")
+            showToast(OrbitL10n.fmt("Moved to \"%@\"", title))
         } else {
-            showToast("Moved conversation")
+            showToast(OrbitL10n.tr("Moved conversation"))
         }
     }
 
@@ -7320,7 +7436,7 @@ public final class OrbitIosStore: ObservableObject {
             autoApply: autoApply
         )
         hapticLight()
-        showToast(agentIds.count == 1 ? "AI classifying conversation…" : "AI organizing workspaces…")
+        showToast(agentIds.count == 1 ? OrbitL10n.tr("AI classifying conversation…") : OrbitL10n.tr("AI organizing workspaces…"))
     }
 
     public func summarizeAgent(_ agentId: String, hostId: String? = nil) {
@@ -7331,7 +7447,7 @@ public final class OrbitIosStore: ObservableObject {
             core.summarizeAgent(hostId: hid, agentId: agentId)
         }
         hapticLight()
-        showToast("Generating AI summary…")
+        showToast(OrbitL10n.tr("Generating AI summary…"))
     }
 
     public func dismissClusterSuggestion(_ agentId: String) {
@@ -7361,7 +7477,7 @@ public final class OrbitIosStore: ObservableObject {
             lockTitle: lockTitle
         )
         hapticLight()
-        showToast("Updated session")
+        showToast(OrbitL10n.tr("Updated session"))
     }
 
     public func spawnWorkspacePeer(
@@ -7409,7 +7525,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         hapticSuccess()
-        showToast("Spawned workspace peer")
+        showToast(OrbitL10n.tr("Spawned workspace peer"))
     }
 
     public func unarchiveAgent(_ agentId: String, hostId: String? = nil) {
@@ -7421,7 +7537,7 @@ public final class OrbitIosStore: ObservableObject {
         reloadHostDetail(hid)
         refreshSidebar()
         hapticSuccess()
-        showToast("Conversation restored")
+        showToast(OrbitL10n.tr("Conversation restored"))
     }
 
     public func deleteAgentPermanently(_ agentId: String, hostId: String? = nil) {
@@ -7436,7 +7552,7 @@ public final class OrbitIosStore: ObservableObject {
         reloadHostDetail(hid)
         refreshSidebar()
         hapticMedium()
-        showToast("Conversation deleted")
+        showToast(OrbitL10n.tr("Conversation deleted"))
     }
 
     public func detachAgent(_ agentId: String, hostId: String? = nil) {
@@ -7445,7 +7561,7 @@ public final class OrbitIosStore: ObservableObject {
         reloadHostDetail(hid)
         refreshSidebar()
         hapticLight()
-        showToast("Detached as standalone session")
+        showToast(OrbitL10n.tr("Detached as standalone session"))
     }
 
     public func resolveChildPermission(
@@ -7464,7 +7580,7 @@ public final class OrbitIosStore: ObservableObject {
         )
         reloadHostDetail(hid)
         hapticMedium()
-        showToast("Sent decision: \(OrbitFormatters.decisionLabel(decision))")
+        showToast(OrbitL10n.fmt("Sent decision: %@", OrbitFormatters.decisionLabel(decision)))
     }
 
     // MARK: - Git Repos Inspection (Non-Git Guard & Nested Repo Picker)
@@ -7550,7 +7666,7 @@ public final class OrbitIosStore: ObservableObject {
         archivedSubagentKeys.insert(key)
         UserDefaults.standard.set(Array(archivedSubagentKeys), forKey: Self.archivedSubagentsDefaultsKey)
         hapticLight()
-        showToast("Archived subagent")
+        showToast(OrbitL10n.tr("Archived subagent"))
     }
 
     public func archiveFinishedSubagents() {
@@ -7570,7 +7686,9 @@ public final class OrbitIosStore: ObservableObject {
         UserDefaults.standard.set(Array(archivedSubagentKeys), forKey: Self.archivedSubagentsDefaultsKey)
         if count > 0 {
             hapticLight()
-            showToast("Archived \(count) finished \(count == 1 ? "subagent" : "subagents")")
+            showToast(OrbitL10n.fmt(
+                count == 1 ? "Archived %d finished subagent" : "Archived %d finished subagents", count
+            ))
         }
     }
 
@@ -7590,8 +7708,8 @@ public final class OrbitIosStore: ObservableObject {
         (agentStage?.insights.backgroundTasks ?? []).filter { $0.status == .running }.count
     }
 
-    public func openProviderSubagentTimeline(parentAgentId: String, subagentId: String) {
-        guard let hid = selectedHostId, let core else { return }
+    public func openProviderSubagentTimeline(parentAgentId: String, subagentId: String, hostId: String? = nil) {
+        guard let hid = hostId ?? selectedHostId, !hid.isEmpty, let core else { return }
         openProviderTimelineByHost[hid] = ProviderTimelineKey(hostId: hid, parentAgentId: parentAgentId, subagentId: subagentId)
         coreWriteQueue.async { [weak self] in
             core.openProviderSubagentTimeline(hostId: hid, parentAgentId: parentAgentId, subagentId: subagentId)
@@ -7608,10 +7726,6 @@ public final class OrbitIosStore: ObservableObject {
     ) -> [FfiProviderSubagentEvent] {
         guard let hid = hostId ?? selectedHostId, !hid.isEmpty else { return [] }
         let key = ProviderTimelineKey(hostId: hid, parentAgentId: parentAgentId, subagentId: subagentId)
-        if subagentTimelinesCache[key.storageKey] != nil { touchProviderTimeline(key) }
-        if ProcessInfo.processInfo.systemUptime - (providerTimelineReadAt[key] ?? -.infinity) >= 1 {
-            scheduleProviderSubagentEventsRefresh(parentAgentId: parentAgentId, subagentId: subagentId, hostId: hid)
-        }
         return subagentTimelinesCache[key.storageKey] ?? []
     }
 
@@ -7726,7 +7840,9 @@ public final class OrbitIosStore: ObservableObject {
                 isPadDiffInspectorVisible = true
             }
         } else {
-            presentSheetSafely(.workspaceFiles(initialPath: activeWorkspaceFilePath))
+            presentSheetSafely(.workspaceFiles(
+                initialPath: activeWorkspaceFilePath, hostId: selectedHostId, rootCwd: activeCwd
+            ))
         }
     }
 
@@ -7740,13 +7856,26 @@ public final class OrbitIosStore: ObservableObject {
         hapticLight()
     }
 
-    public func presentSheetSafely(_ destination: OrbitSheetDestination) {
-        if activeSheet == nil {
-            activeSheet = destination
-        } else if activeSheet != destination {
-            pendingSheetDestination = destination
-            activeSheet = nil
+    func reassertSheetScope(hostId: String?, rootCwd: String?) {
+        if let hostId, !hostId.isEmpty, selectedHostId != hostId {
+            switchSelectedHostAtomicallyForNavigation(hostId, targetCwd: rootCwd)
         }
+        if let rootCwd, !rootCwd.isEmpty, !OrbitFormatters.arePathsEquivalent(activeCwd, rootCwd) {
+            updateActiveWorkspaceCwd(rootCwd)
+        }
+    }
+
+    public func presentSheetSafely(_ destination: OrbitSheetDestination) {
+        let next = OrbitModalQueueLogic.enqueue(
+            destination, into: pendingSheetDestinations, currentlyPresented: nil, isDismissing: false
+        )
+        if next.count != pendingSheetDestinations.count { pendingSheetDestinations = next }
+    }
+
+    func takePendingSheetDestinations() -> [OrbitSheetDestination] {
+        let destinations = pendingSheetDestinations
+        if !destinations.isEmpty { pendingSheetDestinations = [] }
+        return destinations
     }
 
     public func openSideQuestion(prefillAndSubmit question: String? = nil) {
@@ -7818,7 +7947,7 @@ public final class OrbitIosStore: ObservableObject {
     public func quoteFileLine(path: String, lineNumber: UInt32, content: String) {
         let snippetId = "\(path):\(lineNumber):\(content.hashValue)"
         guard !quotedDiffSnippets.contains(where: { $0.id == snippetId }) else {
-            showToast("Line already quoted")
+            showToast(OrbitL10n.tr("Line already quoted"))
             return
         }
         let snippet = QuotedDiffSnippet(
@@ -7830,7 +7959,7 @@ public final class OrbitIosStore: ObservableObject {
         )
         quotedDiffSnippets.append(snippet)
         hapticLight()
-        showToast("Quoted \(snippet.chipLabel)")
+        showToast(OrbitL10n.fmt("Quoted %@", snippet.chipLabel))
     }
 
     public func attachWorkspaceFileToComposer(_ path: String) {
@@ -7839,7 +7968,7 @@ public final class OrbitIosStore: ObservableObject {
             attachedContexts.append(item)
         }
         hapticLight()
-        showToast("Attached @\(OrbitFormatters.shortPath(path))")
+        showToast(OrbitL10n.fmt("Attached @%@", OrbitFormatters.shortPath(path)))
     }
 
     // MARK: - Checkpoint Rewind
@@ -7847,7 +7976,7 @@ public final class OrbitIosStore: ObservableObject {
     public func rewindAgent(toBeforeSeq seq: UInt64, restoreFiles: Bool) {
         guard let hid = selectedHostId, let aid = selectedAgentId, let coreRef = core else { return }
         hapticMedium()
-        showToast(restoreFiles ? "Rewinding conversation & files…" : "Rewinding conversation…")
+        showToast(restoreFiles ? OrbitL10n.tr("Rewinding conversation & files…") : OrbitL10n.tr("Rewinding conversation…"))
         Task { @MainActor [weak self] in
             do {
                 let result: FfiRewindAgentResult = try await Task.detached(priority: .userInitiated) {
@@ -7959,7 +8088,6 @@ public final class OrbitIosStore: ObservableObject {
                 } else {
                     detail = OrbitErrorFormatter.humanize(error)
                 }
-                self.sideQuestionState.flush(scope: scopeKey, entryId: entry.id)
                 if var items = self.sideQuestionsByScope[scopeKey],
                    let idx = items.firstIndex(where: { $0.id == entry.id }) {
                     items[idx].isStreaming = false
@@ -8106,7 +8234,6 @@ public final class OrbitIosStore: ObservableObject {
     public func cancelSideQuestion() {
         guard let hid = selectedHostId, let coreRef = core else { return }
         let scopeKey = activeSideQuestionScopeKey
-        sideQuestionState.flush(scope: scopeKey)
         guard var items = sideQuestionsByScope[scopeKey] else { return }
         var toCancel: [String] = []
         for idx in items.indices where items[idx].isStreaming {
@@ -8161,7 +8288,7 @@ public final class OrbitIosStore: ObservableObject {
                     self.activeSheet = nil
                     self.reloadHostDetail(hid)
                     self.selectAgent(hostId: hid, agentId: newAgentId)
-                    self.showToast(worktree ? "Promoted in new Git worktree" : "Promoted to session")
+                    self.showToast(worktree ? OrbitL10n.tr("Promoted in new Git worktree") : OrbitL10n.tr("Promoted to session"))
                 }
             } catch {
                 guard let self else { return }
@@ -8179,7 +8306,6 @@ public final class OrbitIosStore: ObservableObject {
             sideQuestionState.appendDelta(scope: scopeKey, entryId: entryId, requestId: requestId, text: text)
             return
         }
-        if case .done = event { sideQuestionState.flush(scope: scopeKey, entryId: entryId) }
         guard var items = sideQuestionsByScope[scopeKey],
               let idx = items.firstIndex(where: { $0.id == entryId }) else { return }
         let previous = items[idx]
@@ -8225,7 +8351,6 @@ public final class OrbitIosStore: ObservableObject {
         let cwd = activeCwd
         let coreRef = core
         sideQuestionHydrationTokens.removeValue(forKey: key)
-        sideQuestionState.discardPending(scope: key)
         if let existing = sideQuestionsByScope.removeValue(forKey: key) {
             for entry in existing {
                 activeSideQuestionListeners.removeValue(forKey: entry.id)
@@ -8324,7 +8449,7 @@ public final class OrbitIosStore: ObservableObject {
                     error: nil
                 )
                 self.hapticSuccess()
-                self.showToast("Daemon upgrade sent")
+                self.showToast(OrbitL10n.tr("Daemon upgrade sent"))
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 self.reconnectHost(hostId)
             } catch {
@@ -8359,27 +8484,71 @@ public final class OrbitIosStore: ObservableObject {
         guard let owner = projects.first(where: { $0.sortOrderKey == sortOrderKey })?.hostId,
               hostId == nil || hostId == owner else { return }
         let keys = projects.filter { $0.hostId == owner }.map(\.sortOrderKey)
-        guard let idx = keys.firstIndex(of: sortOrderKey) else { return }
-        let targetIdx = idx + offset
-        guard targetIdx >= 0 && targetIdx < keys.count else { return }
-        let insertionOffset = offset > 0 ? targetIdx + 1 : targetIdx
+        guard let index = keys.firstIndex(of: sortOrderKey) else { return }
+        moveProject(offset: offset, hostProjectSortOrderKeys: keys, hostProjectIndex: index)
+    }
+
+    func moveProject(offset: Int, hostProjectSortOrderKeys keys: [String], hostProjectIndex index: Int) {
+        guard keys.indices.contains(index) else { return }
+        let movedKey = keys[index]
+        let effectiveKeys: [String]
+        if projectReorderRollback != nil {
+            let hostKeys = Set(keys)
+            let ordered = projectOrder.filter(hostKeys.contains)
+            let orderedKeys = Set(ordered)
+            effectiveKeys = ordered + keys.filter { !orderedKeys.contains($0) }
+        } else {
+            effectiveKeys = keys
+        }
+        guard let index = effectiveKeys.firstIndex(of: movedKey) else { return }
+        let (targetIndex, overflow) = index.addingReportingOverflow(offset)
+        guard !overflow, effectiveKeys.indices.contains(targetIndex), offset != 0 else { return }
         let updatedOrder = OrbitAgentLogic.reorderProjectKeys(
             existingOrder: projectOrder,
-            targetHostProjectKeys: keys,
-            movedFromIndex: idx,
-            movedToOffset: insertionOffset
+            targetHostProjectKeys: effectiveKeys,
+            movedFromIndex: index,
+            movedToOffset: offset > 0 ? targetIndex + 1 : targetIndex
         )
-        do {
-            if let updated = try core?.reorderProjects(orderedKeys: updatedOrder) {
-                projectOrder = updated
-            } else {
-                projectOrder = updatedOrder
-            }
-            sidebarProjectSort = .manual
+
+        if projectReorderRollback == nil {
+            projectReorderRollback = (projectOrder, sidebarProjectSort)
+        }
+        projectReorderGeneration &+= 1
+        let generation = projectReorderGeneration
+        projectOrder = updatedOrder
+        if sidebarProjectSort != .manual { sidebarProjectSort = .manual }
+        hapticLight()
+        guard let core else {
+            projectReorderRollback = nil
             refreshSidebar()
-            hapticLight()
-        } catch {
-            lastError = OrbitErrorFormatter.humanize(error)
+            return
+        }
+
+        coreWriteQueue.async { [weak self] in
+            let result = Result { try core.reorderProjects(orderedKeys: updatedOrder) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.core === core else { return }
+                // Serial writes can commit while a newer optimistic reorder is visible.
+                if case .success(let committed) = result {
+                    self.projectReorderRollback = (committed, .manual)
+                }
+                guard self.projectReorderGeneration == generation else { return }
+                let rollback = self.projectReorderRollback
+                self.projectReorderRollback = nil
+                switch result {
+                case .success(let committed):
+                    if self.projectOrder != committed { self.projectOrder = committed }
+                case .failure(let error):
+                    if let rollback {
+                        self.projectOrder = rollback.order
+                        if self.sidebarProjectSort == .manual, rollback.sort != .manual {
+                            self.sidebarProjectSort = rollback.sort
+                        }
+                    }
+                    self.lastError = OrbitErrorFormatter.humanize(error)
+                }
+                self.refreshSidebar()
+            }
         }
     }
 
@@ -8416,7 +8585,7 @@ public final class OrbitIosStore: ObservableObject {
         )
         core?.createSchedule(req: req)
         hapticSuccess()
-        showToast("Created automation")
+        showToast(OrbitL10n.tr("Created automation"))
     }
 
     public func pauseSchedule(_ scheduleId: String) {
@@ -8435,14 +8604,22 @@ public final class OrbitIosStore: ObservableObject {
         guard let hid = selectedHostId else { return }
         core?.runScheduleOnce(hostId: hid, scheduleId: scheduleId)
         hapticLight()
-        showToast("Triggered automation run")
+        showToast(OrbitL10n.tr("Triggered automation run"))
     }
 
     public func deleteSchedule(_ scheduleId: String) {
         guard let hid = selectedHostId else { return }
         core?.deleteSchedule(hostId: hid, scheduleId: scheduleId)
         hapticMedium()
-        showToast("Deleted automation")
+        showToast(OrbitL10n.tr("Deleted automation"))
+    }
+
+    public func fetchScheduleRunsConfirmed(
+        hostId: String? = nil, scheduleId: String, limit: UInt32? = 20
+    ) async -> OrbitScopedRpcOutcome<[FfiScheduleRunRecord]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.fetchScheduleRunsConfirmed(hostId: hid, scheduleId: scheduleId, limit: limit)
+        }
     }
 
     public func fetchScheduleRuns(_ scheduleId: String) {
@@ -8468,7 +8645,7 @@ public final class OrbitIosStore: ObservableObject {
             core.interruptAgent(hostId: hid, agentId: aid)
         }
         hapticMedium()
-        showToast("Interrupting \(task.title)…")
+        showToast(OrbitL10n.fmt("Interrupting %@…", task.title))
     }
 
     // MARK: - Zero-Server E2EE Cloud Sync (GitHub Device Flow + Secret Gist)
@@ -8531,9 +8708,9 @@ public final class OrbitIosStore: ObservableObject {
                         self.cloudSyncError = nil
                         self.hapticSuccess()
                         if let login = nextStatus.accountLogin {
-                            self.showToast("Signed in to GitHub as @\(login)")
+                            self.showToast(OrbitL10n.fmt("Signed in to GitHub as @%@", login))
                         } else {
-                            self.showToast("Signed in to GitHub")
+                            self.showToast(OrbitL10n.tr("Signed in to GitHub"))
                         }
                         if nextStatus.state == .ready {
                             self.syncCloudNow()
@@ -8541,13 +8718,13 @@ public final class OrbitIosStore: ObservableObject {
                         return
                     case .expired, .denied:
                         self.cloudSyncDeviceFlow = nil
-                        self.cloudSyncError = polled.error ?? "GitHub authorization did not complete."
+                        self.cloudSyncError = polled.error ?? OrbitL10n.tr("GitHub authorization did not complete.")
                         return
                     }
                 }
                 if !Task.isCancelled {
                     self.cloudSyncDeviceFlow = nil
-                    self.cloudSyncError = "GitHub verification code expired — please try again."
+                    self.cloudSyncError = OrbitL10n.tr("GitHub verification code expired — please try again.")
                 }
             } catch {
                 if !Task.isCancelled {
@@ -8571,7 +8748,7 @@ public final class OrbitIosStore: ObservableObject {
         guard let core = self.core else { return }
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            cloudSyncError = "GitHub token cannot be empty."
+            cloudSyncError = OrbitL10n.tr("GitHub token cannot be empty.")
             return
         }
         cloudSyncBusy = true
@@ -8587,7 +8764,7 @@ public final class OrbitIosStore: ObservableObject {
                 self.cloudSyncError = nil
                 self.hapticSuccess()
                 if let login = status.accountLogin {
-                    self.showToast("Signed in to GitHub as @\(login)")
+                    self.showToast(OrbitL10n.fmt("Signed in to GitHub as @%@", login))
                 }
                 if status.state == .ready {
                     self.syncCloudNow()
@@ -8603,7 +8780,7 @@ public final class OrbitIosStore: ObservableObject {
         guard let core = self.core else { return }
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            cloudSyncError = "Sync Passphrase cannot be empty."
+            cloudSyncError = OrbitL10n.tr("Sync Passphrase cannot be empty.")
             return
         }
         cloudSyncBusy = true
@@ -8811,7 +8988,7 @@ public final class OrbitIosStore: ObservableObject {
             store.cloudSyncDeviceFlow = nil
             if clearLocalHosts { store.reloadFleet() }
             store.hapticLight()
-            store.showToast("Signed out of Cloud Sync")
+            store.showToast(OrbitL10n.tr("Signed out of Cloud Sync"))
         }
     }
 
@@ -8849,7 +9026,7 @@ public final class OrbitIosStore: ObservableObject {
     public func importCloudSyncDeviceLink(uri: String) -> Bool {
         guard core != nil, !cloudSyncBusy else { return false }
         guard uri.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("orbit://sync-login") else {
-            cloudSyncError = "Invalid Orbit device link URI."
+            cloudSyncError = OrbitL10n.tr("Invalid Orbit device link URI.")
             return false
         }
         Task { [weak self] in
@@ -8859,11 +9036,11 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func importCloudSyncDeviceLinkAsync(uri: String) async -> (ok: Bool, error: String?) {
-        guard let core else { return (false, "Orbit core is not ready.") }
-        guard !cloudSyncBusy else { return (false, "Cloud Sync is busy.") }
+        guard let core else { return (false, OrbitL10n.tr("Orbit core is not ready.")) }
+        guard !cloudSyncBusy else { return (false, OrbitL10n.tr("Cloud Sync is busy.")) }
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.lowercased().hasPrefix("orbit://sync-login") else {
-            let message = "Invalid Orbit device link URI."
+            let message = OrbitL10n.tr("Invalid Orbit device link URI.")
             cloudSyncError = message
             return (false, message)
         }
@@ -8876,7 +9053,7 @@ public final class OrbitIosStore: ObservableObject {
                 reply.resume(returning: (result, core.cloudSyncStatus()))
             }
         }
-        guard self.core === core else { return (false, "The local store changed during import.") }
+        guard self.core === core else { return (false, OrbitL10n.tr("The local store changed during import.")) }
         cloudSyncStatus = status
         switch result {
         case let .success(value):
@@ -8933,14 +9110,20 @@ public final class OrbitIosStore: ObservableObject {
 
     private static func formatCloudSyncResult(_ res: FfiCloudSyncResult) -> String {
         var parts: [String] = []
-        if res.hostsAdded > 0 { parts.append("+\(res.hostsAdded) host\(res.hostsAdded == 1 ? "" : "s")") }
-        if res.hostsUpdated > 0 { parts.append("\(res.hostsUpdated) updated") }
-        if res.hostsRemoved > 0 { parts.append("-\(res.hostsRemoved) removed") }
-        if res.projectsAdded > 0 { parts.append("+\(res.projectsAdded) project\(res.projectsAdded == 1 ? "" : "s")") }
-        if parts.isEmpty {
-            return res.pushedRemote ? "Cloud Sync uploaded (rev #\(res.vaultRevision))" : "Cloud Sync up to date"
+        if res.hostsAdded > 0 {
+            parts.append(OrbitL10n.fmt(res.hostsAdded == 1 ? "+%u host" : "+%u hosts", res.hostsAdded))
         }
-        return "Cloud Synced: \(parts.joined(separator: ", "))"
+        if res.hostsUpdated > 0 { parts.append(OrbitL10n.fmt("%u updated", res.hostsUpdated)) }
+        if res.hostsRemoved > 0 { parts.append(OrbitL10n.fmt("-%u removed", res.hostsRemoved)) }
+        if res.projectsAdded > 0 {
+            parts.append(OrbitL10n.fmt(res.projectsAdded == 1 ? "+%u project" : "+%u projects", res.projectsAdded))
+        }
+        if parts.isEmpty {
+            return res.pushedRemote
+                ? OrbitL10n.fmt("Cloud Sync uploaded (rev #%llu)", res.vaultRevision)
+                : OrbitL10n.tr("Cloud Sync up to date")
+        }
+        return OrbitL10n.fmt("Cloud Synced: %@", parts.joined(separator: ", "))
     }
 
     #if DEBUG
@@ -9029,39 +9212,9 @@ public extension FfiAgentCard {
 }
 
 @MainActor
-public final class OrbitHostReplySignal: ObservableObject {
-    @Published public private(set) var replySeqByHost: [String: UInt64] = [:]
-
-    public init() {}
-
-    public func replySeq(for hostId: String) -> UInt64 {
-        replySeqByHost[hostId] ?? 0
-    }
-
-    fileprivate func recordReply(hostId: String) {
-        replySeqByHost[hostId, default: 0] &+= 1
-    }
-
-    fileprivate func clear(hostId: String) {
-        replySeqByHost.removeValue(forKey: hostId)
-    }
-}
-
-@MainActor
 public final class OrbitSideQuestionState: ObservableObject {
     @Published public internal(set) var entriesByScope: [String: [SideQuestionEntry]] = [:]
     @Published public internal(set) var draftsByScope: [String: String] = [:]
-
-    private struct DeltaKey: Hashable {
-        let scope: String
-        let entryId: String
-        let requestId: String
-    }
-    private struct PendingDelta {
-        var text: String
-        let flushTask: Task<Void, Never>
-    }
-    private var pending: [DeltaKey: PendingDelta] = [:]
 
     public init() {}
 
@@ -9074,50 +9227,18 @@ public final class OrbitSideQuestionState: ObservableObject {
     }
 
     fileprivate func appendDelta(scope: String, entryId: String, requestId: String, text: String) {
-        guard !text.isEmpty,
-              entriesByScope[scope]?.contains(where: {
+        guard !text.isEmpty, var entries = entriesByScope[scope],
+              let index = entries.firstIndex(where: {
                   $0.id == entryId && $0.isStreaming && !$0.isCancelled
                       && ($0.requestId.isEmpty || $0.requestId == requestId)
-              }) == true else { return }
-        let key = DeltaKey(scope: scope, entryId: entryId, requestId: requestId)
-        if pending[key] != nil {
-            pending[key]?.text.append(text)
-            return
-        }
-        let task = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 38_000_000) } catch { return }
-            self?.flush(key)
-        }
-        pending[key] = PendingDelta(text: text, flushTask: task)
-    }
-
-    fileprivate func flush(scope: String, entryId: String? = nil) {
-        for key in Array(pending.keys) where key.scope == scope && (entryId == nil || key.entryId == entryId) {
-            flush(key)
-        }
-    }
-
-    fileprivate func discardPending(scope: String) {
-        for key in Array(pending.keys) where key.scope == scope {
-            pending.removeValue(forKey: key)?.flushTask.cancel()
-        }
-    }
-
-    private func flush(_ key: DeltaKey) {
-        guard let delta = pending.removeValue(forKey: key) else { return }
-        delta.flushTask.cancel()
-        guard var entries = entriesByScope[key.scope],
-              let index = entries.firstIndex(where: {
-                  $0.id == key.entryId && $0.isStreaming && !$0.isCancelled
-                      && ($0.requestId.isEmpty || $0.requestId == key.requestId)
               }) else { return }
-        entries[index].answer.append(delta.text)
-        entriesByScope[key.scope] = entries
+        entries[index].answer.append(text)
+        entriesByScope[scope] = entries
     }
 }
 
-private enum OrbitSideQuestionPayload {
-    enum Content {
+private enum OrbitSideQuestionPayload: Sendable {
+    enum Content: Sendable {
         case strategy(String)
         case step(SideQuestionStepItem)
         case writeBlocked(String)

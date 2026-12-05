@@ -16,25 +16,65 @@ struct CachedSubagentAvatarView: View {
 
     @Environment(\.orbitPalette) private var palette
 
-    private static let pathsByAssetId: [String: [CGPath]] = Dictionary(
-        uniqueKeysWithValues: OrbitSubagentAvatarRoster.all.map { ($0.id, OrbitSvgPathBuilder.compiledPaths(for: $0)) }
-    )
+    @Environment(\.displayScale) private var displayScale
+
+    private final class AvatarCache: @unchecked Sendable {
+        private let pathLock = NSLock()
+        private var pathsByAssetId: [String: [CGPath]] = [:]
+        private let bitmaps: NSCache<NSString, UIImage> = {
+            let cache = NSCache<NSString, UIImage>()
+            cache.totalCostLimit = 4 * 1024 * 1024
+            return cache
+        }()
+
+        private func paths(for asset: OrbitSubagentAvatarAsset) -> [CGPath] {
+            pathLock.lock()
+            defer { pathLock.unlock() }
+            if let cached = pathsByAssetId[asset.id] { return cached }
+            let paths = asset.layers.map { OrbitSvgPathBuilder.cgPath(from: $0.pathData).cgPath }
+            pathsByAssetId[asset.id] = paths
+            return paths
+        }
+
+        @MainActor
+        func bitmap(for asset: OrbitSubagentAvatarAsset, size: CGFloat, displayScale: CGFloat, isDark: Bool) -> UIImage {
+            let pixels = max(1, Int((size * displayScale).rounded()))
+            let key = "\(asset.id):\(pixels):\(isDark ? 1 : 0)" as NSString
+            if let cached = bitmaps.object(forKey: key) { return cached }
+
+            let paths = paths(for: asset)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = false
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: CGFloat(pixels), height: CGFloat(pixels)), format: format)
+            let image = renderer.image { context in
+                let cg = context.cgContext
+                let scale = CGFloat(pixels) / 64
+                cg.scaleBy(x: scale, y: scale)
+                cg.setFillColor(UIColor(Color(hex: isDark ? asset.darkBgHex : asset.lightBgHex)).cgColor)
+                cg.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+                for (layer, path) in zip(asset.layers, paths) {
+                    cg.setFillColor(UIColor(Color(hex: layer.fillHex)).cgColor)
+                    cg.setAlpha(CGFloat(layer.opacity))
+                    cg.addPath(path)
+                    cg.fillPath()
+                }
+            }
+            bitmaps.setObject(image, forKey: key, cost: pixels * pixels * 4)
+            return image
+        }
+    }
+
+    private static let cache = AvatarCache()
 
     var body: some View {
         let asset = assetOverride ?? OrbitSubagentAvatarRoster.asset(forSeed: seed)
-        let paths = Self.pathsByAssetId[asset.id] ?? OrbitSvgPathBuilder.compiledPaths(for: asset)
         ZStack(alignment: .bottomTrailing) {
-            Canvas { context, canvasSize in
-                let scale = min(canvasSize.width, canvasSize.height) / 64
-                context.scaleBy(x: scale, y: scale)
-                for (layer, path) in zip(asset.layers, paths) {
-                    context.fill(Path(path), with: .color(Color(hex: layer.fillHex).opacity(layer.opacity)))
-                }
-            }
-            .frame(width: size, height: size)
-            .background(Color(hex: palette.isDark ? asset.darkBgHex : asset.lightBgHex), in: Circle())
-            .clipShape(Circle())
-            .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))
+            Image(uiImage: Self.cache.bitmap(for: asset, size: size, displayScale: displayScale, isDark: palette.isDark))
+                .resizable()
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))
 
             if let statusDotColor {
                 let dotSize = max(7, size * 0.34)
@@ -46,12 +86,6 @@ struct CachedSubagentAvatarView: View {
         }
         .frame(width: size, height: size)
         .accessibilityLabel(asset.name)
-    }
-}
-
-private extension OrbitSvgPathBuilder {
-    static func compiledPaths(for asset: OrbitSubagentAvatarAsset) -> [CGPath] {
-        asset.layers.map { cgPath(from: $0.pathData).cgPath }
     }
 }
 
@@ -986,41 +1020,41 @@ public enum OrbitFormatters {
         return compact
     }
 
-    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
+    private final class Rfc3339Fallback: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        private let plain = ISO8601DateFormatter()
+        private var dates: [String: Date] = [:]
 
-    private static let isoFormatterPlain: ISO8601DateFormatter = {
-        ISO8601DateFormatter()
-    }()
-
-    private static let parsedIsoDateLock = NSLock()
-    private static var parsedIsoDateCache: [String: Date] = [:]
-
-    private static func cachedRfc3339Date(from raw: String) -> Date? {
-        parsedIsoDateLock.lock()
-        if let hit = parsedIsoDateCache[raw] {
-            parsedIsoDateLock.unlock()
-            return hit
+        func parse(_ raw: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let date = dates[raw] { return date }
+            guard let date = fractional.date(from: raw) ?? plain.date(from: raw) else { return nil }
+            if dates.count >= 512 { dates.removeAll(keepingCapacity: true) }
+            dates[raw] = date
+            return date
         }
-        let parsed = isoFormatterWithFractional.date(from: raw) ?? isoFormatterPlain.date(from: raw)
-        if let parsed {
-            if parsedIsoDateCache.count > 512 {
-                parsedIsoDateCache.removeAll(keepingCapacity: true)
-            }
-            parsedIsoDateCache[raw] = parsed
+    }
+
+    private static let rfc3339Fallback = Rfc3339Fallback()
+
+    static func parseRfc3339(_ raw: String) -> Date? {
+        if let seconds = OrbitDateLogic.parseRfc3339EpochSeconds(raw) {
+            return Date(timeIntervalSince1970: seconds)
         }
-        parsedIsoDateLock.unlock()
-        return parsed
+        return rfc3339Fallback.parse(raw)
     }
 
     public static func resetCountdown(rfc3339: String?) -> String? {
         guard let raw = rfc3339?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        var date = cachedRfc3339Date(from: raw)
+        var date = parseRfc3339(raw)
         if date == nil, let epoch = Double(raw) {
             let secs = epoch > 10_000_000_000 ? epoch / 1000.0 : epoch
             date = Date(timeIntervalSince1970: secs)
@@ -1045,7 +1079,7 @@ public enum OrbitFormatters {
 
     public static func relativeUpdatedTime(rfc3339: String) -> String {
         guard !rfc3339.isEmpty else { return "" }
-        guard let parsed = cachedRfc3339Date(from: rfc3339) else { return "" }
+        guard let parsed = parseRfc3339(rfc3339) else { return "" }
         let elapsed = max(0, Int(Date().timeIntervalSince(parsed)))
         if elapsed < 45 {
             return "now"
@@ -1057,6 +1091,8 @@ public enum OrbitFormatters {
             return "\(elapsed / 86400)d"
         }
     }
+
+    private static let shortDateLock = NSLock()
 
     private static let shortDateSameYearFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -1096,6 +1132,8 @@ public enum OrbitFormatters {
         let nowDate = Date(timeIntervalSince1970: Double(nowMs) / 1000.0)
         let cal = Calendar.current
         let sameYear = cal.component(.year, from: date) == cal.component(.year, from: nowDate)
+        shortDateLock.lock()
+        defer { shortDateLock.unlock() }
         return (sameYear ? shortDateSameYearFormatter : shortDateWithYearFormatter).string(from: date)
     }
 
@@ -1265,8 +1303,7 @@ public enum OrbitFormatters {
         guard let raw = rfc3339?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return ""
         }
-        let parsed = isoFormatterWithFractional.date(from: raw) ?? isoFormatterPlain.date(from: raw)
-        guard let date = parsed else { return "" }
+        guard let date = parseRfc3339(raw) else { return "" }
         let ms = Int64(date.timeIntervalSince1970 * 1000.0)
         return relativeTimeLabel(timestampMs: ms)
     }

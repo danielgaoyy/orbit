@@ -432,17 +432,16 @@ struct SessionPlanShelfView: View {
         planSteps.first(where: { $0.status == .inProgress })
     }
 
-    private var shouldShowShelf: Bool {
-        guard !planSteps.isEmpty else { return false }
-        let hasPendingDecisions = stageState.pendingPlanApproval != nil
-            || !(stageState.agentStage?.pendingPermissions.isEmpty ?? true)
-            || !(stageState.agentStage?.pendingQuestions.isEmpty ?? true)
-        if hasPendingDecisions { return false }
-        return completedCount < planSteps.count || store.isActiveAgentTurnBusy
+    @State private var shelfHeaderHeight: CGFloat = 38
+
+    @MainActor
+    static func hasContent(store: OrbitIosStore) -> Bool {
+        let steps = store.stageState.agentStage?.insights.planSteps ?? []
+        return !steps.isEmpty && (store.isActiveAgentTurnBusy || steps.contains { $0.status != .completed })
     }
 
     var body: some View {
-        if shouldShowShelf {
+        if viewportCap >= 38 + OrbitSpacing.xs, Self.hasContent(store: store) {
             VStack(alignment: .leading, spacing: 0) {
                 Button {
                     store.hapticLight()
@@ -479,10 +478,12 @@ struct SessionPlanShelfView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { shelfHeaderHeight = $0 }
 
-                if isExpanded {
+                let stepsBudget = min(172, viewportCap - shelfHeaderHeight - OrbitSpacing.xs - 1)
+                if isExpanded && stepsBudget > 0 {
                     OrbitHairline()
-                    OrbitBoundedDockScroll(maxHeight: min(172, viewportCap)) {
+                    OrbitBoundedDockScroll(maxHeight: stepsBudget) {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(planSteps, id: \.id) { step in
                                 HStack(alignment: .top, spacing: 8) {

@@ -1007,6 +1007,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func fetchScheduleRuns(hostId: String, scheduleId: String, limit: UInt32?) 
     
+    func fetchScheduleRunsConfirmed(hostId: String, scheduleId: String, limit: UInt32?) throws  -> [FfiScheduleRunRecord]
+    
     func fetchWorkspaceBoard(hostId: String, workspaceId: String) 
     
     func fetchWorkspaceEvents(hostId: String, workspaceId: String, limit: UInt32?) 
@@ -1058,6 +1060,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func listConditionalTimers(hostId: String, agentId: String?, includeResolved: Bool) throws  -> [FfiConditionalTimerRecord]
     
     func listDirectory(hostId: String, path: String?) 
+    
+    func listDirectoryConfirmed(hostId: String, path: String?) throws  -> FfiDirectoryListing
     
     func listGoalRuns(hostId: String, agentId: String?) throws  -> [FfiGoalRunRecord]
     
@@ -1304,6 +1308,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func deleteProjectMemory(hostId: String, cwd: String, memoryId: String) throws  -> Bool
     
     func exportHostPairingUri(hostId: String) throws  -> String
+    
+    func fetchWorkspaceScriptsConfirmed(hostId: String, workspaceId: String) throws  -> [FfiWorkspaceScriptInfo]
     
     func getComposerDraft(draftKey: String) throws  -> String?
     
@@ -2178,6 +2184,18 @@ open func fetchScheduleRuns(hostId: String, scheduleId: String, limit: UInt32?) 
 }
 }
     
+open func fetchScheduleRunsConfirmed(hostId: String, scheduleId: String, limit: UInt32?)throws  -> [FfiScheduleRunRecord]  {
+    return try  FfiConverterSequenceTypeFfiScheduleRunRecord.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_schedule_runs_confirmed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(scheduleId),
+        FfiConverterOptionUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
 open func fetchWorkspaceBoard(hostId: String, workspaceId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_workspace_board(
@@ -2458,6 +2476,17 @@ open func listDirectory(hostId: String, path: String?)  {try! rustCall() {
         FfiConverterOptionString.lower(path),uniffiCallStatus
     )
 }
+}
+    
+open func listDirectoryConfirmed(hostId: String, path: String?)throws  -> FfiDirectoryListing  {
+    return try  FfiConverterTypeFfiDirectoryListing_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_directory_confirmed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(path),uniffiCallStatus
+    )
+})
 }
     
 open func listGoalRuns(hostId: String, agentId: String?)throws  -> [FfiGoalRunRecord]  {
@@ -3784,6 +3813,17 @@ open func exportHostPairingUri(hostId: String)throws  -> String  {
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_export_host_pairing_uri(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func fetchWorkspaceScriptsConfirmed(hostId: String, workspaceId: String)throws  -> [FfiWorkspaceScriptInfo]  {
+    return try  FfiConverterSequenceTypeFfiWorkspaceScriptInfo.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_fetch_workspace_scripts_confirmed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(workspaceId),uniffiCallStatus
     )
 })
 }
@@ -36699,6 +36739,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_schedule_runs() != 17888) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_schedule_runs_confirmed() != 46715) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_workspace_board() != 35325) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -36775,6 +36818,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_directory() != 10329) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_directory_confirmed() != 26924) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_goal_runs() != 60281) {
@@ -37144,6 +37190,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_export_host_pairing_uri() != 18430) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_fetch_workspace_scripts_confirmed() != 41590) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft() != 61117) {

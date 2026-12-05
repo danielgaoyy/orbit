@@ -157,9 +157,8 @@ struct PersonalRouterAndMeshSheet: View {
             peerRequests[registrationId] = nil
             if !ok {
                 pendingMeshPeerStates[registrationId] = previous
-                if let error = store.lastError {
-                    store.showToast(error, isWarning: true)
-                }
+                store.showToast(store.lastError ?? OrbitL10n.tr("Failed to update mesh peer"), isWarning: true)
+                OrbitHaptics.trigger(.warning)
             } else if meshPeers.first(where: { $0.registrationId == registrationId })?.enabled == enabled {
                 pendingMeshPeerStates[registrationId] = nil
             }

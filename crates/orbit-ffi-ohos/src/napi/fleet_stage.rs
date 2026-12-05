@@ -381,6 +381,19 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn provider_subagent_turns_json(
+        &self,
+        host_id: String,
+        parent_agent_id: String,
+        subagent_id: String,
+        fallback_prompt: Option<String>,
+    ) -> Result<String> {
+        self.facade
+            .provider_subagent_turns_json(host_id, parent_agent_id, subagent_id, fallback_prompt)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
     pub fn reorder_projects_json(&self, ordered_keys_json: String) -> Result<String> {
         self.facade
             .reorder_projects_json(&ordered_keys_json)

@@ -2,6 +2,7 @@ import {
   QuestionItemDto,
   RouterRecommendationDto,
   formatPermissionDecisionLabel,
+  nonBlankPath,
   stripWorkspacePrefix
 } from '../../model/OrbitTypes';
 import {
@@ -12,7 +13,7 @@ import {
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
-import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
+import { OrbitStageSession, OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import {
   OrbitTokens,
   orbitButtonMeta,
@@ -114,6 +115,11 @@ struct CustomAnswerInputRow {
 
 @ComponentV2
 export struct StickyDecisionDock {
+  @Param scopedSession: OrbitStageSession | null = null;
+  @Param scopedHostId: string = '';
+  @Param scopedAgentId: string = '';
+  @Param scopedCwd: string = '';
+
   @Local activeQueueIndex: number = 0;
   @Local sortedDecisionQueue: QueuedDecisionCard[] = [];
   @Local isPreviewExpanded: boolean = false;
@@ -122,6 +128,47 @@ export struct StickyDecisionDock {
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private stageStore: OrbitStageStore = orbitRuntime().stageStore;
+
+  private get effectiveHostId(): string {
+    if (this.scopedSession !== null) {
+      return this.scopedHostId.trim().length > 0 ? this.scopedHostId.trim() : this.scopedSession.hostId;
+    }
+    return this.store.selectedHostId;
+  }
+
+  private get effectiveAgentId(): string {
+    if (this.scopedSession !== null) {
+      return this.scopedAgentId.trim().length > 0 ? this.scopedAgentId.trim() : this.scopedSession.agentId;
+    }
+    return this.store.selectedAgentId;
+  }
+
+  private get effectiveCwd(): string {
+    if (this.scopedSession !== null) {
+      const explicit = nonBlankPath(this.scopedCwd);
+      if (explicit.length > 0) {
+        return explicit;
+      }
+      return nonBlankPath(this.scopedSession.agent?.cwd);
+    }
+    return nonBlankPath(this.store.activeCwd);
+  }
+
+  @Computed
+  get effectiveScopeKey(): string {
+    if (this.scopedSession !== null) {
+      return `scoped:${this.scopedSession.key}:${this.effectiveHostId}:${this.effectiveAgentId}`;
+    }
+    return `global:${this.fleetStore.selectedHostId}:${this.store.selectedAgentId}`;
+  }
+
+  @Computed
+  get effectiveDecisionSignal(): string {
+    if (this.scopedSession !== null) {
+      return `scoped:${this.scopedSession.key}:${this.scopedSession.commitRevision}:${this.scopedSession.auxRevision}:${this.scopedSession.pendingPermissions.length}:${this.scopedSession.pendingQuestions.length}`;
+    }
+    return `global:${this.stageStore.activeRevision}:${this.stageStore.activeAuxRevision}`;
+  }
 
   aboutToAppear(): void {
     this.rebuildDecisionQueue();
@@ -135,7 +182,7 @@ export struct StickyDecisionDock {
     'store.pendingFocusDecisionEventKind',
     'store.pendingFocusDecisionRequestId',
     'store.pendingFocusDecisionSeq',
-    'stageStore.activeRevision'
+    'effectiveDecisionSignal'
   )
   onDecisionFocusChanged(_mon: IMonitor): void {
     this.syncFocusedDecisionCard();
@@ -159,8 +206,8 @@ export struct StickyDecisionDock {
       seq,
       targetHost,
       targetAgent,
-      this.store.selectedHostId,
-      this.store.selectedAgentId
+      this.effectiveHostId,
+      this.effectiveAgentId
     );
     if (matched >= 0) {
       this.activeQueueIndex = matched;
@@ -168,7 +215,7 @@ export struct StickyDecisionDock {
     }
   }
 
-  @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId')
+  @Monitor('effectiveScopeKey')
   onSessionScopeChanged(_mon: IMonitor): void {
     this.activeQueueIndex = 0;
     this.isPreviewExpanded = false;
@@ -178,21 +225,27 @@ export struct StickyDecisionDock {
     this.rebuildDecisionQueue();
   }
 
-  @Monitor('stageStore.activeRevision', 'stageStore.activeAuxRevision')
+  @Monitor('effectiveDecisionSignal')
   onPendingDecisionsChanged(_mon: IMonitor): void {
     this.rebuildDecisionQueue();
   }
 
   private currentScopePrefix(): string {
-    return QuestionDraftCoordinator.scopePrefix(this.store.selectedHostId, this.store.selectedAgentId);
+    return QuestionDraftCoordinator.scopePrefix(this.effectiveHostId, this.effectiveAgentId);
   }
 
   private rebuildDecisionQueue(): void {
     const combined: QueuedDecisionCard[] = [];
     const activeQuestionIds: Set<string> = new Set<string>();
     const scope = this.currentScopePrefix();
-    for (let i = 0; i < this.store.pendingPermissions.length; i++) {
-      const perm = this.store.pendingPermissions[i];
+    const perms = this.scopedSession !== null
+      ? this.scopedSession.pendingPermissions
+      : this.store.pendingPermissions;
+    const qs = this.scopedSession !== null
+      ? this.scopedSession.pendingQuestions
+      : this.store.pendingQuestions;
+    for (let i = 0; i < perms.length; i++) {
+      const perm = perms[i];
       combined.push({
         key: `perm_${perm.requestId.length > 0 ? perm.requestId : perm.seq}`,
         kind: 'permission',
@@ -200,8 +253,8 @@ export struct StickyDecisionDock {
         item: perm
       });
     }
-    for (let i = 0; i < this.store.pendingQuestions.length; i++) {
-      const q = this.store.pendingQuestions[i];
+    for (let i = 0; i < qs.length; i++) {
+      const q = qs[i];
       if (q.requestId.length > 0) {
         activeQuestionIds.add(q.requestId);
       }
@@ -263,7 +316,11 @@ export struct StickyDecisionDock {
     if (card === null || card.kind !== 'permission' || card.item.requestId.length === 0) {
       return null;
     }
-    return this.store.findRouterRecommendation(card.item.requestId, this.store.selectedAgentId);
+    return this.store.findRouterRecommendation(
+      card.item.requestId,
+      this.effectiveAgentId,
+      this.effectiveHostId
+    );
   }
 
   private getOrCreateCustomDraft(reqId: string, qId: string): OrbitCustomAnswerDraftModel {
@@ -277,8 +334,8 @@ export struct StickyDecisionDock {
    * daemon Ack confirmation succeeds (R3-10 / R4-10 / Nit 1).
    */
   private async submitQuestionAnswer(reqId: string, answers: string[][]): Promise<boolean> {
-    const targetHostId = this.store.selectedHostId;
-    const targetAgentId = this.store.selectedAgentId;
+    const targetHostId = this.effectiveHostId;
+    const targetAgentId = this.effectiveAgentId;
     const scope = QuestionDraftCoordinator.scopePrefix(targetHostId, targetAgentId);
     return await this.store.questionDrafts.submitAnswer(
       scope,
@@ -434,7 +491,7 @@ export struct StickyDecisionDock {
         })
         Text(
           diff.filePath.length > 0
-            ? stripWorkspacePrefix(diff.filePath, this.store.activeCwd)
+            ? stripWorkspacePrefix(diff.filePath, this.effectiveCwd)
             : 'Proposed Diff'
         )
           .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
@@ -449,7 +506,11 @@ export struct StickyDecisionDock {
           .height(24)
           .padding({ left: 8, right: 8 })
           .onClick(() => {
-            this.store.openGitInspector(diff.filePath);
+            this.store.openGitInspector(
+              diff.filePath,
+              this.scopedSession !== null ? this.effectiveCwd : undefined,
+              this.scopedSession !== null ? this.effectiveHostId : undefined
+            );
           })
       }
       .width('100%')
@@ -764,7 +825,12 @@ export struct StickyDecisionDock {
               .layoutWeight(1)
               .onClick(() => {
                 if (perm.requestId.length > 0) {
-                  this.store.resolvePermission(perm.requestId, dec);
+                  this.store.resolvePermission(
+                    perm.requestId,
+                    dec,
+                    this.scopedSession !== null ? this.effectiveHostId : undefined,
+                    this.scopedSession !== null ? this.effectiveAgentId : undefined
+                  );
                 }
               })
           },

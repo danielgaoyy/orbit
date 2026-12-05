@@ -331,20 +331,47 @@ suspend fun OrbitAndroidStore.setPrimaryRouterSelection(
     }
 }
 
+suspend fun OrbitAndroidStore.fetchScopedAgentStage(
+    hostId: String,
+    agentId: String,
+    open: Boolean = false,
+): uniffi.orbit_ffi_uniffi.FfiAgentStage? {
+    val cleanHost = hostId.trim()
+    val cleanAgent = agentId.trim()
+    if (cleanHost.isEmpty() || cleanAgent.isEmpty()) return null
+    val activeCore = core ?: coreReady.await() ?: return null
+    return withContext(Dispatchers.IO) {
+        runCatching {
+            if (open) {
+                activeCore.openAgentTimeline(cleanHost, cleanAgent)
+            }
+            activeCore.agentStage(cleanHost, cleanAgent)
+        }.getOrNull()
+    }
+}
+
 suspend fun OrbitAndroidStore.fetchProviderSubagentTurns(
     hostId: String,
     parentAgentId: String,
     subagentId: String,
     fallbackPrompt: String? = null,
+    open: Boolean = false,
 ): List<FfiStageTurn> {
+    val cleanHost = hostId.trim()
+    val cleanParent = parentAgentId.trim()
+    val cleanSub = subagentId.trim()
+    if (cleanHost.isEmpty() || cleanParent.isEmpty() || cleanSub.isEmpty()) return emptyList()
     val activeCore = core ?: coreReady.await() ?: return emptyList()
     return withContext(Dispatchers.IO) {
         runCatching {
+            if (open) {
+                activeCore.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub)
+            }
             activeCore.providerSubagentTurns(
-                hostId = hostId,
-                parentAgentId = parentAgentId,
-                subagentId = subagentId,
-                fallbackPrompt = fallbackPrompt,
+                hostId = cleanHost,
+                parentAgentId = cleanParent,
+                subagentId = cleanSub,
+                fallbackPrompt = fallbackPrompt?.trim()?.takeIf { it.isNotEmpty() },
             )
         }.getOrNull().orEmpty()
     }

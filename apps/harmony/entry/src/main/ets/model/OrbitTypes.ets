@@ -163,6 +163,7 @@ export interface AgentCardDto {
   archived_at_rfc3339?: string | null;
   labels?: Record<string, string>;
   handle?: string | null;
+  worktree_branch?: string | null;
   latest_seq: number;
   created_at_rfc3339?: string | null;
   last_human_prompt_at_rfc3339?: string | null;
@@ -2497,6 +2498,28 @@ export function nonBlankPath(rawPath: string | null | undefined): string {
     return '';
   }
   return rawPath;
+}
+
+/**
+ * Resolves the effective working directory for a scoped `(hostId, cwd)` operation without
+ * ever mixing a foreign host ID with the currently selected host's global `activeCwd`.
+ */
+export function resolveScopedCwd(
+  hostId: string | null | undefined,
+  cwd: string | null | undefined,
+  selectedHostId: string | null | undefined,
+  activeCwd: string | null | undefined
+): string {
+  const cleanCwd = nonBlankPath(cwd);
+  if (cleanCwd.length > 0) {
+    return cleanCwd;
+  }
+  const cleanHost = (hostId ?? '').trim();
+  const cleanSelected = (selectedHostId ?? '').trim();
+  if (cleanHost.length === 0 || cleanHost === cleanSelected) {
+    return nonBlankPath(activeCwd);
+  }
+  return '';
 }
 
 /**

@@ -81,21 +81,56 @@ private extension AnyTransition {
 @MainActor
 final class StageTurnActions {
     private weak var store: OrbitIosStore?
+    let scopedHostId: String?
+    let scopedAgentId: String?
+    let scopedCwd: String?
+    let allowRewind: Bool
+    let allowInterrupt: Bool
+    var onQuoteReply: ((String, String) -> Void)?
+    var onOpenFile: ((String?, Int?, Int?) -> Void)?
+    var onOpenDiff: ((String?) -> Void)?
+    var onNavigateAgent: ((String, String) -> Void)?
 
-    init(store: OrbitIosStore) {
+    init(
+        store: OrbitIosStore,
+        scopedHostId: String? = nil,
+        scopedAgentId: String? = nil,
+        scopedCwd: String? = nil,
+        allowRewind: Bool = true,
+        allowInterrupt: Bool = true,
+        onQuoteReply: ((String, String) -> Void)? = nil,
+        onOpenFile: ((String?, Int?, Int?) -> Void)? = nil,
+        onOpenDiff: ((String?) -> Void)? = nil,
+        onNavigateAgent: ((String, String) -> Void)? = nil
+    ) {
         self.store = store
+        self.scopedHostId = scopedHostId
+        self.scopedAgentId = scopedAgentId
+        self.scopedCwd = scopedCwd
+        self.allowRewind = allowRewind
+        self.allowInterrupt = allowInterrupt
+        self.onQuoteReply = onQuoteReply
+        self.onOpenFile = onOpenFile
+        self.onOpenDiff = onOpenDiff
+        self.onNavigateAgent = onNavigateAgent
     }
 
     func hapticLight() { store?.hapticLight() }
     func copyPromptText(_ text: String) { store?.copyPromptText(text) }
     func copyAssistantReply(_ text: String) { store?.copyAssistantReply(text) }
     func quoteAssistantReply(turnKey: String, text: String) {
+        if let onQuoteReply {
+            onQuoteReply(turnKey, text)
+            return
+        }
         store?.quoteAssistantReply(turnKey: turnKey, text: text)
     }
     func rewindAgent(toBeforeSeq seq: UInt64, restoreFiles: Bool) {
+        guard allowRewind else { return }
         store?.rewindAgent(toBeforeSeq: seq, restoreFiles: restoreFiles)
     }
     func rewindAgent(toBeforeSeq seq: UInt64, restoreFiles: Bool, originalPromptText: String?) {
+        guard allowRewind else { return }
         if let store, let raw = originalPromptText {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty && store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -114,23 +149,61 @@ final class StageTurnActions {
         return outcome.value
     }
     func interruptAgentAndContinue() {
-        store?.interruptAgentAndContinue()
+        guard allowInterrupt else { return }
+        store?.interruptAgentAndContinue(hostId: scopedHostId, agentId: scopedAgentId)
     }
     func openGitDiff(focusFilePath: String? = nil) {
+        if let onOpenDiff {
+            onOpenDiff(focusFilePath)
+            return
+        }
         store?.openGitDiff(focusFilePath: focusFilePath)
     }
-    var activeCwd: String { store?.activeCwd ?? "" }
+    var activeCwd: String {
+        if let scopedCwd {
+            let trimmed = scopedCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return scopedCwd
+            }
+            if let scopedHostId,
+               !scopedHostId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               scopedHostId != store?.selectedHostId {
+                return ""
+            }
+        }
+        return store?.activeCwd ?? ""
+    }
 
     func openWorkspaceFiles(initialPath: String? = nil, line: Int? = nil, endLine: Int? = nil) {
-        store?.openWorkspaceFiles(initialPath: initialPath, line: line, endLine: endLine)
+        if let onOpenFile {
+            onOpenFile(initialPath, line, endLine)
+            return
+        }
+        store?.openWorkspaceFiles(
+            initialPath: initialPath,
+            line: line,
+            endLine: endLine,
+            hostId: scopedHostId,
+            rootCwd: scopedCwd
+        )
     }
     func describeTool(_ item: FfiTimelineItem) -> FfiToolStepDescriptor? {
-        store?.describeTool(item)
+        store?.describeTool(item, cwd: activeCwd)
     }
     func refreshPasteboardAvailability() { store?.refreshPasteboardAvailability() }
     func showToast(_ message: String) { store?.showToast(message) }
-    func selectAgent(_ agentId: String) { store?.selectAgent(agentId) }
+    func selectAgent(_ agentId: String) {
+        if let hid = scopedHostId?.trimmingCharacters(in: .whitespacesAndNewlines), !hid.isEmpty {
+            openSourceAgent(hid, agentId)
+            return
+        }
+        store?.selectAgent(agentId)
+    }
     func openSourceAgent(_ hostId: String, _ agentId: String) {
+        if let onNavigateAgent {
+            onNavigateAgent(hostId, agentId)
+            return
+        }
         store?.selectAgent(hostId: hostId, agentId: agentId)
     }
     func resolveChildPermission(
@@ -139,8 +212,11 @@ final class StageTurnActions {
         requestId: String,
         decision: String
     ) {
+        let effectiveChildHost = (childHostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? childHostId
+            : scopedHostId
         store?.resolveChildPermission(
-            childHostId: childHostId,
+            childHostId: effectiveChildHost,
             childAgentId: childAgentId,
             requestId: requestId,
             decision: decision
@@ -324,7 +400,7 @@ struct StageTurnView: View, Equatable {
                             onCopy: {
                                 actions.copyPromptText(resolvedCopyText)
                             },
-                            onRewind: !isActiveAgentTurnBusy ? {
+                            onRewind: (actions.allowRewind && !isActiveAgentTurnBusy) ? {
                                 rewindRequest = OrbitRewindRequest(seq: promptSeq, promptText: resolvedCopyText)
                             } : nil,
                             onOpenFileLink: { path, line, endLine in

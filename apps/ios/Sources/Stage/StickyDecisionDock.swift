@@ -56,7 +56,6 @@ struct StickyDecisionDock: View {
     @State private var submittingRequestIds: Set<String> = []
     @State private var transitionGuardUntil: CFTimeInterval = 0
     @State private var lastFrontRequestId: String? = nil
-    @State private var isSubagentsSheetPresented: Bool = false
 
     init(
         store: OrbitIosStore, availableHeight: CGFloat, isPlanEditorPresented: Binding<Bool>
@@ -420,12 +419,6 @@ struct StickyDecisionDock: View {
             let activeIds = Set(combinedQueue.compactMap(\.requestId))
             submittingRequestIds = submittingRequestIds.intersection(activeIds)
         }
-        .sheet(isPresented: $isSubagentsSheetPresented) {
-            SubagentsListSheet(store: store)
-                .environment(\.orbitPalette, palette)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-        }
     }
 
     @ViewBuilder
@@ -441,7 +434,7 @@ struct StickyDecisionDock: View {
 
                     Button {
                         store.hapticLight()
-                        isSubagentsSheetPresented = true
+                        store.presentSheetSafely(.subagentsList)
                     } label: {
                         HStack(spacing: 6) {
                             HStack(spacing: -6) {
@@ -563,7 +556,7 @@ struct StickyDecisionDock: View {
 
 // MARK: - Queue Stepper Pill (`< 1 of N >`)
 
-private struct DecisionQueueStepperPill: View {
+struct DecisionQueueStepperPill: View {
     let position: Int
     let total: Int
     let accent: Color
@@ -613,7 +606,7 @@ private struct DecisionQueueStepperPill: View {
 
 // MARK: - 1-Tap Permission Approval Card
 
-private struct PermissionApprovalCard: View {
+struct PermissionApprovalCard: View {
     @ObservedObject var store: OrbitIosStore
     let requestId: String
     let title: String
@@ -861,7 +854,7 @@ private struct PermissionApprovalCard: View {
 
 // MARK: - Single / Multi-Select & Custom Answer Question Card (Unclipped Natural Height)
 
-private struct QuestionDecisionCard: View {
+struct QuestionDecisionCard: View {
     @ObservedObject var store: OrbitIosStore
     let requestId: String
     let questions: [FfiQuestionItem]
@@ -870,6 +863,7 @@ private struct QuestionDecisionCard: View {
     let totalQueued: Int
     let onDidSubmit: () -> Void
     let onStepQueue: (Int) -> Void
+    var onSubmitAnswers: (([[String]]) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
     @State private var selectedByQuestion: [String: Set<String>] = [:]
@@ -1085,7 +1079,11 @@ private struct QuestionDecisionCard: View {
             return list
         }
         onDidSubmit()
-        store.answerQuestion(requestId: requestId, answers: payload)
+        if let onSubmitAnswers {
+            onSubmitAnswers(payload)
+        } else {
+            store.answerQuestion(requestId: requestId, answers: payload)
+        }
     }
 }
 
@@ -1122,8 +1120,10 @@ private struct AwaitingSubagentPermissionsStrip: View {
 
                     Button {
                         store.hapticLight()
+                        let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
                         store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                            hostId: store.selectedHostId ?? "",
+                            hostId: childHostId,
+                            parentHostId: store.selectedHostId,
                             parentAgentId: store.selectedAgentId ?? "",
                             childAgentId: child.agentId,
                             title: child.title.isEmpty ? OrbitL10n.tr("Subagent") : child.title
@@ -1140,7 +1140,7 @@ private struct AwaitingSubagentPermissionsStrip: View {
 
                     Button {
                         store.hapticLight()
-                        if let hid = store.selectedHostId {
+                        if let hid = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId {
                             store.selectAgent(hostId: hid, agentId: child.agentId)
                         }
                     } label: {

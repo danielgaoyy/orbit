@@ -22,16 +22,7 @@ struct ConnectionStatusBannerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if store.isNetworkOffline {
-                bannerRow(
-                    tint: palette.warning,
-                    icon: "wifi.slash",
-                    title: "No Internet Connection",
-                    subtitle: "Waiting for network to resume streaming…"
-                ) {
-                    EmptyView()
-                }
-            } else if let host = activeHost, let up = upgradeState, up.isUpgrading {
+            if let host = activeHost, let up = upgradeState, up.isUpgrading {
                 bannerRow(
                     tint: palette.accentSky,
                     icon: nil,
@@ -57,38 +48,6 @@ struct ConnectionStatusBannerView: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain)
-                }
-            } else if let host = activeHost, host.connectionState == .disconnected {
-                bannerRow(
-                    tint: palette.danger,
-                    icon: "bolt.slash",
-                    title: "\(host.displayName) Offline",
-                    subtitle: host.lastError?.trimmingCharacters(in: .whitespacesAndNewlines)
-                ) {
-                    Button {
-                        store.reconnectHost(host.hostId)
-                    } label: {
-                        Text("Reconnect")
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.danger)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(palette.danger.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else if let host = activeHost,
-                      host.connectionState == .connectingDirect || host.connectionState == .connectingRelay {
-                bannerRow(
-                    tint: palette.warning,
-                    icon: nil,
-                    showSpinner: true,
-                    title: host.connectionState == .connectingRelay
-                        ? "Connecting to \(host.displayName) via Relay…"
-                        : "Connecting to \(host.displayName)…",
-                    subtitle: nil
-                ) {
-                    EmptyView()
                 }
             } else if let host = activeHost, shouldShowVersionBanner {
                 let isBehind = store.isHostProtocolBehind(host)

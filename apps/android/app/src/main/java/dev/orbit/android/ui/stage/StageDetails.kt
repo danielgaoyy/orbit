@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,7 +23,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -53,106 +51,45 @@ import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.orbitSubagentAvatarForSlug
-import kotlinx.coroutines.delay
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
-import uniffi.orbit_ffi_uniffi.FfiProviderSubagentEvent
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
-import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.PlanApprovalAction
 import uniffi.orbit_ffi_uniffi.SessionMode
 
+@Suppress("UNUSED_PARAMETER")
 @Composable
-internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
+internal fun StageLineage(
+    ui: OrbitUiState,
+    store: OrbitAndroidStore,
+    onOpenDiffFile: ((String) -> Unit)? = null,
+    onInspectSubagent: ((SubagentInspectorTarget) -> Unit)? = null,
+) {
     val agent = ui.activeAgent ?: return
     val host = ui.selectedHostId ?: return
-    val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
-    val members = ui.hostDetail?.agents.orEmpty().filter { it.agentId != agent.agentId }
-    val children =
-        members.filter { it.parentAgentId == agent.agentId && (it.parentHostId ?: host) == host }
-    val peers =
-        members.filter {
-            it.workspaceId == agent.workspaceId &&
+    // Mobile Header v2: focused child subagents use leading `<` back chevron + subtitle in OrbitStageTopBar,
+    // and standalone parent subagents surface via Header Overview (`LayoutList`), `••• -> Subagents`, and bottom
+    // `StageActivityWave`. Render the compact top strip ONLY for genuine multi-peer Mission Workspaces (0dp tax otherwise).
+    if (agent.parentAgentId != null || agent.workspaceId.isBlank()) {
+        return
+    }
+    val peers = remember(ui.hostDetail?.agents, agent.agentId, agent.workspaceId, agent.parentAgentId, agent.parentHostId) {
+        ui.hostDetail?.agents.orEmpty().filter {
+            it.agentId != agent.agentId &&
+                it.workspaceId == agent.workspaceId &&
                 it.parentAgentId == agent.parentAgentId &&
                 it.parentHostId == agent.parentHostId &&
-                agent.workspaceId.isNotBlank()
-        }
-    val providerChildren =
-        ui.agentStage?.insights?.subagents.orEmpty().filter {
-            it.childAgentId == null && it.providerSubagentId != null
-        }
-    var selectedProviderChild by remember { mutableStateOf<String?>(null) }
-    selectedProviderChild?.let { id ->
-        val activeSubagent = providerChildren.firstOrNull { it.providerSubagentId == id }
-        val isSubagentRunning = activeSubagent?.status == FfiToolStatus.RUNNING
-        val subagentLastSeq = activeSubagent?.lastSeq ?: 0uL
-        var events by remember(host, agent.agentId, id) {
-            mutableStateOf<List<FfiProviderSubagentEvent>>(emptyList())
-        }
-        var error by remember(host, agent.agentId, id) { mutableStateOf<String?>(null) }
-        var opened by remember(host, agent.agentId, id) { mutableStateOf(false) }
-
-        // Key ONLY on subagent-specific state (never parent agentStage.revision) with debounce (`P1-5`).
-        LaunchedEffect(host, agent.agentId, id, activeSubagent?.status, subagentLastSeq) {
-            if (opened) {
-                delay(500L)
-            }
-            try {
-                val shouldOpen = !opened
-                events = store.providerTimeline(host, agent.agentId, id, shouldOpen)
-                opened = true
-                error = null
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = e.localizedMessage
-            }
-        }
-
-        // Calm periodic refresh while the provider subagent is actively running.
-        LaunchedEffect(host, agent.agentId, id, isSubagentRunning) {
-            if (!isSubagentRunning) return@LaunchedEffect
-            while (true) {
-                delay(3_000L)
-                try {
-                    events = store.providerTimeline(host, agent.agentId, id, false)
-                    error = null
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    error = e.localizedMessage
-                }
-            }
-        }
-        dev.orbit.android.ui.sheets.ToolSheet(
-            R.string.stage_lineage_subagents,
-            { selectedProviderChild = null },
-        ) {
-            error?.let { Text(it, color = colors.dangerRemoved) }
-            LazyColumn {
-                items(events.size) { i ->
-                    Text(
-                        events[i].summaryText,
-                        style = typography.body,
-                        color = colors.fgPrimary,
-                        modifier = Modifier.padding(vertical = 4.dp),
-                    )
-                }
-            }
+                it.archivedAtRfc3339 == null
         }
     }
-    if (
-        children.isEmpty() &&
-            peers.isEmpty() &&
-            providerChildren.isEmpty() &&
-            agent.parentAgentId == null
-    ) {
+    if (peers.isEmpty()) {
         return
     }
 
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -161,110 +98,46 @@ internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        agent.parentAgentId?.let { parent ->
-            val parentCard = members.find { it.agentId == parent }
-            val pillShape = CircleShape
-            Row(
-                modifier = Modifier
-                    .clip(pillShape)
-                    .background(colors.subtleFill, pillShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                    .clickable { store.selectHostAndAgent(agent.parentHostId ?: host, parent) }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.CornerDownRight,
-                    contentDescription = null,
-                    tint = colors.fgMuted,
-                    size = 12.dp,
-                )
-                Text(
-                    text = stringResource(R.string.stage_lineage_parent) +
-                        " · " +
-                        (parentCard?.title?.ifBlank { parentCard.providerLabel } ?: parent),
-                    style = typography.metaMedium,
-                    color = colors.fgSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        peers.forEach { peer ->
+            val isRowActive = peer.isForegroundRunning() || peer.isAsyncWorkRunning()
+            val statusDot = when {
+                peer.isAwaitingPermission -> colors.warning
+                isRowActive -> colors.directAdded
+                else -> null
             }
-        }
-
-        providerChildren.forEach { child ->
+            val borderCol = if (peer.isAwaitingPermission) {
+                colors.warning.copy(alpha = 0.55f)
+            } else {
+                colors.hairline
+            }
             val pillShape = CircleShape
             Row(
                 modifier = Modifier
                     .clip(pillShape)
                     .background(colors.subtleFill, pillShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                    .clickable { selectedProviderChild = child.providerSubagentId }
+                    .border(OrbitSpacing.hairline, borderCol, pillShape)
+                    .clickable { store.selectHostAndAgent(host, peer.agentId) }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 OrbitSubagentAvatar(
-                    seed = child.id,
+                    seed = peer.agentId,
                     size = 18.dp,
-                    assetOverride = orbitSubagentAvatarForSlug(child.avatarSlug),
+                    statusDotColor = statusDot,
                 )
                 Text(
-                    text = child.role.ifBlank { child.id },
+                    text = peer.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                        ?: peer.title.ifBlank {
+                            stringResource(R.string.stage_lineage_peers) + " · " + peer.providerLabel
+                        },
                     style = typography.metaMedium,
-                    color = colors.fgSecondary,
+                    color = if (peer.isAwaitingPermission) colors.warning else colors.fgSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-
-        listOf(R.string.stage_lineage_subagents to children, R.string.stage_lineage_peers to peers)
-            .forEach { (label, rows) ->
-                rows.forEach { row ->
-                    val isRowActive = if (label == R.string.stage_lineage_subagents) {
-                        row.isSessionInFlight()
-                    } else {
-                        row.isForegroundRunning() || row.isAsyncWorkRunning()
-                    }
-                    val statusDot = when {
-                        row.isAwaitingPermission -> colors.warning
-                        isRowActive -> colors.primary
-                        else -> null
-                    }
-                    val borderCol = if (row.isAwaitingPermission) {
-                        colors.warning.copy(alpha = 0.55f)
-                    } else {
-                        colors.hairline
-                    }
-                    val pillShape = CircleShape
-                    Row(
-                        modifier = Modifier
-                            .clip(pillShape)
-                            .background(colors.subtleFill, pillShape)
-                            .border(OrbitSpacing.hairline, borderCol, pillShape)
-                            .clickable { store.selectHostAndAgent(host, row.agentId) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        OrbitSubagentAvatar(
-                            seed = row.agentId,
-                            size = 18.dp,
-                            statusDotColor = statusDot,
-                        )
-                        Text(
-                            text = row.title.ifBlank {
-                                stringResource(label) + " · " + row.providerLabel
-                            },
-                            style = typography.metaMedium,
-                            color = if (row.isAwaitingPermission) colors.warning else colors.fgSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
     }
 }
 
@@ -359,7 +232,12 @@ internal fun AgentMessageBody(
 }
 
 @Composable
-internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
+internal fun PlanReview(
+    plan: PlanApprovalSpec,
+    store: OrbitAndroidStore,
+    hostIdOverride: String? = null,
+    agentIdOverride: String? = null,
+) =
     key(plan.requestId) {
         val context = LocalContext.current
         var expanded by rememberSaveable(plan.requestId) { mutableStateOf(false) }
@@ -483,6 +361,8 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                                         plan.planMarkdown,
                                         edits,
                                         feedback,
+                                        hostIdOverride = hostIdOverride,
+                                        agentIdOverride = agentIdOverride,
                                     )
                                     expanded = false
                                 },
@@ -498,6 +378,8 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                                         plan.planMarkdown,
                                         edits,
                                         "",
+                                        hostIdOverride = hostIdOverride,
+                                        agentIdOverride = agentIdOverride,
                                     )
                                     expanded = false
                                 }
@@ -520,6 +402,8 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                                 edits,
                                 feedback,
                                 if (modeExplicitlySelected) mode else null,
+                                hostIdOverride = hostIdOverride,
+                                agentIdOverride = agentIdOverride,
                             )
                             expanded = false
                         }

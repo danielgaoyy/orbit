@@ -1383,6 +1383,141 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         let emailText = "mail dev@orbit.dev soon"
         try checkNil(OrbitTokenReplacementLogic.mentionRange(in: emailText, caretUTF16Offset: emailText.utf16.count))
     }
+
+    func testSubagentDisplayLogicProjectedPromptAndSanitization() throws {
+        try checkTrue(OrbitSubagentDisplayLogic.isProjectedProviderPromptOnly(
+            turnCount: 1,
+            hasContent: false,
+            promptSeq: 0,
+            promptMessageId: "sub_prompt_prov-1",
+            providerSubagentId: "prov-1"
+        ))
+        try checkFalse(OrbitSubagentDisplayLogic.isProjectedProviderPromptOnly(
+            turnCount: 1,
+            hasContent: true,
+            promptSeq: 0,
+            promptMessageId: "sub_prompt_prov-1",
+            providerSubagentId: "prov-1"
+        ))
+        try checkEqual(OrbitSubagentDisplayLogic.sanitizedProviderFallbackPrompt(nil), nil)
+        try checkEqual(OrbitSubagentDisplayLogic.sanitizedProviderFallbackPrompt("Codex"), nil)
+        try checkEqual(OrbitSubagentDisplayLogic.sanitizedProviderFallbackPrompt("Claude Code"), nil)
+        try checkEqual(
+            OrbitSubagentDisplayLogic.sanitizedProviderFallbackPrompt("  Audit iOS Header  "),
+            "Audit iOS Header"
+        )
+    }
+
+    func testHeaderDisplayLogicAllStatesAndSilentWhenHealthy() throws {
+        let unpaired = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(hasPairedHosts: false))
+        try checkEqual(unpaired.mode, .unpaired)
+        try checkEqual(unpaired.titleKind, .orbit)
+        try checkEqual(unpaired.subtitleKind, .none)
+        try checkEqual(unpaired.degradedTone, .none)
+        try checkEqual(unpaired.titleAction, .pairHost)
+        try checkFalse(unpaired.allowsScrollDivider)
+        try checkFalse(unpaired.showsOverviewButton)
+
+        let draft = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
+            hasPairedHosts: true,
+            isDraft: true,
+            activeCwd: "/Users/dev/orbit",
+            hostName: "MacBook",
+            hostCount: 2
+        ))
+        try checkEqual(draft.mode, .draft)
+        try checkEqual(draft.subtitleKind, .none)
+        try checkFalse(draft.allowsScrollDivider)
+        try checkFalse(draft.showsOverviewButton)
+
+        let activeSingle = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
+            hasPairedHosts: true,
+            agentTitle: "Refactor header",
+            activeCwd: "/Users/dev/orbit",
+            hostName: "MacBook",
+            hostCount: 1,
+            isConnectionHealthy: true,
+            gitBranch: "main"
+        ))
+        try checkEqual(activeSingle.mode, .activeSession)
+        try checkEqual(activeSingle.titleText, "Refactor header")
+        try checkEqual(activeSingle.subtitleKind, .repoBranch)
+        try checkEqual(activeSingle.subtitlePrimary, "orbit")
+        try checkEqual(activeSingle.subtitleSecondary, "main")
+        try checkEqual(activeSingle.degradedTone, .none)
+        try checkTrue(activeSingle.showsTitleChevron)
+        try checkEqual(activeSingle.titleAction, .workspaceMenu)
+        try checkTrue(activeSingle.showsOverviewButton)
+
+        let worktree = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
+            hasPairedHosts: true,
+            agentTitle: "Header work",
+            activeCwd: "/Users/dev/orbit",
+            hostName: "MacBook",
+            hostCount: 2,
+            isConnectionHealthy: true,
+            gitBranch: "feat/header",
+            isWorktree: true
+        ))
+        try checkEqual(worktree.subtitleKind, .hostWorktree)
+        try checkEqual(worktree.subtitlePrimary, "MacBook")
+        try checkEqual(worktree.subtitleSecondary, "feat/header")
+
+        let tildeUnset = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
+            hasPairedHosts: true,
+            agentTitle: "Quick chat",
+            activeCwd: "~",
+            hostName: "DevBox",
+            hostCount: 1,
+            isConnectionHealthy: true
+        ))
+        try checkTrue(tildeUnset.isCwdUnset)
+        try checkEqual(tildeUnset.subtitleKind, .hostSelectProject)
+        try checkEqual(tildeUnset.subtitlePrimary, "DevBox")
+
+        let offline = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
+            hasPairedHosts: true,
+            agentTitle: "Deploy fix",
+            activeCwd: "/srv/app",
+            hostName: "ProdBox",
+            hostCount: 1,
+            isConnectionHealthy: false,
+            isConnecting: false
+        ))
+        try checkEqual(offline.subtitleKind, .offline)
+        try checkEqual(offline.degradedTone, .danger)
+        try checkEqual(offline.titleAction, .reconnect)
+        try checkFalse(offline.showsTitleChevron)
+
+        let subagent = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
+            hasPairedHosts: true,
+            agentTitle: "Auditor",
+            parentAgentTitle: "Refactor header",
+            activeCwd: "/Users/dev/orbit",
+            hostName: "MacBook",
+            hostCount: 1,
+            isConnectionHealthy: true
+        ))
+        try checkEqual(subagent.mode, .subagent)
+        try checkTrue(subagent.showsLeadingBack)
+        try checkEqual(subagent.subtitleKind, .subagentParent)
+        try checkEqual(subagent.subtitlePrimary, "Refactor header")
+        try checkFalse(subagent.showsOverviewButton)
+
+        let pa = OrbitHeaderDisplayLogic.resolve(OrbitHeaderDisplayInput(
+            hasPairedHosts: true,
+            isPersonalAgentSession: true,
+            agentTitle: "Personal Router",
+            activeCwd: "~",
+            hostName: "MacBook",
+            hostCount: 3,
+            isConnectionHealthy: true
+        ))
+        try checkEqual(pa.mode, .personalAgent)
+        try checkEqual(pa.titleKind, .personalAgent)
+        try checkEqual(pa.subtitleKind, .hostsCount)
+        try checkTrue(pa.showsOverviewButton)
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -1457,6 +1592,8 @@ enum OrbitLogicCliMain {
             ("testAutocompleteHeightAndOverflowScrolling", suite.testAutocompleteHeightAndOverflowScrolling),
             ("testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering", suite.testAttachmentReadinessBlocksFailedUploadsAndDraftOrdering),
             ("testFullMentionTokenReplacementAtMidTokenCaret", suite.testFullMentionTokenReplacementAtMidTokenCaret),
+            ("testSubagentDisplayLogicProjectedPromptAndSanitization", suite.testSubagentDisplayLogicProjectedPromptAndSanitization),
+            ("testHeaderDisplayLogicAllStatesAndSilentWhenHealthy", suite.testHeaderDisplayLogicAllStatesAndSilentWhenHealthy),
         ]
 
         var passed = 0

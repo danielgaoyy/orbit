@@ -2729,6 +2729,62 @@
       "value": "Untracked file conflict cannot be merged with 3-way markers"
     },
     {
+      "name": "header_back_to_parent",
+      "value": "Back to parent session"
+    },
+    {
+      "name": "header_copied_transcript",
+      "value": "Copied transcript"
+    },
+    {
+      "name": "header_copy_transcript",
+      "value": "Copy Transcript"
+    },
+    {
+      "name": "header_detach_subagent",
+      "value": "Detach Subagent"
+    },
+    {
+      "name": "header_find_in_chat",
+      "value": "Find in Chat"
+    },
+    {
+      "name": "header_no_internet",
+      "value": "No Internet"
+    },
+    {
+      "name": "header_offline_tap_reconnect",
+      "value": "Offline · Tap to reconnect"
+    },
+    {
+      "name": "header_reconnecting",
+      "value": "Connecting…"
+    },
+    {
+      "name": "header_rename_session",
+      "value": "Rename"
+    },
+    {
+      "name": "header_rename_session_placeholder",
+      "value": "Conversation title"
+    },
+    {
+      "name": "header_rename_session_title",
+      "value": "Rename Conversation"
+    },
+    {
+      "name": "header_session_renamed",
+      "value": "Conversation renamed"
+    },
+    {
+      "name": "header_subagent_detached",
+      "value": "Subagent detached"
+    },
+    {
+      "name": "header_subagent_parent",
+      "value": "Subagent · %1$s"
+    },
+    {
       "name": "math_block_label",
       "value": "Formula"
     },

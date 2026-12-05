@@ -2410,9 +2410,9 @@ export default function orbitPr2Test(): void {
       expect(freshPaSelect.shouldCloseDefaultDiffInspector).assertTrue();
     });
 
-    it('keeps host name visible and never shows tilde for draft, titled session, and PA (P1-15)', 0, () => {
+    it('enforces Mobile Header v2 silent-when-healthy, blank draft, subagent back, and never leaks tilde (P1-15)', 0, () => {
       for (const emptyCwd of ['', '~']) {
-        // 1. Draft session
+        // 1. Draft session keeps header middle blank & hides scroll divider
         const draft = resolveTopBarDisplayModel({
           hasPairedHosts: true,
           isShowingPaSetup: false,
@@ -2427,12 +2427,13 @@ export default function orbitPr2Test(): void {
           viaSshTunnel: false,
           gitBranch: ''
         });
-        expect(draft.titleKind).assertEqual('text');
-        expect(draft.titleText).assertEqual('Mac Studio');
-        expect(draft.subtitleKind).assertEqual('select_project');
+        expect(draft.mode).assertEqual('draft');
+        expect(draft.subtitleKind).assertEqual('none');
+        expect(draft.allowsScrollDivider).assertFalse();
+        expect(draft.showsOverviewButton).assertFalse();
         expect(draft.titleText.indexOf('~')).assertEqual(-1);
 
-        // 2. Titled regular session: keeps title AND surfaces host name in subtitle
+        // 2. Titled regular session with unset cwd keeps title AND surfaces host name in subtitle (silent online)
         const titled = resolveTopBarDisplayModel({
           hasPairedHosts: true,
           isShowingPaSetup: false,
@@ -2447,12 +2448,16 @@ export default function orbitPr2Test(): void {
           viaSshTunnel: false,
           gitBranch: ''
         });
+        expect(titled.mode).assertEqual('active_session');
         expect(titled.titleKind).assertEqual('text');
         expect(titled.titleText).assertEqual('Refactor Auth');
         expect(titled.subtitleKind).assertEqual('host_select_project');
         expect(titled.subtitleHostName).assertEqual('Linux Devbox');
+        expect(titled.degradedTone).assertEqual('none');
+        expect(titled.showsTitleChevron).assertTrue();
+        expect(titled.showsOverviewButton).assertTrue();
 
-        // 3. Personal Agent session: keeps PA title AND surfaces host name in subtitle
+        // 3. Personal Agent session normalizes title and never shows tilde or select_project
         const pa = resolveTopBarDisplayModel({
           hasPairedHosts: true,
           isShowingPaSetup: false,
@@ -2461,16 +2466,80 @@ export default function orbitPr2Test(): void {
           currentAgentTitle: 'Personal Agent',
           activeCwd: emptyCwd,
           hostName: 'Mac mini',
-          hostCount: 1,
+          hostCount: 3,
           isConnectionHealthy: true,
           connectionState: 'online_direct',
           viaSshTunnel: false,
           gitBranch: ''
         });
+        expect(pa.mode).assertEqual('personal_agent');
         expect(pa.titleKind).assertEqual('pa');
-        expect(pa.subtitleKind).assertEqual('host_select_project');
-        expect(pa.subtitleHostName).assertEqual('Mac mini');
+        expect(pa.subtitleKind).assertEqual('hosts_count');
+        expect(pa.degradedTone).assertEqual('none');
+        expect(pa.showsOverviewButton).assertTrue();
       }
+
+      // 4. Focused child subagent exposes leading back chevron and parent subtitle
+      const sub = resolveTopBarDisplayModel({
+        hasPairedHosts: true,
+        isShowingPaSetup: false,
+        isPersonalAgentSession: false,
+        isDraft: false,
+        currentAgentTitle: 'Auditor',
+        activeCwd: '/repo/orbit',
+        hostName: 'Mac Studio',
+        hostCount: 1,
+        isConnectionHealthy: true,
+        connectionState: 'online_direct',
+        viaSshTunnel: false,
+        gitBranch: 'main',
+        parentAgentTitle: 'Refactor Auth'
+      });
+      expect(sub.mode).assertEqual('subagent');
+      expect(sub.showsLeadingBack).assertTrue();
+      expect(sub.subtitleKind).assertEqual('subagent_parent');
+      expect(sub.subtitleTarget).assertEqual('Refactor Auth');
+      expect(sub.showsOverviewButton).assertFalse();
+
+      // 5. Degraded offline enables tap-to-reconnect
+      const offline = resolveTopBarDisplayModel({
+        hasPairedHosts: true,
+        isShowingPaSetup: false,
+        isPersonalAgentSession: false,
+        isDraft: false,
+        currentAgentTitle: 'Deploy Fix',
+        activeCwd: '/repo/orbit',
+        hostName: 'ProdBox',
+        hostCount: 1,
+        isConnectionHealthy: false,
+        connectionState: 'disconnected',
+        viaSshTunnel: false,
+        gitBranch: 'main'
+      });
+      expect(offline.subtitleKind).assertEqual('offline');
+      expect(offline.degradedTone).assertEqual('danger');
+      expect(offline.titleAction).assertEqual('reconnect');
+      expect(offline.showsTitleChevron).assertFalse();
+
+      // 6. Device network offline takes precedence over daemon connection state
+      const noNet = resolveTopBarDisplayModel({
+        hasPairedHosts: true,
+        isShowingPaSetup: false,
+        isPersonalAgentSession: false,
+        isDraft: false,
+        currentAgentTitle: 'Deploy Fix',
+        activeCwd: '/repo/orbit',
+        hostName: 'ProdBox',
+        hostCount: 1,
+        isConnectionHealthy: true,
+        isNetworkOffline: true,
+        connectionState: 'online_direct',
+        viaSshTunnel: false,
+        gitBranch: 'main'
+      });
+      expect(noNet.subtitleKind).assertEqual('network_offline');
+      expect(noNet.degradedTone).assertEqual('danger');
+      expect(noNet.titleAction).assertEqual('reconnect');
     });
 
     it('filters default model slugs and resolves ACP agent labels (P1-10)', 0, () => {

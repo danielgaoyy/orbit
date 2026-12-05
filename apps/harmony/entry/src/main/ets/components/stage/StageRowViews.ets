@@ -1,19 +1,28 @@
+import { FrameCallback } from '@kit.ArkUI';
+import { resolveScopedCwd } from '../../model/OrbitTypes';
 import { OrbitStageRow } from '../../model/viewmodels/OrbitStageRows';
+import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
+import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitCompactMenu,
   orbitMenuCustomItem,
+  orbitSurface,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import {
   OrbitCopyIconButton,
   OrbitIcon,
   OrbitMenuActionParams,
-  OrbitMenuActionRow
+  OrbitMenuActionRow,
+  OrbitSpinner,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
 import { DiagramBlockView } from './DiagramBlockView';
 import {
@@ -32,9 +41,26 @@ import {
 import { StagePromptBubble } from './StagePromptBubble';
 import { StageStepGroup } from './StageStepGroup';
 
+class ScopedScrollFrameCallback extends FrameCallback {
+  private readonly fn: () => void;
+
+  constructor(fn: () => void) {
+    super();
+    this.fn = fn;
+  }
+
+  onFrame(_frameTimeInNano: number): void {
+    this.fn();
+  }
+}
+
 @ComponentV2
 export struct StagePromptRow {
   @Param @Require row: OrbitStageRow;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
+  @Param allowRewind: boolean = true;
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -46,13 +72,13 @@ export struct StagePromptRow {
           slashDirective: this.row.item.slashDirective,
           badges: this.row.item.badges,
           inferredBadges: this.row.item.inferredBadges,
-          hostId: this.store.selectedHostId,
-          agentId: this.store.selectedAgentId,
-          cwd: this.store.activeCwd,
+          hostId: this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId,
+          agentId: this.agentId.trim().length > 0 ? this.agentId.trim() : this.store.selectedAgentId,
+          cwd: resolveScopedCwd(this.hostId, this.cwd, this.store.selectedHostId, this.store.activeCwd),
           promptSeq: this.row.item.seq,
           timestampMs: this.row.item.startedAtMs,
           showActions: true,
-          canRewind: this.row.item.seq > 0 && !this.row.isTurnActive
+          canRewind: this.allowRewind && this.row.item.seq > 0 && !this.row.isTurnActive
         })
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       }
@@ -70,13 +96,19 @@ export struct StagePromptRow {
 @ComponentV2
 export struct StageAgentMessageRow {
   @Param @Require row: OrbitStageRow;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
 
   build() {
     Column() {
       if (this.row.item !== null) {
         StageAgentMessageCard({
           item: this.row.item,
-          turnIndex: this.row.turn.plainTurnIndex
+          turnIndex: this.row.turn.plainTurnIndex,
+          hostId: this.hostId,
+          agentId: this.agentId,
+          cwd: this.cwd
         })
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       }
@@ -94,6 +126,12 @@ export struct StageAgentMessageRow {
 @ComponentV2
 export struct StageStepGroupRow {
   @Param @Require row: OrbitStageRow;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
+  @Param allowInterrupt: boolean = true;
+  @Param crewHostId: string = '';
+  @Param crewAgentId: string = '';
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -147,6 +185,12 @@ export struct StageStepGroupRow {
         thoughtDurationMs: this.row.stepThoughtDurationMs,
         startedAtMs: this.row.stepStartedAtMs,
         turnIndex: this.row.turn.plainTurnIndex,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        cwd: this.cwd,
+        allowInterrupt: this.allowInterrupt,
+        crewHostId: this.crewHostId,
+        crewAgentId: this.crewAgentId,
         onToggleStepsExpanded: (nextExpanded: boolean) => {
           this.handleToggleExpanded(nextExpanded);
         },
@@ -302,6 +346,8 @@ export struct StageMarkdownPlainRow {
 @ComponentV2
 export struct StageMarkdownRichRow {
   @Param @Require row: OrbitStageRow;
+  @Param hostId: string = '';
+  @Param cwd: string = '';
 
   build() {
     Column() {
@@ -317,7 +363,9 @@ export struct StageMarkdownRichRow {
               quoteMappings: this.row.block.renderedQuoteMappings,
               colorKind: 'primary',
               headingLevel: this.row.block.level > 0 ? this.row.block.level : 2,
-              turnIndex: this.row.turn.plainTurnIndex
+              turnIndex: this.row.turn.plainTurnIndex,
+              hostId: this.hostId,
+              cwd: this.cwd
             })
           } else if (this.row.block.kind === 'list_item') {
             if (this.row.block.checked !== null) {
@@ -342,7 +390,9 @@ export struct StageMarkdownRichRow {
                   quoteMappings: this.row.block.renderedQuoteMappings,
                   colorKind: this.row.block.checked === true ? 'muted' : 'primary',
                   headingLevel: 0,
-                  turnIndex: this.row.turn.plainTurnIndex
+                  turnIndex: this.row.turn.plainTurnIndex,
+                  hostId: this.hostId,
+                  cwd: this.cwd
                 })
                   .layoutWeight(1)
               }
@@ -370,7 +420,9 @@ export struct StageMarkdownRichRow {
                   quoteMappings: this.row.block.renderedQuoteMappings,
                   colorKind: 'primary',
                   headingLevel: 0,
-                  turnIndex: this.row.turn.plainTurnIndex
+                  turnIndex: this.row.turn.plainTurnIndex,
+                  hostId: this.hostId,
+                  cwd: this.cwd
                 })
                   .layoutWeight(1)
               }
@@ -398,7 +450,9 @@ export struct StageMarkdownRichRow {
                   quoteMappings: this.row.block.renderedQuoteMappings,
                   colorKind: 'primary',
                   headingLevel: 0,
-                  turnIndex: this.row.turn.plainTurnIndex
+                  turnIndex: this.row.turn.plainTurnIndex,
+                  hostId: this.hostId,
+                  cwd: this.cwd
                 })
                   .layoutWeight(1)
               }
@@ -417,7 +471,9 @@ export struct StageMarkdownRichRow {
                 quoteMappings: this.row.block.renderedQuoteMappings,
                 colorKind: 'secondary',
                 headingLevel: 0,
-                turnIndex: this.row.turn.plainTurnIndex
+                turnIndex: this.row.turn.plainTurnIndex,
+                hostId: this.hostId,
+                cwd: this.cwd
               })
             }
             .width('100%')
@@ -436,7 +492,9 @@ export struct StageMarkdownRichRow {
               quoteMappings: this.row.block.renderedQuoteMappings,
               colorKind: 'primary',
               headingLevel: 0,
-              turnIndex: this.row.turn.plainTurnIndex
+              turnIndex: this.row.turn.plainTurnIndex,
+              hostId: this.hostId,
+              cwd: this.cwd
             })
           }
         }
@@ -487,6 +545,8 @@ export struct StageMarkdownCodeRow {
 @ComponentV2
 export struct StageMarkdownTableRow {
   @Param @Require row: OrbitStageRow;
+  @Param hostId: string = '';
+  @Param cwd: string = '';
 
   build() {
     Column() {
@@ -496,7 +556,9 @@ export struct StageMarkdownTableRow {
           rows: this.row.block.tableRowTexts,
           rowModels: this.row.block.tableRowModels,
           contentVersion: this.row.block.tableContentVersion,
-          alignments: this.row.block.tableAlignments
+          alignments: this.row.block.tableAlignments,
+          hostId: this.hostId,
+          cwd: this.cwd
         })
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       }
@@ -553,6 +615,9 @@ export struct StageMarkdownMediaRow {
 @ComponentV2
 export struct StageNoticeDividerRow {
   @Param @Require row: OrbitStageRow;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param allowInterrupt: boolean = true;
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -693,16 +758,21 @@ export struct StageNoticeDividerRow {
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
-            Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
-              )
-              .height(OrbitTokens.CONTROL_PILL_SM)
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
-              .onClick(() => {
-                this.store.interruptAndContinueCurrentAgent();
-              })
+            if (this.allowInterrupt) {
+              Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
+                )
+                .height(OrbitTokens.CONTROL_PILL_SM)
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
+                .onClick(() => {
+                  this.store.interruptAndContinueCurrentAgent(
+                    this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+                    this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
+                  );
+                })
+            }
           }
           .width('100%')
           .padding({
@@ -740,6 +810,9 @@ export struct StageNoticeDividerRow {
 export struct StageTurnMetaRow {
   @Param @Require row: OrbitStageRow;
   @Param canForkWorktree: boolean = false;
+  @Param allowFork: boolean = true;
+  @Param hostId: string = '';
+  @Param cwd: string = '';
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -835,12 +908,23 @@ export struct StageTurnMetaRow {
     Column() {
       Column({ space: OrbitTokens.SPACE_SM }) {
         if (this.row.showChangesBar) {
-          StageChangesBar({ turn: this.row.turn })
+          StageChangesBar({
+            turn: this.row.turn,
+            hostId: this.hostId,
+            cwd: this.cwd
+          })
         }
 
-        if (this.row.showFooter) {
+        if (
+          this.row.showFooter &&
+          (
+            this.row.footerReplyText.length > 0 ||
+            (this.allowFork && this.row.footerShowFork) ||
+            this.footerTimestamp.kind !== 'none'
+          )
+        ) {
           Row({ space: 0 }) {
-            if (this.row.footerReplyText.length > 0 || this.row.footerShowFork) {
+            if (this.row.footerReplyText.length > 0 || (this.allowFork && this.row.footerShowFork)) {
               Row({ space: 0 }) {
                 if (this.row.footerReplyText.length > 0) {
                   OrbitCopyIconButton({
@@ -854,7 +938,7 @@ export struct StageTurnMetaRow {
                     .responseRegion({ x: -8, y: -8, width: 40, height: 40 })
                 }
 
-                if (this.row.footerShowFork) {
+                if (this.allowFork && this.row.footerShowFork) {
                   if (this.canForkWorktree) {
                     Button({ type: ButtonType.Circle, stateEffect: true }) {
                       OrbitIcon({
@@ -898,14 +982,14 @@ export struct StageTurnMetaRow {
                 this.renderRelativeTimestamp()
               }
               .padding({
-                left: this.row.footerReplyText.length > 0 || this.row.footerShowFork
+                left: this.row.footerReplyText.length > 0 || (this.allowFork && this.row.footerShowFork)
                   ? OrbitTokens.SPACE_SM
                   : 0
               })
             }
           }
           .margin({
-            left: this.row.footerReplyText.length > 0 || this.row.footerShowFork ? -5 : 0
+            left: this.row.footerReplyText.length > 0 || (this.allowFork && this.row.footerShowFork) ? -5 : 0
           })
           .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
           .alignItems(VerticalAlign.Center)
@@ -922,5 +1006,361 @@ export struct StageTurnMetaRow {
       top: this.row.topMarginVp
     })
     .alignItems(HorizontalAlign.Center)
+  }
+}
+
+/**
+ * Single canonical row renderer shared by the main `StreamStage` and secondary conversation
+ * viewports (`OrbitScopedSubagentTabView`, `OrbitScopedPeerTabView`, `SubagentTimelineSheet`).
+ */
+@ComponentV2
+export struct StageRowItemView {
+  @Param @Require row: OrbitStageRow;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
+  @Param allowRewind: boolean = true;
+  @Param allowFork: boolean = true;
+  @Param canForkWorktree: boolean = false;
+  @Param allowInterrupt: boolean = true;
+  @Param crewHostId: string = '';
+  @Param crewAgentId: string = '';
+
+  build() {
+    if (this.row.kind === 'user_prompt') {
+      StagePromptRow({
+        row: this.row,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        cwd: this.cwd,
+        allowRewind: this.allowRewind
+      })
+    } else if (this.row.kind === 'agent_msg') {
+      StageAgentMessageRow({
+        row: this.row,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        cwd: this.cwd
+      })
+    } else if (this.row.kind === 'step_group') {
+      StageStepGroupRow({
+        row: this.row,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        cwd: this.cwd,
+        allowInterrupt: this.allowInterrupt,
+        crewHostId: this.crewHostId,
+        crewAgentId: this.crewAgentId
+      })
+    } else if (this.row.kind === 'md_rich') {
+      StageMarkdownRichRow({
+        row: this.row,
+        hostId: this.hostId,
+        cwd: this.cwd
+      })
+    } else if (this.row.kind === 'md_code') {
+      StageMarkdownCodeRow({ row: this.row })
+    } else if (this.row.kind === 'md_table') {
+      StageMarkdownTableRow({
+        row: this.row,
+        hostId: this.hostId,
+        cwd: this.cwd
+      })
+    } else if (this.row.kind === 'md_media') {
+      StageMarkdownMediaRow({ row: this.row })
+    } else if (this.row.kind === 'notice_divider') {
+      StageNoticeDividerRow({
+        row: this.row,
+        hostId: this.hostId,
+        agentId: this.agentId,
+        allowInterrupt: this.allowInterrupt
+      })
+    } else if (this.row.kind === 'turn_meta') {
+      StageTurnMetaRow({
+        row: this.row,
+        canForkWorktree: this.canForkWorktree,
+        allowFork: this.allowFork,
+        hostId: this.hostId,
+        cwd: this.cwd
+      })
+    } else {
+      StageMarkdownPlainRow({ row: this.row })
+    }
+  }
+}
+
+/**
+ * Shared virtualized conversation viewport for subagent & sibling peer panels, directly reusing
+ * `OrbitStageSession.stageRowsDataSource` + `StageRowItemView` for 100% visual & interaction
+ * parity with the main `StreamStage` (matching Desktop `SidePanelTurnList` / `SubagentTab`).
+ */
+@ComponentV2
+export struct StageScopedRowsList {
+  @Param @Require session: OrbitStageSession;
+  @Param scopeKey: string = '';
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
+  @Param isGenerating: boolean = false;
+  @Param bottomInsetVp: number = OrbitTokens.SPACE_MD;
+  @Param allowInterrupt: boolean = true;
+  @Param crewHostId: string = '';
+  @Param crewAgentId: string = '';
+
+  @Local private showJumpToLatestBtn: boolean = false;
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
+
+  private listScroller: Scroller = new Scroller();
+  private atBottomEdge: boolean = true;
+  private hasUserScrolledUp: boolean = false;
+  private lastVisibleIndex: number = 0;
+  private lastViewportHeightVp: number = 0;
+
+  @Computed
+  get listIdentityKeys(): string[] {
+    return [`${this.scopeKey}::${this.session.key}`];
+  }
+
+  @Monitor('session', 'scopeKey')
+  onScopeChanged(_mon: IMonitor): void {
+    this.atBottomEdge = true;
+    this.hasUserScrolledUp = false;
+    this.lastVisibleIndex = this.lastListItemIndex();
+    this.showJumpToLatestBtn = false;
+  }
+
+  @Monitor('session.commitRevision')
+  onSessionCommitted(_mon: IMonitor): void {
+    if (!this.hasUserScrolledUp && this.atBottomEdge && this.session.stageRows.length > 0) {
+      this.scrollToBottomSafely(false);
+    } else {
+      this.syncJumpToLatestVisibility();
+    }
+  }
+
+  private lastListItemIndex(): number {
+    return this.session.stageRows.length;
+  }
+
+  private syncJumpToLatestVisibility(): void {
+    const rowCount = this.session.stageRows.length;
+    const nextShow = rowCount > 0 && (
+      this.hasUserScrolledUp ||
+      this.lastVisibleIndex < Math.max(0, rowCount - 1) ||
+      !this.atBottomEdge
+    );
+    if (this.showJumpToLatestBtn !== nextShow) {
+      this.showJumpToLatestBtn = nextShow;
+    }
+  }
+
+  private scrollToBottomSafely(animated: boolean): void {
+    const rowCount = this.session.stageRows.length;
+    if (rowCount === 0) {
+      return;
+    }
+    const lastIdx = this.lastListItemIndex();
+    this.atBottomEdge = true;
+    this.hasUserScrolledUp = false;
+    this.lastVisibleIndex = lastIdx;
+    this.syncJumpToLatestVisibility();
+    try {
+      this.listScroller.scrollToIndex(lastIdx, animated, ScrollAlign.END);
+    } catch (_err) {
+      // Ignore if detached during panel transition.
+    }
+    if (!animated) {
+      const expectedScope = `${this.scopeKey}::${this.session.key}`;
+      const snapToEdge = (): void => {
+        if (
+          `${this.scopeKey}::${this.session.key}` !== expectedScope ||
+          this.hasUserScrolledUp ||
+          !this.atBottomEdge ||
+          this.session.stageRows.length === 0
+        ) {
+          return;
+        }
+        try {
+          this.listScroller.scrollEdge(Edge.Bottom);
+        } catch (_err) {
+          // Ignore if detached.
+        }
+        this.lastVisibleIndex = this.lastListItemIndex();
+        this.atBottomEdge = true;
+        this.syncJumpToLatestVisibility();
+      };
+      try {
+        this.getUIContext().postFrameCallback(new ScopedScrollFrameCallback(snapToEdge));
+      } catch (_err) {
+        snapToEdge();
+      }
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      ForEach(
+        this.listIdentityKeys,
+        (_listKey: string) => {
+          List({
+            space: 0,
+            initialIndex: this.lastListItemIndex(),
+            scroller: this.listScroller
+          }) {
+            LazyForEach(
+              this.session.stageRowsDataSource,
+              (row: OrbitStageRow) => {
+                ListItem() {
+                  StageRowItemView({
+                    row: row,
+                    hostId: this.hostId,
+                    agentId: this.agentId,
+                    cwd: this.cwd,
+                    allowRewind: false,
+                    allowFork: false,
+                    canForkWorktree: false,
+                    allowInterrupt: this.allowInterrupt,
+                    crewHostId: this.crewHostId,
+                    crewAgentId: this.crewAgentId
+                  })
+                }
+                .backgroundColor(this.store.palette.canvas)
+              },
+              (r: OrbitStageRow): string => `${r.rowKey}#${r.kind}`
+            )
+
+            ListItem() {
+              Column()
+                .width('100%')
+                .height(Math.max(OrbitTokens.SPACE_LG, this.bottomInsetVp))
+                .hitTestBehavior(HitTestMode.None)
+            }
+          }
+          .cachedCount(6)
+          .maintainVisibleContentPosition(true)
+          .width('100%')
+          .height('100%')
+          .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          .onAppear(() => {
+            this.scrollToBottomSafely(false);
+          })
+          .onAreaChange((_oldArea: Area, newArea: Area) => {
+            const nextH = Number(newArea.height);
+            if (!isNaN(nextH) && nextH > 0) {
+              if (
+                this.lastViewportHeightVp > 0 &&
+                nextH < this.lastViewportHeightVp - 12 &&
+                !this.hasUserScrolledUp &&
+                this.atBottomEdge &&
+                this.session.stageRows.length > 0
+              ) {
+                this.scrollToBottomSafely(false);
+              }
+              this.lastViewportHeightVp = nextH;
+            }
+          })
+          .onWillScroll(
+            (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+              if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+                if (scrollOffset < -2) {
+                  this.hasUserScrolledUp = true;
+                  this.atBottomEdge = false;
+                  this.syncJumpToLatestVisibility();
+                }
+                if (this.store.keyboardHeightVp > 0) {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                }
+              }
+            }
+          )
+          .onScrollIndex((_firstIndex: number, endIndex: number) => {
+            this.lastVisibleIndex = endIndex;
+            const lastRowIdx = Math.max(0, this.session.stageRows.length - 1);
+            if (this.listScroller.isAtEnd() || endIndex >= this.lastListItemIndex()) {
+              this.atBottomEdge = true;
+              this.hasUserScrolledUp = false;
+            } else if (this.hasUserScrolledUp && endIndex < lastRowIdx) {
+              this.atBottomEdge = false;
+            }
+            this.syncJumpToLatestVisibility();
+          })
+          .onReachEnd(() => {
+            this.atBottomEdge = true;
+            this.hasUserScrolledUp = false;
+            this.lastVisibleIndex = this.lastListItemIndex();
+            this.syncJumpToLatestVisibility();
+          })
+        },
+        (listKey: string): string => listKey
+      )
+
+      if (this.showJumpToLatestBtn) {
+        Column() {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            Stack({ alignContent: Alignment.Center }) {
+              if (this.isGenerating) {
+                OrbitSpinner({
+                  spinnerSize: 28,
+                  strokeWidth: 1.8,
+                  tone: 'muted',
+                  ringOpacity: 0.75
+                })
+              }
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_arrow_down'),
+                iconSize: 16,
+                iconColor: this.store.palette.fgMuted
+              })
+            }
+            .width('100%')
+            .height('100%')
+          }
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
+          .padding(0)
+          .responseRegion({
+            x: -OrbitTokens.SPACE_SM,
+            y: -OrbitTokens.SPACE_SM,
+            width: OrbitTokens.HIT_MIN,
+            height: OrbitTokens.HIT_MIN
+          })
+          .attributeModifier(
+            orbitSurface(
+              this.store.palette.listCard,
+              this.store.palette.borderDefault,
+              OrbitTokens.HAIRLINE,
+              this.store.palette.isDark
+                ? { radius: 10, color: '#38000000', offsetX: 0, offsetY: 2 }
+                : { radius: 8, color: '#1214161D', offsetX: 0, offsetY: 2 }
+            )
+          )
+          .accessibilityText(
+            this.isGenerating
+              ? $r('app.string.a11y_scroll_latest_streaming')
+              : $r('app.string.a11y_scroll_latest_message')
+          )
+          .onClick(() => {
+            this.scrollToBottomSafely(false);
+            this.store.triggerHaptic('selection');
+          })
+        }
+        .width(OrbitTokens.HIT_MIN)
+        .height(OrbitTokens.HIT_MIN)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .margin({ bottom: OrbitTokens.SPACE_SM })
+        .transition(
+          this.shellStore.reducedMotion
+            ? TransitionEffect.IDENTITY
+            : TransitionEffect.OPACITY.animation({ duration: 150, curve: Curve.EaseOut })
+        )
+        .zIndex(2)
+      }
+    }
+    .width('100%')
+    .height('100%')
   }
 }

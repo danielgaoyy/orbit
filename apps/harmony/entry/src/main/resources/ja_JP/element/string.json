@@ -2729,6 +2729,62 @@
       "value": "未追跡ファイルの競合は 3-way マージで解決できません"
     },
     {
+      "name": "header_back_to_parent",
+      "value": "親セッションに戻る"
+    },
+    {
+      "name": "header_copied_transcript",
+      "value": "会話記録をコピーしました"
+    },
+    {
+      "name": "header_copy_transcript",
+      "value": "会話記録をコピー"
+    },
+    {
+      "name": "header_detach_subagent",
+      "value": "サブエージェントを切り離す"
+    },
+    {
+      "name": "header_find_in_chat",
+      "value": "チャット内を検索"
+    },
+    {
+      "name": "header_no_internet",
+      "value": "インターネット接続なし"
+    },
+    {
+      "name": "header_offline_tap_reconnect",
+      "value": "オフライン · タップして再接続"
+    },
+    {
+      "name": "header_reconnecting",
+      "value": "接続中…"
+    },
+    {
+      "name": "header_rename_session",
+      "value": "名前を変更"
+    },
+    {
+      "name": "header_rename_session_placeholder",
+      "value": "会話タイトル"
+    },
+    {
+      "name": "header_rename_session_title",
+      "value": "会話の名前を変更"
+    },
+    {
+      "name": "header_session_renamed",
+      "value": "会話の名前を変更しました"
+    },
+    {
+      "name": "header_subagent_detached",
+      "value": "サブエージェントを切り離しました"
+    },
+    {
+      "name": "header_subagent_parent",
+      "value": "サブエージェント · %1$s"
+    },
+    {
       "name": "math_block_label",
       "value": "数式"
     },

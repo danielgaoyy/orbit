@@ -17,6 +17,7 @@ export type OrbitModalRouteKind =
   | 'workspace_scripts'
   | 'create_workspace_v2'
   | 'rename_workspace'
+  | 'rename_session'
   | 'rename_project';
 
 export interface OrbitModalRoute {

@@ -1,6 +1,6 @@
-import { PendingPlanApprovalDto, stripWorkspacePrefix } from '../../model/OrbitTypes';
+import { PendingPlanApprovalDto, nonBlankPath, resolveScopedCwd, stripWorkspacePrefix } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
+import { OrbitStageSession, OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import {
   OrbitTokens,
   orbitButtonMeta,
@@ -17,6 +17,11 @@ import { RichMarkdownView } from './RichMarkdownView';
 
 @ComponentV2
 export struct PlanReviewCard {
+  @Param scopedSession: OrbitStageSession | null = null;
+  @Param scopedHostId: string = '';
+  @Param scopedAgentId: string = '';
+  @Param scopedCwd: string = '';
+
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   @Local private isEditingPlan: boolean = false;
@@ -25,9 +30,51 @@ export struct PlanReviewCard {
   @Local private isResolving: boolean = false;
   @Local private activeRequestId: string = '';
 
-  @Monitor('stageStore.activePendingPlanApproval')
+  @Computed
+  get effectivePendingPlan(): PendingPlanApprovalDto | null {
+    if (this.scopedSession !== null) {
+      return this.scopedSession.pendingPlanApproval;
+    }
+    return this.store.stagePendingPlanApproval;
+  }
+
+  private get effectiveHostId(): string {
+    if (this.scopedSession !== null) {
+      return this.scopedHostId.trim().length > 0 ? this.scopedHostId.trim() : this.scopedSession.hostId;
+    }
+    return this.store.selectedHostId;
+  }
+
+  private get effectiveAgentId(): string {
+    if (this.scopedSession !== null) {
+      return this.scopedAgentId.trim().length > 0 ? this.scopedAgentId.trim() : this.scopedSession.agentId;
+    }
+    return this.store.selectedAgentId;
+  }
+
+  private get effectiveCwd(): string {
+    if (this.scopedSession !== null) {
+      const explicit = nonBlankPath(this.scopedCwd);
+      if (explicit.length > 0) {
+        return explicit;
+      }
+      return nonBlankPath(this.scopedSession.agent?.cwd);
+    }
+    return resolveScopedCwd(this.effectiveHostId, this.scopedCwd, this.store.selectedHostId, this.store.activeCwd);
+  }
+
+  @Computed
+  get effectivePendingPlanKey(): string {
+    const pending = this.effectivePendingPlan;
+    if (pending === null) {
+      return '';
+    }
+    return `${pending.request_id}:${pending.plan_markdown.length}`;
+  }
+
+  @Monitor('effectivePendingPlanKey')
   onPlanChanged(_mon: IMonitor): void {
-    const pending = this.store.stagePendingPlanApproval;
+    const pending = this.effectivePendingPlan;
     if (pending === null) {
       this.activeRequestId = '';
       this.isEditingPlan = false;
@@ -46,7 +93,7 @@ export struct PlanReviewCard {
   }
 
   aboutToAppear(): void {
-    const pending = this.store.stagePendingPlanApproval;
+    const pending = this.effectivePendingPlan;
     if (pending !== null) {
       this.activeRequestId = pending.request_id;
       this.editedMarkdown = pending.plan_markdown;
@@ -75,7 +122,9 @@ export struct PlanReviewCard {
         action,
         editedArg,
         feedbackArg,
-        targetMode
+        targetMode,
+        this.scopedSession !== null ? this.effectiveHostId : undefined,
+        this.scopedSession !== null ? this.effectiveAgentId : undefined
       );
     } finally {
       this.isResolving = false;
@@ -83,9 +132,9 @@ export struct PlanReviewCard {
   }
 
   build() {
-    if (this.store.stagePendingPlanApproval !== null) {
+    if (this.effectivePendingPlan !== null) {
       Column() {
-        this.renderCard(this.store.stagePendingPlanApproval)
+        this.renderCard(this.effectivePendingPlan)
       }
       .width('100%')
       .padding({
@@ -124,7 +173,7 @@ export struct PlanReviewCard {
             pending.plan_file_path !== null &&
             pending.plan_file_path.trim().length > 0
           ) {
-            Text(stripWorkspacePrefix(pending.plan_file_path, this.store.activeCwd))
+            Text(stripWorkspacePrefix(pending.plan_file_path, this.effectiveCwd))
               .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -186,7 +235,9 @@ export struct PlanReviewCard {
           Column() {
             RichMarkdownView({
               blocks: pending.blocks ?? [],
-              fallbackText: this.editedMarkdown.length > 0 ? this.editedMarkdown : pending.plan_markdown
+              fallbackText: this.editedMarkdown.length > 0 ? this.editedMarkdown : pending.plan_markdown,
+              hostId: this.effectiveHostId,
+              cwd: this.effectiveCwd
             })
           }
           .width('100%')

@@ -458,6 +458,16 @@ export struct OrbitModalContentRouter {
             this.onClose(id);
           }
         })
+      } else if (this.activeRoute()!.kind === 'rename_session') {
+        RenameWorkspaceSheet({
+          hostId: this.activeRoute()!.hostId ?? '',
+          agentId: this.activeRoute()!.agentId ?? '',
+          initialTitle: this.activeRoute()!.title ?? '',
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
       } else if (this.activeRoute()!.kind === 'rename_project') {
         RenameProjectSheet({
           hostId: this.activeRoute()!.hostId ?? '',

@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,12 +41,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -70,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -92,6 +98,7 @@ import dev.orbit.android.store.markAgentReadOnCore
 import dev.orbit.android.store.renameWorkspaceConfirmed
 import dev.orbit.android.store.runScopedCoreRpc
 import dev.orbit.android.store.unarchiveWorkspace
+import dev.orbit.android.store.updateAgentFull
 import dev.orbit.android.ui.composer.ContextMentionSheet
 import dev.orbit.android.ui.composer.ModelSelectorSheet
 import dev.orbit.android.ui.sheets.ArchivedSessionEntry
@@ -110,6 +117,7 @@ import dev.orbit.android.ui.sheets.GlobalSearchSheet
 import dev.orbit.android.ui.sheets.PairQrSheet
 import dev.orbit.android.ui.sheets.PtyTerminalSheet
 import dev.orbit.android.ui.sheets.RouterSheet
+import dev.orbit.android.ui.sheets.SessionOverviewSheet
 import dev.orbit.android.ui.sheets.SettingsDestination
 import dev.orbit.android.ui.sheets.SettingsSheet
 import dev.orbit.android.ui.sheets.SideQuestionSheet
@@ -123,8 +131,11 @@ import dev.orbit.android.ui.stage.LocalStageLinkHandler
 import dev.orbit.android.ui.stage.OrbitExternalLinkMode
 import dev.orbit.android.ui.stage.OrbitExternalLinkOpener
 import dev.orbit.android.ui.stage.StreamStageScreen
+import dev.orbit.android.ui.stage.SubagentInspectorSheet
+import dev.orbit.android.ui.stage.SubagentInspectorTarget
 import dev.orbit.android.ui.stage.openExternalLink
 import dev.orbit.android.ui.stage.openStageLink
+import dev.orbit.android.ui.stage.resolveSessionSubagents
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -145,7 +156,9 @@ import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import dev.orbit.android.ui.theme.rememberReducedMotionEnabled
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import uniffi.orbit_ffi_uniffi.FfiConditionalTimerState
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
+import uniffi.orbit_ffi_uniffi.FfiGoalStatus
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceScriptStatus
 
@@ -179,6 +192,9 @@ private enum class ActiveModalSheet {
     EXPORT,
     LINK_SCAN,
     SUBAGENTS,
+    SUBAGENT_INSPECTOR,
+    SESSION_OVERVIEW,
+    PERSONAL_BRIEFING,
     WORKTREE_HANDOFF,
     DEV_SCRIPTS,
     CREATE_WORKSPACE,
@@ -214,6 +230,9 @@ fun OrbitAppShell(
     var createWorkspaceProjectTitle by rememberSaveable { mutableStateOf("") }
     var directoryBrowserHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var settingsInitialDestination by remember { mutableStateOf<SettingsDestination?>(null) }
+    var inspectedSubagentTarget by remember { mutableStateOf<SubagentInspectorTarget?>(null) }
+    // Isolated scroll state read ONLY inside `OrbitScrollReactiveTopDivider` leaf (0 shell recompositions at 120fps).
+    val topBarScrolledState = remember { mutableStateOf(false) }
 
     fun presentModal(target: ActiveModalSheet) {
         if (activeSheet == ActiveModalSheet.FULL_DIFF && target != ActiveModalSheet.FULL_DIFF) {
@@ -239,6 +258,11 @@ fun OrbitAppShell(
         }
     }
 
+    fun openSubagentInspector(target: SubagentInspectorTarget) {
+        inspectedSubagentTarget = target
+        presentModal(ActiveModalSheet.SUBAGENT_INSPECTOR)
+    }
+
     fun dismissModal(presentationId: Long) {
         if (presentationId == activePresentationId) {
             if (activeSheet == ActiveModalSheet.FULL_DIFF) {
@@ -246,6 +270,11 @@ fun OrbitAppShell(
             }
             if (activeSheet == ActiveModalSheet.SETTINGS) {
                 settingsInitialDestination = null
+            }
+            if (activeSheet == ActiveModalSheet.SUBAGENT_INSPECTOR &&
+                pendingSheet != ActiveModalSheet.SUBAGENT_INSPECTOR
+            ) {
+                inspectedSubagentTarget = null
             }
             activeSheet = ActiveModalSheet.NONE
         }
@@ -268,6 +297,9 @@ fun OrbitAppShell(
 
     var terminalDraft by remember { mutableStateOf("") }
     var showForkDialog by rememberSaveable { mutableStateOf(false) }
+    var renameHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameAgentId by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameTitleDraft by rememberSaveable { mutableStateOf("") }
     var showWideBriefingRail by rememberSaveable { mutableStateOf(true) }
     var permanentDrawerWidthDp by rememberSaveable {
         mutableFloatStateOf(DEFAULT_PERMANENT_DRAWER_WIDTH.value)
@@ -801,23 +833,36 @@ fun OrbitAppShell(
                     Box(colModifier.fillMaxHeight()) { overview() }
                 } else {
                     Column(modifier = colModifier.fillMaxHeight()) {
+                        val copiedTranscriptToast = stringResource(R.string.header_copied_transcript)
+                        val detachedSubagentToast = stringResource(R.string.header_subagent_detached)
                         OrbitStageTopBar(
                             ui = ui,
                             isWideViewport = hasPermanentDrawer,
+                            isBookDualPane = book != null,
                             isWideScreen = isWideScreen,
                             isInlineDiffOpen = isInlineDiffVisible,
                             isBriefingRailVisible = isBriefingRailVisible,
-                            onToggleBriefingRail = {
-                                if (isWideScreen) {
-                                    if (isInlineDiffVisible) {
-                                        store.closeDiffInspector()
-                                        showWideBriefingRail = true
+                            onTriggerOverviewOrBriefing = { isPersonalAgent ->
+                                if (isPersonalAgent) {
+                                    if (isWideScreen) {
+                                        if (isInlineDiffVisible) {
+                                            store.closeDiffInspector()
+                                            showWideBriefingRail = true
+                                        } else {
+                                            showWideBriefingRail = !showWideBriefingRail
+                                        }
                                     } else {
-                                        showWideBriefingRail = !showWideBriefingRail
+                                        presentModal(ActiveModalSheet.PERSONAL_BRIEFING)
                                     }
                                 } else {
-                                    openPersonalAgentHandler()
+                                    presentModal(ActiveModalSheet.SESSION_OVERVIEW)
                                 }
+                            },
+                            onNavigateToParent = { parentHostId, parentAgentId ->
+                                store.selectHostAndAgent(parentHostId, parentAgentId)
+                            },
+                            onReconnectHost = { hostId ->
+                                store.reconnectHost(hostId)
                             },
                             onFiles = {
                                 pendingFileLinkPath = null
@@ -874,24 +919,54 @@ fun OrbitAppShell(
                                 }
                             },
                             onOpenForkDialog = { showForkDialog = true },
+                            onOpenSearch = { presentModal(ActiveModalSheet.SEARCH) },
+                            onOpenRenameDialog = { hostId, agentId, currentTitle ->
+                                renameHostId = hostId
+                                renameAgentId = agentId
+                                renameTitleDraft = currentTitle
+                            },
+                            onToggleBriefingRail = {
+                                if (isInlineDiffVisible) {
+                                    store.toggleDiffInspector()
+                                    showWideBriefingRail = true
+                                } else {
+                                    showWideBriefingRail = !showWideBriefingRail
+                                }
+                            },
+                            onDetachSubagent = { hostId, agentId ->
+                                store.detachAgent(
+                                    agentId = agentId,
+                                    hostId = hostId,
+                                    successMessage = detachedSubagentToast,
+                                )
+                            },
+                            onTogglePin = { hostId, agentId -> store.togglePinThread(hostId, agentId) },
+                            onCopyTranscript = { store.copyActiveTranscriptToClipboard(copiedTranscriptToast) },
                             onExportTranscript = { presentModal(ActiveModalSheet.EXPORT) },
-                            onNewSession = { store.startNewSession() },
-                            onArchiveSession = { agentId -> store.archiveAgent(agentId) },
+                            onArchiveSession = { agentId, parentHost, parentAgent ->
+                                store.archiveAgent(agentId)
+                                if (!parentHost.isNullOrBlank() && !parentAgent.isNullOrBlank()) {
+                                    store.selectHostAndAgent(parentHost, parentAgent)
+                                }
+                            },
                             onOpenSettings = {
                                 settingsInitialDestination = null
                                 presentModal(ActiveModalSheet.SETTINGS)
                             },
                         )
-                        val showTopBarDivider = ui.hosts.isEmpty() || (!ui.isNewSessionMode && ui.activeAgent != null)
-                        if (showTopBarDivider) {
-                            HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
-                        }
-                        HostConnectionBanner(ui, store)
+                        val allowsScrollDivider = ui.hosts.isNotEmpty() && !ui.isNewSessionMode && ui.activeAgent != null
+                        OrbitScrollReactiveTopDivider(
+                            allowsDivider = allowsScrollDivider,
+                            isScrolledProvider = { topBarScrolledState.value },
+                            reducedMotion = reducedMotion,
+                        )
                         key(ui.selectedHostId, ui.selectedAgentId) {
                             StreamStageScreen(
                                 tabletop = tabletop,
                                 inlineTerminalOpen = tabletop != null && activeSheet == ActiveModalSheet.TERMINAL,
-                                isForegroundModalActive = activeSheet != ActiveModalSheet.NONE || showForkDialog,
+                                isForegroundModalActive = activeSheet != ActiveModalSheet.NONE ||
+                                    showForkDialog ||
+                                    renameAgentId != null,
                                 ui = ui,
                                 store = store,
                                 onOpenContextPicker = { presentModal(ActiveModalSheet.CONTEXT_MENTION) },
@@ -918,6 +993,12 @@ fun OrbitAppShell(
                                     pendingFileLinkEndLine = endLine
                                     fileLinkOpenNonce += 1
                                     presentModal(ActiveModalSheet.FILES)
+                                },
+                                onInspectSubagent = ::openSubagentInspector,
+                                onScrolledFromTopChanged = { scrolled ->
+                                    if (topBarScrolledState.value != scrolled) {
+                                        topBarScrolledState.value = scrolled
+                                    }
                                 },
                                 modifier = Modifier.weight(1f),
                             )
@@ -1445,10 +1526,60 @@ fun OrbitAppShell(
                     ActiveModalSheet.SUBAGENTS -> {
                         ShellSubagentsModalSheet(
                             ui = ui,
-                            onSelectChild = { childId ->
+                            onInspectSubagent = ::openSubagentInspector,
+                            onDismiss = { dismissModal(currentPresentationId) },
+                        )
+                    }
+
+                    ActiveModalSheet.SUBAGENT_INSPECTOR -> {
+                        val target = inspectedSubagentTarget
+                        if (target == null) {
+                            LaunchedEffect(currentPresentationId) {
                                 dismissModal(currentPresentationId)
-                                store.selectAgent(childId)
+                            }
+                        } else {
+                            SubagentInspectorSheet(
+                                target = target,
+                                ui = ui,
+                                store = store,
+                                onFocusManagedChild = { targetHostId, targetAgentId ->
+                                    dismissModal(currentPresentationId)
+                                    store.selectHostAndAgent(targetHostId, targetAgentId)
+                                },
+                                onOpenDiffFile = { filePath ->
+                                    dismissModal(currentPresentationId)
+                                    openDiffHandler(filePath)
+                                },
+                                onDismiss = { dismissModal(currentPresentationId) },
+                            )
+                        }
+                    }
+
+                    ActiveModalSheet.SESSION_OVERVIEW -> {
+                        SessionOverviewSheet(
+                            ui = ui,
+                            onInspectSubagent = ::openSubagentInspector,
+                            onOpenDiffFile = { filePath ->
+                                dismissModal(currentPresentationId)
+                                openDiffHandler(filePath)
                             },
+                            onOpenFiles = {
+                                pendingFileLinkPath = null
+                                pendingFileLinkStartLine = null
+                                pendingFileLinkEndLine = null
+                                fileLinkOpenNonce += 1
+                                presentModal(ActiveModalSheet.FILES)
+                            },
+                            onOpenTerminal = { presentModal(ActiveModalSheet.TERMINAL) },
+                            onOpenWorkspaceBoard = { presentModal(ActiveModalSheet.WORKSPACE_BOARD) },
+                            onDismiss = { dismissModal(currentPresentationId) },
+                        )
+                    }
+
+                    ActiveModalSheet.PERSONAL_BRIEFING -> {
+                        PersonalAgentBriefingModalSheet(
+                            ui = ui,
+                            store = store,
                             onDismiss = { dismissModal(currentPresentationId) },
                         )
                     }
@@ -1548,6 +1679,75 @@ fun OrbitAppShell(
                 }
             }
 
+            val pendingRenameHostId = renameHostId
+            val pendingRenameAgentId = renameAgentId
+            if (pendingRenameHostId != null && pendingRenameAgentId != null) {
+                val renamedToast = stringResource(R.string.header_session_renamed)
+                AlertDialog(
+                    onDismissRequest = {
+                        renameHostId = null
+                        renameAgentId = null
+                    },
+                    title = { Text(stringResource(R.string.header_rename_session_title)) },
+                    text = {
+                        OutlinedTextField(
+                            value = renameTitleDraft,
+                            onValueChange = { renameTitleDraft = it },
+                            singleLine = true,
+                            placeholder = {
+                                Text(stringResource(R.string.header_rename_session_placeholder))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    },
+                    confirmButton = {
+                        val clean = renameTitleDraft.trim()
+                        TextButton(
+                            enabled = clean.isNotEmpty(),
+                            onClick = {
+                                val targetHost = pendingRenameHostId
+                                val targetAgent = pendingRenameAgentId
+                                renameHostId = null
+                                renameAgentId = null
+                                scope.launch {
+                                    when (
+                                        val outcome = store.updateAgentFull(
+                                            hostId = targetHost,
+                                            agentId = targetAgent,
+                                            title = clean,
+                                        )
+                                    ) {
+                                        is OrbitScopedOutcome.Success -> {
+                                            haptics.perform(OrbitHapticTier.SUCCESS)
+                                            store.showToast(renamedToast)
+                                        }
+                                        is OrbitScopedOutcome.Failure -> {
+                                            haptics.perform(OrbitHapticTier.WARNING)
+                                            if (outcome.message.isNotBlank()) {
+                                                store.showToast(outcome.message)
+                                            }
+                                        }
+                                        OrbitScopedOutcome.Stale -> Unit
+                                    }
+                                }
+                            },
+                        ) {
+                            Text(stringResource(R.string.nav_save))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                renameHostId = null
+                                renameAgentId = null
+                            },
+                        ) {
+                            Text(stringResource(R.string.nav_cancel))
+                        }
+                    },
+                )
+            }
+
             if (showForkDialog && ui.activeAgent != null) {
                 ForkConversationDialog(
                     sourceTitle = ui.activeAgent?.title.orEmpty(),
@@ -1578,15 +1778,55 @@ fun OrbitAppShell(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun PersonalAgentBriefingModalSheet(
+    ui: OrbitUiState,
+    store: OrbitAndroidStore,
+    onDismiss: () -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.canvas,
+        contentColor = colors.fgPrimary,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.88f)
+                .navigationBarsPadding(),
+        ) {
+            PersonalAgentBriefingRail(
+                ui = ui,
+                store = store,
+                onClose = onDismiss,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun ShellSubagentsModalSheet(
     ui: OrbitUiState,
-    onSelectChild: (String) -> Unit,
+    onInspectSubagent: (SubagentInspectorTarget) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val subagents = ui.agentStage?.insights?.subagents.orEmpty()
+    val subagents = remember(
+        ui.selectedHostId,
+        ui.selectedAgentId,
+        ui.isNewSessionMode,
+        ui.agentStage?.insights?.subagents,
+        ui.hostDetail,
+        ui.hostDetailsByHostId,
+    ) {
+        resolveSessionSubagents(ui)
+    }
     val avatars = remember(subagents) {
         assignOrbitSubagentAvatars(subagents.map { it.childAgentId ?: it.providerSubagentId ?: it.id })
     }
@@ -1617,7 +1857,7 @@ private fun ShellSubagentsModalSheet(
                 )
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
                         .background(colors.subtleFill, CircleShape)
                         .clickable(onClick = onDismiss),
@@ -1645,19 +1885,35 @@ private fun ShellSubagentsModalSheet(
                     verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                     contentPadding = PaddingValues(bottom = OrbitSpacing.lg),
                 ) {
-                    itemsIndexed(subagents, key = { idx, sub -> "sub:${sub.id}:$idx" }) { _, sub ->
+                    itemsIndexed(
+                        subagents,
+                        key = { idx, sub -> "sub:${sub.hostId}:${sub.id}:$idx" },
+                    ) { _, sub ->
                         val seed = sub.childAgentId ?: sub.providerSubagentId ?: sub.id
-                        val dotColor = when (sub.status) {
-                            FfiToolStatus.RUNNING -> colors.directAdded
-                            FfiToolStatus.FAILED, FfiToolStatus.DENIED -> colors.dangerRemoved
-                            FfiToolStatus.COMPLETED -> colors.fgMuted
+                        val dotColor = when {
+                            sub.isAwaitingPermission -> colors.warning
+                            sub.status == FfiToolStatus.RUNNING -> colors.directAdded
+                            sub.status == FfiToolStatus.FAILED || sub.status == FfiToolStatus.DENIED -> colors.dangerRemoved
+                            else -> colors.fgMuted
                         }
+                        val canInspect = !sub.childAgentId.isNullOrBlank() || !sub.providerSubagentId.isNullOrBlank()
                         OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.md)) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = !sub.childAgentId.isNullOrBlank()) {
-                                        sub.childAgentId?.let(onSelectChild)
+                                    .clickable(enabled = canInspect && sub.hostId.isNotBlank()) {
+                                        onInspectSubagent(
+                                            SubagentInspectorTarget(
+                                                hostId = sub.hostId,
+                                                parentHostId = sub.parentHostId,
+                                                parentAgentId = sub.parentAgentId,
+                                                childAgentId = sub.childAgentId,
+                                                providerSubagentId = sub.providerSubagentId,
+                                                title = sub.role.ifBlank { seed },
+                                                fallbackPrompt = sub.promptPreview.takeIf { it.isNotBlank() },
+                                                avatarSlug = sub.avatarSlug,
+                                            ),
+                                        )
                                     },
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
@@ -1896,13 +2152,36 @@ private fun resolveHeaderGitBranch(ui: OrbitUiState): String? {
 }
 
 @Composable
+private fun OrbitScrollReactiveTopDivider(
+    allowsDivider: Boolean,
+    isScrolledProvider: () -> Boolean,
+    reducedMotion: Boolean,
+) {
+    val colors = OrbitTheme.colors
+    val targetAlpha = if (allowsDivider && isScrolledProvider()) 1f else 0f
+    val alpha by animateFloatAsState(
+        targetValue = targetAlpha,
+        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 150),
+        label = "topbar_scroll_divider",
+    )
+    HorizontalDivider(
+        thickness = OrbitSpacing.hairline,
+        color = colors.hairline,
+        modifier = Modifier.graphicsLayer { this.alpha = alpha },
+    )
+}
+
+@Composable
 private fun OrbitStageTopBar(
     ui: OrbitUiState,
     isWideViewport: Boolean,
+    isBookDualPane: Boolean,
     isWideScreen: Boolean,
     isInlineDiffOpen: Boolean,
     isBriefingRailVisible: Boolean,
-    onToggleBriefingRail: () -> Unit,
+    onTriggerOverviewOrBriefing: (isPersonalAgent: Boolean) -> Unit,
+    onNavigateToParent: (hostId: String, agentId: String) -> Unit,
+    onReconnectHost: (hostId: String) -> Unit,
     onOpenDrawer: () -> Unit,
     onTogglePermanentDrawer: () -> Unit,
     onOpenDirectoryBrowser: () -> Unit,
@@ -1919,9 +2198,14 @@ private fun OrbitStageTopBar(
     onOpenDevScripts: () -> Unit,
     onCompactContext: (String) -> Unit,
     onOpenForkDialog: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenRenameDialog: (hostId: String, agentId: String, currentTitle: String) -> Unit,
+    onToggleBriefingRail: () -> Unit,
+    onDetachSubagent: (hostId: String, agentId: String) -> Unit,
+    onTogglePin: (hostId: String, agentId: String) -> Unit,
+    onCopyTranscript: () -> Unit,
     onExportTranscript: () -> Unit,
-    onNewSession: () -> Unit,
-    onArchiveSession: (String) -> Unit,
+    onArchiveSession: (agentId: String, parentHostId: String?, parentAgentId: String?) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
@@ -1931,49 +2215,115 @@ private fun OrbitStageTopBar(
     val hasHosts = ui.hosts.isNotEmpty()
     val host = if (hasHosts) ui.selectedHost else null
     val activeAgent = if (host != null && !ui.isNewSessionMode) ui.activeAgent else null
-    val isDraftTitle = host != null && activeAgent == null
-    val isMultiHost = ui.hosts.size > 1
-
-    val statusDotColor = when (host?.connectionState) {
-        FfiConnectionState.ONLINE_DIRECT -> colors.directAdded
-        FfiConnectionState.ONLINE_RELAY -> colors.relay
-        FfiConnectionState.CONNECTING_DIRECT, FfiConnectionState.CONNECTING_RELAY -> colors.warning
-        else -> colors.fgMuted
-    }
-
-    val primaryTitle = when {
-        host == null -> stringResource(R.string.app_name)
-        activeAgent != null && activeAgent.title.isNotBlank() -> activeAgent.title.trim()
-        else -> stringResource(R.string.nav_new_session)
-    }
-
-    val subtitleText: String? = if (host == null) {
-        null
+    val activeWorkspace = ui.hostDetail?.workspaces?.firstOrNull { it.workspaceId == ui.activeWorkspaceId }
+    val parentAgentId = activeAgent?.parentAgentId?.trim()?.takeIf { it.isNotEmpty() }
+    val parentHostId = if (parentAgentId != null) {
+        activeAgent?.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: ui.selectedHostId
     } else {
-        val repo = OrbitFormatters.shortPath(ui.activeCwd)
-        val hostName = host.displayName.trim().ifEmpty { host.hostId }
-        val branch = resolveHeaderGitBranch(ui)
-        val isConnectionHealthy = host.connectionState == FfiConnectionState.ONLINE_DIRECT ||
+        null
+    }
+    val parentAgentTitle = if (parentAgentId != null) {
+        ui.detailForHost(parentHostId)?.agents?.firstOrNull { it.agentId == parentAgentId }
+            ?.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: stringResource(R.string.stage_lineage_parent)
+    } else {
+        null
+    }
+
+    val isConnectionHealthy = host != null && (
+        host.connectionState == FfiConnectionState.ONLINE_DIRECT ||
             host.connectionState == FfiConnectionState.ONLINE_RELAY
-        when {
-            !isConnectionHealthy -> {
-                val status = OrbitFormatters.topBarConnectionLabel(host.connectionState, host.viaSshTunnel)
-                val target = if (isMultiHost) hostName else repo
-                "$status · $target"
-            }
-            isMultiHost -> "$hostName / $repo"
-            !branch.isNullOrBlank() -> "$repo · $branch"
-            else -> repo
-        }
+        )
+    val isConnecting = host != null && (
+        host.connectionState == FfiConnectionState.CONNECTING_DIRECT ||
+            host.connectionState == FfiConnectionState.CONNECTING_RELAY
+        )
+    val isWorktree = activeAgent?.worktreeBranch?.isNotBlank() == true || activeWorkspace?.isWorktree == true
+    val resolvedBranch = activeAgent?.worktreeBranch?.takeIf { it.isNotBlank() }
+        ?: activeWorkspace?.gitBranch?.takeIf { it.isNotBlank() }
+        ?: resolveHeaderGitBranch(ui).orEmpty()
+
+    val headerModel = remember(
+        hasHosts,
+        activeAgent?.agentId,
+        activeAgent?.title,
+        activeAgent?.isPersonalRouter,
+        parentAgentTitle,
+        ui.activeCwd,
+        host?.displayName,
+        host?.hostId,
+        ui.hosts.size,
+        isConnectionHealthy,
+        isConnecting,
+        ui.isNetworkOffline,
+        resolvedBranch,
+        isWorktree,
+    ) {
+        resolveOrbitHeaderDisplayModel(
+            OrbitHeaderDisplayInput(
+                hasPairedHosts = hasHosts,
+                isShowingGlobalOverview = false,
+                isShowingPaSetup = false,
+                isPersonalAgentSession = activeAgent?.isPersonalRouter == true,
+                isDraft = hasHosts && activeAgent == null,
+                isNetworkOffline = ui.isNetworkOffline,
+                agentTitle = activeAgent?.title.orEmpty(),
+                parentAgentTitle = parentAgentTitle,
+                activeCwd = ui.activeCwd,
+                hostName = host?.displayName?.trim()?.ifEmpty { host.hostId }.orEmpty(),
+                hostCount = ui.hosts.size,
+                isConnectionHealthy = isConnectionHealthy,
+                isConnecting = isConnecting,
+                gitBranch = resolvedBranch,
+                isWorktree = isWorktree,
+            ),
+        )
+    }
+
+    val primaryTitle = when (headerModel.titleKind) {
+        OrbitHeaderTitleKind.ORBIT -> stringResource(R.string.app_name)
+        OrbitHeaderTitleKind.OVERVIEW -> stringResource(R.string.nav_overview)
+        OrbitHeaderTitleKind.PERSONAL_AGENT -> stringResource(R.string.header_personal_agent)
+        OrbitHeaderTitleKind.NEW_CONVERSATION -> stringResource(R.string.nav_new_session)
+        OrbitHeaderTitleKind.TEXT -> headerModel.titleText
+    }
+
+    val subtitleText = when (headerModel.subtitleKind) {
+        OrbitHeaderSubtitleKind.NONE -> ""
+        OrbitHeaderSubtitleKind.HOSTS_COUNT -> stringResource(R.string.header_hosts_count, ui.hosts.size)
+        OrbitHeaderSubtitleKind.NETWORK_OFFLINE -> stringResource(R.string.header_no_internet)
+        OrbitHeaderSubtitleKind.CONNECTING -> stringResource(R.string.header_reconnecting)
+        OrbitHeaderSubtitleKind.OFFLINE -> stringResource(R.string.header_offline_tap_reconnect)
+        OrbitHeaderSubtitleKind.SUBAGENT_PARENT -> stringResource(
+            R.string.header_subagent_parent,
+            headerModel.subtitlePrimary.ifBlank { stringResource(R.string.stage_lineage_parent) },
+        )
+        OrbitHeaderSubtitleKind.WORKTREE_BRANCH -> headerModel.subtitlePrimary
+        OrbitHeaderSubtitleKind.HOST_WORKTREE -> "${headerModel.subtitlePrimary} · ${headerModel.subtitleSecondary}"
+        OrbitHeaderSubtitleKind.HOST_REPO -> "${headerModel.subtitlePrimary} / ${headerModel.subtitleSecondary}"
+        OrbitHeaderSubtitleKind.REPO_BRANCH -> "${headerModel.subtitlePrimary} · ${headerModel.subtitleSecondary}"
+        OrbitHeaderSubtitleKind.REPO -> headerModel.subtitlePrimary
+        OrbitHeaderSubtitleKind.HOST_SELECT_PROJECT -> "${headerModel.subtitlePrimary} · ${stringResource(R.string.header_select_folder)}"
+        OrbitHeaderSubtitleKind.SELECT_PROJECT -> stringResource(R.string.header_select_folder)
     }
 
     val diffFiles = ui.gitReview?.diffFiles?.takeIf { it.isNotEmpty() }
         ?: ui.agentStage?.sessionTurnDiffs.orEmpty()
     val diffFileCount = diffFiles.size
+    val diffAdd = diffFiles.sumOf { it.additions.toInt() }
+    val diffDel = diffFiles.sumOf { it.deletions.toInt() }
     val diffSubtitle = when {
+        diffFileCount == 0 -> null
+        diffAdd > 0 || diffDel > 0 -> {
+            val base = if (diffFileCount == 1) {
+                stringResource(R.string.wave1_shell_files_count_one)
+            } else {
+                stringResource(R.string.wave1_shell_files_count_many, diffFileCount)
+            }
+            "$base · +$diffAdd -$diffDel"
+        }
         diffFileCount == 1 -> stringResource(R.string.wave1_shell_files_count_one)
-        diffFileCount > 1 -> stringResource(R.string.wave1_shell_files_count_many, diffFileCount)
-        else -> null
+        else -> stringResource(R.string.wave1_shell_files_count_many, diffFileCount)
     }
     val terminalCount = ui.hostDetail?.terminals?.size ?: 0
     val terminalSubtitle = if (terminalCount > 0) {
@@ -1981,7 +2331,17 @@ private fun OrbitStageTopBar(
     } else {
         null
     }
-    val subagentCount = ui.agentStage?.insights?.subagents?.size ?: 0
+    val sessionSubagents = remember(
+        ui.selectedHostId,
+        ui.selectedAgentId,
+        ui.isNewSessionMode,
+        ui.agentStage?.insights?.subagents,
+        ui.hostDetail,
+        ui.hostDetailsByHostId,
+    ) {
+        resolveSessionSubagents(ui)
+    }
+    val subagentCount = sessionSubagents.size
     val subagentSubtitle = if (subagentCount > 0) subagentCount.toString() else null
     val activeWorkspaceId = ui.activeWorkspaceId
     val runningScriptsCount = remember(ui.hostDetail?.workspaceScripts, activeWorkspaceId) {
@@ -1996,134 +2356,234 @@ private fun OrbitStageTopBar(
         null
     }
 
+    val overviewDotColor = remember(
+        headerModel.mode,
+        ui.totalPendingApprovals,
+        sessionSubagents,
+        ui.agentStage?.insights?.backgroundTasks,
+        ui.hostDetail?.conditionalTimers,
+        ui.hostDetail?.goalRuns,
+        activeAgent?.agentId,
+        colors,
+    ) {
+        when (headerModel.mode) {
+            OrbitHeaderMode.PERSONAL_AGENT -> {
+                if (ui.totalPendingApprovals > 0u) colors.warning else null
+            }
+            OrbitHeaderMode.ACTIVE_SESSION -> {
+                val aid = activeAgent?.agentId.orEmpty()
+                val hasSubApproval = sessionSubagents.any { it.isAwaitingPermission }
+                val hasRunningSub = sessionSubagents.any { it.status == FfiToolStatus.RUNNING }
+                val hasRunningBg = ui.agentStage?.insights?.backgroundTasks.orEmpty().any {
+                    it.status == uniffi.orbit_ffi_uniffi.FfiSessionBackgroundTaskStatus.RUNNING
+                }
+                val hasArmedTimer = aid.isNotBlank() && ui.hostDetail?.conditionalTimers.orEmpty().any {
+                    it.agentId == aid && it.state == FfiConditionalTimerState.ARMED
+                }
+                val hasActiveGoal = aid.isNotBlank() && ui.hostDetail?.goalRuns.orEmpty().any {
+                    it.agentId == aid && (it.status == FfiGoalStatus.RUNNING || it.status == FfiGoalStatus.VERIFYING)
+                }
+                when {
+                    hasSubApproval -> colors.warning
+                    hasRunningSub || hasRunningBg -> colors.directAdded
+                    hasArmedTimer || hasActiveGoal -> colors.info
+                    else -> null
+                }
+            }
+            else -> null
+        }
+    }
+
+    val transportSummary = remember(host, isConnectionHealthy) {
+        if (host == null) null
+        else {
+            val name = host.displayName.trim().ifEmpty { host.hostId }
+            val route = OrbitFormatters.topBarConnectionLabel(host.connectionState, host.viaSshTunnel)
+            val ping = host.lastPingMs
+            if (isConnectionHealthy && ping != null) "$name · $route (${ping}ms)" else "$name · $route"
+        }
+    }
+
+    val isPinned = remember(ui.selectedHostId, activeAgent?.agentId, ui.sidebarView) {
+        val hid = ui.selectedHostId
+        val aid = activeAgent?.agentId
+        if (hid != null && aid != null) ui.isThreadPinned(hid, aid) else false
+    }
+
     var titleMenuExpanded by remember { mutableStateOf(false) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(headerModel.titleAction) {
+        if (headerModel.titleAction != OrbitHeaderTitleAction.WORKSPACE_MENU) {
+            titleMenuExpanded = false
+        }
+    }
 
-    // Solid non-flickering canvas header (`H-06`)
+    @Composable
+    fun WorkspaceEnvironmentMenuItems(onDismissMenu: () -> Unit) {
+        if (!transportSummary.isNullOrBlank()) {
+            OrbitMenuSectionHeader(title = transportSummary)
+        }
+        OrbitMenuActionRow(
+            title = stringResource(R.string.nav_open_folder),
+            lucideIconRes = OrbitLucideIcons.FolderOpen,
+            onClick = {
+                onDismissMenu()
+                onOpenDirectoryBrowser()
+            },
+        )
+        if (!headerModel.isCwdUnset) {
+            OrbitMenuActionRow(
+                title = stringResource(R.string.nav_copy_path),
+                lucideIconRes = OrbitLucideIcons.Copy,
+                onClick = {
+                    onDismissMenu()
+                    onCopyPath(ui.activeCwd)
+                },
+            )
+        }
+        OrbitMenuDivider()
+        OrbitMenuSectionHeader(title = stringResource(R.string.wave1_shell_menu_workspace_tools))
+        OrbitMenuActionRow(
+            title = stringResource(R.string.nav_files),
+            lucideIconRes = OrbitLucideIcons.FolderTree,
+            onClick = {
+                onDismissMenu()
+                onFiles()
+            },
+        )
+        OrbitMenuActionRow(
+            title = stringResource(
+                if (isInlineDiffOpen) R.string.nav_hide_diff_review
+                else R.string.nav_diff_review,
+            ),
+            lucideIconRes = OrbitLucideIcons.FileDiff,
+            subtitle = diffSubtitle,
+            onClick = {
+                onDismissMenu()
+                onToggleDiff()
+            },
+        )
+        if (isInlineDiffOpen) {
+            OrbitMenuActionRow(
+                title = stringResource(R.string.nav_full_diff),
+                lucideIconRes = OrbitLucideIcons.Maximize2,
+                onClick = {
+                    onDismissMenu()
+                    onOpenFullDiff()
+                },
+            )
+        }
+        OrbitMenuActionRow(
+            title = stringResource(R.string.nav_terminal),
+            lucideIconRes = OrbitLucideIcons.SquareTerminal,
+            subtitle = terminalSubtitle,
+            onClick = {
+                onDismissMenu()
+                onOpenTerminal()
+            },
+        )
+        if (activeWorkspaceId != null) {
+            OrbitMenuActionRow(
+                title = stringResource(R.string.nav_workspace_board),
+                lucideIconRes = OrbitLucideIcons.Layers,
+                onClick = {
+                    onDismissMenu()
+                    onOpenWorkspaceBoard()
+                },
+            )
+            OrbitMenuActionRow(
+                title = stringResource(R.string.wave1_shell_menu_dev_scripts),
+                lucideIconRes = OrbitLucideIcons.Play,
+                subtitle = scriptsSubtitle,
+                onClick = {
+                    onDismissMenu()
+                    onOpenDevScripts()
+                },
+            )
+            OrbitMenuActionRow(
+                title = stringResource(R.string.wave1_shell_menu_worktree_handoff),
+                lucideIconRes = OrbitLucideIcons.ArrowLeftRight,
+                onClick = {
+                    onDismissMenu()
+                    onOpenWorktreeHandoff()
+                },
+            )
+        }
+    }
+
+    // Mobile Header v2: solid non-flickering canvas header, borderless monochrome glyphs, heightIn(min = 52dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.canvas)
             .statusBarsPadding()
-            .height(OrbitSpacing.topBarHeight)
-            .padding(horizontal = OrbitSpacing.lg),
+            .heightIn(min = OrbitSpacing.topBarHeight)
+            .padding(horizontal = OrbitSpacing.sm, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
-        // 1. Leading Sidebar Toggle Circle (`OrbitLucideIcons.PanelLeft`)
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(colors.subtleFill, CircleShape)
-                .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                .clickable {
-                    haptics.perform(OrbitHapticTier.SELECTION)
-                    if (!isWideViewport) onOpenDrawer() else onTogglePermanentDrawer()
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            val showCollapsedTint = isWideViewport && ui.isPermanentDrawerCollapsed
-            OrbitLucideIcon(
-                iconRes = OrbitLucideIcons.PanelLeft,
-                contentDescription = if (!isWideViewport) {
-                    stringResource(R.string.nav_open_drawer)
-                } else if (ui.isPermanentDrawerCollapsed) {
-                    stringResource(R.string.wave1_shell_topbar_expand_sidebar)
-                } else {
-                    stringResource(R.string.wave1_shell_topbar_collapse_sidebar)
-                },
-                tint = if (showCollapsedTint) colors.fgSecondary else colors.fgPrimary,
-                size = OrbitSpacing.iconMd,
-            )
-            val showApprovalBadge = ui.totalPendingApprovals > 0u &&
-                (!isWideViewport || ui.isPermanentDrawerCollapsed)
-            if (showApprovalBadge) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 8.dp, end = 8.dp)
-                        .size(6.dp)
-                        .background(colors.warning, CircleShape),
+        // 1. Leading Slot: `<` Back to Parent (focused subagent) OR borderless Sidebar toggle
+        if (headerModel.showsLeadingBack && parentHostId != null && parentAgentId != null) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        onNavigateToParent(parentHostId, parentAgentId)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ChevronLeft,
+                    contentDescription = stringResource(R.string.header_back_to_parent),
+                    tint = colors.fgPrimary,
+                    size = 20.dp,
                 )
+            }
+        } else {
+            val showCollapsedTint = isWideViewport && !isBookDualPane && ui.isPermanentDrawerCollapsed
+            val showApprovalDot = ui.totalPendingApprovals > 0u &&
+                (!isWideViewport || (!isBookDualPane && ui.isPermanentDrawerCollapsed))
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        if (!isWideViewport) onOpenDrawer() else onTogglePermanentDrawer()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.PanelLeft,
+                    contentDescription = if (!isWideViewport) {
+                        stringResource(R.string.nav_open_drawer)
+                    } else if (ui.isPermanentDrawerCollapsed) {
+                        stringResource(R.string.wave1_shell_topbar_expand_sidebar)
+                    } else {
+                        stringResource(R.string.wave1_shell_topbar_collapse_sidebar)
+                    },
+                    tint = if (showCollapsedTint) colors.fgSecondary else colors.fgPrimary,
+                    size = 19.dp,
+                )
+                if (showApprovalDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 10.dp, end = 10.dp)
+                            .size(6.dp)
+                            .background(colors.warning, CircleShape),
+                    )
+                }
             }
         }
 
-        // 2. Center Title + Smart Subtitle
+        // 2. Center Title + Silent-When-Healthy Context Subtitle (blank in Draft mode)
         Box(modifier = Modifier.weight(1f)) {
-            if (host != null && !isDraftTitle) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(OrbitSpacing.sm))
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            titleMenuExpanded = true
-                        }
-                        .padding(horizontal = OrbitSpacing.xs, vertical = 2.dp),
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = primaryTitle,
-                            style = typography.subheadSemiBold,
-                            color = colors.fgPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.ChevronDown,
-                            contentDescription = null,
-                            tint = colors.fgMuted,
-                            size = 13.dp,
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .background(statusDotColor, CircleShape),
-                        )
-                        Text(
-                            text = subtitleText.orEmpty(),
-                            style = typography.meta,
-                            color = colors.fgSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                OrbitCompactDropdownMenu(
-                    expanded = titleMenuExpanded,
-                    onDismissRequest = { titleMenuExpanded = false },
-                    width = 220.dp,
-                ) {
-                    OrbitMenuActionRow(
-                        title = stringResource(R.string.nav_open_folder),
-                        lucideIconRes = OrbitLucideIcons.FolderOpen,
-                        onClick = {
-                            titleMenuExpanded = false
-                            onOpenDirectoryBrowser()
-                        },
-                    )
-                    OrbitMenuActionRow(
-                        title = stringResource(R.string.nav_copy_path),
-                        lucideIconRes = OrbitLucideIcons.Copy,
-                        onClick = {
-                            titleMenuExpanded = false
-                            onCopyPath(ui.activeCwd)
-                        },
-                    )
-                }
-            } else if (host == null) {
+            if (headerModel.mode == OrbitHeaderMode.DRAFT) {
+                // Intentionally blank: Draft Launchpad canvas owns project/host/mode selection.
+            } else if (headerModel.titleAction == OrbitHeaderTitleAction.PAIR_HOST) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2132,80 +2592,177 @@ private fun OrbitStageTopBar(
                             haptics.perform(OrbitHapticTier.SELECTION)
                             onOpenPairSheet()
                         }
-                        .padding(horizontal = OrbitSpacing.xs, vertical = 2.dp),
+                        .padding(horizontal = OrbitSpacing.xs, vertical = 4.dp),
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(
-                        text = stringResource(R.string.app_name),
+                        text = primaryTitle,
                         style = typography.subheadSemiBold,
                         color = colors.fgPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            } else {
+                val isInteractiveTitle = headerModel.titleAction == OrbitHeaderTitleAction.WORKSPACE_MENU ||
+                    (headerModel.titleAction == OrbitHeaderTitleAction.RECONNECT && host != null)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(OrbitSpacing.sm))
+                        .then(
+                            if (isInteractiveTitle) {
+                                Modifier.clickable {
+                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                    when (headerModel.titleAction) {
+                                        OrbitHeaderTitleAction.WORKSPACE_MENU -> titleMenuExpanded = true
+                                        OrbitHeaderTitleAction.RECONNECT -> host?.let { onReconnectHost(it.hostId) }
+                                        else -> Unit
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = OrbitSpacing.xs, vertical = 2.dp),
+                    verticalArrangement = Arrangement.Center,
+                ) {
                     Text(
-                        text = stringResource(R.string.wave1_shell_topbar_no_host_paired),
-                        style = typography.meta,
-                        color = colors.fgMuted,
+                        text = primaryTitle,
+                        style = typography.subheadSemiBold,
+                        color = colors.fgPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (subtitleText.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            when (headerModel.degradedTone) {
+                                OrbitHeaderDegradedTone.NONE -> {
+                                    if (
+                                        headerModel.subtitleKind == OrbitHeaderSubtitleKind.WORKTREE_BRANCH ||
+                                        headerModel.subtitleKind == OrbitHeaderSubtitleKind.HOST_WORKTREE
+                                    ) {
+                                        OrbitLucideIcon(
+                                            iconRes = OrbitLucideIcons.GitBranch,
+                                            contentDescription = null,
+                                            tint = colors.fgMuted,
+                                            size = 10.dp,
+                                        )
+                                    }
+                                }
+                                OrbitHeaderDegradedTone.CONNECTING -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(10.dp),
+                                        strokeWidth = 1.5.dp,
+                                        color = colors.fgSecondary,
+                                    )
+                                }
+                                OrbitHeaderDegradedTone.WARNING -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .background(colors.warning, CircleShape),
+                                    )
+                                }
+                                OrbitHeaderDegradedTone.DANGER -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .background(colors.dangerRemoved, CircleShape),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = subtitleText,
+                                style = typography.meta,
+                                color = when (headerModel.degradedTone) {
+                                    OrbitHeaderDegradedTone.NONE -> colors.fgMuted
+                                    OrbitHeaderDegradedTone.CONNECTING -> colors.fgSecondary
+                                    OrbitHeaderDegradedTone.WARNING -> colors.warning
+                                    OrbitHeaderDegradedTone.DANGER -> colors.dangerRemoved
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (headerModel.showsTitleChevron) {
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.ChevronDown,
+                                    contentDescription = null,
+                                    tint = colors.fgMuted.copy(alpha = 0.75f),
+                                    size = 11.dp,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (headerModel.titleAction == OrbitHeaderTitleAction.WORKSPACE_MENU) {
+                    OrbitCompactDropdownMenu(
+                        expanded = titleMenuExpanded,
+                        onDismissRequest = { titleMenuExpanded = false },
+                        width = 256.dp,
+                    ) {
+                        OrbitMenuScrollContainer(maxHeight = 400.dp) {
+                            WorkspaceEnvironmentMenuItems(onDismissMenu = { titleMenuExpanded = false })
+                        }
+                    }
                 }
             }
         }
 
-        // 3. Trailing Controls: optional Briefing Rail toggle (wide) + [ •••   ✎ ]
+        // 3. Trailing Controls (Strict <= 2 monochrome borderless glyphs: [Overview/Briefing] + [•••])
         if (host != null) {
-            if (isWideScreen) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isBriefingRailVisible) colors.primary.copy(alpha = 0.12f) else colors.subtleFill,
-                            CircleShape,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (headerModel.showsOverviewButton) {
+                    val isPa = headerModel.mode == OrbitHeaderMode.PERSONAL_AGENT
+                    val isHighlighted = isPa && isWideScreen && isBriefingRailVisible
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                onTriggerOverviewOrBriefing(isPa)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.LayoutList,
+                            contentDescription = if (isPa) {
+                                stringResource(
+                                    if (isWideScreen && isBriefingRailVisible) R.string.wave1_shell_topbar_hide_briefing
+                                    else R.string.wave1_shell_topbar_show_briefing,
+                                )
+                            } else {
+                                stringResource(R.string.header_session_overview)
+                            },
+                            tint = if (isHighlighted) colors.primary else colors.fgPrimary,
+                            size = 19.dp,
                         )
-                        .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
-                        .clickable {
-                            haptics.perform(OrbitHapticTier.SELECTION)
-                            onToggleBriefingRail()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OrbitLucideIcon(
-                        iconRes = OrbitLucideIcons.LayoutList,
-                        contentDescription = stringResource(
-                            if (isBriefingRailVisible) R.string.wave1_shell_topbar_hide_briefing
-                            else R.string.wave1_shell_topbar_show_briefing,
-                        ),
-                        tint = if (isBriefingRailVisible) colors.primary else colors.fgPrimary,
-                        size = OrbitSpacing.iconMd,
-                    )
-                    if (ui.totalPendingApprovals > 0u && !isBriefingRailVisible) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = 8.dp, end = 8.dp)
-                                .size(6.dp)
-                                .background(colors.warning, CircleShape),
-                        )
+                        if (overviewDotColor != null && !isHighlighted) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 10.dp, end = 10.dp)
+                                    .size(6.dp)
+                                    .background(overviewDotColor, CircleShape),
+                            )
+                        }
                     }
                 }
-            }
 
-            val capsuleShape = RoundedCornerShape(20.dp)
-            Row(
-                modifier = Modifier
-                    .height(40.dp)
-                    .clip(capsuleShape)
-                    .background(colors.subtleFill, capsuleShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, capsuleShape),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
                 Box {
                     Box(
                         modifier = Modifier
-                            .width(40.dp)
-                            .fillMaxHeight()
+                            .size(44.dp)
+                            .clip(CircleShape)
                             .clickable {
                                 haptics.perform(OrbitHapticTier.SELECTION)
                                 moreMenuExpanded = true
@@ -2216,109 +2773,109 @@ private fun OrbitStageTopBar(
                             iconRes = OrbitLucideIcons.Ellipsis,
                             contentDescription = stringResource(R.string.nav_more_actions),
                             tint = colors.fgPrimary,
-                            size = OrbitSpacing.iconMd,
+                            size = 19.dp,
                         )
                     }
 
-                    // Clean 2-group overflow menu with Lucide icons (`H-06`, `H-33`, `H-60`)
+                    // Pure Conversation Actions (active) OR Workspace Tools (draft)
                     OrbitCompactDropdownMenu(
                         expanded = moreMenuExpanded,
                         onDismissRequest = { moreMenuExpanded = false },
-                        width = 264.dp,
+                        width = 256.dp,
                     ) {
                         OrbitMenuScrollContainer(maxHeight = 420.dp) {
-                            // Group 1: Active Workspace Tools
-                            OrbitMenuSectionHeader(
-                                title = stringResource(R.string.wave1_shell_menu_workspace_tools),
-                            )
-                            OrbitMenuActionRow(
-                                title = stringResource(R.string.nav_files),
-                                lucideIconRes = OrbitLucideIcons.FolderTree,
-                                onClick = {
-                                    moreMenuExpanded = false
-                                    onFiles()
-                                },
-                            )
-                            OrbitMenuActionRow(
-                                title = stringResource(
-                                    if (isInlineDiffOpen) R.string.nav_hide_diff_review
-                                    else R.string.nav_diff_review,
-                                ),
-                                lucideIconRes = OrbitLucideIcons.FileDiff,
-                                subtitle = diffSubtitle,
-                                onClick = {
-                                    moreMenuExpanded = false
-                                    onToggleDiff()
-                                },
-                            )
-                            if (isInlineDiffOpen) {
+                            if (isWideScreen && activeAgent?.isPersonalRouter != true) {
                                 OrbitMenuActionRow(
-                                    title = stringResource(R.string.nav_full_diff),
-                                    lucideIconRes = OrbitLucideIcons.Maximize2,
+                                    title = stringResource(
+                                        if (isBriefingRailVisible) R.string.header_hide_briefing
+                                        else R.string.header_show_briefing,
+                                    ),
+                                    lucideIconRes = OrbitLucideIcons.LayoutList,
                                     onClick = {
                                         moreMenuExpanded = false
-                                        onOpenFullDiff()
+                                        onToggleBriefingRail()
                                     },
                                 )
+                                OrbitMenuDivider()
                             }
-                            OrbitMenuActionRow(
-                                title = stringResource(R.string.nav_terminal),
-                                lucideIconRes = OrbitLucideIcons.SquareTerminal,
-                                subtitle = terminalSubtitle,
-                                onClick = {
-                                    moreMenuExpanded = false
-                                    onOpenTerminal()
-                                },
-                            )
-                            OrbitMenuActionRow(
-                                title = stringResource(R.string.nav_workspace_board),
-                                lucideIconRes = OrbitLucideIcons.Layers,
-                                onClick = {
-                                    moreMenuExpanded = false
-                                    onOpenWorkspaceBoard()
-                                },
-                            )
-                            OrbitMenuActionRow(
-                                title = stringResource(R.string.wave1_shell_menu_subagents),
-                                lucideIconRes = OrbitLucideIcons.Users,
-                                subtitle = subagentSubtitle,
-                                onClick = {
-                                    moreMenuExpanded = false
-                                    onOpenSubagents()
-                                },
-                            )
-                            if (activeWorkspaceId != null) {
-                                OrbitMenuActionRow(
-                                    title = stringResource(R.string.wave1_shell_menu_worktree_handoff),
-                                    lucideIconRes = OrbitLucideIcons.ArrowLeftRight,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onOpenWorktreeHandoff()
-                                    },
-                                )
-                                OrbitMenuActionRow(
-                                    title = stringResource(R.string.wave1_shell_menu_dev_scripts),
-                                    lucideIconRes = OrbitLucideIcons.Play,
-                                    subtitle = scriptsSubtitle,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onOpenDevScripts()
-                                    },
-                                )
-                            }
-
-                            // Group 2: Conversation Actions
-                            OrbitMenuDivider()
-                            OrbitMenuSectionHeader(
-                                title = stringResource(R.string.wave1_shell_menu_conversation_actions),
-                            )
                             if (activeAgent != null) {
+                                OrbitMenuSectionHeader(
+                                    title = stringResource(R.string.wave1_shell_menu_conversation_actions),
+                                )
                                 OrbitMenuActionRow(
-                                    title = stringResource(R.string.nav_fork_conversation),
-                                    lucideIconRes = OrbitLucideIcons.GitFork,
+                                    title = stringResource(R.string.header_find_in_chat),
+                                    lucideIconRes = OrbitLucideIcons.Search,
                                     onClick = {
                                         moreMenuExpanded = false
-                                        onOpenForkDialog()
+                                        onOpenSearch()
+                                    },
+                                )
+                                if (!activeAgent.isPersonalRouter) {
+                                    OrbitMenuActionRow(
+                                        title = stringResource(R.string.wave1_shell_menu_subagents),
+                                        lucideIconRes = OrbitLucideIcons.Users,
+                                        subtitle = subagentSubtitle,
+                                        onClick = {
+                                            moreMenuExpanded = false
+                                            onOpenSubagents()
+                                        },
+                                    )
+                                    OrbitMenuActionRow(
+                                        title = stringResource(R.string.nav_side_question),
+                                        lucideIconRes = OrbitLucideIcons.MessageCircleQuestion,
+                                        onClick = {
+                                            moreMenuExpanded = false
+                                            onOpenSideQuestion()
+                                        },
+                                    )
+                                    OrbitMenuActionRow(
+                                        title = stringResource(R.string.wave1_shell_menu_compact_context),
+                                        lucideIconRes = OrbitLucideIcons.FoldVertical,
+                                        onClick = {
+                                            moreMenuExpanded = false
+                                            onCompactContext(activeAgent.agentId)
+                                        },
+                                    )
+                                    OrbitMenuDivider()
+                                    OrbitMenuActionRow(
+                                        title = stringResource(R.string.nav_fork_conversation),
+                                        lucideIconRes = OrbitLucideIcons.GitFork,
+                                        onClick = {
+                                            moreMenuExpanded = false
+                                            onOpenForkDialog()
+                                        },
+                                    )
+                                }
+                                ui.selectedHostId?.let { hid ->
+                                    OrbitMenuActionRow(
+                                        title = stringResource(
+                                            if (isPinned) R.string.wave1_shell_sidebar_unpin_conv
+                                            else R.string.wave1_shell_sidebar_pin_conv,
+                                        ),
+                                        lucideIconRes = if (isPinned) OrbitLucideIcons.PinOff else OrbitLucideIcons.Pin,
+                                        onClick = {
+                                            moreMenuExpanded = false
+                                            onTogglePin(hid, activeAgent.agentId)
+                                        },
+                                    )
+                                    if (!activeAgent.isPersonalRouter) {
+                                        OrbitMenuActionRow(
+                                            title = stringResource(R.string.header_rename_session),
+                                            lucideIconRes = OrbitLucideIcons.Pencil,
+                                            onClick = {
+                                                moreMenuExpanded = false
+                                                onOpenRenameDialog(hid, activeAgent.agentId, activeAgent.title)
+                                            },
+                                        )
+                                    }
+                                }
+                                OrbitMenuDivider()
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.header_copy_transcript),
+                                    lucideIconRes = OrbitLucideIcons.Copy,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onCopyTranscript()
                                     },
                                 )
                                 OrbitMenuActionRow(
@@ -2329,66 +2886,40 @@ private fun OrbitStageTopBar(
                                         onExportTranscript()
                                     },
                                 )
-                            }
-                            OrbitMenuActionRow(
-                                title = stringResource(R.string.nav_side_question),
-                                lucideIconRes = OrbitLucideIcons.MessageCircleQuestion,
-                                onClick = {
-                                    moreMenuExpanded = false
-                                    onOpenSideQuestion()
-                                },
-                            )
-                            if (activeAgent != null) {
-                                OrbitMenuActionRow(
-                                    title = stringResource(R.string.wave1_shell_menu_compact_context),
-                                    lucideIconRes = OrbitLucideIcons.FoldVertical,
-                                    onClick = {
-                                        moreMenuExpanded = false
-                                        onCompactContext(activeAgent.agentId)
-                                    },
-                                )
                                 OrbitMenuDivider()
+                                if (parentAgentId != null) {
+                                    ui.selectedHostId?.let { hid ->
+                                        OrbitMenuActionRow(
+                                            title = stringResource(R.string.header_detach_subagent),
+                                            lucideIconRes = OrbitLucideIcons.ArrowUpRight,
+                                            onClick = {
+                                                moreMenuExpanded = false
+                                                onDetachSubagent(hid, activeAgent.agentId)
+                                            },
+                                        )
+                                    }
+                                }
                                 OrbitMenuActionRow(
                                     title = stringResource(R.string.nav_archive),
                                     lucideIconRes = OrbitLucideIcons.Archive,
                                     isDestructive = true,
                                     onClick = {
                                         moreMenuExpanded = false
-                                        onArchiveSession(activeAgent.agentId)
+                                        onArchiveSession(activeAgent.agentId, parentHostId, parentAgentId)
                                     },
                                 )
+                            } else {
+                                WorkspaceEnvironmentMenuItems(onDismissMenu = { moreMenuExpanded = false })
                             }
                         }
                     }
                 }
-
-                if (activeAgent != null) {
-                    Box(
-                        modifier = Modifier
-                            .width(40.dp)
-                            .fillMaxHeight()
-                            .clickable {
-                                haptics.perform(OrbitHapticTier.ACTION)
-                                onNewSession()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        OrbitLucideIcon(
-                            iconRes = OrbitLucideIcons.SquarePen,
-                            contentDescription = stringResource(R.string.nav_new_session),
-                            tint = colors.fgPrimary,
-                            size = OrbitSpacing.iconMd,
-                        )
-                    }
-                }
             }
-        } else {
+        } else if (!isWideViewport || (!isBookDualPane && ui.isPermanentDrawerCollapsed)) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(44.dp)
                     .clip(CircleShape)
-                    .background(colors.subtleFill, CircleShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, CircleShape)
                     .clickable {
                         haptics.perform(OrbitHapticTier.SELECTION)
                         onOpenSettings()
@@ -2399,7 +2930,7 @@ private fun OrbitStageTopBar(
                     iconRes = OrbitLucideIcons.Settings,
                     contentDescription = stringResource(R.string.nav_settings),
                     tint = colors.fgPrimary,
-                    size = OrbitSpacing.iconMd,
+                    size = 19.dp,
                 )
             }
         }

@@ -565,3 +565,19 @@ fn ohos_facade_mark_agent_read_clears_only_target_conversation() {
     let _ = std::fs::remove_file(format!("{db_str}-wal"));
     let _ = std::fs::remove_file(format!("{db_str}-shm"));
 }
+
+#[test]
+fn provider_subagent_turns_json_serializes_stage_turns_array() {
+    let facade = OhosCoreFacade::open_in_memory().expect("open in-memory facade");
+    let raw = facade
+        .provider_subagent_turns_json(
+            "host_missing".into(),
+            "ag_parent".into(),
+            "ps_child".into(),
+            Some("Inspect files".into()),
+        )
+        .expect("serialize provider subagent turns");
+    let turns: Vec<orbit_client_core::stage::StageTurnView> =
+        serde_json::from_str(&raw).expect("deserialize StageTurnView array");
+    assert!(turns.is_empty());
+}

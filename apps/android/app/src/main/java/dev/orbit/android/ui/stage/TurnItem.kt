@@ -1348,6 +1348,8 @@ internal fun StageStepGroupRow(
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
     onInterruptDeliver: (() -> Unit)? = null,
+    currentHostId: String? = null,
+    onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
@@ -1511,6 +1513,8 @@ internal fun StageStepGroupRow(
                 onOpenDiffFile = onOpenDiffFile,
                 onQuoteDiffLine = onQuoteDiffLine,
                 onInterruptDeliver = onInterruptDeliver,
+                currentHostId = currentHostId,
+                onOpenSourceAgent = onOpenSourceAgent,
                 modifier = Modifier.padding(top = OrbitSpacing.xs),
             )
         }
@@ -1530,6 +1534,8 @@ private fun HairlineStepRail(
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
     onInterruptDeliver: (() -> Unit)? = null,
+    currentHostId: String? = null,
+    onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
@@ -1601,6 +1607,8 @@ private fun HairlineStepRail(
                         onOpenDiffFile = onOpenDiffFile,
                         onQuoteDiffLine = onQuoteDiffLine,
                         onInterruptDeliver = onInterruptDeliver,
+                        currentHostId = currentHostId,
+                        onOpenSourceAgent = onOpenSourceAgent,
                     )
                 }
             }
@@ -1619,6 +1627,8 @@ private fun StepRow(
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
     onInterruptDeliver: (() -> Unit)? = null,
+    currentHostId: String? = null,
+    onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -1713,7 +1723,12 @@ private fun StepRow(
             )
         }
         is FfiTimelineItem.AgentMessage -> {
-            AgentMessageBody(item, onInterruptDeliver = onInterruptDeliver)
+            AgentMessageBody(
+                message = item,
+                onInterruptDeliver = onInterruptDeliver,
+                onOpenSourceAgent = onOpenSourceAgent,
+                currentHostId = currentHostId,
+            )
         }
         is FfiTimelineItem.PermissionRequest,
         is FfiTimelineItem.QuestionRequest,

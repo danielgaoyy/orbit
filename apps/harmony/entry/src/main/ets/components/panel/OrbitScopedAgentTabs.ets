@@ -1,11 +1,20 @@
 import {
+  AgentCardDto,
   BriefingDecisionDto,
   BriefingWorkerDto,
   PersonalAgentBriefingDto,
-  TimelineItemDto,
-  nonBlankPath,
-  orbitTextHashSig
+  ProviderSubagentDescriptorDto,
+  StageTurnDto,
+  formatProviderLabel,
+  nonBlankPath
 } from '../../model/OrbitTypes';
+import {
+  mapAgentCardToListStatus,
+  resolveAgentEffortDisplay,
+  resolveAgentFallbackLabel,
+  resolveAgentListStatusResource,
+  resolveCompactAgentModelLabel
+} from '../../model/OrbitAgentDisplayModel';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
@@ -16,11 +25,6 @@ import {
 } from '../../model/stores/OrbitSidePanelStore';
 import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
 import {
-  OrbitStageTurnModel,
-  OrbitTimelineItemModel
-} from '../../model/viewmodels/OrbitStageModels';
-import {
-  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
@@ -31,91 +35,63 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
-import { RichMarkdownView } from '../stage/RichMarkdownView';
-import { StagePromptBubble } from '../stage/StagePromptBubble';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
+import { PlanReviewCard } from '../stage/PlanReviewCard';
+import {
+  ActiveTurnAgentStatusInput,
+  hasStreamingAssistantMessage,
+  resolveActiveTurnKeyFromState
+} from '../stage/StageFoldLogic';
+import { StageScopedRowsList } from '../stage/StageRowViews';
+import { StickyDecisionDock } from '../stage/StickyDecisionDock';
 
-function summarizeScopedItem(item: TimelineItemDto): string {
-  if ((item.text ?? '').trim().length > 0) {
-    return (item.text ?? '').trim();
-  }
-  if ((item.summary_title ?? '').trim().length > 0) {
-    return (item.summary_title ?? '').trim();
-  }
-  if (item.detail !== undefined) {
-    if ((item.detail.command ?? '').trim().length > 0) {
-      return `$ ${(item.detail.command ?? '').trim()}`;
-    }
-    if ((item.detail.path ?? '').trim().length > 0) {
-      return (item.detail.path ?? '').trim();
-    }
-    if ((item.detail.tool_name ?? '').trim().length > 0) {
-      return (item.detail.tool_name ?? '').trim();
-    }
-  }
-  return item.item_type;
-}
-
-function summarizeTimelineModel(item: OrbitTimelineItemModel): string {
-  if (item.rawText.trim().length > 0) {
-    return item.rawText.trim();
-  }
-  if (item.title.trim().length > 0) {
-    return item.title.trim();
-  }
-  if (item.detail !== null) {
-    if ((item.detail.command ?? '').trim().length > 0) {
-      return `$ ${(item.detail.command ?? '').trim()}`;
-    }
-    if ((item.detail.path ?? '').trim().length > 0) {
-      return (item.detail.path ?? '').trim();
-    }
-    if ((item.detail.tool_name ?? '').trim().length > 0) {
-      return (item.detail.tool_name ?? '').trim();
-    }
-  }
-  return item.itemType;
-}
-
-function turnLiveSegmentsContainKey(turn: OrbitStageTurnModel, itemKey: string): boolean {
-  for (let i = 0; i < turn.liveSegments.length; i++) {
-    const seg = turn.liveSegments[i];
-    if (seg.item !== null && seg.item.itemKey === itemKey) {
+function hasProviderTurnContent(turns: StageTurnDto[]): boolean {
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i];
+    if (
+      turn.live_segments.length > 0 ||
+      turn.folded_steps.length > 0 ||
+      turn.terminal_reply !== null ||
+      (turn.agent_message !== undefined && turn.agent_message !== null) ||
+      turn.notices.length > 0 ||
+      (turn.compactions !== undefined && turn.compactions.length > 0) ||
+      turn.turn_diffs.length > 0
+    ) {
       return true;
-    }
-    for (let j = 0; j < seg.items.length; j++) {
-      if (seg.items[j].itemKey === itemKey) {
-        return true;
-      }
     }
   }
   return false;
 }
 
-function countSessionRenderedItems(session: OrbitStageSession): number {
-  let count = 0;
-  for (let i = 0; i < session.turns.length; i++) {
-    const turn = session.turns[i];
-    if (turn.userPrompt !== null) {
-      count += 1;
-    }
-    if (turn.agentMessage !== null) {
-      count += 1;
-    }
-    count += turn.foldedSteps.length;
-    for (let j = 0; j < turn.liveSegments.length; j++) {
-      const seg = turn.liveSegments[j];
-      if (seg.item !== null) {
-        count += 1;
-      }
-      count += seg.items.length;
-    }
-    if (turn.terminalReply !== null && !turnLiveSegmentsContainKey(turn, turn.terminalReply.itemKey)) {
-      count += 1;
-    }
-    count += turn.notices.length;
+function isProjectedProviderPromptOnly(turns: StageTurnDto[], providerSubagentId: string): boolean {
+  if (turns.length !== 1 || hasProviderTurnContent(turns)) {
+    return false;
   }
-  return count;
+  const prompt = turns[0].user_prompt;
+  return (
+    prompt !== null &&
+    prompt.item_type === 'user_prompt' &&
+    prompt.seq === 0 &&
+    prompt.message_id === `sub_prompt_${providerSubagentId}`
+  );
+}
+
+function mapProviderSubagentStatus(rawStatus: string): string {
+  const s = rawStatus.trim().toLowerCase();
+  if (s === 'running' || s === 'working' || s === 'streaming' || s === 'initializing') {
+    return 'running';
+  }
+  if (s === 'completed' || s === 'done' || s === 'succeeded') {
+    return 'completed';
+  }
+  if (s === 'canceled' || s === 'cancelled' || s === 'stopped') {
+    return 'canceled';
+  }
+  if (s === 'failed' || s === 'error' || s === 'denied') {
+    return 'failed';
+  }
+  return 'idle';
 }
 
 function resolveFriendlyHostLabel(store: OrbitHarmonyStore, hostId: string): string {
@@ -135,196 +111,49 @@ function resolveFriendlyHostLabel(store: OrbitHarmonyStore, hostId: string): str
   return clean;
 }
 
-function timelineItemTypeResource(itemType: string): Resource {
-  const t = itemType.trim().toLowerCase();
-  if (t === 'assistant_message' || t === 'agent_message') {
-    return $r('app.string.timeline_type_assistant');
+function syncManagedSessionActiveTurn(
+  session: OrbitStageSession | null,
+  agentCard: AgentCardDto | null
+): void {
+  if (session === null) {
+    return;
   }
-  if (t === 'user_prompt' || t === 'user_message') {
-    return $r('app.string.timeline_type_user');
+  const turns = session.turns;
+  if (turns.length === 0) {
+    session.updateActiveTurnKeyFromAgent('', true);
+    return;
   }
-  if (t === 'tool_call') {
-    return $r('app.string.timeline_type_tool');
+  const lastTurn = turns[turns.length - 1];
+  const agent = agentCard ?? session.agent;
+  let agentInput: ActiveTurnAgentStatusInput | null = null;
+  if (agent !== null) {
+    agentInput = {
+      isRunning: agent.is_running,
+      statusState: agent.status.state,
+      statusLabel: agent.status_label,
+      hasBackgroundTasks: agent.has_background_tasks,
+      isAwaitingPermission: agent.is_awaiting_permission,
+      hasPendingPermissions: session.pendingPermissions.length > 0,
+      hasPendingQuestions: session.pendingQuestions.length > 0
+    };
   }
-  if (t === 'assistant_thinking' || t === 'thinking') {
-    return $r('app.string.timeline_type_thinking');
-  }
-  if (t === 'system_notice' || t === 'notice' || t === 'error') {
-    return $r('app.string.timeline_type_notice');
-  }
-  return $r('app.string.timeline_type_event');
-}
-
-/**
- * Fine-grained incremental card consuming `@ObservedV2 OrbitTimelineItemModel` directly so ArkUI V2
- * updates mutated text/blocks in-place without rescanning or re-allocating the entire timeline window (P1-4).
- */
-@ComponentV2
-struct OrbitScopedTimelineModelCard {
-  @Param @Require item: OrbitTimelineItemModel;
-  @Param renderMarkdown: boolean = true;
-  @Param hostId: string = '';
-  @Param agentId: string = '';
-  @Param cwd: string = '';
-
-  private readonly store: OrbitHarmonyStore = orbitRuntime();
-
-  private isMarkdownMessage(): boolean {
-    const t = this.item.itemType.trim().toLowerCase();
-    return this.renderMarkdown && (t === 'assistant_message' || t === 'agent_message');
-  }
-
-  private isUserPromptMessage(): boolean {
-    const t = this.item.itemType.trim().toLowerCase();
-    return t === 'user_prompt' || t === 'user_message';
-  }
-
-  build() {
-    if (this.isUserPromptMessage()) {
-      StagePromptBubble({
-        displayText: this.item.displayText.trim().length > 0 ? this.item.displayText : this.item.rawText,
-        slashDirective: this.item.slashDirective,
-        badges: this.item.badges,
-        inferredBadges: this.item.inferredBadges,
-        hostId: this.hostId,
-        agentId: this.agentId,
-        cwd: this.cwd,
-        timestampMs: this.item.startedAtMs,
-        showActions: true,
-        canRewind: false
-      })
-    } else {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(timelineItemTypeResource(this.item.itemType))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-          Blank()
-          Text(`#${this.item.seq}`)
-            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
-        }
-        .width('100%')
-
-        if (this.isMarkdownMessage()) {
-          if (this.item.blocks.length > 0) {
-            RichMarkdownView({
-              modelBlocks: this.item.blocks,
-              fallbackText: this.item.rawText,
-              hostId: this.hostId,
-              cwd: this.cwd
-            })
-          } else {
-            RichMarkdownView({
-              blocks: this.store.parseMarkdownBlocksForPreview(this.item.rawText),
-              fallbackText: this.item.rawText,
-              hostId: this.hostId,
-              cwd: this.cwd
-            })
-          }
-        } else {
-          Text(summarizeTimelineModel(this.item))
-            .attributeModifier(
-              this.item.itemType === 'tool_call'
-                ? orbitTextMono(ORBIT_COLOR.fgPrimary)
-                : orbitTextBody(ORBIT_COLOR.fgPrimary)
-            )
-            .width('100%')
-            .copyOption(CopyOptions.LocalDevice)
-        }
-      }
-      .width('100%')
-      .padding(OrbitTokens.SPACE_MD)
-      .borderRadius(OrbitTokens.RADIUS_MD)
-      .backgroundColor(ORBIT_COLOR.listCard)
-      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-      .alignItems(HorizontalAlign.Start)
-    }
-  }
-}
-
-/**
- * Flattened virtualized renderer for managed subagent & sibling peer timelines (P1-4).
- * Reuses `@ObservedV2 OrbitTimelineItemModel` instances with `Repeat.virtualScroll` and zero
- * drop-shadow overdraw so side-panel timelines scroll at 120Hz alongside the main Stage.
- */
-@ComponentV2
-struct OrbitScopedStageTurnList {
-  @Param @Require session: OrbitStageSession;
-  @Param renderMarkdown: boolean = true;
-  @Param hostId: string = '';
-  @Param agentId: string = '';
-  @Param cwd: string = '';
-
-  @Computed
-  get flatItems(): OrbitTimelineItemModel[] {
-    const out: OrbitTimelineItemModel[] = [];
-    const turns = this.session.turns;
-    for (let i = 0; i < turns.length; i++) {
-      const turn = turns[i];
-      if (turn.userPrompt !== null) {
-        out.push(turn.userPrompt);
-      }
-      if (turn.agentMessage !== null) {
-        out.push(turn.agentMessage);
-      }
-      for (let j = 0; j < turn.foldedSteps.length; j++) {
-        out.push(turn.foldedSteps[j]);
-      }
-      for (let j = 0; j < turn.liveSegments.length; j++) {
-        const seg = turn.liveSegments[j];
-        if (seg.item !== null) {
-          out.push(seg.item);
-        }
-        for (let k = 0; k < seg.items.length; k++) {
-          out.push(seg.items[k]);
-        }
-      }
-      if (
-        turn.terminalReply !== null &&
-        !turnLiveSegmentsContainKey(turn, turn.terminalReply.itemKey)
-      ) {
-        out.push(turn.terminalReply);
-      }
-      for (let j = 0; j < turn.notices.length; j++) {
-        out.push(turn.notices[j]);
-      }
-    }
-    return out;
-  }
-
-  build() {
-    List({ space: OrbitTokens.SPACE_SM }) {
-      Repeat<OrbitTimelineItemModel>(this.flatItems)
-        .each((ri: RepeatItem<OrbitTimelineItemModel>) => {
-          ListItem() {
-            OrbitScopedTimelineModelCard({
-              item: ri.item,
-              renderMarkdown: this.renderMarkdown,
-              hostId: this.hostId,
-              agentId: this.agentId,
-              cwd: this.cwd
-            })
-          }
-        })
-        .key((item: OrbitTimelineItemModel): string => item.itemKey)
-        .virtualScroll({ totalCount: this.flatItems.length })
-    }
-    .cachedCount(6)
-    .width('100%')
-    .layoutWeight(1)
-    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-    .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.None)
-    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-  }
+  const nextActiveKey = resolveActiveTurnKeyFromState(
+    lastTurn.turnKey,
+    agentInput,
+    lastTurn.hasActiveItem,
+    hasStreamingAssistantMessage(lastTurn)
+  );
+  session.updateActiveTurnKeyFromAgent(nextActiveKey, true);
 }
 
 /**
  * Individual Subagent inspector tab (`kind === 'subagent'` and not a Crew overview tab).
- * Strictly isolated by target identity (`scopeKey`, `tabId`, `hostId`, `childAgentId`, `providerSubagentId`):
- * - Managed child subagents subscribe ONCE per target identity and observe `boundSession.commitRevision`
- *   directly (zero duplicate in-flight fetches, zero stale copies, zero re-opening on unrelated revisions).
- * - Provider-native subagents subscribe ONCE using direct parent `(directParentHostId, directParentAgentId)`
- *   and parse the real `Vec<ProviderSubagentEvent>` JSON array.
+ * Strictly isolated by target identity (`scopeKey`, `tabId`, `hostId`, `childAgentId`, `providerSubagentId`)
+ * and 100% aligned with Desktop `SubagentTab`:
+ * - Reuses the exact main-Stage flattened `OrbitStageRow` + `StageRowItemView` renderer via `StageScopedRowsList`
+ *   for BOTH managed child subagents AND provider-native subagents (`provider_subagent_turns_json`).
+ * - Surfaces Desktop-parity semantic context header (provider/model/effort, worktree/host chips, live status),
+ *   scoped `PlanReviewCard` + `StickyDecisionDock`, and inline Steer bar for managed subagents.
  */
 @ComponentV2
 export struct OrbitScopedSubagentTabView {
@@ -333,15 +162,34 @@ export struct OrbitScopedSubagentTabView {
   @Param compactSheetMode: boolean = false;
 
   @Local private boundSession: OrbitStageSession | null = null;
-  @Local private providerItems: TimelineItemDto[] = [];
+  @Local private providerSession: OrbitStageSession = new OrbitStageSession('', '');
+  @Local private providerEmptyPrompt: string = '';
   @Local private steerText: string = '';
+  @Local private currentTargetKey: string = '';
 
   private loadSeq: number = 0;
   private lastTargetKey: string = '';
+  private pinnedSessionKey: string = '';
+  private lastProviderTurnsJson: string = '';
+  private lastProviderHostDetailRev: number = -1;
+  private lastProviderSubRev: number = -1;
+  private didRetryEmptyProviderSub: boolean = false;
   @Local private store: OrbitHarmonyStore = orbitRuntime();
+  @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
 
   aboutToAppear(): void {
     this.rebindToCurrentTarget();
+  }
+
+  aboutToDisappear(): void {
+    this.unpinBoundSession();
+  }
+
+  private unpinBoundSession(): void {
+    if (this.pinnedSessionKey.length > 0) {
+      this.store.stageStore.unpinSession(this.pinnedSessionKey);
+      this.pinnedSessionKey = '';
+    }
   }
 
   @Monitor('tab', 'scopeKey')
@@ -352,10 +200,45 @@ export struct OrbitScopedSubagentTabView {
     }
   }
 
-  @Monitor('store.providerSubagentRevision')
-  onProviderSubagentRevisionChanged(_mon: IMonitor): void {
+  @Monitor('store.providerSubagentResyncRevision')
+  onProviderResyncRequested(_mon: IMonitor): void {
     if (this.effectiveChildAgentId === null && this.effectiveProviderSubagentId !== null) {
-      this.reloadProviderItems(false);
+      this.lastProviderTurnsJson = '';
+      this.didRetryEmptyProviderSub = false;
+      this.reloadProviderTurns(true);
+    }
+  }
+
+  @Monitor('store.providerSubagentRevision', 'fleetStore.hostDetailRevision')
+  onSubagentStateChanged(_mon: IMonitor): void {
+    if (this.boundSession !== null) {
+      syncManagedSessionActiveTurn(this.boundSession, this.childAgentCard);
+      return;
+    }
+    if (this.effectiveChildAgentId === null && this.effectiveProviderSubagentId !== null) {
+      const parentRev = this.fleetStore.getHostDetailRevision(this.directParentHostId);
+      const subRev = this.store.providerSubagentRevision;
+      if (parentRev === this.lastProviderHostDetailRev && subRev === this.lastProviderSubRev) {
+        return;
+      }
+      this.lastProviderHostDetailRev = parentRev;
+      this.lastProviderSubRev = subRev;
+      this.reloadProviderTurns(false);
+    }
+  }
+
+  @Computed
+  get boundSessionCommitKey(): string {
+    if (this.boundSession === null) {
+      return '';
+    }
+    return `${this.boundSession.key}:${this.boundSession.commitRevision}`;
+  }
+
+  @Monitor('boundSessionCommitKey')
+  onBoundSessionCommitted(_mon: IMonitor): void {
+    if (this.boundSession !== null) {
+      syncManagedSessionActiveTurn(this.boundSession, this.childAgentCard);
     }
   }
 
@@ -412,6 +295,60 @@ export struct OrbitScopedSubagentTabView {
     return '';
   }
 
+  private get effectiveHostId(): string {
+    if (this.effectiveChildAgentId !== null) {
+      return this.tab.hostId.trim();
+    }
+    return this.directParentHostId.length > 0 ? this.directParentHostId : this.tab.hostId.trim();
+  }
+
+  private get effectiveAgentId(): string {
+    return this.effectiveChildAgentId ?? this.effectiveProviderSubagentId ?? this.directParentAgentId;
+  }
+
+  private get childAgentCard(): AgentCardDto | null {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return null;
+    }
+    const childId = this.effectiveChildAgentId;
+    if (childId === null || this.tab.hostId.trim().length === 0) {
+      return null;
+    }
+    return this.store.findAgentCardOnHost(this.tab.hostId.trim(), childId) ?? this.boundSession?.agent ?? null;
+  }
+
+  private get parentAgentCard(): AgentCardDto | null {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0 || this.directParentHostId.length === 0 || this.directParentAgentId.length === 0) {
+      return null;
+    }
+    return this.store.findAgentCardOnHost(this.directParentHostId, this.directParentAgentId);
+  }
+
+  private get providerDescriptor(): ProviderSubagentDescriptorDto | null {
+    const _rev = this.fleetStore.hostDetailRevision + this.store.providerSubagentRevision;
+    if (_rev < 0) {
+      return null;
+    }
+    const provId = this.effectiveProviderSubagentId;
+    if (provId === null || this.directParentHostId.length === 0 || this.directParentAgentId.length === 0) {
+      return null;
+    }
+    const detail = this.store.getScopedHostDetail(this.directParentHostId);
+    const map = detail !== null ? detail.provider_subagents : undefined;
+    const list = map !== undefined && map !== null ? map[this.directParentAgentId] : undefined;
+    if (list === undefined || list === null) {
+      return null;
+    }
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].subagent_id === provId) {
+        return list[i];
+      }
+    }
+    return null;
+  }
+
   private get effectiveScopedCwd(): string {
     const tabCwd = nonBlankPath(this.tab.cwd);
     if (tabCwd.length > 0) {
@@ -423,20 +360,123 @@ export struct OrbitScopedSubagentTabView {
         return sessCwd;
       }
     }
-    const childId = this.effectiveChildAgentId;
-    if (childId !== null && this.tab.hostId.trim().length > 0) {
-      const card = this.store.findAgentCardOnHost(this.tab.hostId.trim(), childId);
-      if (card !== null && nonBlankPath(card.cwd).length > 0) {
-        return nonBlankPath(card.cwd);
-      }
+    const childCard = this.childAgentCard;
+    if (childCard !== null && nonBlankPath(childCard.cwd).length > 0) {
+      return nonBlankPath(childCard.cwd);
     }
-    if (this.directParentHostId.length > 0 && this.directParentAgentId.length > 0) {
-      const parentCard = this.store.findAgentCardOnHost(this.directParentHostId, this.directParentAgentId);
-      if (parentCard !== null && nonBlankPath(parentCard.cwd).length > 0) {
-        return nonBlankPath(parentCard.cwd);
-      }
+    const parentCard = this.parentAgentCard;
+    if (parentCard !== null && nonBlankPath(parentCard.cwd).length > 0) {
+      return nonBlankPath(parentCard.cwd);
     }
     return '';
+  }
+
+  @Computed
+  get resolvedStatus(): string {
+    const _rev = this.fleetStore.hostDetailRevision + this.store.providerSubagentRevision;
+    if (_rev < 0) {
+      return 'idle';
+    }
+    const child = this.childAgentCard;
+    if (child !== null) {
+      return mapAgentCardToListStatus(child);
+    }
+    const prov = this.providerDescriptor;
+    if (prov !== null) {
+      return mapProviderSubagentStatus(prov.status);
+    }
+    return 'idle';
+  }
+
+  @Computed
+  get effectiveProvider(): string {
+    const child = this.childAgentCard;
+    if (child !== null && child.provider.trim().length > 0) {
+      return child.provider.trim();
+    }
+    const parent = this.parentAgentCard;
+    if (parent !== null && parent.provider.trim().length > 0) {
+      return parent.provider.trim();
+    }
+    return '';
+  }
+
+  @Computed
+  get runtimeMetaSummary(): string {
+    const _rev = this.fleetStore.hostDetailRevision + this.store.providerSubagentRevision;
+    if (_rev < 0) {
+      return '';
+    }
+    const child = this.childAgentCard;
+    const hostDetail = this.store.getScopedHostDetail(this.effectiveHostId)
+      ?? this.store.getScopedHostDetail(this.directParentHostId);
+    const catalogs = hostDetail?.provider_catalogs ?? [];
+    if (child !== null) {
+      const agentLabel = resolveAgentFallbackLabel(child);
+      const modelLabel = resolveCompactAgentModelLabel(child, catalogs);
+      const effortLabel = resolveAgentEffortDisplay(child);
+      const modelWithEffort = modelLabel.length > 0 && effortLabel.length > 0
+        ? `${modelLabel} ${effortLabel}`
+        : (modelLabel.length > 0 ? modelLabel : effortLabel);
+      if (agentLabel.length > 0 && modelWithEffort.length > 0) {
+        return `${agentLabel} · ${modelWithEffort}`;
+      }
+      return modelWithEffort.length > 0 ? modelWithEffort : agentLabel;
+    }
+    const providerLabel = this.effectiveProvider.length > 0
+      ? formatProviderLabel(this.effectiveProvider)
+      : '';
+    const provModel = (this.providerDescriptor?.model ?? '').trim();
+    if (providerLabel.length > 0 && provModel.length > 0) {
+      return `${providerLabel} · ${provModel}`;
+    }
+    return provModel.length > 0 ? provModel : providerLabel;
+  }
+
+  @Computed
+  get worktreeBranch(): string {
+    const branch = this.childAgentCard?.worktree_branch ?? null;
+    return branch !== null && branch.trim().length > 0 ? branch.trim() : '';
+  }
+
+  @Computed
+  get remoteHostBadge(): string {
+    const childHost = this.tab.hostId.trim();
+    const parentHost = this.directParentHostId;
+    if (childHost.length > 0 && parentHost.length > 0 && childHost !== parentHost) {
+      return resolveFriendlyHostLabel(this.store, childHost);
+    }
+    return '';
+  }
+
+  @Computed
+  get canFocusInMainStage(): boolean {
+    const child = this.childAgentCard;
+    if (child === null || this.effectiveChildAgentId === null || this.tab.hostId.trim().length === 0) {
+      return false;
+    }
+    const hasParent = child.parent_agent_id !== undefined &&
+      child.parent_agent_id !== null &&
+      child.parent_agent_id.trim().length > 0;
+    if (hasParent) {
+      return false;
+    }
+    return !(this.store.selectedHostId === this.tab.hostId.trim() && this.store.selectedAgentId === child.agent_id);
+  }
+
+  @Computed
+  get activeSessionForDisplay(): OrbitStageSession {
+    if (this.boundSession !== null) {
+      return this.boundSession;
+    }
+    return this.providerSession;
+  }
+
+  @Computed
+  get hasDisplayRows(): boolean {
+    const session = this.activeSessionForDisplay;
+    const _rev = session.commitRevision;
+    return _rev >= 0 && session.stageRows.length > 0;
   }
 
   private computeTargetKey(): string {
@@ -455,45 +495,107 @@ export struct OrbitScopedSubagentTabView {
   private rebindToCurrentTarget(): void {
     // Always increment generation FIRST and clear transient input/content before any early return (P1-1).
     this.loadSeq += 1;
-    this.lastTargetKey = this.computeTargetKey();
+    this.unpinBoundSession();
+    const nextTargetKey = this.computeTargetKey();
+    this.lastTargetKey = nextTargetKey;
+    this.currentTargetKey = nextTargetKey;
     this.steerText = '';
     this.boundSession = null;
-    this.providerItems = [];
+    this.providerEmptyPrompt = '';
+    this.lastProviderTurnsJson = '';
+    this.lastProviderHostDetailRev = this.fleetStore.getHostDetailRevision(this.directParentHostId);
+    this.lastProviderSubRev = this.store.providerSubagentRevision;
+    this.didRetryEmptyProviderSub = false;
+    this.providerSession = new OrbitStageSession(
+      this.effectiveHostId,
+      this.effectiveProviderSubagentId ?? ''
+    );
 
     const childId = this.effectiveChildAgentId;
     if (childId !== null && this.tab.hostId.trim().length > 0) {
-      this.boundSession = this.store.bindScopedManagedSession(this.tab.hostId.trim(), childId);
+      const bound = this.store.bindScopedManagedSession(this.tab.hostId.trim(), childId);
+      this.boundSession = bound;
+      if (bound !== null) {
+        this.pinnedSessionKey = bound.key;
+        this.store.stageStore.pinSession(bound.key);
+      }
+      syncManagedSessionActiveTurn(this.boundSession, this.childAgentCard);
       return;
     }
     if (this.effectiveProviderSubagentId !== null) {
-      this.reloadProviderItems(true);
+      this.reloadProviderTurns(true);
     }
   }
 
-  private reloadProviderItems(subscribe: boolean): void {
+  private reloadProviderTurns(subscribe: boolean): void {
     const provId = this.effectiveProviderSubagentId;
     if (provId === null || this.directParentHostId.length === 0 || this.directParentAgentId.length === 0) {
-      this.providerItems = [];
+      this.providerSession.clearTurnsAndIndex();
+      this.providerEmptyPrompt = '';
+      this.lastProviderTurnsJson = '';
       return;
     }
-    this.providerItems = this.store.loadScopedProviderSubagentTimeline(
+    const rawJson = this.store.loadScopedProviderSubagentTurnsJson(
       this.directParentHostId,
       this.directParentAgentId,
       provId,
+      null,
       subscribe
     );
+    const isRunning = this.resolvedStatus === 'running';
+    const fingerprint = `${isRunning ? '1' : '0'}:${rawJson}`;
+    if (!subscribe && fingerprint === this.lastProviderTurnsJson) {
+      return;
+    }
+    let turns: StageTurnDto[] = [];
+    try {
+      const parsed = JSON.parse(rawJson) as StageTurnDto[];
+      turns = Array.isArray(parsed) ? parsed : [];
+    } catch (_err) {
+      turns = [];
+    }
+    // Preserve already-rendered transcript across a transient Core LRU cache miss, retrying subscribe once
+    // (mirrors Desktop `subagent-tab.tsx`).
+    if (turns.length === 0 && (this.providerSession.turns.length > 0 || this.providerEmptyPrompt.length > 0)) {
+      if (!subscribe && !this.didRetryEmptyProviderSub) {
+        this.didRetryEmptyProviderSub = true;
+        this.store.loadScopedProviderSubagentTurnsJson(
+          this.directParentHostId,
+          this.directParentAgentId,
+          provId,
+          null,
+          true
+        );
+      }
+      return;
+    }
+    if (turns.length > 0) {
+      this.didRetryEmptyProviderSub = false;
+    }
+    this.lastProviderTurnsJson = fingerprint;
+    if (isProjectedProviderPromptOnly(turns, provId)) {
+      const syntheticText = (turns[0].user_prompt?.text ?? '').trim();
+      this.providerEmptyPrompt = syntheticText;
+      this.providerSession.applyTurnsSnapshot([], false, false);
+      return;
+    }
+    this.providerEmptyPrompt = '';
+    this.providerSession.applyTurnsSnapshot(turns, isRunning, false);
   }
 
-  @Computed
-  get displayedEventCount(): number {
-    if (this.boundSession !== null) {
-      const _commit = this.boundSession.commitRevision;
-      if (_commit < 0) {
-        return 0;
-      }
-      return countSessionRenderedItems(this.boundSession);
+  private get parentFallbackSession(): OrbitStageSession | null {
+    if (
+      this.boundSession !== null ||
+      this.effectiveProviderSubagentId === null ||
+      this.directParentHostId.length === 0 ||
+      this.directParentAgentId.length === 0
+    ) {
+      return null;
     }
-    return this.providerItems.length;
+    if (this.resolvedStatus !== 'running' && this.resolvedStatus !== 'awaiting_permission') {
+      return null;
+    }
+    return this.store.stageStore.getSession(this.directParentHostId, this.directParentAgentId);
   }
 
   private manualRefresh(): void {
@@ -502,7 +604,7 @@ export struct OrbitScopedSubagentTabView {
         // Handled by OrbitStageStore
       });
     } else if (this.effectiveProviderSubagentId !== null) {
-      this.reloadProviderItems(true);
+      this.reloadProviderTurns(true);
     }
   }
 
@@ -519,8 +621,35 @@ export struct OrbitScopedSubagentTabView {
     }
   }
 
+  private statusDotColor(status: string): ResourceColor {
+    if (status === 'awaiting_permission') {
+      return this.store.palette.statusWarning;
+    }
+    if (status === 'failed') {
+      return this.store.palette.statusDanger;
+    }
+    if (status === 'running') {
+      return this.store.palette.statusDirect;
+    }
+    return this.store.palette.fgMuted;
+  }
+
+  private statusTextColor(status: string): ResourceColor {
+    if (status === 'awaiting_permission') {
+      return this.store.palette.statusWarning;
+    }
+    if (status === 'failed') {
+      return this.store.palette.statusDanger;
+    }
+    if (status === 'running') {
+      return this.store.palette.fgSecondary;
+    }
+    return this.store.palette.fgMuted;
+  }
+
   build() {
-    Column({ space: OrbitTokens.SPACE_SM }) {
+    Column({ space: 0 }) {
+      // Desktop-parity semantic context header (`subagent-context-header`)
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           if (!this.compactSheetMode) {
@@ -529,13 +658,99 @@ export struct OrbitScopedSubagentTabView {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-          Text($r('app.string.subagent_events_meta', this.displayedEventCount, resolveFriendlyHostLabel(this.store, this.tab.hostId)))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 6 }) {
+            if (this.effectiveProvider.length > 0) {
+              OrbitProviderBrandIcon({
+                provider: this.effectiveProvider,
+                iconSize: 12
+              })
+            }
+            if (this.runtimeMetaSummary.length > 0) {
+              Text(this.runtimeMetaSummary)
+                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+            if (this.worktreeBranch.length > 0) {
+              Row({ space: 3 }) {
+                OrbitIcon({
+                  icon: $r('app.media.ic_lucide_git_branch'),
+                  iconSize: 10,
+                  iconColor: this.store.palette.fgMuted
+                })
+                Text(this.worktreeBranch)
+                  .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: 96 })
+              }
+              .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+              .borderRadius(OrbitTokens.RADIUS_XS)
+              .backgroundColor(this.store.palette.recessed)
+              .alignItems(VerticalAlign.Center)
+            }
+            if (this.remoteHostBadge.length > 0) {
+              Text(this.remoteHostBadge)
+                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 96 })
+                .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+                .borderRadius(OrbitTokens.RADIUS_XS)
+                .backgroundColor(this.store.palette.recessed)
+                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
+
+        Row({ space: 6 }) {
+          if (
+            this.resolvedStatus === 'running' ||
+            this.resolvedStatus === 'awaiting_permission' ||
+            this.resolvedStatus === 'failed'
+          ) {
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(this.statusDotColor(this.resolvedStatus))
+          }
+          Text(resolveAgentListStatusResource(this.resolvedStatus))
+            .attributeModifier(
+              orbitTextMeta(
+                this.statusTextColor(this.resolvedStatus),
+                this.resolvedStatus === 'awaiting_permission' ? FontWeight.Medium : FontWeight.Normal
+              )
+            )
+            .maxLines(1)
+            .flexShrink(0)
+        }
+        .alignItems(VerticalAlign.Center)
+
+        if (this.canFocusInMainStage && this.effectiveChildAgentId !== null) {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_arrow_up_right'),
+              iconSize: 14,
+              iconColor: this.store.palette.iconPrimary
+            })
+          }
+          .width(OrbitTokens.HIT_COMPACT)
+          .height(OrbitTokens.HIT_COMPACT)
+          .padding(0)
+          .backgroundColor(this.store.palette.subtleSurface)
+          .accessibilityText($r('app.string.overview_focusSession'))
+          .onClick(() => {
+            if (this.effectiveChildAgentId !== null && this.tab.hostId.trim().length > 0) {
+              this.store.openSessionFromDeepLink(this.tab.hostId.trim(), this.effectiveChildAgentId, '');
+            }
+          })
+        }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           OrbitIcon({
@@ -554,86 +769,99 @@ export struct OrbitScopedSubagentTabView {
         })
       }
       .width('100%')
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .border({ width: { bottom: OrbitTokens.HAIRLINE }, color: this.store.palette.hairline })
       .alignItems(VerticalAlign.Center)
 
-      if (this.displayedEventCount === 0) {
+      // Unified Main-Stage Conversation Stream (identical StageRowItemView across main & subagents)
+      if (!this.hasDisplayRows) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_users'),
-            iconSize: 26,
-            iconColor: this.store.palette.fgMuted
-          })
-          Text($r('app.string.subagent_empty_events'))
-            .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+          if (this.providerEmptyPrompt.length > 0) {
+            Text(this.providerEmptyPrompt)
+              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+              .wordBreak(WordBreak.BREAK_WORD)
+              .copyOption(CopyOptions.LocalDevice)
+              .width('100%')
+              .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+          } else {
+            if (this.resolvedStatus === 'running') {
+              OrbitSpinner({ spinnerSize: 18, tone: 'muted' })
+            } else {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_users'),
+                iconSize: 26,
+                iconColor: this.store.palette.fgMuted
+              })
+            }
+            Text(
+              this.resolvedStatus === 'running'
+                ? $r('app.string.stage_working')
+                : $r('app.string.subagent_empty_events')
+            )
+              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+              .textAlign(TextAlign.Center)
+          }
           Blank()
         }
         .width('100%')
         .layoutWeight(1)
+        .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
         .alignItems(HorizontalAlign.Center)
-      } else if (this.boundSession !== null) {
-        OrbitScopedStageTurnList({
-          session: this.boundSession,
-          renderMarkdown: true,
-          hostId: this.tab.hostId,
-          agentId: this.effectiveChildAgentId ?? (this.tab.agentId ?? ''),
-          cwd: this.effectiveScopedCwd
-        })
       } else {
-        List({ space: OrbitTokens.SPACE_SM }) {
-          ForEach(
-            this.providerItems,
-            (item: TimelineItemDto) => {
-              ListItem() {
-                Column({ space: OrbitTokens.SPACE_XS }) {
-                  Row({ space: OrbitTokens.SPACE_XS }) {
-                    Text(timelineItemTypeResource(item.item_type))
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-                    Blank()
-                    Text(`#${item.seq}`)
-                      .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                  }
-                  .width('100%')
-
-                  if (item.item_type === 'assistant_message' || item.item_type === 'agent_message') {
-                    RichMarkdownView({
-                      blocks: (item.blocks !== undefined && item.blocks.length > 0)
-                        ? item.blocks
-                        : this.store.parseMarkdownBlocksForPreview(item.text ?? ''),
-                      fallbackText: item.text ?? '',
-                      hostId: this.effectiveProviderSubagentId !== null
-                        ? this.directParentHostId
-                        : this.tab.hostId,
-                      cwd: this.effectiveScopedCwd
-                    })
-                  } else {
-                    Text(summarizeScopedItem(item))
-                      .attributeModifier(
-                        item.item_type === 'tool_call'
-                          ? orbitTextMono(this.store.palette.fgPrimary)
-                          : orbitTextBody(this.store.palette.fgPrimary)
-                      )
-                      .width('100%')
-                      .copyOption(CopyOptions.LocalDevice)
-                  }
-                }
-                .width('100%')
-                .padding(OrbitTokens.SPACE_MD)
-                .borderRadius(OrbitTokens.RADIUS_MD)
-                .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
-              }
-            },
-            (item: TimelineItemDto, idx: number): string =>
-              `sub_ev_${this.lastTargetKey}_${item.item_type}_${item.seq}_${idx}_${orbitTextHashSig(summarizeScopedItem(item))}`
-          )
+        Column() {
+          StageScopedRowsList({
+            session: this.activeSessionForDisplay,
+            scopeKey: this.currentTargetKey,
+            hostId: this.effectiveHostId,
+            agentId: this.effectiveAgentId,
+            cwd: this.effectiveScopedCwd,
+            isGenerating: this.resolvedStatus === 'running',
+            bottomInsetVp: this.effectiveChildAgentId !== null
+              ? OrbitTokens.SPACE_MD
+              : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp),
+            allowInterrupt: this.effectiveChildAgentId !== null,
+            crewHostId: this.effectiveChildAgentId !== null ? this.effectiveHostId : this.directParentHostId,
+            crewAgentId: this.effectiveChildAgentId !== null ? this.effectiveChildAgentId : this.directParentAgentId
+          })
         }
         .width('100%')
         .layoutWeight(1)
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.None)
-        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      }
+
+      // Scoped pending Plan Review & Permission / Question Decision Dock for managed subagents
+      if (this.boundSession !== null && this.effectiveChildAgentId !== null) {
+        PlanReviewCard({
+          scopedSession: this.boundSession,
+          scopedHostId: this.tab.hostId.trim(),
+          scopedAgentId: this.effectiveChildAgentId,
+          scopedCwd: this.effectiveScopedCwd
+        })
+        StickyDecisionDock({
+          scopedSession: this.boundSession,
+          scopedHostId: this.tab.hostId.trim(),
+          scopedAgentId: this.effectiveChildAgentId,
+          scopedCwd: this.effectiveScopedCwd
+        })
+      } else if (this.parentFallbackSession !== null) {
+        // Desktop parity: active provider-native subagents surface their direct parent's pending gates.
+        PlanReviewCard({
+          scopedSession: this.parentFallbackSession,
+          scopedHostId: this.directParentHostId,
+          scopedAgentId: this.directParentAgentId,
+          scopedCwd: this.effectiveScopedCwd
+        })
+        StickyDecisionDock({
+          scopedSession: this.parentFallbackSession,
+          scopedHostId: this.directParentHostId,
+          scopedAgentId: this.directParentAgentId,
+          scopedCwd: this.effectiveScopedCwd
+        })
       }
 
       if (this.effectiveChildAgentId !== null) {
@@ -676,6 +904,7 @@ export struct OrbitScopedSubagentTabView {
         .padding({
           left: OrbitTokens.SPACE_MD,
           right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
           bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
       }
@@ -688,9 +917,8 @@ export struct OrbitScopedSubagentTabView {
 
 /**
  * Sibling Peer inspector tab (`kind === 'peer'`).
- * Strictly isolated by target identity (`scopeKey`, `tabId`, `hostId`, `agentId`):
- * - Clears draft & rebinds session cleanly on switch (P1-1).
- * - Subscribes once and observes `boundSession.commitRevision` (P1-4).
+ * Strictly isolated by target identity (`scopeKey`, `tabId`, `hostId`, `agentId`) and directly
+ * reuses `StageScopedRowsList` + `StageRowItemView` for 100% main-Stage parity (matching Desktop `AgentStagePane`).
  */
 @ComponentV2
 export struct OrbitScopedPeerTabView {
@@ -700,13 +928,27 @@ export struct OrbitScopedPeerTabView {
 
   @Local private boundSession: OrbitStageSession | null = null;
   @Local private draftMsg: string = '';
+  @Local private currentTargetKey: string = '';
 
   private loadSeq: number = 0;
   private lastTargetKey: string = '';
+  private pinnedSessionKey: string = '';
   @Local private store: OrbitHarmonyStore = orbitRuntime();
+  @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
 
   aboutToAppear(): void {
     this.rebindPeer();
+  }
+
+  aboutToDisappear(): void {
+    this.unpinPeerSession();
+  }
+
+  private unpinPeerSession(): void {
+    if (this.pinnedSessionKey.length > 0) {
+      this.store.stageStore.unpinSession(this.pinnedSessionKey);
+      this.pinnedSessionKey = '';
+    }
   }
 
   @Monitor('tab', 'scopeKey')
@@ -717,8 +959,36 @@ export struct OrbitScopedPeerTabView {
     }
   }
 
+  @Computed
+  get boundSessionCommitKey(): string {
+    if (this.boundSession === null) {
+      return '';
+    }
+    return `${this.boundSession.key}:${this.boundSession.commitRevision}`;
+  }
+
+  @Monitor('fleetStore.hostDetailRevision', 'boundSessionCommitKey')
+  onPeerStateChanged(_mon: IMonitor): void {
+    if (this.boundSession !== null) {
+      syncManagedSessionActiveTurn(this.boundSession, this.peerAgentCard);
+    }
+  }
+
   private computeTargetKey(): string {
     return encodeSidePanelKeyTuple(['peer', this.scopeKey, this.tab.tabId, this.tab.hostId, this.tab.agentId ?? '']);
+  }
+
+  private get peerAgentCard(): AgentCardDto | null {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return null;
+    }
+    const host = this.tab.hostId.trim();
+    const agent = this.tab.agentId !== null ? this.tab.agentId.trim() : '';
+    if (host.length === 0 || agent.length === 0) {
+      return null;
+    }
+    return this.store.findAgentCardOnHost(host, agent) ?? this.boundSession?.agent ?? null;
   }
 
   private get effectiveScopedCwd(): string {
@@ -732,13 +1002,9 @@ export struct OrbitScopedPeerTabView {
         return sessCwd;
       }
     }
-    const host = this.tab.hostId.trim();
-    const agent = this.tab.agentId !== null ? this.tab.agentId.trim() : '';
-    if (host.length > 0 && agent.length > 0) {
-      const card = this.store.findAgentCardOnHost(host, agent);
-      if (card !== null && nonBlankPath(card.cwd).length > 0) {
-        return nonBlankPath(card.cwd);
-      }
+    const card = this.peerAgentCard;
+    if (card !== null && nonBlankPath(card.cwd).length > 0) {
+      return nonBlankPath(card.cwd);
     }
     return '';
   }
@@ -746,7 +1012,10 @@ export struct OrbitScopedPeerTabView {
   private rebindPeer(): void {
     // Increment generation FIRST and clear stale draft & session before early return (P1-1).
     this.loadSeq += 1;
-    this.lastTargetKey = this.computeTargetKey();
+    this.unpinPeerSession();
+    const nextTargetKey = this.computeTargetKey();
+    this.lastTargetKey = nextTargetKey;
+    this.currentTargetKey = nextTargetKey;
     this.draftMsg = '';
     this.boundSession = null;
 
@@ -755,19 +1024,32 @@ export struct OrbitScopedPeerTabView {
     if (host.length === 0 || agent.length === 0) {
       return;
     }
-    this.boundSession = this.store.bindScopedManagedSession(host, agent);
+    const bound = this.store.bindScopedManagedSession(host, agent);
+    this.boundSession = bound;
+    if (bound !== null) {
+      this.pinnedSessionKey = bound.key;
+      this.store.stageStore.pinSession(bound.key);
+    }
+    syncManagedSessionActiveTurn(this.boundSession, this.peerAgentCard);
   }
 
   @Computed
-  get displayedEventCount(): number {
+  get hasPeerRows(): boolean {
     if (this.boundSession === null) {
-      return 0;
+      return false;
     }
-    const _commit = this.boundSession.commitRevision;
-    if (_commit < 0) {
-      return 0;
+    const _rev = this.boundSession.commitRevision;
+    return _rev >= 0 && this.boundSession.stageRows.length > 0;
+  }
+
+  @Computed
+  get isPeerRunning(): boolean {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return false;
     }
-    return countSessionRenderedItems(this.boundSession);
+    const card = this.peerAgentCard;
+    return card !== null && mapAgentCardToListStatus(card) === 'running';
   }
 
   private sendToPeer(): void {
@@ -784,7 +1066,7 @@ export struct OrbitScopedPeerTabView {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_SM }) {
+    Column({ space: 0 }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           if (!this.compactSheetMode) {
@@ -814,10 +1096,16 @@ export struct OrbitScopedPeerTabView {
         }
       }
       .width('100%')
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .border({ width: { bottom: OrbitTokens.HAIRLINE }, color: this.store.palette.hairline })
       .alignItems(VerticalAlign.Center)
 
-      if (this.displayedEventCount === 0 || this.boundSession === null) {
+      if (!this.hasPeerRows || this.boundSession === null) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
           Text($r('app.string.peer_empty_messages'))
@@ -828,12 +1116,33 @@ export struct OrbitScopedPeerTabView {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Center)
       } else {
-        OrbitScopedStageTurnList({
-          session: this.boundSession,
-          renderMarkdown: true,
-          hostId: this.tab.hostId,
-          agentId: this.tab.agentId ?? '',
-          cwd: this.effectiveScopedCwd
+        Column() {
+          StageScopedRowsList({
+            session: this.boundSession,
+            scopeKey: this.currentTargetKey,
+            hostId: this.tab.hostId.trim(),
+            agentId: this.tab.agentId !== null ? this.tab.agentId.trim() : '',
+            cwd: this.effectiveScopedCwd,
+            isGenerating: this.isPeerRunning,
+            bottomInsetVp: OrbitTokens.SPACE_MD
+          })
+        }
+        .width('100%')
+        .layoutWeight(1)
+      }
+
+      if (this.boundSession !== null && this.tab.agentId !== null && this.tab.agentId.trim().length > 0) {
+        PlanReviewCard({
+          scopedSession: this.boundSession,
+          scopedHostId: this.tab.hostId.trim(),
+          scopedAgentId: this.tab.agentId.trim(),
+          scopedCwd: this.effectiveScopedCwd
+        })
+        StickyDecisionDock({
+          scopedSession: this.boundSession,
+          scopedHostId: this.tab.hostId.trim(),
+          scopedAgentId: this.tab.agentId.trim(),
+          scopedCwd: this.effectiveScopedCwd
         })
       }
 
@@ -876,6 +1185,7 @@ export struct OrbitScopedPeerTabView {
       .padding({
         left: OrbitTokens.SPACE_MD,
         right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_XS,
         bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
       })
     }

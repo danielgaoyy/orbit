@@ -47,16 +47,7 @@ import {
   resolveActiveTurnKeyFromState
 } from './StageFoldLogic';
 import {
-  StageAgentMessageRow,
-  StageMarkdownCodeRow,
-  StageMarkdownMediaRow,
-  StageMarkdownPlainRow,
-  StageMarkdownRichRow,
-  StageMarkdownTableRow,
-  StageNoticeDividerRow,
-  StagePromptRow,
-  StageStepGroupRow,
-  StageTurnMetaRow
+  StageRowItemView
 } from './StageRowViews';
 
 class OlderAnchorFrameCallback extends FrameCallback {
@@ -82,6 +73,7 @@ interface StageActivityWaveSummary {
 @ComponentV2
 export struct StreamStage {
   @Param bottomDockInsetVp: number = 0;
+  @Event onScrolledFromTopChange: (scrolled: boolean) => void = (_scrolled: boolean): void => {};
 
   @Local private showJumpToLatestBtn: boolean = false;
   @Local private showLoadOlderBar: boolean = false;
@@ -93,6 +85,7 @@ export struct StreamStage {
   private firstVisibleIndex: number = 0;
   private lastVisibleIndex: number = 0;
   private atBottomEdge: boolean = true;
+  private lastReportedScrolledFromTop: boolean = false;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
@@ -126,6 +119,10 @@ export struct StreamStage {
   aboutToDisappear(): void {
     this.waveShimmerRunning = false;
     this.clearPendingOlderAnchor();
+    if (this.lastReportedScrolledFromTop) {
+      this.lastReportedScrolledFromTop = false;
+      this.onScrolledFromTopChange(false);
+    }
     if (this.initialBottomTimerId !== -1) {
       clearTimeout(this.initialBottomTimerId);
       this.initialBottomTimerId = -1;
@@ -162,6 +159,29 @@ export struct StreamStage {
       return false;
     }
     return this.store.canForkCurrentSessionInWorktree();
+  }
+
+  private syncScrolledFromTopState(): void {
+    const rowCount = this.store.stageRows.length;
+    let scrolled = false;
+    if (rowCount > 0 && !this.isDraftSession()) {
+      if (this.firstVisibleIndex > 0) {
+        scrolled = true;
+      } else {
+        try {
+          const offset = this.listScroller.currentOffset();
+          if (offset !== undefined && Number.isFinite(offset.yOffset) && offset.yOffset > 4) {
+            scrolled = true;
+          }
+        } catch (_err) {
+          scrolled = false;
+        }
+      }
+    }
+    if (scrolled !== this.lastReportedScrolledFromTop) {
+      this.lastReportedScrolledFromTop = scrolled;
+      this.onScrolledFromTopChange(scrolled);
+    }
   }
 
   private syncJumpToLatestVisibility(): void {
@@ -993,9 +1013,21 @@ export struct StreamStage {
     this.firstVisibleIndex = 0;
     this.lastVisibleIndex = this.lastListItemIndex();
     this.atBottomEdge = true;
+    if (this.lastReportedScrolledFromTop) {
+      this.lastReportedScrolledFromTop = false;
+      this.onScrolledFromTopChange(false);
+    }
     this.syncJumpToLatestVisibility();
     if (this.store.stageRows.length > 0) {
       this.scheduleInitialScrollToBottom();
+    }
+  }
+
+  @Monitor('store.isNewSessionDraft')
+  onDraftSessionStateChanged(_mon: IMonitor): void {
+    if (this.lastReportedScrolledFromTop) {
+      this.lastReportedScrolledFromTop = false;
+      this.onScrolledFromTopChange(false);
     }
   }
 
@@ -1022,67 +1054,6 @@ export struct StreamStage {
 
   private isDraftSession(): boolean {
     return this.store.isNewSessionDraft || this.store.selectedAgentId.length === 0;
-  }
-
-  private reconnectingPillTransition(): TransitionEffect {
-    if (this.shellStore.reducedMotion) {
-      return TransitionEffect.IDENTITY;
-    }
-    return TransitionEffect.asymmetric(
-      TransitionEffect.OPACITY
-        .animation({ duration: 160, curve: Curve.EaseOut })
-        .combine(
-          TransitionEffect.translate({ y: -8 })
-            .animation({ duration: 200, curve: curves.springMotion(0.32, 0.86) })
-        ),
-      TransitionEffect.OPACITY
-        .animation({ duration: 130, curve: Curve.EaseIn })
-        .combine(
-          TransitionEffect.translate({ y: -6 })
-            .animation({ duration: 140, curve: Curve.EaseIn })
-        )
-    );
-  }
-
-  /**
-   * Floating neutral reconnecting pill overlaid above the conversation stream
-   * (zero layout shift, zero red alert styling, single loading spinner + concise title).
-   */
-  @Builder
-  private renderReconnectingPill(host: HostCardDto) {
-    Row({ space: OrbitTokens.SPACE_SM }) {
-      OrbitSpinner({
-        spinnerSize: 13,
-        tone: 'muted'
-      })
-      Text($r('app.string.stage_reconnecting_banner'))
-        .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-    .padding({
-      left: OrbitTokens.SPACE_MD,
-      right: OrbitTokens.SPACE_MD,
-      top: OrbitTokens.SPACE_XS,
-      bottom: OrbitTokens.SPACE_XS
-    })
-    .borderRadius(999)
-    .attributeModifier(
-      orbitSurface(
-        this.store.palette.listCard,
-        this.store.palette.borderDefault,
-        OrbitTokens.HAIRLINE,
-        this.store.palette.isDark
-          ? { radius: 10, color: '#38000000', offsetX: 0, offsetY: 2 }
-          : { radius: 8, color: '#1214161D', offsetX: 0, offsetY: 2 }
-      )
-    )
-    .alignItems(VerticalAlign.Center)
-    .onClick(() => {
-      this.store.reconnectHost(host.host_id);
-      this.store.triggerHaptic('selection');
-    })
   }
 
   @Builder
@@ -1669,30 +1640,15 @@ export struct StreamStage {
                   this.store.stageRowsDataSource,
                   (row: OrbitStageRow) => {
                     ListItem() {
-                      if (row.kind === 'user_prompt') {
-                        StagePromptRow({ row: row })
-                      } else if (row.kind === 'agent_msg') {
-                        StageAgentMessageRow({ row: row })
-                      } else if (row.kind === 'step_group') {
-                        StageStepGroupRow({ row: row })
-                      } else if (row.kind === 'md_rich') {
-                        StageMarkdownRichRow({ row: row })
-                      } else if (row.kind === 'md_code') {
-                        StageMarkdownCodeRow({ row: row })
-                      } else if (row.kind === 'md_table') {
-                        StageMarkdownTableRow({ row: row })
-                      } else if (row.kind === 'md_media') {
-                        StageMarkdownMediaRow({ row: row })
-                      } else if (row.kind === 'notice_divider') {
-                        StageNoticeDividerRow({ row: row })
-                      } else if (row.kind === 'turn_meta') {
-                        StageTurnMetaRow({
-                          row: row,
-                          canForkWorktree: this.canForkWorktreeSession
-                        })
-                      } else {
-                        StageMarkdownPlainRow({ row: row })
-                      }
+                      StageRowItemView({
+                        row: row,
+                        hostId: this.store.selectedHostId,
+                        agentId: this.store.selectedAgentId,
+                        cwd: this.store.activeCwd,
+                        allowRewind: true,
+                        allowFork: true,
+                        canForkWorktree: this.canForkWorktreeSession
+                      })
                     }
                     .backgroundColor(this.store.palette.canvas)
                   },
@@ -1782,6 +1738,7 @@ export struct StreamStage {
                 if (this.firstVisibleIndex === 0 || this.showLoadOlderBar) {
                   this.syncLoadOlderBarVisibility();
                 }
+                this.syncScrolledFromTopState();
               })
               .onScrollStop(() => {
                 this.isUserDraggingList = false;
@@ -1818,6 +1775,7 @@ export struct StreamStage {
                 }
                 this.syncJumpToLatestVisibility();
                 this.syncLoadOlderBarVisibility();
+                this.syncScrolledFromTopState();
                 if (this.store.stageLoadingOlder) {
                   this.refreshPendingOlderAnchorWhileLoading();
                 } else if (this.olderLoadArmedByUserDrag) {
@@ -1853,23 +1811,13 @@ export struct StreamStage {
             .zIndex(1)
         }
 
-        if (this.activeHostCard !== null && !this.isHostOnline(this.activeHostCard)) {
-          Column() {
-            this.renderReconnectingPill(this.activeHostCard)
-          }
-          .align(Alignment.Top)
-          .position({ x: 0, y: 0 })
-          .width('100%')
-          .padding({ top: OrbitTokens.SPACE_SM, left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-          .alignItems(HorizontalAlign.Center)
-          .hitTestBehavior(HitTestMode.Transparent)
-          .transition(this.reconnectingPillTransition())
-          .zIndex(2)
-        } else if (this.showLoadOlderBar && this.store.stageHasOlderHistory) {
+        if (this.showLoadOlderBar && this.store.stageHasOlderHistory) {
           // Top "Load earlier history" overlay sits inside `List.contentStartOffset(48)` instead
           // of occupying List index 0, so `Repeat` begins at index 0 and ArkUI
           // `maintainVisibleContentPosition(true)` + post-layout anchoring keep visible rows
           // completely motionless while older turns prepend above.
+          // Offline / reconnecting state is now surfaced cleanly in AdaptiveWorkspace Header Line 2
+          // without blocking Load Earlier History.
           Row() {
             if (this.store.stageLoadingOlder) {
               OrbitSpinner({

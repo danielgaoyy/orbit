@@ -1,44 +1,76 @@
-import { TimelineItemDto } from '../../model/OrbitTypes';
+import { resolveScopedCwd } from '../../model/OrbitTypes';
+import { mapAgentCardToListStatus } from '../../model/OrbitAgentDisplayModel';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { orbitRuntime } from '../../model/OrbitRuntime';
+import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
+import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
 import {
-  ORBIT_COLOR,
-  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
-  orbitTextBody,
-  orbitTextMeta,
-  orbitTextMono,
-  orbitTextSubhead
+  orbitTextBody
 } from '../../theme/OrbitTokens';
 import { OrbitIcon, OrbitSheetHeader } from '../common/OrbitCommonControls';
-import { RichMarkdownView } from '../stage/RichMarkdownView';
+import { StageScopedRowsList } from '../stage/StageRowViews';
 
+/**
+ * Legacy modal sheet wrapper aligned with `OrbitScopedSubagentTabView` so even standalone sheet
+ * callers render the exact same `StageScopedRowsList` / `StageRowItemView` conversation stream
+ * as `StreamStage` (zero duplicated raw event card layout).
+ */
 @ComponentV2
 export struct SubagentTimelineSheet {
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
+  @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
+  @Local private boundSession: OrbitStageSession | null = null;
+  private pinnedSessionKey: string = '';
 
-  private itemKey(item: TimelineItemDto, idx: number): string {
-    return `${item.item_type}_${item.seq}_${item.call_id ?? item.item_id ?? idx}`;
+  aboutToAppear(): void {
+    this.rebindSession();
   }
 
-  private itemSummary(item: TimelineItemDto): string {
-    if ((item.text ?? '').trim().length > 0) {
-      return (item.text ?? '').trim();
+  aboutToDisappear(): void {
+    this.unpinCurrentSession();
+  }
+
+  @Monitor('store.inspectedSubagentId', 'fleetStore.selectedHostId')
+  onInspectedTargetChanged(_mon: IMonitor): void {
+    this.rebindSession();
+  }
+
+  private unpinCurrentSession(): void {
+    if (this.pinnedSessionKey.length > 0) {
+      this.store.stageStore.unpinSession(this.pinnedSessionKey);
+      this.pinnedSessionKey = '';
     }
-    if ((item.summary_title ?? '').trim().length > 0) {
-      return (item.summary_title ?? '').trim();
+  }
+
+  private rebindSession(): void {
+    this.unpinCurrentSession();
+    const hostId = this.fleetStore.selectedHostId.trim();
+    const agentId = this.store.inspectedSubagentId.trim();
+    if (hostId.length === 0 || agentId.length === 0) {
+      this.boundSession = null;
+      return;
     }
-    if (item.detail !== undefined) {
-      if ((item.detail.command ?? '').trim().length > 0) {
-        return `$ ${(item.detail.command ?? '').trim()}`;
-      }
-      if ((item.detail.path ?? '').trim().length > 0) {
-        return (item.detail.path ?? '').trim();
-      }
-      if ((item.detail.tool_name ?? '').trim().length > 0) {
-        return (item.detail.tool_name ?? '').trim();
-      }
+    const session = this.store.bindScopedManagedSession(hostId, agentId);
+    this.boundSession = session;
+    if (session !== null) {
+      this.pinnedSessionKey = session.key;
+      this.store.stageStore.pinSession(session.key);
     }
-    return item.item_type;
+  }
+
+  @Computed
+  get isSubagentGenerating(): boolean {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return false;
+    }
+    const hostId = this.fleetStore.selectedHostId.trim();
+    const agentId = this.store.inspectedSubagentId.trim();
+    const card = (hostId.length > 0 && agentId.length > 0)
+      ? (this.store.findAgentCardOnHost(hostId, agentId) ?? this.boundSession?.agent ?? null)
+      : null;
+    return card !== null && mapAgentCardToListStatus(card) === 'running';
   }
 
   build() {
@@ -46,16 +78,14 @@ export struct SubagentTimelineSheet {
       OrbitSheetHeader({
         title: this.store.inspectedSubagentTitle.length > 0
           ? this.store.inspectedSubagentTitle
-          : 'Subagent',
-        subtitle: this.store.inspectedSubagentId.length > 0
-          ? `${this.store.inspectedSubagentItems.length} events · ${this.store.inspectedSubagentId}`
-          : '',
+          : $r('app.string.subagent_default_role'),
+        subtitle: this.store.inspectedSubagentId,
         onClose: () => {
           this.store.showSubagentSheet = false;
         }
       })
 
-      if (this.store.inspectedSubagentItems.length === 0) {
+      if (this.boundSession === null || this.boundSession.stageRows.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
           OrbitIcon({
@@ -63,7 +93,7 @@ export struct SubagentTimelineSheet {
             iconSize: 26,
             iconColor: this.store.palette.fgMuted
           })
-          Text('No subagent timeline events loaded yet.')
+          Text($r('app.string.subagent_empty_events'))
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
           Blank()
         }
@@ -71,58 +101,24 @@ export struct SubagentTimelineSheet {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Center)
       } else {
-        List({ space: OrbitTokens.SPACE_SM }) {
-          Repeat<TimelineItemDto>(this.store.inspectedSubagentItems)
-            .each((ri: RepeatItem<TimelineItemDto>) => {
-              ListItem() {
-                Column({ space: OrbitTokens.SPACE_XS }) {
-                  Row({ space: OrbitTokens.SPACE_XS }) {
-                    Text(ri.item.item_type.replace(/_/g, ' '))
-                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-                    Blank()
-                    Text(`#${ri.item.seq}`)
-                      .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
-                  }
-                  .width('100%')
-
-                  if (ri.item.item_type === 'assistant_message') {
-                    RichMarkdownView({
-                      blocks: ri.item.blocks ?? [],
-                      fallbackText: ri.item.text ?? ''
-                    })
-                  } else {
-                    Text(this.itemSummary(ri.item))
-                      .attributeModifier(
-                        ri.item.item_type === 'tool_call'
-                          ? orbitTextMono(ORBIT_COLOR.fgPrimary)
-                          : orbitTextBody(ORBIT_COLOR.fgPrimary)
-                      )
-                      .width('100%')
-                      .copyOption(CopyOptions.LocalDevice)
-                  }
-                }
-                .width('100%')
-                .padding(OrbitTokens.SPACE_MD)
-                .borderRadius(OrbitTokens.RADIUS_MD)
-                .backgroundColor(ORBIT_COLOR.listCard)
-                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-              }
-            })
-            .key((item: TimelineItemDto, idx: number): string => this.itemKey(item, idx))
-            .virtualScroll({ totalCount: this.store.inspectedSubagentItems.length })
+        Column() {
+          StageScopedRowsList({
+            session: this.boundSession,
+            scopeKey: `sheet:${this.fleetStore.selectedHostId}:${this.store.inspectedSubagentId}`,
+            hostId: this.fleetStore.selectedHostId.trim(),
+            agentId: this.store.inspectedSubagentId.trim(),
+            cwd: resolveScopedCwd(
+              this.fleetStore.selectedHostId,
+              this.boundSession.agent?.cwd,
+              this.fleetStore.selectedHostId,
+              this.store.activeCwd
+            ),
+            isGenerating: this.isSubagentGenerating,
+            bottomInsetVp: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
+          })
         }
-        .cachedCount(6)
         .width('100%')
         .layoutWeight(1)
-        .padding({
-          left: OrbitTokens.SPACE_LG,
-          right: OrbitTokens.SPACE_LG,
-          top: OrbitTokens.SPACE_SM,
-          bottom: OrbitTokens.SPACE_LG + this.store.safeBottomVp
-        })
-        .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.None)
-        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')

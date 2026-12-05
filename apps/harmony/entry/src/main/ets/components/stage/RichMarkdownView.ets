@@ -4,7 +4,7 @@ import {
   HighlightedLineDto,
   InlineSpanDto,
   RichBlockDto,
-  nonBlankPath
+  resolveScopedCwd
 } from '../../model/OrbitTypes';
 import {
   OrbitInlineSpanModel,
@@ -171,9 +171,7 @@ function openStageMarkdownLink(
   const effectiveHostId = hostIdOverride.trim().length > 0
     ? hostIdOverride.trim()
     : store.selectedHostId.trim();
-  const effectiveCwd = nonBlankPath(cwdOverride).length > 0
-    ? nonBlankPath(cwdOverride)
-    : nonBlankPath(store.activeCwd);
+  const effectiveCwd = resolveScopedCwd(effectiveHostId, cwdOverride, store.selectedHostId, store.activeCwd);
   if (target.kind === 'file') {
     const cachedFiles = store.getCachedWorkspaceFilesForScope(effectiveHostId, effectiveCwd);
     const resolvedPath = resolveStageFileLinkPath(

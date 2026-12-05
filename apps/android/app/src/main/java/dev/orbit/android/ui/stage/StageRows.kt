@@ -3,12 +3,15 @@ package dev.orbit.android.ui.stage
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.isForegroundRunning
+import dev.orbit.android.store.isSessionInFlight
 import dev.orbit.android.ui.theme.OrbitSpacing
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
 import uniffi.orbit_ffi_uniffi.FfiDiagramKind
+import uniffi.orbit_ffi_uniffi.FfiProviderSubagentStatus
 import uniffi.orbit_ffi_uniffi.FfiRichBlock
 import uniffi.orbit_ffi_uniffi.FfiStageTurn
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
@@ -1216,4 +1219,220 @@ fun projectTurnsToStageRows(
             }
         }
     }
+}
+
+/**
+ * Returns true if any projected turn contains substantive conversation rows beyond a bare synthetic
+ * fallback prompt (mirrors Desktop `SubagentTab`'s `hasTurnContent` helper).
+ */
+fun hasProviderSubagentTurnContent(turns: List<FfiStageTurn>): Boolean = turns.any { turn ->
+    turn.liveSegments.isNotEmpty() ||
+        turn.foldedSteps.isNotEmpty() ||
+        turn.terminalReply != null ||
+        turn.agentMessage != null ||
+        turn.notices.isNotEmpty() ||
+        turn.compactions.isNotEmpty() ||
+        turn.turnDiffs.isNotEmpty()
+}
+
+/**
+ * Mirrors Desktop `SubagentTab`'s `projectedPromptOnly` guard:
+ * returns true when `providerSubagentTurns` only contains a single synthetic fallback prompt
+ * (`seq == 0uL`, `messageId == "sub_prompt_<providerSubagentId>"`) and no work or reply rows.
+ */
+fun isProjectedProviderSubagentPromptOnly(
+    turns: List<FfiStageTurn>,
+    providerSubagentId: String,
+): Boolean {
+    if (turns.size != 1 || hasProviderSubagentTurnContent(turns)) {
+        return false
+    }
+    val prompt = turns[0].userPrompt as? FfiTimelineItem.UserPrompt ?: return false
+    return prompt.seq == 0uL && prompt.messageId == "sub_prompt_$providerSubagentId"
+}
+
+/**
+ * Matches `orbit-client-core` placeholder provider-name filter so passing an explicit
+ * `fallbackPrompt` never bypasses Rust Core's subtitle filtering.
+ */
+fun sanitizedProviderFallbackPrompt(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return when (trimmed.lowercase()) {
+        "antigravity", "codex", "claude", "claude code", "opencode", "gemini", "gemini cli", "pi" -> null
+        else -> trimmed
+    }
+}
+
+@Immutable
+data class ScopedChildSubagent(
+    val hostId: String,
+    val agent: FfiAgentCard,
+)
+
+@Immutable
+data class ResolvedSessionSubagent(
+    val id: String,
+    val hostId: String,
+    val parentHostId: String,
+    val parentAgentId: String,
+    val childAgentId: String?,
+    val providerSubagentId: String?,
+    val role: String,
+    val promptPreview: String,
+    val status: FfiToolStatus,
+    val avatarSlug: String?,
+    val isAwaitingPermission: Boolean,
+)
+
+/**
+ * Collects all non-archived managed child subagents for `(parentHostId, parentAgentId)` across
+ * BOTH `ui.hostDetail` and every cached remote host in `ui.hostDetailsByHostId` (cross-host safe).
+ */
+fun resolveManagedChildSubagents(
+    ui: OrbitUiState,
+    parentHostId: String,
+    parentAgentId: String,
+): List<ScopedChildSubagent> {
+    val cleanParentHost = parentHostId.trim()
+    val cleanParentAgent = parentAgentId.trim()
+    if (cleanParentHost.isEmpty() || cleanParentAgent.isEmpty()) return emptyList()
+
+    val seenKeys = LinkedHashSet<String>()
+    val result = ArrayList<ScopedChildSubagent>()
+    val details = buildList {
+        ui.hostDetail?.let { add(it) }
+        ui.hostDetailsByHostId.values.forEach { d ->
+            if (d.host.hostId != ui.hostDetail?.host?.hostId) {
+                add(d)
+            }
+        }
+    }
+    for (detail in details) {
+        val childHostId = detail.host.hostId
+        for (agent in detail.agents) {
+            if (agent.agentId == cleanParentAgent && childHostId == cleanParentHost) continue
+            if (agent.archivedAtRfc3339 != null) continue
+            val declaredParentHost = agent.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: childHostId
+            if (agent.parentAgentId == cleanParentAgent && declaredParentHost == cleanParentHost) {
+                val key = "$childHostId::${agent.agentId}"
+                if (seenKeys.add(key)) {
+                    result.add(ScopedChildSubagent(hostId = childHostId, agent = agent))
+                }
+            }
+        }
+    }
+    return result
+}
+
+/**
+ * Unified session subagent list merging:
+ * 1. `ui.agentStage?.insights?.subagents` (preserving cross-host `hostId`/`parentHostId`/`parentAgentId`),
+ * 2. Live cross-host & same-host managed children from `ui.hostDetail` + `ui.hostDetailsByHostId`,
+ * 3. Live `providerSubagents[parentAgentId]` descriptors on the parent host not yet in insights.
+ */
+fun resolveSessionSubagents(ui: OrbitUiState): List<ResolvedSessionSubagent> {
+    val parentHostId = ui.selectedHostId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+    val parentAgentId = ui.selectedAgentId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+    if (ui.isNewSessionMode) return emptyList()
+
+    val managedChildren = resolveManagedChildSubagents(ui, parentHostId, parentAgentId)
+    val managedByKey = managedChildren.associateBy { "${it.hostId}::${it.agent.agentId}" }
+    val managedById = managedChildren.associateBy { it.agent.agentId }
+    val seenManaged = HashSet<String>()
+    val seenProvider = HashSet<String>()
+    val out = ArrayList<ResolvedSessionSubagent>()
+
+    ui.agentStage?.insights?.subagents.orEmpty().forEach { entry ->
+        val childId = entry.childAgentId?.trim()?.takeIf { it.isNotEmpty() }
+        val provId = entry.providerSubagentId?.trim()?.takeIf { it.isNotEmpty() }
+        val rawEntryHost = entry.hostId?.trim()?.takeIf { it.isNotEmpty() }
+        val fallbackManaged = if (rawEntryHost == null && childId != null) managedById[childId] else null
+        val entryHost = rawEntryHost ?: fallbackManaged?.hostId ?: parentHostId
+        val entryParentHost = entry.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: parentHostId
+        val entryParentAgent = entry.parentAgentId?.trim()?.takeIf { it.isNotEmpty() } ?: parentAgentId
+        val liveManaged = childId?.let { managedByKey["$entryHost::$it"] } ?: fallbackManaged
+        if (childId != null) {
+            seenManaged.add("$entryHost::$childId")
+        }
+        if (provId != null) {
+            seenProvider.add("$entryParentHost::$entryParentAgent::$provId")
+        }
+        val effectiveStatus = when {
+            liveManaged?.agent?.archivedAtRfc3339 != null -> FfiToolStatus.COMPLETED
+            liveManaged?.agent?.isForegroundRunning() == true -> FfiToolStatus.RUNNING
+            else -> entry.status
+        }
+        out.add(
+            ResolvedSessionSubagent(
+                id = entry.id.ifBlank { childId ?: provId ?: "" },
+                hostId = entryHost,
+                parentHostId = entryParentHost,
+                parentAgentId = entryParentAgent,
+                childAgentId = childId,
+                providerSubagentId = provId,
+                role = entry.role.ifBlank { liveManaged?.agent?.title.orEmpty() },
+                promptPreview = entry.promptPreview,
+                status = effectiveStatus,
+                avatarSlug = entry.avatarSlug,
+                isAwaitingPermission = liveManaged?.agent?.isAwaitingPermission == true,
+            )
+        )
+    }
+
+    for (child in managedChildren) {
+        val key = "${child.hostId}::${child.agent.agentId}"
+        if (!seenManaged.add(key)) continue
+        val status = when {
+            child.agent.archivedAtRfc3339 != null -> FfiToolStatus.COMPLETED
+            child.agent.isSessionInFlight() -> FfiToolStatus.RUNNING
+            else -> FfiToolStatus.COMPLETED
+        }
+        out.add(
+            ResolvedSessionSubagent(
+                id = child.agent.agentId,
+                hostId = child.hostId,
+                parentHostId = child.agent.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: parentHostId,
+                parentAgentId = child.agent.parentAgentId?.trim()?.takeIf { it.isNotEmpty() } ?: parentAgentId,
+                childAgentId = child.agent.agentId,
+                providerSubagentId = null,
+                role = child.agent.title.ifBlank { child.agent.providerLabel },
+                promptPreview = child.agent.taskSummary.orEmpty(),
+                status = status,
+                avatarSlug = null,
+                isAwaitingPermission = child.agent.isAwaitingPermission,
+            )
+        )
+    }
+
+    val parentDetail = ui.detailForHost(parentHostId)
+    val parentInFlight = ui.activeAgent?.isSessionInFlight() == true ||
+        parentDetail?.agents?.firstOrNull { it.agentId == parentAgentId }?.isSessionInFlight() == true
+    parentDetail?.providerSubagents?.get(parentAgentId).orEmpty().forEach { desc ->
+        val provKey = "$parentHostId::$parentAgentId::${desc.subagentId}"
+        if (!seenProvider.add(provKey)) return@forEach
+        val status = when (desc.status) {
+            FfiProviderSubagentStatus.RUNNING ->
+                if (parentInFlight) FfiToolStatus.RUNNING else FfiToolStatus.COMPLETED
+            FfiProviderSubagentStatus.COMPLETED -> FfiToolStatus.COMPLETED
+            FfiProviderSubagentStatus.FAILED -> FfiToolStatus.FAILED
+            FfiProviderSubagentStatus.CANCELED -> FfiToolStatus.DENIED
+        }
+        out.add(
+            ResolvedSessionSubagent(
+                id = desc.subagentId,
+                hostId = parentHostId,
+                parentHostId = parentHostId,
+                parentAgentId = desc.parentAgentId.ifBlank { parentAgentId },
+                childAgentId = null,
+                providerSubagentId = desc.subagentId,
+                role = desc.title.ifBlank { desc.subagentId },
+                promptPreview = sanitizedProviderFallbackPrompt(desc.subtitle).orEmpty(),
+                status = status,
+                avatarSlug = null,
+                isAwaitingPermission = false,
+            )
+        )
+    }
+
+    return out
 }

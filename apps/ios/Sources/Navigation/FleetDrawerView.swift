@@ -12,6 +12,7 @@ struct FleetDrawerView: View, Equatable {
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isSearchFocused: Bool
     @State private var isSortFilterPopoverPresented: Bool = false
     @State private var isAddWorkspaceHostPickerPresented: Bool = false
     @State private var confirmArchiveWorkspace: (hostId: String, workspace: FfiSidebarWorkspaceGroup, keepUnclassified: Bool)? = nil
@@ -62,6 +63,9 @@ struct FleetDrawerView: View, Equatable {
             drawerFooterBar
         }
         .background(drawerSurfaceBackground)
+        .onReceive(store.$isDrawerOpen.removeDuplicates()) { isOpen in
+            if isCompactOverlay && !isOpen && isSearchFocused { isSearchFocused = false }
+        }
         .confirmationDialog(
             confirmArchiveWorkspace?.keepUnclassified == true
                 ? OrbitL10n.fmt("Dissolve \"%@\"?", confirmArchiveWorkspace?.workspace.title ?? "")
@@ -432,6 +436,7 @@ struct FleetDrawerView: View, Equatable {
                     ),
                     prompt: Text("Search").foregroundColor(palette.fgMuted.opacity(0.65))
                 )
+                .focused($isSearchFocused)
                 .font(OrbitTypography.body(.regular))
                 .foregroundStyle(palette.fgPrimary)
                 .textInputAutocapitalization(.never)

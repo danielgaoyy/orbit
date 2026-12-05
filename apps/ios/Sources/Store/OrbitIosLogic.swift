@@ -22,6 +22,10 @@ public enum OrbitPathLogic {
         return result
     }
 
+    static func workspaceScopeKey(hostId: String, cwd: String) -> String {
+        "\(hostId)::\(normalizePath(cwd))"
+    }
+
     public static func areCanonicalPathsEqual(_ lhs: String, _ rhs: String) -> Bool {
         let a = normalizePath(lhs)
         let b = normalizePath(rhs)

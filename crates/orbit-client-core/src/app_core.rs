@@ -1825,7 +1825,9 @@ struct HostMemoryState {
     managed_skills: Vec<ManagedSkillRecord>,
     keep_awake_status: Option<KeepAwakeStatus>,
     workspace_scripts: HashMap<String, Vec<WorkspaceScriptInfo>>,
-    workspace_scripts_versions: HashMap<String, u64>,
+    next_workspace_scripts_ver: u64,
+    workspace_scripts_snapshot_versions: HashMap<String, u64>,
+    workspace_script_live_versions: HashMap<(String, String), u64>,
     pending_permissions: Vec<PendingPermissionSummary>,
     provider_subagents: HashMap<String, Vec<ProviderSubagentDescriptor>>,
     provider_subagent_timelines: HashMap<(String, String), Vec<ProviderSubagentEvent>>,
@@ -1840,11 +1842,17 @@ struct HostMemoryState {
 }
 
 impl HostMemoryState {
-    fn bump_workspace_scripts_version(&mut self, workspace_id: String) {
-        self.workspace_scripts_versions
-            .entry(workspace_id)
-            .and_modify(|version| *version = version.saturating_add(1))
-            .or_insert(1);
+    fn commit_workspace_scripts_snapshot(
+        &mut self,
+        workspace_id: String,
+        scripts: Vec<WorkspaceScriptInfo>,
+    ) {
+        self.next_workspace_scripts_ver = self.next_workspace_scripts_ver.saturating_add(1);
+        self.workspace_script_live_versions
+            .retain(|(id, _), _| id != &workspace_id);
+        self.workspace_scripts_snapshot_versions
+            .insert(workspace_id.clone(), self.next_workspace_scripts_ver);
+        self.workspace_scripts.insert(workspace_id, scripts);
     }
 
     fn new(profile: SavedHostProfile) -> Self {
@@ -2069,7 +2077,9 @@ impl HostMemoryState {
             managed_skills: Vec::new(),
             keep_awake_status: None,
             workspace_scripts: HashMap::new(),
-            workspace_scripts_versions: HashMap::new(),
+            next_workspace_scripts_ver: 0,
+            workspace_scripts_snapshot_versions: HashMap::new(),
+            workspace_script_live_versions: HashMap::new(),
             pending_permissions: Vec::new(),
             provider_subagents: HashMap::new(),
             provider_subagent_timelines: HashMap::new(),
@@ -8883,12 +8893,16 @@ impl OrbitAppCore {
                     scripts,
                     ..
                 } => {
-                    state.bump_workspace_scripts_version(workspace_id.clone());
-                    state.workspace_scripts.insert(workspace_id, scripts);
+                    state.commit_workspace_scripts_snapshot(workspace_id, scripts);
                     notify_host = true;
                 }
                 WireMessage::WorkspaceScriptUpdated { script } => {
-                    state.bump_workspace_scripts_version(script.workspace_id.clone());
+                    state.next_workspace_scripts_ver =
+                        state.next_workspace_scripts_ver.saturating_add(1);
+                    state.workspace_script_live_versions.insert(
+                        (script.workspace_id.clone(), script.name.clone()),
+                        state.next_workspace_scripts_ver,
+                    );
                     let list = state
                         .workspace_scripts
                         .entry(script.workspace_id.clone())
@@ -17804,15 +17818,13 @@ impl OrbitAppCore {
             .ok()
             .and_then(|hosts| {
                 hosts
-                    .get(host_id)?
-                    .workspace_scripts_versions
-                    .get(workspace_id)
-                    .copied()
+                    .get(host_id)
+                    .map(|state| state.next_workspace_scripts_ver)
             })
             .unwrap_or(0);
         let request_id = Uuid::new_v4();
         let requested_workspace_id = workspace_id.to_string();
-        let WireMessage::WorkspaceScriptsSnapshot { workspace_id, scripts, .. } = self
+        let WireMessage::WorkspaceScriptsSnapshot { workspace_id, mut scripts, .. } = self
             .correlated_host_rpc(
                 host_id,
                 request_id,
@@ -17828,22 +17840,42 @@ impl OrbitAppCore {
         if let Ok(mut hosts) = self.hosts.write()
             && let Some(state) = hosts.get_mut(host_id)
         {
-            let current_ver = state
-                .workspace_scripts_versions
+            let snapshot_ver = state
+                .workspace_scripts_snapshot_versions
                 .get(&workspace_id)
                 .copied()
                 .unwrap_or(0);
-            if current_ver != prev_ver {
+            if snapshot_ver > prev_ver {
                 return Ok(state
                     .workspace_scripts
                     .get(&workspace_id)
                     .cloned()
                     .unwrap_or(scripts));
             }
-            state.bump_workspace_scripts_version(workspace_id.clone());
-            state
+            // Live updates can create a partial list while the full snapshot is in flight.
+            for script in state
                 .workspace_scripts
-                .insert(workspace_id, scripts.clone());
+                .get(&workspace_id)
+                .into_iter()
+                .flatten()
+            {
+                let key = (workspace_id.clone(), script.name.clone());
+                if state
+                    .workspace_script_live_versions
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    > prev_ver
+                {
+                    if let Some(existing) = scripts.iter_mut().find(|item| item.name == script.name)
+                    {
+                        *existing = script.clone();
+                    } else {
+                        scripts.push(script.clone());
+                    }
+                }
+            }
+            state.commit_workspace_scripts_snapshot(workspace_id, scripts.clone());
         } else {
             return Ok(scripts);
         }
@@ -35826,56 +35858,65 @@ mod tests {
             ..stopped.clone()
         };
 
-        core.handle_inbound_wire(
-            HOST,
-            WireMessage::WorkspaceScriptsSnapshot {
-                request_id: Uuid::new_v4(),
-                workspace_id: WORKSPACE.into(),
-                scripts: vec![stopped.clone()],
-            },
-        );
-        assert_eq!(
-            core.hosts.read().expect("hosts")[HOST].workspace_scripts_versions[WORKSPACE],
-            1
-        );
-
-        let scripts = core.runtime.block_on(async {
-            let daemon = async {
-                let Some(crate::OutboundPayload::Wire(WireMessage::ListWorkspaceScripts {
-                    request_id,
-                    workspace_id,
-                })) = out.recv().await
-                else {
-                    panic!("expected list workspace scripts request");
+        let other = WorkspaceScriptInfo {
+            name: "worker".into(),
+            ..stopped.clone()
+        };
+        let reply = vec![stopped, other.clone()];
+        let expected = vec![running.clone(), other];
+        // The first exchange starts with an empty cache. The second verifies that a complete
+        // snapshot delivered by the inbound listener takes precedence over the RPC reply.
+        for (inbound, snapshot_version) in [
+            (WireMessage::WorkspaceScriptUpdated { script: running }, 2),
+            (
+                WireMessage::WorkspaceScriptsSnapshot {
+                    request_id: Uuid::new_v4(),
+                    workspace_id: WORKSPACE.into(),
+                    scripts: expected.clone(),
+                },
+                3,
+            ),
+        ] {
+            let scripts = core.runtime.block_on(async {
+                let daemon = async {
+                    let Some(crate::OutboundPayload::Wire(WireMessage::ListWorkspaceScripts {
+                        request_id,
+                        workspace_id,
+                    })) = out.recv().await
+                    else {
+                        panic!("expected list workspace scripts request");
+                    };
+                    assert_eq!(workspace_id, WORKSPACE);
+                    session.inject_test_wire(WireMessage::WorkspaceScriptsSnapshot {
+                        request_id,
+                        workspace_id,
+                        scripts: reply.clone(),
+                    });
+                    // Commit the inbound message before the join polls the RPC caller again.
+                    core.handle_inbound_wire(HOST, inbound);
+                    if snapshot_version == 2 {
+                        let hosts = core.hosts.read().expect("hosts");
+                        assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], expected[..1]);
+                    }
                 };
-                assert_eq!(workspace_id, WORKSPACE);
-                session.inject_test_wire(WireMessage::WorkspaceScriptsSnapshot {
-                    request_id,
-                    workspace_id,
-                    scripts: vec![stopped],
-                });
-                // The inbound listener advances the cache before the RPC caller resumes.
-                core.handle_inbound_wire(
-                    HOST,
-                    WireMessage::WorkspaceScriptUpdated {
-                        script: running.clone(),
-                    },
-                );
-            };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-                tokio::join!(
-                    core.list_workspace_scripts_confirmed(HOST, WORKSPACE),
-                    daemon
-                )
-            })
-            .await
-            .expect("correlated exchange");
-            result.expect("confirmed scripts")
-        });
-        assert_eq!(scripts.as_slice(), std::slice::from_ref(&running));
-        let hosts = core.hosts.read().expect("hosts");
-        assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], [running]);
-        assert_eq!(hosts[HOST].workspace_scripts_versions[WORKSPACE], 2);
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::join!(
+                        core.list_workspace_scripts_confirmed(HOST, WORKSPACE),
+                        daemon
+                    )
+                })
+                .await
+                .expect("correlated exchange");
+                result.expect("confirmed scripts")
+            });
+            assert_eq!(scripts, expected);
+            let hosts = core.hosts.read().expect("hosts");
+            assert_eq!(hosts[HOST].workspace_scripts[WORKSPACE], expected);
+            assert_eq!(
+                hosts[HOST].workspace_scripts_snapshot_versions[WORKSPACE],
+                snapshot_version
+            );
+        }
     }
 
     #[test]

@@ -50,7 +50,7 @@ struct WorkspaceFilesPanel: View {
     @State private var inventoryRevision: UInt64 = 0
     @State private var directoryCache: [DirectoryCacheKey: [ExplorerEntry]] = [:]
     @State private var hiddenFileCount = 0
-    @State private var scopedInventory: [String] = []
+    @State private var scopedInventory: (scopeKey: String, paths: [String])? = nil
     @State private var scopedPreviewPath: String?
 
     // Read-only file preview state (strictly scoped + auto-fresh via monotonic `openNonce`)
@@ -143,8 +143,15 @@ struct WorkspaceFilesPanel: View {
             && OrbitPathLogic.areCanonicalPathsEqual(effectiveCwd, store.activeCwd)
     }
 
+    private var workspaceScopeKey: String {
+        OrbitPathLogic.workspaceScopeKey(hostId: effectiveHostId, cwd: effectiveCwd)
+    }
+
     private var workspacePaths: [String] {
-        matchesStoreTarget ? store.workspaceFilesList : scopedInventory
+        if matchesStoreTarget {
+            return store.workspaceFilesScopeKey == workspaceScopeKey ? store.workspaceFilesList : []
+        }
+        return scopedInventory?.scopeKey == workspaceScopeKey ? scopedInventory?.paths ?? [] : []
     }
 
     private var activePreviewPath: String? {
@@ -195,6 +202,7 @@ struct WorkspaceFilesPanel: View {
     }
 
     private struct DirectoryCacheKey: Hashable {
+        let workspaceScopeKey: String
         let inventoryRevision: UInt64
         let directory: String
         let showHiddenFiles: Bool
@@ -202,6 +210,7 @@ struct WorkspaceFilesPanel: View {
 
     private var directoryCacheKey: DirectoryCacheKey {
         DirectoryCacheKey(
+            workspaceScopeKey: workspaceScopeKey,
             inventoryRevision: inventoryRevision,
             directory: currentDir,
             showHiddenFiles: showHiddenFiles
@@ -361,15 +370,15 @@ struct WorkspaceFilesPanel: View {
         .task(id: currentTargetIdentity(for: "")) {
             currentDir = ""
             searchQuery = ""
-            scopedInventory = []
+            scopedInventory = nil
             inventoryDidChange(workspacePaths)
             if let path = activePreviewPath, requestedTarget != currentTargetIdentity(for: path) {
                 triggerFreshOpen(path: path, preferSourceForLineTarget: activeFocusStartLine != nil)
             }
             if workspacePaths.isEmpty { await refreshExplorerInventory() }
         }
-        .onReceive(store.$workspaceFilesList.dropFirst()) { paths in
-            if matchesStoreTarget { inventoryDidChange(paths) }
+        .onChange(of: workspacePaths) { paths in
+            inventoryDidChange(paths)
         }
         .onChange(of: directoryCacheKey) { key in
             cacheDirectoryEntries(workspacePaths, key: key)
@@ -1149,8 +1158,7 @@ struct WorkspaceFilesPanel: View {
         guard !Task.isCancelled, store.isScopeCurrent(scope),
               target == currentTargetIdentity(for: ""), !matchesStoreTarget else { return }
         if case let .success(paths) = outcome {
-            scopedInventory = paths
-            inventoryDidChange(paths)
+            scopedInventory = (workspaceScopeKey, paths)
         }
         // The inventory fetch is queued. Read the same host/repo cache again as its reply arrives.
         for _ in 0..<8 {
@@ -1160,9 +1168,8 @@ struct WorkspaceFilesPanel: View {
             }
             guard !Task.isCancelled, store.isScopeCurrent(scope),
                   target == currentTargetIdentity(for: ""), !matchesStoreTarget else { return }
-            if case let .success(paths) = snapshot, paths != scopedInventory {
-                scopedInventory = paths
-                inventoryDidChange(paths)
+            if case let .success(paths) = snapshot, paths != scopedInventory?.paths {
+                scopedInventory = (workspaceScopeKey, paths)
                 return
             }
         }

@@ -30061,6 +30061,336 @@
           }
         }
       }
+    },
+    "Allow 3-way conflict markers (--3way)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow 3-way conflict markers (--3way)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许三方合并冲突标记（--3way）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3 ウェイマージの競合マーカーを許可（--3way）"
+          }
+        }
+      }
+    },
+    "Archived %d sessions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived %d sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档 %d 个会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 件のセッションをアーカイブしました"
+          }
+        }
+      }
+    },
+    "Cannot apply cleanly to target workspace. Resolve target blocker before handoff.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot apply cleanly to target workspace. Resolve target blocker before handoff."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法无冲突地应用到目标工作区。交接前请先解决目标工作区中的阻塞问题。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対象ワークスペースに競合なしで適用できません。引き継ぎの前に、対象側の問題を解消してください。"
+          }
+        }
+      }
+    },
+    "Enter a new display name.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a new display name."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入新的显示名称。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい表示名を入力してください。"
+          }
+        }
+      }
+    },
+    "No project directory is available on this host. Switch scope to Host or open a workspace first.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No project directory is available on this host. Switch scope to Host or open a workspace first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此主机上没有可用的项目目录。请将范围切换为「主机」，或先打开一个工作区。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このホストにプロジェクトディレクトリがありません。範囲を「ホスト」に切り替えるか、先にワークスペースを開いてください。"
+          }
+        }
+      }
+    },
+    "No transferable changes found for the selected options.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No transferable changes found for the selected options."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按当前选项未找到可移交的更改。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選択したオプションで引き継げる変更はありません。"
+          }
+        }
+      }
+    },
+    "Preview unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法预览"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューを利用できません"
+          }
+        }
+      }
+    },
+    "Ready to apply cleanly with automatic backup ref.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready to apply cleanly with automatic backup ref."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以无冲突地应用，并自动创建备份引用。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップ参照を自動で作成し、競合なしで適用できます。"
+          }
+        }
+      }
+    },
+    "Target Branch (optional)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target Branch (optional)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标分支（可选）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対象ブランチ（任意）"
+          }
+        }
+      }
+    },
+    "Target workspace has uncommitted changes; a safety backup ref will be recorded before applying.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target workspace has uncommitted changes; a safety backup ref will be recorded before applying."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标工作区有未提交的更改。应用前将创建备份引用。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対象ワークスペースに未コミットの変更があります。適用前にバックアップ参照を作成します。"
+          }
+        }
+      }
+    },
+    "Untracked file conflicts cannot be merged with --3way": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untracked file conflicts cannot be merged with --3way"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法使用 --3way 合并未跟踪文件的冲突"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未追跡ファイルの競合は --3way でマージできません"
+          }
+        }
+      }
+    },
+    "Write git conflict markers into conflicting tracked files instead of aborting.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Write git conflict markers into conflicting tracked files instead of aborting."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在发生冲突的已跟踪文件中写入 Git 冲突标记，并继续应用。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "処理を中止せず、競合した追跡済みファイルに Git の競合マーカーを書き込みます。"
+          }
+        }
+      }
+    },
+    "commit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "commit"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次提交"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "件のコミット"
+          }
+        }
+      }
+    },
+    "commits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "commits"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次提交"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "件のコミット"
+          }
+        }
+      }
+    },
+    "e.g. feat/handoff-branch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "e.g. feat/handoff-branch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "例如 feat/handoff-branch"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "例 feat/handoff-branch"
+          }
+        }
+      }
     }
   }
 }

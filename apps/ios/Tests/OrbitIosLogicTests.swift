@@ -1179,6 +1179,28 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkTrue(allocation.decisionBudget > 0 && allocation.decisionBudget <= 212)
     }
 
+    func testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements() throws {
+        let baseComposerHeight: CGFloat = 144
+        let viewportHeight: CGFloat = 700
+        let veilHeight: CGFloat = 36
+        for rowCount in [0, 1, 8, 3, 8, 0] {
+            let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
+                viewportHeight: viewportHeight, composerHeight: baseComposerHeight, veilHeight: veilHeight,
+                hasDecisions: true, hasPlanShelf: false
+            )
+            try checkTrue(abs(allocation.autocompleteBudget - 118) < 0.001)
+            try checkTrue(abs(allocation.decisionBudget - 322) < 0.001)
+            let panel = OrbitDockLayoutLogic.computeAutocompleteListHeight(
+                rowCount: rowCount, rowHeight: 36, padding: 8, maxHeight: allocation.autocompleteBudget
+            )
+            try checkTrue(panel.height <= allocation.autocompleteBudget)
+            if rowCount == 8 {
+                try checkTrue(abs(panel.height - 118) < 0.001)
+                try checkTrue(panel.scrollEnabled)
+            }
+        }
+    }
+
     func testDockBudgetsHandleZeroHeight() throws {
         let allocation = OrbitDockLayoutLogic.allocateDockBudgets(
             viewportHeight: 0, composerHeight: 72, veilHeight: 12,
@@ -1386,6 +1408,7 @@ enum OrbitLogicCliMain {
             ("testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom", suite.testDockBudgetsPrioritizeDecisionsWhenKeyboardLeavesNoStageRoom),
             ("testDockBudgetsAllocateSpaceForPlanShelfAlone", suite.testDockBudgetsAllocateSpaceForPlanShelfAlone),
             ("testDockBudgetsAllocateSpaceForDecisionsAlone", suite.testDockBudgetsAllocateSpaceForDecisionsAlone),
+            ("testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements", suite.testDockBudgetsKeepAutocompleteStableAcrossBaseComposerMeasurements),
             ("testDockBudgetsHandleZeroHeight", suite.testDockBudgetsHandleZeroHeight),
             ("testRfc3339ParsesUtcFractionsAndLeapDay", suite.testRfc3339ParsesUtcFractionsAndLeapDay),
             ("testRfc3339AppliesSignedOffsetsAcrossDays", suite.testRfc3339AppliesSignedOffsetsAcrossDays),

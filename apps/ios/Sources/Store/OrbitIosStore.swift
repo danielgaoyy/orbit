@@ -712,6 +712,7 @@ public final class OrbitIosStore: ObservableObject {
         didSet {
             if oldValue != selectedHostId {
                 hostSelectionEpoch &+= 1
+                clearWorkspaceFilesSelection()
                 stageState.cancelOlderTurnsLoading()
             }
         }
@@ -751,13 +752,19 @@ public final class OrbitIosStore: ObservableObject {
 
     // Workspace, Files, Git, Terminal
     @Published public var activeCwd: String = "~" {
-        didSet { if oldValue != activeCwd { gitWriteMetadataGeneration &+= 1 } }
+        didSet {
+            if oldValue != activeCwd { gitWriteMetadataGeneration &+= 1 }
+            if !OrbitPathLogic.areCanonicalPathsEqual(oldValue, activeCwd) {
+                clearWorkspaceFilesSelection()
+            }
+        }
     }
     @Published public var activeExtraDirs: [String] = []
     @Published public var draftUseWorktree: Bool = false
     @Published public var draftWorkspaceId: String? = nil
     @Published public var draftWorktreeRepoPath: String? = nil
     @Published public private(set) var workspaceFilesList: [String] = []
+    @Published public private(set) var workspaceFilesScopeKey: String? = nil
     @Published public var activeWorkspaceFilePath: String? = nil
     @Published public var activeWorkspaceFileLine: Int? = nil
     @Published public var activeWorkspaceFileEndLine: Int? = nil
@@ -2888,12 +2895,12 @@ public final class OrbitIosStore: ObservableObject {
                         guard let self,
                               self.gitFetchEpoch == epoch,
                               self.selectedHostId == hostId,
-                              self.activeCwd == cwd else { return }
+                              OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd) else { return }
                         if let nextReview {
                             self.applyGitReviewSnapshot(nextReview)
                         }
-                        if let nextFiles, self.workspaceFilesList != nextFiles {
-                            self.workspaceFilesList = nextFiles
+                        if let nextFiles {
+                            self.applyWorkspaceFiles(nextFiles, hostId: hostId, cwd: cwd)
                         }
                     }
                 }
@@ -3169,7 +3176,6 @@ public final class OrbitIosStore: ObservableObject {
                         self.agentStageScopeKey = nil
                         self.activeCwd = "~"
                         self.draftWorkspaceId = nil
-                        self.workspaceFilesList = []
                     }
                 } else if !self.didConsumeInitialSelection, let hid = self.selectedHostId {
                     self.didConsumeInitialSelection = true
@@ -3377,10 +3383,6 @@ public final class OrbitIosStore: ObservableObject {
             draftUseWorktree = UserDefaults.standard.bool(forKey: Self.draftUseWorktreeDefaultsKey)
             draftWorkspaceId = nil
             draftWorktreeRepoPath = nil
-            workspaceFilesList = []
-            activeWorkspaceFilePath = nil
-            activeWorkspaceFileLine = nil
-            activeWorkspaceFileEndLine = nil
             gitReview = nil
             terminalScreen = nil
             if !hasUserCustomizedDraftModel {
@@ -3415,6 +3417,7 @@ public final class OrbitIosStore: ObservableObject {
         refreshUsageInsights()
         refreshSidebar()
         refreshGlobalPendingDecisions()
+        maybeOpenPendingLaunchPadDiff()
         scheduleRefreshResolvedModelSelection()
     }
 
@@ -3568,6 +3571,7 @@ public final class OrbitIosStore: ObservableObject {
         if let currentAid = selectedAgentId, !isDraftNewSession,
            let ag = detail.agents.first(where: { $0.agentId == currentAid }) {
             applyAuthoritativeAgentConfig(ag)
+            if pendingLaunchPadDiff { updateActiveWorkspaceCwd(ag.cwd) }
             markAgentSeen(
                 hostId: hostId,
                 agentId: currentAid,
@@ -3677,6 +3681,7 @@ public final class OrbitIosStore: ObservableObject {
 
         refreshSidebar()
         refreshGlobalPendingDecisions()
+        maybeOpenPendingLaunchPadDiff()
         scheduleRefreshResolvedModelSelection()
     }
 
@@ -3818,6 +3823,7 @@ public final class OrbitIosStore: ObservableObject {
         syncContextOccupancyPolling()
         refreshSidebar()
         refreshGlobalPendingDecisions()
+        maybeOpenPendingLaunchPadDiff()
         hapticLight()
     }
 
@@ -4121,10 +4127,6 @@ public final class OrbitIosStore: ObservableObject {
         selectedHostId = clean
         UserDefaults.standard.set(clean, forKey: Self.lastSelectedHostIdDefaultsKey)
         currentHostDetail = hostDetailsByHostId[clean]
-        workspaceFilesList = []
-        activeWorkspaceFilePath = nil
-        activeWorkspaceFileLine = nil
-        activeWorkspaceFileEndLine = nil
         gitReview = nil
         terminalScreen = nil
         if !hasUserCustomizedDraftModel {
@@ -4256,6 +4258,7 @@ public final class OrbitIosStore: ObservableObject {
             let changedCwd = switchedHost || !OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd)
             updateActiveWorkspaceCwd(cwd)
             if changedCwd, let core {
+                terminalState.setTerminalScreen(nil)
                 let dims = lastTerminalDimensions
                 let hostEpoch = hostSelectionEpoch
                 coreWriteQueue.async { [weak self] in
@@ -4322,7 +4325,7 @@ public final class OrbitIosStore: ObservableObject {
 
     private func updateActiveWorkspaceCwd(_ cwd: String) {
         guard !cwd.isEmpty else { return }
-        let changed = activeCwd != cwd
+        let changed = !OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd)
         activeCwd = cwd
         if changed {
             draftWorktreeRepoPath = nil
@@ -4343,12 +4346,13 @@ public final class OrbitIosStore: ObservableObject {
                 let nextReview = loadGitNow ? core.gitReview(hostId: hid, cwd: cwd, path: nil) : nil
                 let nextFiles = loadFilesNow ? core.workspaceFiles(hostId: hid, cwd: cwd) : nil
                 Task { @MainActor [weak self] in
-                    guard let self, self.selectedHostId == hid, self.activeCwd == cwd else { return }
+                    guard let self, self.selectedHostId == hid,
+                          OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd) else { return }
                     if let nextReview {
                         self.applyGitReviewSnapshot(nextReview)
                     }
-                    if let nextFiles, self.workspaceFilesList != nextFiles {
-                        self.workspaceFilesList = nextFiles
+                    if let nextFiles {
+                        self.applyWorkspaceFiles(nextFiles, hostId: hid, cwd: cwd)
                     }
                     self.refreshSidebar()
                 }
@@ -4611,6 +4615,20 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    private func clearWorkspaceFilesSelection() {
+        if workspaceFilesScopeKey != nil { workspaceFilesScopeKey = nil }
+        if !workspaceFilesList.isEmpty { workspaceFilesList = [] }
+        if activeWorkspaceFilePath != nil { activeWorkspaceFilePath = nil }
+        if activeWorkspaceFileLine != nil { activeWorkspaceFileLine = nil }
+        if activeWorkspaceFileEndLine != nil { activeWorkspaceFileEndLine = nil }
+    }
+
+    private func applyWorkspaceFiles(_ paths: [String], hostId: String, cwd: String) {
+        let scopeKey = OrbitPathLogic.workspaceScopeKey(hostId: hostId, cwd: cwd)
+        if workspaceFilesList != paths { workspaceFilesList = paths }
+        if workspaceFilesScopeKey != scopeKey { workspaceFilesScopeKey = scopeKey }
+    }
+
     public func refreshWorkspaceFiles() {
         guard let hid = selectedHostId, let core else { return }
         let cwd = activeCwd
@@ -4619,10 +4637,9 @@ public final class OrbitIosStore: ObservableObject {
             core.fetchWorkspaceFiles(hostId: hid, cwd: cwd)
             let nextFiles = core.workspaceFiles(hostId: hid, cwd: cwd)
             Task { @MainActor [weak self] in
-                guard let self, self.selectedHostId == hid, self.activeCwd == cwd else { return }
-                if self.workspaceFilesList != nextFiles {
-                    self.workspaceFilesList = nextFiles
-                }
+                guard let self, self.selectedHostId == hid,
+                      OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd) else { return }
+                self.applyWorkspaceFiles(nextFiles, hostId: hid, cwd: cwd)
             }
         }
     }
@@ -6325,15 +6342,28 @@ public final class OrbitIosStore: ObservableObject {
         if abs(containerWidth - width) > 0.5 {
             containerWidth = width
         }
-        if pendingLaunchPadDiff {
-            pendingLaunchPadDiff = false
-            openGitDiff()
-        } else if canShowInlineDiffInspector && activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
+        maybeOpenPendingLaunchPadDiff()
+        if canShowInlineDiffInspector && activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
             activeSheet = nil
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 isPadDiffInspectorVisible = true
             }
         }
+    }
+
+    private func maybeOpenPendingLaunchPadDiff() {
+        guard pendingLaunchPadDiff, canShowInlineDiffInspector || containerWidth > 0,
+              !hosts.isEmpty, selectedHostId != nil,
+              selectedAgentId != nil || !OrbitPathLogic.areCanonicalPathsEqual(activeCwd, "~"),
+              !OrbitPathLogic.normalizePath(activeCwd).isEmpty else { return }
+        if selectedAgentId != nil, activeAgent == nil { return }
+        if selectedAgentId == nil, pendingRestoreAgentId != nil { return }
+        #if DEBUG
+        if debugSelectAgentId != nil || (autoSelectLatestAgentOnLoad && selectedAgentId == nil
+            && currentHostDetail == nil) { return }
+        #endif
+        pendingLaunchPadDiff = false
+        openGitDiff()
     }
 
     public func openGitDiff(focusFilePath: String? = nil, preferSheet: Bool = false) {
@@ -7853,7 +7883,8 @@ public final class OrbitIosStore: ObservableObject {
             updateActiveWorkspaceCwd(root)
         }
         let scopeChanged = selectedHostId != previousHost || OrbitPathLogic.normalizePath(activeCwd) != previousCwd
-        if initialPath == nil && (scopeChanged || trimmedRoot != nil) {
+        let openExplorer = initialPath == nil && (scopeChanged || rootCwd != nil)
+        if openExplorer {
             activeWorkspaceFilePath = nil
             activeWorkspaceFileLine = nil
             activeWorkspaceFileEndLine = nil
@@ -7877,7 +7908,8 @@ public final class OrbitIosStore: ObservableObject {
             }
         } else {
             presentSheetSafely(.workspaceFiles(
-                initialPath: activeWorkspaceFilePath, hostId: selectedHostId, rootCwd: activeCwd
+                initialPath: openExplorer ? nil : activeWorkspaceFilePath,
+                hostId: selectedHostId, rootCwd: activeCwd
             ))
         }
     }

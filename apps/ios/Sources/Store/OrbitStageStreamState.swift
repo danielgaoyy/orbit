@@ -691,13 +691,14 @@ extension OrbitIosStore {
 /// Isolated high-frequency observable slice for interactive PTY frames and scrollback history.
 @MainActor
 public final class OrbitTerminalState: ObservableObject {
-    @Published public internal(set) var terminalScreen: FfiTerminalScreen? = nil
+    @Published public private(set) var terminalScreen: FfiTerminalScreen? = nil
     /// Rolling scrollback keyed by host and terminal identity.
     @Published public private(set) var scrollbackByTerminalId: [String: [String]] = [:]
 
     private let maxScrollbackLines = 5000
     private var terminalRecency: [String] = []
-    private var screenHostId: String?
+    private(set) var terminalScreenHostId: String?
+    private(set) var terminalScreenTerminalId: String?
     private var screenDelta: (slot: UInt8, terminalId: String?, revision: UInt64)?
     private(set) var screenGeneration: UInt64 = 0
 
@@ -709,12 +710,12 @@ public final class OrbitTerminalState: ObservableObject {
 
     public func scrollbackLines(for terminalId: String?, hostId: String? = nil) -> [String] {
         guard let tid = terminalId, !tid.isEmpty else { return [] }
-        let key = scrollbackKey(tid, hostId: hostId ?? screenHostId)
+        let key = scrollbackKey(tid, hostId: hostId ?? terminalScreenHostId)
         return scrollbackByTerminalId[key] ?? []
     }
 
     func clearScrollback(for terminalId: String, hostId: String? = nil) {
-        let key = scrollbackKey(terminalId, hostId: hostId ?? screenHostId)
+        let key = scrollbackKey(terminalId, hostId: hostId ?? terminalScreenHostId)
         terminalRecency.removeAll { $0 == key }
         scrollbackByTerminalId.removeValue(forKey: key)
     }
@@ -724,11 +725,11 @@ public final class OrbitTerminalState: ObservableObject {
         terminalRecency.removeAll { $0.hasPrefix(prefix) }
         let remaining = scrollbackByTerminalId.filter { !$0.key.hasPrefix(prefix) }
         if remaining != scrollbackByTerminalId { scrollbackByTerminalId = remaining }
-        if screenHostId == hostId { setTerminalScreen(nil) }
+        if terminalScreenHostId == hostId { setTerminalScreen(nil) }
     }
 
     func deltaRevision(hostId: String, slot: UInt8, terminalId: String?) -> UInt64 {
-        guard screenHostId == hostId, let screenDelta, screenDelta.slot == slot,
+        guard terminalScreenHostId == hostId, let screenDelta, screenDelta.slot == slot,
               screenDelta.terminalId == terminalId else { return 0 }
         return screenDelta.revision
     }
@@ -761,7 +762,12 @@ public final class OrbitTerminalState: ObservableObject {
     ) {
         screenGeneration &+= 1
         screenDelta = nil
-        screenHostId = next == nil ? nil : hostId
+        let nextHostId = next == nil ? nil : hostId
+        let nextTerminalId = next == nil ? nil : terminalId
+        let identityChanged = terminalScreenHostId != nextHostId || terminalScreenTerminalId != nextTerminalId
+        if identityChanged, terminalScreen == next { objectWillChange.send() }
+        terminalScreenHostId = nextHostId
+        terminalScreenTerminalId = nextTerminalId
         if let screen = next, let tid = terminalId, !tid.isEmpty {
             let key = scrollbackKey(tid, hostId: hostId)
             terminalRecency.removeAll { $0 == key }

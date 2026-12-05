@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+struct StageComposerHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 @MainActor
 public final class OrbitStageDockMetrics: ObservableObject {
     public static let shared = OrbitStageDockMetrics()

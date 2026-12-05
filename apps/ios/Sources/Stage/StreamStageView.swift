@@ -12,13 +12,6 @@ private struct StageBottomDockHeightKey: PreferenceKey {
     }
 }
 
-private struct StageComposerHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 /// Tracks the native viewport without publishing a SwiftUI update for each scroll sample.
 @MainActor
 final class StageScrollAnchorController: NSObject, ObservableObject {
@@ -411,6 +404,7 @@ struct StreamStageView: View {
     @State private var autoPrefetchTask: Task<Void, Never>? = nil
     @State private var autoPrefetchGeneration: UInt64 = 0
     @State private var bottomDockHeight: CGFloat = 0
+    @State private var isComposerDockMounted = false
     @State private var composerHeight: CGFloat = 0
     @State private var isPlanEditorPresented = false
     @State private var hostDisplayNames: [String: String] = [:]
@@ -477,7 +471,7 @@ struct StreamStageView: View {
     }
 
     private var trailingDockClearance: CGFloat {
-        guard showFloatingComposerDock else { return 0 }
+        guard showFloatingComposerDock && isComposerDockMounted else { return 0 }
         return OrbitDockLayoutLogic.computeTrailingDockClearance(dockHeight: bottomDockHeight, veilHeight: 36)
     }
 
@@ -493,20 +487,29 @@ struct StreamStageView: View {
     /// Automations / Camera / Gallery), inspector, or popover owns the keyboard, insulate
     /// background Stage from spurious scroll jumps or keyboard resize.
     private var isForegroundModalActive: Bool {
-        store.isShellModalPresented
-            || store.activeSheet != nil
-            || store.pendingSheetDestination != nil
-            || store.subagentInspectorTarget != nil
-            || store.isModelPickerPresented
-            || store.renameTarget != nil
-            || store.isComposerModalPresented
-            || rewindRequest != nil
-            || imageGalleryPresentation != nil
-            || isPlanEditorPresented
-            || isProjectPickerPresented
-            || isWorkspacePickerPresented
-            || isHostPickerPresented
-            || isEnvironmentPickerPresented
+        foregroundModalCheck()()
+    }
+
+    private func foregroundModalCheck() -> () -> Bool {
+        { [store, rewindRequest = _rewindRequest, imageGalleryPresentation = _imageGalleryPresentation,
+           isPlanEditorPresented = _isPlanEditorPresented, isProjectPickerPresented = _isProjectPickerPresented,
+           isWorkspacePickerPresented = _isWorkspacePickerPresented, isHostPickerPresented = _isHostPickerPresented,
+           isEnvironmentPickerPresented = _isEnvironmentPickerPresented] in
+            store.isShellModalPresented
+                || store.activeSheet != nil
+                || store.pendingSheetDestination != nil
+                || store.subagentInspectorTarget != nil
+                || store.isModelPickerPresented
+                || store.renameTarget != nil
+                || store.isComposerModalPresented
+                || rewindRequest.wrappedValue != nil
+                || imageGalleryPresentation.wrappedValue != nil
+                || isPlanEditorPresented.wrappedValue
+                || isProjectPickerPresented.wrappedValue
+                || isWorkspacePickerPresented.wrappedValue
+                || isHostPickerPresented.wrappedValue
+                || isEnvironmentPickerPresented.wrappedValue
+        }
     }
 
     /// Canvas-matching feather veil (H-19), aligned dynamically with `palette.canvas`
@@ -567,7 +570,7 @@ struct StreamStageView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     // Floating Composer Dock with canvas-matching RGB feather veil (H-19)
-                    if showFloatingComposerDock {
+                    if showFloatingComposerDock && isComposerDockMounted {
                         LinearGradient(
                             colors: [featherVeilBaseColor.opacity(0.0), featherVeilBaseColor],
                             startPoint: .top,
@@ -597,11 +600,6 @@ struct StreamStageView: View {
                                 store: store,
                                 autocompleteHeightLimit: budgets.autocompleteBudget
                             )
-                                .background {
-                                    GeometryReader { geo in
-                                        Color.clear.preference(key: StageComposerHeightKey.self, value: geo.size.height)
-                                    }
-                                }
                         }
                         .background(
                             GeometryReader { dockGeo in
@@ -617,6 +615,12 @@ struct StreamStageView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.canvas.ignoresSafeArea())
         .ignoresSafeArea(isForegroundModalActive ? SafeAreaRegions.keyboard : SafeAreaRegions(), edges: .bottom)
+        .task(id: showFloatingComposerDock) {
+            guard showFloatingComposerDock, !isComposerDockMounted else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            isComposerDockMounted = true
+        }
         .onAppear {
             updateRowProjection(rowProjectionInput)
             updateHostDisplayNames(store.hosts)
@@ -630,6 +634,7 @@ struct StreamStageView: View {
             cancelOlderPrefetch()
             scrollController.detachAllAndClearCallbacks()
             bottomDockHeight = 0
+            composerHeight = 0
             OrbitStageDockMetrics.shared.bottomDockHeight = 0
         }
         .onPreferenceChange(StageBottomDockHeightKey.self) { height in
@@ -639,11 +644,15 @@ struct StreamStageView: View {
             }
         }
         .onPreferenceChange(StageComposerHeightKey.self) { height in
-            if abs(composerHeight - height) > 0.5 { composerHeight = height }
+            let nextHeight = showFloatingComposerDock ? height : 0
+            if abs(composerHeight - nextHeight) > 0.5 { composerHeight = nextHeight }
         }
         .onChange(of: bottomDockHeight) { _ in publishDockHeight() }
         .onChange(of: showFloatingComposerDock) { visible in
-            if !visible { bottomDockHeight = 0 }
+            if !visible {
+                bottomDockHeight = 0
+                composerHeight = 0
+            }
             publishDockHeight()
         }
         .onChange(of: store.jumpToTurnKey) { turnKey in
@@ -803,14 +812,6 @@ struct StreamStageView: View {
 
     // MARK: - Row-Flattened Turn Stream
 
-    private var canPrefetchOlderHistory: Bool {
-        stageState.effectiveHasOlderHistory
-            && !stageState.isLoadingOlderTurns
-            && !isAutoPrefetchInFlight
-            && !scrollController.needsFreshUpwardScrollToPrefetch
-            && !store.keepStageScrolledToTop
-    }
-
     private func cancelOlderPrefetch() {
         autoPrefetchTask?.cancel()
         autoPrefetchTask = nil
@@ -818,56 +819,63 @@ struct StreamStageView: View {
         isAutoPrefetchInFlight = false
     }
 
-    private func triggerOlderAutoPrefetchIfNeeded() {
-        guard canPrefetchOlderHistory else { return }
+    private func olderAutoPrefetchCallback(canPrefetch: @escaping () -> Bool) -> () -> Void {
+        { [weak scrollController, store, stageState,
+           autoPrefetchTask = $autoPrefetchTask, autoPrefetchGeneration = $autoPrefetchGeneration,
+           isAutoPrefetchInFlight = $isAutoPrefetchInFlight, wasPinnedToBottom = $wasPinnedToBottom,
+           isBottomAnchorMounted = $isBottomAnchorMounted] in
+            guard canPrefetch() else { return }
 
-        autoPrefetchTask?.cancel()
-        autoPrefetchGeneration &+= 1
-        let myGen = autoPrefetchGeneration
-        let capturedSession = sessionKey
-        isAutoPrefetchInFlight = true
-        wasPinnedToBottom = false
-        isBottomAnchorMounted = false
+            autoPrefetchTask.wrappedValue?.cancel()
+            autoPrefetchGeneration.wrappedValue &+= 1
+            let myGen = autoPrefetchGeneration.wrappedValue
+            let capturedSession = SessionKey(hostId: store.selectedHostId, agentId: store.selectedAgentId)
+            isAutoPrefetchInFlight.wrappedValue = true
+            wasPinnedToBottom.wrappedValue = false
+            isBottomAnchorMounted.wrappedValue = false
 
-        autoPrefetchTask = Task { @MainActor in
-            defer {
-                if myGen == autoPrefetchGeneration {
-                    isAutoPrefetchInFlight = false
-                    autoPrefetchTask = nil
+            autoPrefetchTask.wrappedValue = Task { @MainActor in
+                defer {
+                    if myGen == autoPrefetchGeneration.wrappedValue {
+                        isAutoPrefetchInFlight.wrappedValue = false
+                        autoPrefetchTask.wrappedValue = nil
+                    }
                 }
-            }
-            let maxTurnZeroMergeContinuations = 3
-            var continuationCount = 0
+                let maxTurnZeroMergeContinuations = 3
+                var continuationCount = 0
 
-            while true {
-                guard myGen == autoPrefetchGeneration,
-                      !Task.isCancelled,
-                      sessionKey == capturedSession else {
+                while true {
+                    guard myGen == autoPrefetchGeneration.wrappedValue,
+                          !Task.isCancelled,
+                          store.selectedHostId == capturedSession.hostId,
+                          store.selectedAgentId == capturedSession.agentId else {
+                        break
+                    }
+                    let result = await store.loadOlderStagePrependParity(
+                        localPageSize: 8,
+                        remoteEventStep: 48
+                    )
+                    guard myGen == autoPrefetchGeneration.wrappedValue,
+                          !Task.isCancelled,
+                          store.selectedHostId == capturedSession.hostId,
+                          store.selectedAgentId == capturedSession.agentId else {
+                        break
+                    }
+
+                    // If the fetched page merged completely into Turn 0 without prepending visible rows
+                    // and `hasOlderHistory` / `outlineProvesOlder` proves more history exists, auto-continue
+                    // smoothly without forcing another scroll gesture (H-10).
+                    if result.mergedIntoFirstTurnOnly
+                        && (result.hasOlderHistory || stageState.outlineProvesOlder)
+                        && continuationCount < maxTurnZeroMergeContinuations {
+                        continuationCount += 1
+                        continue
+                    }
+
+                    // Disarm after restore so resting at top never loops infinitely.
+                    scrollController?.needsFreshUpwardScrollToPrefetch = true
                     break
                 }
-                let result = await store.loadOlderStagePrependParity(
-                    localPageSize: 8,
-                    remoteEventStep: 48
-                )
-                guard myGen == autoPrefetchGeneration,
-                      !Task.isCancelled,
-                      sessionKey == capturedSession else {
-                    break
-                }
-
-                // If the fetched page merged completely into Turn 0 without prepending visible rows
-                // and `hasOlderHistory` / `outlineProvesOlder` proves more history exists, auto-continue
-                // smoothly without forcing another scroll gesture (H-10).
-                if result.mergedIntoFirstTurnOnly
-                    && (result.hasOlderHistory || stageState.outlineProvesOlder)
-                    && continuationCount < maxTurnZeroMergeContinuations {
-                    continuationCount += 1
-                    continue
-                }
-
-                // Disarm after restore so resting at top never loops infinitely.
-                scrollController.needsFreshUpwardScrollToPrefetch = true
-                break
             }
         }
     }
@@ -1071,18 +1079,31 @@ struct StreamStageView: View {
     }
 
     private func configureScrollControllerCallbacks(proxy: ScrollViewProxy) {
-        scrollController.canCheckPrefetch = { canPrefetchOlderHistory }
-        scrollController.onShouldCheckPrefetch = { triggerOlderAutoPrefetchIfNeeded() }
-        scrollController.onUserScrolledUp = { wasPinnedToBottom = false }
-        scrollController.onNearBottomChanged = { nearBottom, interacting in
-            if isBottomAnchorMounted != nearBottom { isBottomAnchorMounted = nearBottom }
+        // Capture the state bindings directly so the installed callbacks do not own the Stage view.
+        let canPrefetch = { [weak scrollController, store, stageState,
+                             isAutoPrefetchInFlight = $isAutoPrefetchInFlight] in
+            guard let scrollController else { return false }
+            return stageState.effectiveHasOlderHistory
+                && !stageState.isLoadingOlderTurns
+                && !isAutoPrefetchInFlight.wrappedValue
+                && !scrollController.needsFreshUpwardScrollToPrefetch
+                && !store.keepStageScrolledToTop
+        }
+        scrollController.canCheckPrefetch = canPrefetch
+        scrollController.onShouldCheckPrefetch = olderAutoPrefetchCallback(canPrefetch: canPrefetch)
+        scrollController.onUserScrolledUp = { [wasPinnedToBottom = $wasPinnedToBottom] in
+            wasPinnedToBottom.wrappedValue = false
+        }
+        scrollController.onNearBottomChanged = { [store, isBottomAnchorMounted = $isBottomAnchorMounted,
+                                                  wasPinnedToBottom = $wasPinnedToBottom] nearBottom, interacting in
+            if isBottomAnchorMounted.wrappedValue != nearBottom { isBottomAnchorMounted.wrappedValue = nearBottom }
             if store.keepStageScrolledToTop {
-                if wasPinnedToBottom { wasPinnedToBottom = false }
-            } else if nearBottom && !interacting && !wasPinnedToBottom {
-                wasPinnedToBottom = true
+                if wasPinnedToBottom.wrappedValue { wasPinnedToBottom.wrappedValue = false }
+            } else if nearBottom && !interacting && !wasPinnedToBottom.wrappedValue {
+                wasPinnedToBottom.wrappedValue = true
             }
         }
-        scrollController.onContentHeightChanged = { scheduleBottomFollow(proxy: proxy) }
+        scrollController.onContentHeightChanged = bottomFollowCallback(proxy: proxy, animated: false, initial: false)
     }
 
     private func restoreReadingAnchor(proxy: ScrollViewProxy) {
@@ -1092,7 +1113,10 @@ struct StreamStageView: View {
               stage.agent?.agentId == store.selectedAgentId else { return }
         let scope = sessionKey
         scrollController.restoreAfterCommittedPrepend(
-            survivingRows: { sessionKey == scope && stageState.cachedRowIndexById[$0] != nil },
+            survivingRows: { [store, stageState] rowId in
+                store.selectedHostId == scope.hostId && store.selectedAgentId == scope.agentId
+                    && stageState.cachedRowIndexById[rowId] != nil
+            },
             mountRow: { proxy.scrollTo($0, anchor: .top) }
         )
     }
@@ -1107,15 +1131,25 @@ struct StreamStageView: View {
     }
 
     private func scheduleBottomFollow(proxy: ScrollViewProxy, animated: Bool = false, initial: Bool = false) {
-        guard wasPinnedToBottom, !store.keepStageScrolledToTop, !isAutoPrefetchInFlight else { return }
-        let scope = sessionKey
-        scrollController.scheduleBottomFollow(animated: animated, initial: initial) { animate in
-            guard sessionKey == scope, wasPinnedToBottom,
-                  !store.keepStageScrolledToTop, !isAutoPrefetchInFlight, !stageState.isLoadingOlderTurns,
-                  !store.isShowingGlobalOverview, !isForegroundModalActive, !scrollController.isUserScrollInteracting
-            else { return }
-            withAnimation(animate && !reduceMotion ? OrbitMotion.overlay : nil) {
-                proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
+        bottomFollowCallback(proxy: proxy, animated: animated, initial: initial)()
+    }
+
+    private func bottomFollowCallback(proxy: ScrollViewProxy, animated: Bool, initial: Bool) -> () -> Void {
+        { [weak scrollController, store, stageState, reduceMotion, bottomScrollTargetId,
+           wasPinnedToBottom = $wasPinnedToBottom, isAutoPrefetchInFlight = $isAutoPrefetchInFlight,
+           isModalActive = foregroundModalCheck()] in
+            guard let scrollController, wasPinnedToBottom.wrappedValue,
+                  !store.keepStageScrolledToTop, !isAutoPrefetchInFlight.wrappedValue else { return }
+            let scope = SessionKey(hostId: store.selectedHostId, agentId: store.selectedAgentId)
+            scrollController.scheduleBottomFollow(animated: animated, initial: initial) { [weak scrollController] animate in
+                guard let scrollController, store.selectedHostId == scope.hostId, store.selectedAgentId == scope.agentId,
+                      wasPinnedToBottom.wrappedValue, !store.keepStageScrolledToTop,
+                      !isAutoPrefetchInFlight.wrappedValue, !stageState.isLoadingOlderTurns,
+                      !store.isShowingGlobalOverview, !isModalActive(), !scrollController.isUserScrollInteracting
+                else { return }
+                withAnimation(animate && !reduceMotion ? OrbitMotion.overlay : nil) {
+                    proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
+                }
             }
         }
     }

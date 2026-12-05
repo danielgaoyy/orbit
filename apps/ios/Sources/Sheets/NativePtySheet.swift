@@ -221,22 +221,42 @@ struct NativePtySheet: View {
     }
 
     private var activeTerminalId: String? {
-        store.detail(forHostId: currentHostId)?.activeTerminalId ?? terminals.first?.terminalId
+        let hostActiveId = store.detail(forHostId: currentHostId)?.activeTerminalId
+        guard targetRootCwd?.isEmpty == false else { return hostActiveId ?? terminals.first?.terminalId }
+        if let hostActiveId, terminals.contains(where: {
+            $0.terminalId == hostActiveId && OrbitPathLogic.areCanonicalPathsEqual($0.cwd, currentRootCwd)
+        }) {
+            return hostActiveId
+        }
+        return terminals.first(where: {
+            OrbitPathLogic.areCanonicalPathsEqual($0.cwd, currentRootCwd)
+        })?.terminalId
     }
 
     private var activeScreen: FfiTerminalScreen? {
+        if targetRootCwd?.isEmpty == false,
+           let detail = store.detail(forHostId: currentHostId),
+           detail.activeTerminalSlot == activeSlot,
+           let terminalId = detail.activeTerminalId, terminalId != activeTerminalId {
+            return nil
+        }
         if let slotScreen = slotStates[activeSlot]?.screen {
             return slotScreen
         }
-        return activeSlot == 1 && matchesStoreTarget ? terminalState.terminalScreen : nil
+        guard activeSlot == 1, matchesStoreTarget, let activeTerminalId,
+              terminalState.terminalScreenHostId == currentHostId,
+              terminalState.terminalScreenTerminalId == nil
+                || terminalState.terminalScreenTerminalId == activeTerminalId else { return nil }
+        return terminalState.terminalScreen
     }
 
     private var activeScrollbackLines: [String] {
+        guard let activeTerminalId else { return [] }
         if let screen = activeScreen, !screen.scrollbackLines.isEmpty {
             return screen.scrollbackLines
         }
-        if activeSlot == 1, let activeTid = activeTerminalId {
-            let legacy = terminalState.scrollbackLines(for: activeTid, hostId: currentHostId)
+        if activeSlot == 1 {
+            let legacy = terminalState.scrollbackLines(for: activeTerminalId, hostId: currentHostId)
             let screenCount = min(activeScreen?.rowsData.count ?? 0, legacy.count)
             let prefixCount = max(0, legacy.count - screenCount)
             if prefixCount > 0 {
@@ -1352,11 +1372,8 @@ struct NativePtySheet: View {
     // MARK: - Copy / Quote Active Slot Output
 
     private func extractActiveSlotPlainText() -> String? {
-        guard let screen = activeScreen else {
-            return matchesStoreTarget ? store.captureTerminalSnapshotText() : nil
-        }
         var lines = activeScrollbackLines
-        let visible = screen.rowsData.map { row in
+        let visible = (activeScreen?.rowsData ?? []).map { row in
             row.spans.map(\.text).joined()
                 .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
         }
@@ -1379,15 +1396,8 @@ struct NativePtySheet: View {
     }
 
     private func quoteActiveSlotOutputToComposer() {
-        if matchesStoreTarget, activeSlot == 1 && slotStates[1]?.screen == nil {
-            store.quoteTerminalOutputToComposer()
-            return
-        }
-        guard currentHostId == store.selectedHostId else { return }
-        guard let text = extractActiveSlotPlainText(), !text.isEmpty else {
-            if matchesStoreTarget { store.quoteTerminalOutputToComposer() }
-            return
-        }
+        guard currentHostId == store.selectedHostId,
+              let text = extractActiveSlotPlainText(), !text.isEmpty else { return }
         let nonEmpty = text
             .components(separatedBy: .newlines)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }

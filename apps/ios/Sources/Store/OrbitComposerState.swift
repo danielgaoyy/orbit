@@ -686,7 +686,7 @@ extension OrbitIosStore {
         guard hasText || hasAttachments else { return }
 
         guard let core else {
-            showToast("Orbit core is not ready", isWarning: true)
+            showToast(OrbitL10n.tr("Orbit core is not ready"), isWarning: true)
             return
         }
 

@@ -340,11 +340,10 @@ impl HostSessionHandle {
             .map_err(|_| ClientCoreError::Handshake("rpc request timed out".into()))??;
 
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(ClientCoreError::Handshake("rpc request timed out".into()));
             }
-            match tokio::time::timeout(remaining, rx.recv()).await {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Ok(ClientInboundEvent::Wire(w))) => {
                     if matcher(&w) {
                         return Ok(w);

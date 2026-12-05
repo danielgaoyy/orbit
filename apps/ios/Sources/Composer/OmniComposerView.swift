@@ -236,38 +236,49 @@ struct OmniComposerView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+        VStack(alignment: .leading, spacing: 0) {
             if let slashMatch = activeSlashTrigger {
                 ComposerSlashCommandPanel(commands: slashMatch.commands, maxHeight: autocompleteMaxHeight) { cmd in
                     executeSlashCommand(cmd, trigger: slashMatch)
                 }
+                .padding(.top, OrbitSpacing.sm)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let mentionMatch = activeMentionTrigger {
                 ComposerMentionPanel(candidates: mentionMatch.candidates, maxHeight: autocompleteMaxHeight) { candidate in
                     executeMentionSelect(candidate, key: mentionMatch.key)
                 }
+                .padding(.top, OrbitSpacing.sm)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if !store.isActiveAgentPersonalAgent {
-                ComposerGoalShelfView(store: store, isEditing: $isGoalEditorPresented)
-            }
-
-            if !store.activeQueuedPrompts.isEmpty {
-                queuedPromptsTray
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            composerCard
-                .photosPicker(
-                    isPresented: $isPhotosPickerPresented,
-                    selection: $selectedPhotoItems,
-                    maxSelectionCount: 8,
-                    matching: .images
-                )
-                .onChange(of: selectedPhotoItems) { items in
-                    handlePickedPhotos(items)
+            VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                if !store.isActiveAgentPersonalAgent {
+                    ComposerGoalShelfView(store: store, isEditing: $isGoalEditorPresented)
                 }
+
+                if !store.activeQueuedPrompts.isEmpty {
+                    queuedPromptsTray
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                composerCard
+                    .photosPicker(
+                        isPresented: $isPhotosPickerPresented,
+                        selection: $selectedPhotoItems,
+                        maxSelectionCount: 8,
+                        matching: .images
+                    )
+                    .onChange(of: selectedPhotoItems) { items in
+                        handlePickedPhotos(items)
+                    }
+            }
+            .padding(.top, OrbitSpacing.sm)
+            .padding(.bottom, OrbitSpacing.sm)
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(key: StageComposerHeightKey.self, value: geo.size.height)
+                }
+            }
         }
         .background {
             Color.clear
@@ -337,8 +348,6 @@ struct OmniComposerView: View {
             )
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.top, OrbitSpacing.sm)
-        .padding(.bottom, OrbitSpacing.sm)
         .fullScreenCover(isPresented: $isCameraPickerPresented) {
             AnyView(
                 CameraPickerView { image in

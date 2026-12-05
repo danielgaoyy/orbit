@@ -79,9 +79,8 @@ fun StickyDecisionBar(
     onResolvePermission: (requestId: String, decision: String) -> Unit,
     onAnswerQuestion: (requestId: String, answers: List<List<String>>) -> Unit,
     modifier: Modifier = Modifier,
-    awaitingSubagents: List<FfiAgentCard> = emptyList(),
-    onOpenSubagent: ((hostId: String, agentId: String) -> Unit)? = null,
-    hostId: String? = null,
+    awaitingSubagents: List<ScopedChildSubagent> = emptyList(),
+    onOpenSubagent: ((ScopedChildSubagent) -> Unit)? = null,
     isForegroundRunning: Boolean = false,
 ) {
     val queue = remember(pendingPermissions, pendingQuestions) {
@@ -101,7 +100,7 @@ fun StickyDecisionBar(
     }
 
     val effectiveAwaitingSubagents = remember(awaitingSubagents, isForegroundRunning) {
-        awaitingSubagents.filter { it.isAwaitingPermission }
+        awaitingSubagents.filter { it.agent.isAwaitingPermission && it.agent.archivedAtRfc3339 == null }
     }
 
     if (queue.isEmpty() && effectiveAwaitingSubagents.isEmpty()) return
@@ -113,10 +112,10 @@ fun StickyDecisionBar(
         verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
         // Immediate awaiting-permission subagent override (bypasses foreground suppression!)
-        if (effectiveAwaitingSubagents.isNotEmpty() && onOpenSubagent != null && !hostId.isNullOrBlank()) {
+        if (effectiveAwaitingSubagents.isNotEmpty() && onOpenSubagent != null) {
             AwaitingSubagentsStrip(
                 subagents = effectiveAwaitingSubagents,
-                onOpenSubagent = { subId -> onOpenSubagent(hostId, subId) },
+                onOpenSubagent = onOpenSubagent,
             )
         }
 
@@ -188,13 +187,14 @@ fun StickyDecisionBar(
 
 @Composable
 private fun AwaitingSubagentsStrip(
-    subagents: List<FfiAgentCard>,
-    onOpenSubagent: (agentId: String) -> Unit,
+    subagents: List<ScopedChildSubagent>,
+    onOpenSubagent: (ScopedChildSubagent) -> Unit,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = LocalHapticFeedback.current
     val first = subagents.first()
+    val firstAgent = first.agent
     val shape = RoundedCornerShape(OrbitSpacing.md)
 
     Row(
@@ -206,21 +206,21 @@ private fun AwaitingSubagentsStrip(
             .border(OrbitSpacing.hairline, colors.warning.copy(alpha = 0.55f), shape)
             .clickable {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onOpenSubagent(first.agentId)
+                onOpenSubagent(first)
             }
             .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
     ) {
         OrbitSubagentAvatar(
-            seed = first.agentId,
+            seed = firstAgent.agentId,
             size = 24.dp,
             statusDotColor = colors.warning,
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = if (subagents.size == 1) {
-                    first.title.ifBlank { first.providerLabel }
+                    firstAgent.title.ifBlank { firstAgent.providerLabel }
                 } else {
                     stringResource(R.string.stage_w1_activity_awaiting_subagents, subagents.size)
                 },

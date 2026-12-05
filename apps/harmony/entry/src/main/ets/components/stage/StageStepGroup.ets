@@ -1,4 +1,4 @@
-import { ToolStepDescriptorDto, TurnFoldHintDto, stripWorkspacePrefix } from '../../model/OrbitTypes';
+import { ToolStepDescriptorDto, TurnFoldHintDto, resolveScopedCwd, stripWorkspacePrefix } from '../../model/OrbitTypes';
 import { resolveEffectiveOrbitLanguage } from '../../model/OrbitDeviceBridge';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
@@ -129,6 +129,12 @@ export struct StageStepGroup {
   @Param thoughtDurationMs: number = 0;
   @Param startedAtMs: number = 0;
   @Param turnIndex: number = 0;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
+  @Param allowInterrupt: boolean = true;
+  @Param crewHostId: string = '';
+  @Param crewAgentId: string = '';
   @Param onToggleStepsExpanded: (nextExpanded: boolean) => void = (_next: boolean) => {};
   @Param onRevealEarlier: () => void = () => {};
 
@@ -296,8 +302,9 @@ export struct StageStepGroup {
     }
     if (liveTool !== null && liveTool.stepDescriptor !== null) {
       const desc = liveTool.stepDescriptor;
+      const effCwd = resolveScopedCwd(this.hostId, this.cwd, this.store.selectedHostId, this.store.activeCwd);
       const target = desc.target.length > 0
-        ? stripWorkspacePrefix(desc.target, this.store.activeCwd)
+        ? stripWorkspacePrefix(desc.target, effCwd)
         : '';
       return target.length > 0 ? `${desc.verb} ${target}` : desc.verb;
     }
@@ -492,20 +499,31 @@ export struct StageStepGroup {
                       })
                     } else if (item.itemType === 'tool_call') {
                       StageToolRow({
-                        item: item
+                        item: item,
+                        hostId: this.hostId,
+                        agentId: this.agentId,
+                        cwd: this.cwd,
+                        allowInterrupt: this.allowInterrupt,
+                        crewHostId: this.crewHostId,
+                        crewAgentId: this.crewAgentId
                       })
                     } else if (item.itemType === 'assistant_message') {
                       if (item.blocks.length > 0 || item.rawText.trim().length > 0) {
                         RichMarkdownView({
                           modelBlocks: item.blocks,
                           fallbackText: item.rawText,
-                          turnIndex: this.turnIndex
+                          turnIndex: this.turnIndex,
+                          hostId: this.hostId,
+                          cwd: this.cwd
                         })
                       }
                     } else if (item.itemType === 'agent_message') {
                       StageAgentMessageCard({
                         item: item,
-                        turnIndex: this.turnIndex
+                        turnIndex: this.turnIndex,
+                        hostId: this.hostId,
+                        agentId: this.agentId,
+                        cwd: this.cwd
                       })
                     }
                   },

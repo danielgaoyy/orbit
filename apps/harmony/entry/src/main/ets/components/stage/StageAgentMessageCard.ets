@@ -1,3 +1,4 @@
+import { resolveScopedCwd } from '../../model/OrbitTypes';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
@@ -14,8 +15,23 @@ import { resolveAgentVisibility } from './StageFoldLogic';
 export struct StageAgentMessageCard {
   @Param @Require item: OrbitTimelineItemModel;
   @Param turnIndex: number = 0;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  private get effectiveHostId(): string {
+    return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId;
+  }
+
+  private get effectiveAgentId(): string {
+    return this.agentId.trim().length > 0 ? this.agentId.trim() : this.store.selectedAgentId;
+  }
+
+  private get effectiveCwd(): string {
+    return resolveScopedCwd(this.effectiveHostId, this.cwd, this.store.selectedHostId, this.store.activeCwd);
+  }
 
   @Computed
   get resolvedVisibility(): 'hidden' | 'direct_prompt_bubble' | 'inline_card' {
@@ -78,7 +94,7 @@ export struct StageAgentMessageCard {
     }
     const targetHost = this.resolvedSourceHostId.length > 0
       ? this.resolvedSourceHostId
-      : this.store.selectedHostId;
+      : this.effectiveHostId;
     this.store.selectAgentOnHost(targetHost, targetAgent);
   }
 
@@ -134,7 +150,9 @@ export struct StageAgentMessageCard {
           RichMarkdownView({
             modelBlocks: this.item.blocks,
             fallbackText: this.displayBodyText,
-            turnIndex: this.turnIndex
+            turnIndex: this.turnIndex,
+            hostId: this.effectiveHostId,
+            cwd: this.effectiveCwd
           })
         }
       }

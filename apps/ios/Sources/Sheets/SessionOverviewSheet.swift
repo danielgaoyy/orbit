@@ -105,6 +105,18 @@ struct SessionOverviewPanel: View {
         insights?.touchedFiles ?? []
     }
 
+    private var managedSubagents: [(hostId: String, agent: FfiAgentCard)] {
+        store.activeManagedSubagentsWithHost.filter { !store.isSubagentArchived(kind: "managed", id: $0.agent.agentId) }
+    }
+
+    private var providerSubagents: [FfiProviderSubagentDescriptor] {
+        store.activeProviderSubagents.filter { !store.isSubagentArchived(kind: "native", id: $0.subagentId) }
+    }
+
+    private var hasAnySubagents: Bool {
+        !managedSubagents.isEmpty || !providerSubagents.isEmpty
+    }
+
     var body: some View {
         let outline = turnOutlineItems
         ScrollView(.vertical, showsIndicators: true) {
@@ -115,6 +127,10 @@ struct SessionOverviewPanel: View {
 
                 if let usage = store.activeSessionUsage, usage.turns > 0 {
                     sessionUsageCard(usage)
+                }
+
+                if hasAnySubagents {
+                    subagentsSection
                 }
 
                 quickActionsSection
@@ -229,6 +245,146 @@ struct SessionOverviewPanel: View {
         guard isCurrent() else { return }
         pendingOutlineJump = nil
         outlineError = OrbitL10n.tr("Could not load this turn. Tap it to retry.")
+    }
+
+    private var subagentsSection: some View {
+        let managed = managedSubagents
+        let native = providerSubagents
+        let total = managed.count + native.count
+        let parentHost = store.selectedHostId ?? ""
+        let parentAgent = store.selectedAgentId ?? ""
+        let parentInFlight = store.activeAgent?.isSessionInFlight ?? false
+        return VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+            HStack {
+                Text("\(OrbitL10n.tr("Subagents")) (\(total))")
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(palette.fgMuted)
+                Spacer()
+                Button {
+                    store.hapticLight()
+                    onNavigateAction?()
+                    store.presentSheetSafely(.subagentsList)
+                } label: {
+                    Text(OrbitL10n.tr("Manage"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.primary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                ForEach(Array(managed.enumerated()), id: \.element.agent.agentId) { idx, entry in
+                    let child = entry.agent
+                    let isArchived = child.archivedAtRfc3339 != nil
+                    let dotColor: Color? = !isArchived && child.isAwaitingPermission
+                        ? palette.warning
+                        : (!isArchived && child.isRunning ? palette.direct : nil)
+                    Button {
+                        store.hapticLight()
+                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
+                            hostId: entry.hostId,
+                            parentHostId: child.parentHostId ?? parentHost,
+                            parentAgentId: child.parentAgentId ?? parentAgent,
+                            childAgentId: child.agentId,
+                            providerSubagentId: nil,
+                            title: child.title.isEmpty ? child.providerLabel : child.title,
+                            fallbackPrompt: child.taskSummary
+                        )
+                    } label: {
+                        HStack(spacing: OrbitSpacing.sm) {
+                            OrbitSubagentAvatarView(
+                                seed: child.agentId,
+                                size: 22,
+                                statusDotColor: dotColor
+                            )
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(child.title.isEmpty ? child.providerLabel : child.title)
+                                    .font(OrbitTypography.subhead(.medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                Text(isArchived ? OrbitL10n.tr("Completed") : child.statusLabel)
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(!isArchived && child.isAwaitingPermission ? palette.warning : palette.fgMuted)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < managed.count - 1 || !native.isEmpty {
+                        OrbitHairline().padding(.leading, 44)
+                    }
+                }
+
+                ForEach(Array(native.enumerated()), id: \.element.subagentId) { idx, desc in
+                    let isRunning = desc.status == .running && parentInFlight
+                    let dotColor: Color? = isRunning
+                        ? palette.direct
+                        : (desc.status == .failed ? palette.danger : nil)
+                    Button {
+                        store.hapticLight()
+                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
+                            hostId: parentHost,
+                            parentHostId: parentHost,
+                            parentAgentId: desc.parentAgentId.isEmpty ? parentAgent : desc.parentAgentId,
+                            childAgentId: nil,
+                            providerSubagentId: desc.subagentId,
+                            title: desc.title.isEmpty ? desc.subagentId : desc.title,
+                            fallbackPrompt: OrbitSubagentDisplayLogic.sanitizedProviderFallbackPrompt(desc.subtitle)
+                        )
+                    } label: {
+                        HStack(spacing: OrbitSpacing.sm) {
+                            OrbitSubagentAvatarView(
+                                seed: desc.subagentId,
+                                size: 22,
+                                statusDotColor: dotColor
+                            )
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(desc.title.isEmpty ? desc.subagentId : desc.title)
+                                    .font(OrbitTypography.subhead(.medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                let statusLabel: String = {
+                                    switch desc.status {
+                                    case .running: return isRunning ? OrbitL10n.tr("Running") : OrbitL10n.tr("Completed")
+                                    case .completed: return OrbitL10n.tr("Completed")
+                                    case .failed: return OrbitL10n.tr("Failed")
+                                    case .canceled: return OrbitL10n.tr("Canceled")
+                                    }
+                                }()
+                                Text(statusLabel)
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(desc.status == .failed ? palette.danger : palette.fgMuted)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < native.count - 1 {
+                        OrbitHairline().padding(.leading, 44)
+                    }
+                }
+            }
+            .background(palette.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.hairline, lineWidth: 0.5))
+        }
     }
 
     private func sessionUsageCard(_ usage: SessionUsage) -> some View {

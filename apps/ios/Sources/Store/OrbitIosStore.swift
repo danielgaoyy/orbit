@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Network
 import SwiftUI
@@ -22,7 +23,9 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
     case worktreeHandoff(workspaceId: String)
     case globalSearch
     case personalRouter
+    case personalAgentBriefing
     case transcriptExport
+    case subagentsList
 
     public var id: String {
         switch self {
@@ -43,7 +46,9 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
         case let .worktreeHandoff(wsId): return "worktreeHandoff:\(wsId)"
         case .globalSearch: return "globalSearch"
         case .personalRouter: return "personalRouter"
+        case .personalAgentBriefing: return "personalAgentBriefing"
         case .transcriptExport: return "transcriptExport"
+        case .subagentsList: return "subagentsList"
         }
     }
 
@@ -873,6 +878,8 @@ public final class OrbitIosStore: ObservableObject {
         set { stageState.setActiveStageLoadError(newValue) }
     }
     @Published public var subagentInspectorTarget: OrbitSubagentInspectorTarget? = nil
+    public let timelineChangedSubject = PassthroughSubject<(hostId: String, agentId: String), Never>()
+    public let hostChangedSubject = PassthroughSubject<String, Never>()
     @Published private(set) var pendingSheetDestinations: [OrbitSheetDestination] = []
     public var pendingSheetDestination: OrbitSheetDestination? { pendingSheetDestinations.first }
     @Published public var isDemoChatMode: Bool = false
@@ -2549,12 +2556,14 @@ public final class OrbitIosStore: ObservableObject {
                 hostId: hostId,
                 cloudSync: false
             )
+            hostChangedSubject.send(hostId)
 
         case let .timelineChanged(_, hostId, agentId):
             stageState.signalOlderHistory(hostId: hostId, agentId: agentId)
             if hostId == selectedHostId, agentId == selectedAgentId {
                 scheduleCoalescedStageReload(hostId: hostId, agentId: agentId)
             }
+            timelineChangedSubject.send((hostId: hostId, agentId: agentId))
 
         case let .gitChanged(_, hostId, _):
             if hostId == selectedHostId {
@@ -4388,6 +4397,12 @@ public final class OrbitIosStore: ObservableObject {
         pendingArchiveUndoDismissTask?.cancel()
         pendingArchiveUndoDismissTask = nil
         pendingArchiveUndo = nil
+        let managedSuffix = "::managed::\(undo.agentId)"
+        let beforeCount = archivedSubagentKeys.count
+        archivedSubagentKeys = archivedSubagentKeys.filter { !$0.hasSuffix(managedSuffix) }
+        if archivedSubagentKeys.count != beforeCount {
+            UserDefaults.standard.set(Array(archivedSubagentKeys), forKey: Self.archivedSubagentsDefaultsKey)
+        }
         if let core {
             coreWriteQueue.async { [weak self] in
                 core.unarchiveAgent(hostId: undo.hostId, agentId: undo.agentId)
@@ -6223,8 +6238,14 @@ public final class OrbitIosStore: ObservableObject {
         return outcome
     }
 
-    public func interruptAgentAndContinue() {
-        guard let hid = selectedHostId, let aid = selectedAgentId, let core else { return }
+    public func interruptAgentAndContinue(hostId: String? = nil, agentId: String? = nil) {
+        let resolvedHost = (hostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? hostId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedHostId
+        let resolvedAgent = (agentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? agentId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedAgentId
+        guard let hid = resolvedHost, let aid = resolvedAgent, let core else { return }
         coreWriteQueue.async {
             core.interruptAgentAndContinue(hostId: hid, agentId: aid)
         }
@@ -6233,11 +6254,14 @@ public final class OrbitIosStore: ObservableObject {
 
     // MARK: - Tool Step Descriptor & Approvals / Questions
 
-    public func describeTool(_ item: FfiTimelineItem) -> FfiToolStepDescriptor? {
-        core?.describeToolItem(item: item, cwd: activeCwd)
+    public func describeTool(_ item: FfiTimelineItem, cwd: String? = nil) -> FfiToolStepDescriptor? {
+        let effectiveCwd = (cwd?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? cwd! : activeCwd
+        return core?.describeToolItem(item: item, cwd: effectiveCwd)
     }
 
     public func resolvePermission(
+        hostId: String? = nil,
+        agentId: String? = nil,
         requestId: String,
         decision: String,
         onComplete: ((Bool, String?) -> Void)? = nil
@@ -6254,7 +6278,13 @@ public final class OrbitIosStore: ObservableObject {
             onComplete?(true, nil)
             return
         }
-        guard let hid = selectedHostId, let aid = selectedAgentId, let core else {
+        let resolvedHost = (hostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? hostId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedHostId
+        let resolvedAgent = (agentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? agentId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedAgentId
+        guard let hid = resolvedHost, let aid = resolvedAgent, let core else {
             onComplete?(false, "Host or conversation is no longer active.")
             return
         }
@@ -6272,6 +6302,7 @@ public final class OrbitIosStore: ObservableObject {
                     return
                 }
                 self.reloadAgentStage(hostId: hid, agentId: aid)
+                self.timelineChangedSubject.send((hostId: hid, agentId: aid))
                 self.refreshGlobalPendingDecisions()
                 // If core returned an immediate error via lastError or rule rejection, still unlock UI
                 onComplete?(true, nil)
@@ -6280,6 +6311,8 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func answerQuestion(
+        hostId: String? = nil,
+        agentId: String? = nil,
         requestId: String,
         answers: [[String]],
         onComplete: ((Bool, String?) -> Void)? = nil
@@ -6296,7 +6329,13 @@ public final class OrbitIosStore: ObservableObject {
             onComplete?(true, nil)
             return
         }
-        guard let hid = selectedHostId, let aid = selectedAgentId, let core else {
+        let resolvedHost = (hostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? hostId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedHostId
+        let resolvedAgent = (agentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? agentId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedAgentId
+        guard let hid = resolvedHost, let aid = resolvedAgent, let core else {
             onComplete?(false, "Host or conversation is no longer active.")
             return
         }
@@ -6314,6 +6353,7 @@ public final class OrbitIosStore: ObservableObject {
                     return
                 }
                 self.reloadAgentStage(hostId: hid, agentId: aid)
+                self.timelineChangedSubject.send((hostId: hid, agentId: aid))
                 self.refreshGlobalPendingDecisions()
                 onComplete?(true, nil)
             }
@@ -7627,17 +7667,27 @@ public final class OrbitIosStore: ObservableObject {
         requestId: String,
         decision: String
     ) {
-        guard let hid = childHostId ?? selectedHostId else { return }
+        let resolvedHost = (childHostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? childHostId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedHostId
+        guard let hid = resolvedHost, let core else { return }
         resolvedChildDecisionsByRequestId[requestId] = decision
-        core?.resolvePermission(
-            hostId: hid,
-            agentId: childAgentId,
-            permissionRequestId: requestId,
-            decision: decision
-        )
-        reloadHostDetail(hid)
         hapticMedium()
         showToast(OrbitL10n.fmt("Sent decision: %@", OrbitFormatters.decisionLabel(decision)))
+        coreWriteQueue.async { [weak self] in
+            core.resolvePermission(
+                hostId: hid,
+                agentId: childAgentId,
+                permissionRequestId: requestId,
+                decision: decision
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.reloadHostDetail(hid)
+                self.timelineChangedSubject.send((hostId: hid, agentId: childAgentId))
+                self.refreshGlobalPendingDecisions()
+            }
+        }
     }
 
     // MARK: - Git Repos Inspection (Non-Git Guard & Nested Repo Picker)
@@ -7826,6 +7876,52 @@ public final class OrbitIosStore: ObservableObject {
                 )
             }
         }
+    }
+
+    public func loadScopedAgentStage(
+        hostId: String,
+        agentId: String,
+        subscribe: Bool
+    ) async -> FfiAgentStage? {
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanAgent.isEmpty, let core else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            if subscribe {
+                core.openAgentTimeline(hostId: cleanHost, agentId: cleanAgent)
+            }
+            return core.agentStage(hostId: cleanHost, agentId: cleanAgent)
+        }.value
+    }
+
+    public func loadScopedProviderSubagentTurns(
+        hostId: String,
+        parentAgentId: String,
+        subagentId: String,
+        fallbackPrompt: String? = nil,
+        subscribe: Bool
+    ) async -> [FfiStageTurn] {
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanParent = parentAgentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSub = subagentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanParent.isEmpty, !cleanSub.isEmpty, let core else { return [] }
+        let normalizedPrompt = fallbackPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptArg = (normalizedPrompt?.isEmpty == false) ? normalizedPrompt : nil
+        return await Task.detached(priority: .userInitiated) {
+            if subscribe {
+                core.openProviderSubagentTimeline(
+                    hostId: cleanHost,
+                    parentAgentId: cleanParent,
+                    subagentId: cleanSub
+                )
+            }
+            return core.providerSubagentTurns(
+                hostId: cleanHost,
+                parentAgentId: cleanParent,
+                subagentId: cleanSub,
+                fallbackPrompt: promptArg
+            )
+        }.value
     }
 
     // MARK: - Inspector & Sheet Openers (iPad 3rd Column + iPhone Sheets)

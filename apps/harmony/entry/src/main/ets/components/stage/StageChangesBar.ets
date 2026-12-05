@@ -11,6 +11,8 @@ import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls
 @ComponentV2
 export struct StageChangesBar {
   @Param @Require turn: OrbitStageTurnModel;
+  @Param hostId: string = '';
+  @Param cwd: string = '';
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   @Computed
@@ -92,7 +94,11 @@ export struct StageChangesBar {
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
           if (this.turn.turnDiffs.length === 1) {
-            this.store.openTurnChangedFile(this.turn.turnDiffs[0].path);
+            this.store.openTurnChangedFile(
+              this.turn.turnDiffs[0].path,
+              this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+              this.cwd.trim().length > 0 ? this.cwd : undefined
+            );
             this.store.triggerHapticPreset('selection');
             return;
           }
@@ -131,7 +137,11 @@ export struct StageChangesBar {
                 .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
                 .alignItems(VerticalAlign.Center)
                 .onClick(() => {
-                  this.store.openTurnChangedFile(diff.path);
+                  this.store.openTurnChangedFile(
+                    diff.path,
+                    this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+                    this.cwd.trim().length > 0 ? this.cwd : undefined
+                  );
                   this.store.triggerHapticPreset('selection');
                 })
               },

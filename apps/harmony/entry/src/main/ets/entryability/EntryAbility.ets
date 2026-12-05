@@ -194,6 +194,7 @@ function readParamString(params: Record<string, Object> | undefined, key: string
 
 export default class EntryAbility extends UIAbility {
   private netConn: connection.NetConnection | null = null;
+  private readonly activeNetIds: Set<number> = new Set<number>();
   private mainWin: window.Window | null = null;
   private lastBearerSig: string = '';
   private systemInsets: OrbitEdgeInsetsPx = zeroInsets();
@@ -438,6 +439,7 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     this.cancelSuspendDelayIfActive();
+    this.syncNetworkReachability();
     OrbitHarmonyStore.getInstance().onAppForeground();
   }
 
@@ -471,6 +473,7 @@ export default class EntryAbility extends UIAbility {
       }
       this.netConn = null;
     }
+    this.activeNetIds.clear();
     if (this.foldStatusHandler !== null) {
       try {
         display.off('foldStatusChange', this.foldStatusHandler);
@@ -662,32 +665,67 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private syncNetworkReachability(): void {
+    if (!canIUse('SystemCapability.Communication.NetManager.Core')) {
+      return;
+    }
+    try {
+      OrbitHarmonyStore.getInstance().setNetworkOffline(!connection.hasDefaultNetSync());
+    } catch (_err) {
+      // Leave current reachability unchanged if NetManager query fails on restricted builds.
+    }
+  }
+
   private registerNetworkObserver(): void {
     if (!canIUse('SystemCapability.Communication.NetManager.Core')) {
       return;
     }
     try {
+      this.syncNetworkReachability();
       const conn = connection.createNetConnection();
-      conn.register((err) => {
-        if (err !== undefined && err !== null) {
-          orbitLogWarn('OrbitEntry', 'Network observer register failed', err as Object);
+      conn.on('netAvailable', (handle: connection.NetHandle) => {
+        this.activeNetIds.add(handle.netId);
+        const store = OrbitHarmonyStore.getInstance();
+        store.setNetworkOffline(false);
+        store.onNetworkChanged();
+      });
+      conn.on('netLost', (handle: connection.NetHandle) => {
+        this.activeNetIds.delete(handle.netId);
+        let offline = this.activeNetIds.size === 0;
+        try {
+          offline = !connection.hasDefaultNetSync();
+        } catch (_err) {
+          offline = this.activeNetIds.size === 0;
         }
-      });
-      conn.on('netAvailable', (_handle: connection.NetHandle) => {
-        OrbitHarmonyStore.getInstance().onNetworkChanged();
-      });
-      conn.on('netLost', (_handle: connection.NetHandle) => {
-        OrbitHarmonyStore.getInstance().onNetworkChanged();
+        const store = OrbitHarmonyStore.getInstance();
+        store.setNetworkOffline(offline);
+        store.onNetworkChanged();
       });
       conn.on('netUnavailable', () => {
-        OrbitHarmonyStore.getInstance().onNetworkChanged();
+        this.activeNetIds.clear();
+        const store = OrbitHarmonyStore.getInstance();
+        store.setNetworkOffline(true);
+        store.onNetworkChanged();
       });
       conn.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
         const bearers = info.netCap?.bearerTypes ?? [];
+        const caps = info.netCap?.networkCap ?? [];
+        const hasInternetCap = caps.length === 0 || caps.includes(connection.NetCap.NET_CAPABILITY_INTERNET);
+        if (bearers.length > 0 && hasInternetCap) {
+          if (info.netHandle !== undefined && info.netHandle !== null) {
+            this.activeNetIds.add(info.netHandle.netId);
+          }
+          OrbitHarmonyStore.getInstance().setNetworkOffline(false);
+        }
         const sig = bearers.slice().sort().join(',');
         if (sig.length > 0 && sig !== this.lastBearerSig) {
           this.lastBearerSig = sig;
           OrbitHarmonyStore.getInstance().onNetworkChanged();
+        }
+      });
+      conn.register((err) => {
+        if (err !== undefined && err !== null) {
+          orbitLogWarn('OrbitEntry', 'Network observer register failed', err as Object);
         }
       });
       this.netConn = conn;

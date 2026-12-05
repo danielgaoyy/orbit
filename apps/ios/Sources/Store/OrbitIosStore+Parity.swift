@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -386,15 +387,22 @@ extension OrbitIosStore {
         action: PlanApprovalAction,
         editedPlanMarkdown: String? = nil,
         feedback: String? = nil,
-        targetMode: FfiSessionMode? = nil
+        targetMode: FfiSessionMode? = nil,
+        onComplete: ((Bool, String?) -> Void)? = nil
     ) {
         if requestId.hasPrefix("demo-perm-") {
-            resolvePermission(requestId: requestId, decision: action == .approveAndBuild ? "allow" : "deny")
+            resolvePermission(requestId: requestId, decision: action == .approveAndBuild ? "allow" : "deny", onComplete: onComplete)
             return
         }
-        guard let core,
-              let hid = hostId ?? selectedHostId,
-              let aid = agentId ?? selectedAgentId else {
+        let resolvedHost = (hostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? hostId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedHostId
+        let resolvedAgent = (agentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? agentId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedAgentId
+        let isExplicitScoped = (hostId != nil || agentId != nil)
+        guard let core, let hid = resolvedHost, let aid = resolvedAgent else {
+            onComplete?(false, "Host or conversation is no longer active.")
             return
         }
         let coreMode = targetMode?.coreSessionMode
@@ -411,7 +419,10 @@ extension OrbitIosStore {
                         targetMode: coreMode
                     )
                 }.value
-                guard let self else { return }
+                guard let self else {
+                    onComplete?(false, nil)
+                    return
+                }
                 self.hapticSuccess()
                 switch action {
                 case .approveAndBuild:
@@ -422,8 +433,17 @@ extension OrbitIosStore {
                     self.showToast(OrbitL10n.tr("Dismiss"))
                 }
                 self.reloadAgentStage(hostId: hid, agentId: aid)
+                self.timelineChangedSubject.send((hostId: hid, agentId: aid))
+                self.refreshGlobalPendingDecisions()
+                onComplete?(true, nil)
             } catch {
-                self?.lastError = OrbitErrorFormatter.humanize(error)
+                let errMsg = OrbitErrorFormatter.humanize(error)
+                if isExplicitScoped {
+                    self?.showToast(errMsg)
+                } else {
+                    self?.lastError = errMsg
+                }
+                onComplete?(false, errMsg)
             }
         }
     }
@@ -476,9 +496,17 @@ extension OrbitIosStore {
                     : "Approved \(outcome.0)"
                 self.showToast(msg)
             }
+            var notifiedScopes: Set<String> = []
+            for item in safe {
+                let key = "\(item.hostId)::\(item.agentId)"
+                if notifiedScopes.insert(key).inserted {
+                    self.timelineChangedSubject.send((hostId: item.hostId, agentId: item.agentId))
+                }
+            }
             if let hid = self.selectedHostId, let aid = self.selectedAgentId {
                 self.reloadAgentStage(hostId: hid, agentId: aid)
             }
+            self.refreshGlobalPendingDecisions()
         }
     }
 
@@ -958,6 +986,7 @@ extension OrbitIosStore {
                     if aid == self.selectedAgentId {
                         self.reloadAgentStage(hostId: hid, agentId: aid)
                     }
+                    self.timelineChangedSubject.send((hostId: hid, agentId: aid))
                     self.showToast("Compacting context…")
                 }
             }

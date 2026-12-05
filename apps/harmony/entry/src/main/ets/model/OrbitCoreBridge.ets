@@ -785,6 +785,12 @@ export class OrbitCoreBridge
     });
   }
 
+  public detachAgent(hostId: string, agentId: string): void {
+    this.traceVoidSync('detachAgent', agentId.length, (): void => {
+      this.core.detachAgent(hostId, agentId);
+    });
+  }
+
   public async forkAgentJson(reqJson: string): Promise<string> {
     return await this.traceJsonAsync('forkAgentJson', async (): Promise<string> => {
       return await this.core.forkAgentJson(reqJson);
@@ -1316,6 +1322,22 @@ export class OrbitCoreBridge
   public providerSubagentTimelineJson(hostId: string, parentAgentId: string, subagentId: string): string {
     return this.traceJsonSync('providerSubagentTimelineJson', (): string => {
       return this.core.providerSubagentTimelineJson(hostId, parentAgentId, subagentId);
+    });
+  }
+
+  public providerSubagentTurnsJson(
+    hostId: string,
+    parentAgentId: string,
+    subagentId: string,
+    fallbackPrompt?: string | null
+  ): string {
+    return this.traceJsonSync('providerSubagentTurnsJson', (): string => {
+      return this.core.providerSubagentTurnsJson(
+        hostId,
+        parentAgentId,
+        subagentId,
+        fallbackPrompt ?? null
+      );
     });
   }
 

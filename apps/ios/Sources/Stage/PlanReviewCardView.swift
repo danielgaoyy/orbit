@@ -32,8 +32,10 @@ struct PlanReviewCardView: View {
     let queuePosition: Int
     let totalQueued: Int
     let isSubmitting: Bool
-    let viewportBudget: CGFloat
-    @Binding var isEditorPresented: Bool
+    var viewportBudget: CGFloat = 320
+    var isEditorPresented: Binding<Bool> = .constant(false)
+    var scopedCwd: String? = nil
+    var scopedMode: FfiSessionMode? = nil
     let onStepQueue: (Int) -> Void
     let onResolvePlan: (PlanApprovalAction, String?, String?, FfiSessionMode?) -> Void
 
@@ -89,7 +91,10 @@ struct PlanReviewCardView: View {
                         .lineLimit(1)
 
                     if let path = plan.planFilePath, !path.isEmpty {
-                        Text(OrbitPathLogic.stripWorkspacePrefix(path, cwd: store.activeCwd))
+                        let effectiveCwd = (scopedCwd?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                            ? scopedCwd!
+                            : store.activeCwd
+                        Text(OrbitPathLogic.stripWorkspacePrefix(path, cwd: effectiveCwd))
                             .font(OrbitTypography.code(.regular))
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
@@ -289,13 +294,13 @@ struct PlanReviewCardView: View {
         .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.08), radius: 8, y: 2)
         .onAppear(perform: resetPlan)
         .onDisappear {
-            if editor != nil { isEditorPresented = false }
+            if editor != nil { isEditorPresented.wrappedValue = false }
         }
         .onChange(of: plan.requestId) { _ in
             editor = nil
             resetPlan()
         }
-        .sheet(item: $editor, onDismiss: { isEditorPresented = false }) { editor in
+        .sheet(item: $editor, onDismiss: { isEditorPresented.wrappedValue = false }) { editor in
             editorSheet(editor)
                 .environment(\.orbitPalette, palette)
                 .presentationDetents([.large])
@@ -306,14 +311,15 @@ struct PlanReviewCardView: View {
     private func resetPlan() {
         editedMarkdown = plan.planMarkdown
         didSelectTargetMode = false
-        targetMode = store.selectedMode == .plan
+        let baseMode = scopedMode ?? store.selectedMode
+        targetMode = baseMode == .plan
             ? store.defaultPermissionMode
-            : OrbitFormatters.normalizePermissionMode(store.selectedMode)
+            : OrbitFormatters.normalizePermissionMode(baseMode)
         isExpanded = false
     }
 
     private func openEditor(_ next: Editor) {
-        isEditorPresented = true
+        isEditorPresented.wrappedValue = true
         editor = next
     }
 

@@ -2729,6 +2729,62 @@
       "value": "未跟踪文件冲突不支持三方合并"
     },
     {
+      "name": "header_back_to_parent",
+      "value": "返回父会话"
+    },
+    {
+      "name": "header_copied_transcript",
+      "value": "已复制对话记录"
+    },
+    {
+      "name": "header_copy_transcript",
+      "value": "复制对话记录"
+    },
+    {
+      "name": "header_detach_subagent",
+      "value": "解除子代理关联"
+    },
+    {
+      "name": "header_find_in_chat",
+      "value": "在对话中查找"
+    },
+    {
+      "name": "header_no_internet",
+      "value": "无网络连接"
+    },
+    {
+      "name": "header_offline_tap_reconnect",
+      "value": "已离线 · 点击重连"
+    },
+    {
+      "name": "header_reconnecting",
+      "value": "正在连接…"
+    },
+    {
+      "name": "header_rename_session",
+      "value": "重命名"
+    },
+    {
+      "name": "header_rename_session_placeholder",
+      "value": "对话标题"
+    },
+    {
+      "name": "header_rename_session_title",
+      "value": "重命名对话"
+    },
+    {
+      "name": "header_session_renamed",
+      "value": "已重命名对话"
+    },
+    {
+      "name": "header_subagent_detached",
+      "value": "已解除子代理关联"
+    },
+    {
+      "name": "header_subagent_parent",
+      "value": "子代理 · %1$s"
+    },
+    {
       "name": "math_block_label",
       "value": "公式"
     },

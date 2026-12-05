@@ -1,6 +1,7 @@
 import {
   DiffLineDto,
   ToolStepDescriptorDto,
+  resolveScopedCwd,
   stripWorkspacePrefix
 } from '../../model/OrbitTypes';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
@@ -143,9 +144,27 @@ interface MiniDiffPreviewRow {
 @ComponentV2
 export struct StageToolRow {
   @Param @Require item: OrbitTimelineItemModel;
+  @Param hostId: string = '';
+  @Param agentId: string = '';
+  @Param cwd: string = '';
+  @Param allowInterrupt: boolean = true;
+  @Param crewHostId: string = '';
+  @Param crewAgentId: string = '';
 
   @Local private userToggled: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  private get effectiveHostId(): string {
+    return this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId;
+  }
+
+  private get effectiveAgentId(): string {
+    return this.agentId.trim().length > 0 ? this.agentId.trim() : this.store.selectedAgentId;
+  }
+
+  private get effectiveCwd(): string {
+    return resolveScopedCwd(this.effectiveHostId, this.cwd, this.store.selectedHostId, this.store.activeCwd);
+  }
 
   @Monitor('item')
   onItemChanged(_mon: IMonitor): void {
@@ -188,7 +207,11 @@ export struct StageToolRow {
           desc.open_path !== null &&
           desc.open_path.length > 0
         ) {
-          this.store.openFileExplorer(desc.open_path);
+          if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
+            this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, desc.open_path);
+          } else {
+            this.store.openFileExplorer(desc.open_path);
+          }
           this.store.triggerHapticPreset('selection');
           return;
         }
@@ -196,12 +219,18 @@ export struct StageToolRow {
           (desc.kind === 'edit' || desc.kind === 'create' || desc.kind === 'file_edit') &&
           this.firstDiffFilePath.length > 0
         ) {
-          this.store.openGitInspector(this.firstDiffFilePath);
+          this.store.openGitInspector(
+            this.firstDiffFilePath,
+            this.cwd.trim().length > 0 ? this.cwd : undefined,
+            this.hostId.trim().length > 0 ? this.hostId.trim() : undefined
+          );
           this.store.triggerHapticPreset('selection');
           return;
         }
         if (desc.kind === 'subagent') {
-          this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
+          const targetCrewHost = this.crewHostId.trim().length > 0 ? this.crewHostId.trim() : this.effectiveHostId;
+          const targetCrewAgent = this.crewAgentId.trim().length > 0 ? this.crewAgentId.trim() : this.effectiveAgentId;
+          this.store.openSubagentCrewPanel(targetCrewHost, targetCrewAgent);
           this.store.triggerHapticPreset('selection');
           return;
         }
@@ -510,7 +539,7 @@ export struct StageToolRow {
               this.miniDiffPreviewRows,
               (row: MiniDiffPreviewRow) => {
                 if (row.isFileHeader) {
-                  Text(stripWorkspacePrefix(row.filePath, this.store.activeCwd))
+                  Text(stripWorkspacePrefix(row.filePath, this.effectiveCwd))
                     .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
                     .padding({
                       left: OrbitTokens.SPACE_SM,
@@ -576,7 +605,11 @@ export struct StageToolRow {
               .onClick(() => {
                 const openPath = this.item.stepDescriptor?.open_path ?? null;
                 if (openPath !== null) {
-                  this.store.openFileExplorer(openPath);
+                  if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
+                    this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, openPath);
+                  } else {
+                    this.store.openFileExplorer(openPath);
+                  }
                 }
               })
           }
@@ -594,7 +627,11 @@ export struct StageToolRow {
             .height(OrbitTokens.CONTROL_PILL_SM)
             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .onClick(() => {
-              this.store.openGitInspector(this.firstDiffFilePath);
+              this.store.openGitInspector(
+                this.firstDiffFilePath,
+                this.cwd.trim().length > 0 ? this.cwd : undefined,
+                this.hostId.trim().length > 0 ? this.hostId.trim() : undefined
+              );
             })
         }
         .width('100%')
@@ -636,7 +673,11 @@ export struct StageToolRow {
               .onClick(() => {
                 const openPath = this.item.stepDescriptor?.open_path ?? null;
                 if (openPath !== null) {
-                  this.store.openFileExplorer(openPath);
+                  if (this.hostId.trim().length > 0 || this.cwd.trim().length > 0) {
+                    this.store.openFileExplorerScoped(this.effectiveHostId, this.effectiveCwd, openPath);
+                  } else {
+                    this.store.openFileExplorer(openPath);
+                  }
                 }
               })
             Blank()
@@ -758,16 +799,21 @@ export struct StageToolRow {
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
-          Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
-            )
-            .height(OrbitTokens.CONTROL_PILL_SM)
-            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
-            .onClick(() => {
-              this.store.interruptAndContinueCurrentAgent();
-            })
+          if (this.allowInterrupt) {
+            Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(
+                orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
+              )
+              .height(OrbitTokens.CONTROL_PILL_SM)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.borderDefault })
+              .onClick(() => {
+                this.store.interruptAndContinueCurrentAgent(
+                  this.hostId.trim().length > 0 ? this.hostId.trim() : undefined,
+                  this.agentId.trim().length > 0 ? this.agentId.trim() : undefined
+                );
+              })
+          }
         }
         .width('100%')
         .padding({

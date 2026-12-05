@@ -1,5 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import { PromptBadgeDto, nonBlankPath } from '../../model/OrbitTypes';
+import { PromptBadgeDto, nonBlankPath, resolveScopedCwd } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
@@ -72,12 +72,13 @@ struct OrbitPromptImageThumbnail {
   }
 
   private resolveEffectiveCwd(): string {
-    const clean = nonBlankPath(this.cwd);
-    if (clean.length > 0) {
-      return clean;
-    }
-    const active = nonBlankPath(this.store.activeCwd);
-    return active.length > 0 ? active : '~';
+    const resolved = resolveScopedCwd(
+      this.resolveEffectiveHostId(),
+      this.cwd,
+      this.store.selectedHostId,
+      this.store.activeCwd
+    );
+    return resolved.length > 0 ? resolved : '~';
   }
 
   private resolveAndLoad(skipLocalSeed: boolean): void {
@@ -460,8 +461,7 @@ export struct StagePromptBubble {
     }
     const cleanTarget = target.startsWith('@') ? target.substring(1) : target;
     const effHost = this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId.trim();
-    const byPropCwd = nonBlankPath(this.cwd);
-    const effCwd = byPropCwd.length > 0 ? byPropCwd : nonBlankPath(this.store.activeCwd);
+    const effCwd = resolveScopedCwd(effHost, this.cwd, this.store.selectedHostId, this.store.activeCwd);
     if (effHost.length > 0) {
       this.store.openSidePanelFileTab(effHost, effCwd.length > 0 ? effCwd : '~', cleanTarget);
       this.store.triggerHapticPreset('selection');

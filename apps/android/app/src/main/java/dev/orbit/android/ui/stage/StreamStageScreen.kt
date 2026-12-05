@@ -60,6 +60,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -160,13 +161,13 @@ private data class RewindDialogRequest(
 )
 
 @Immutable
-private data class MathLightboxRequest(
+internal data class MathLightboxRequest(
     val tex: String,
     val mathMl: String,
 )
 
 @Immutable
-private data class StageFilePreviewRequest(
+internal data class StageFilePreviewRequest(
     val hostId: String,
     val cwd: String,
     val path: String,
@@ -207,6 +208,8 @@ fun StreamStageScreen(
     onExportTranscript: () -> Unit = {},
     modifier: Modifier = Modifier,
     onOpenWorkspaceFile: ((String, Int?, Int?) -> Unit)? = null,
+    onInspectSubagent: ((SubagentInspectorTarget) -> Unit)? = null,
+    onScrolledFromTopChanged: ((Boolean) -> Unit)? = null,
     isForegroundModalActive: Boolean = false,
 ) {
     val colors = OrbitTheme.colors
@@ -311,22 +314,18 @@ fun StreamStageScreen(
     // Background lineage / timers / goals for Foreground Suppression (`H-20`)
     val currentHostId = ui.selectedHostId.orEmpty()
     val currentAgentId = ui.selectedAgentId.orEmpty()
-    val childSubagents = remember(ui.hostDetail?.agents, currentAgentId, currentHostId) {
-        if (currentAgentId.isBlank()) {
-            emptyList()
-        } else {
-            ui.hostDetail?.agents.orEmpty().filter {
-                it.agentId != currentAgentId &&
-                    it.parentAgentId == currentAgentId &&
-                    (it.parentHostId ?: currentHostId) == currentHostId
-            }
-        }
+    val childSubagents = remember(ui.hostDetail, ui.hostDetailsByHostId, currentAgentId, currentHostId) {
+        resolveManagedChildSubagents(ui, currentHostId, currentAgentId)
     }
     val awaitingSubagents = remember(childSubagents) {
-        childSubagents.filter { it.isAwaitingPermission }
+        childSubagents.filter { it.agent.isAwaitingPermission && it.agent.archivedAtRfc3339 == null }
     }
     val runningSubagents = remember(childSubagents) {
-        childSubagents.filter { it.isSessionInFlight() && !it.isAwaitingPermission }
+        childSubagents.filter {
+            it.agent.archivedAtRfc3339 == null &&
+                it.agent.isSessionInFlight() &&
+                !it.agent.isAwaitingPermission
+        }
     }
     val armedTimersCount = remember(ui.hostDetail?.conditionalTimers, currentAgentId) {
         if (currentAgentId.isBlank()) 0
@@ -759,6 +758,20 @@ fun StreamStageScreen(
     val canScrollForward by remember {
         derivedStateOf { listState.canScrollForward }
     }
+    val latestHasStageRows by rememberUpdatedState(stageRows.isNotEmpty())
+    val isScrolledFromTop by remember(listState) {
+        derivedStateOf {
+            latestHasStageRows &&
+                listState.layoutInfo.totalItemsCount > 0 &&
+                (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 4)
+        }
+    }
+    LaunchedEffect(isScrolledFromTop) {
+        onScrolledFromTopChanged?.invoke(isScrolledFromTop)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onScrolledFromTopChanged?.invoke(false) }
+    }
 
     var stageViewportHeightPx by remember { mutableIntStateOf(0) }
     var prevStageViewportHeightPx by remember { mutableIntStateOf(0) }
@@ -849,8 +862,21 @@ fun StreamStageScreen(
                 onResolvePermission = { reqId, decision -> store.resolvePermission(reqId, decision) },
                 onAnswerQuestion = { reqId, answers -> store.answerQuestion(reqId, answers) },
                 awaitingSubagents = awaitingSubagents,
-                onOpenSubagent = { hId, aId -> store.selectHostAndAgent(hId, aId) },
-                hostId = currentHostId,
+                onOpenSubagent = { child ->
+                    if (onInspectSubagent != null) {
+                        onInspectSubagent(
+                            SubagentInspectorTarget(
+                                hostId = child.hostId,
+                                parentHostId = child.agent.parentHostId ?: currentHostId,
+                                parentAgentId = currentAgentId,
+                                childAgentId = child.agent.agentId,
+                                title = child.agent.title.ifBlank { child.agent.providerLabel },
+                            )
+                        )
+                    } else {
+                        store.selectHostAndAgent(child.hostId, child.agent.agentId)
+                    }
+                },
                 isForegroundRunning = isActiveAgentRunning,
             )
         }
@@ -1008,135 +1034,53 @@ fun StreamStageScreen(
                                         .fillMaxWidth()
                                         .padding(top = row.topSpacingDp),
                                 ) {
-                                    when (row) {
-                                        is StageDisplayRow.Prompt -> {
-                                            StagePromptBubbleRow(
-                                                prompt = row.prompt,
-                                                anchorSeq = row.anchorSeq,
-                                                hostId = currentHostId,
-                                                activeCwd = ui.activeCwd,
-                                                store = store,
-                                                showRewindAction = row.showRewindAction &&
-                                                    currentHostId.isNotBlank() &&
-                                                    currentAgentId.isNotBlank(),
-                                                onOpenImageGallery = { items, idx ->
-                                                    if (currentHostId.isNotBlank()) {
-                                                        galleryRequest = PromptGalleryRequest(
-                                                            hostId = currentHostId,
-                                                            cwd = ui.activeCwd,
-                                                            items = items,
-                                                            initialIndex = idx,
-                                                        )
-                                                    }
-                                                },
-                                                onOpenFileBadge = { path -> stageLinkHandler(path) },
-                                                onCopyPrompt = { text ->
-                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                    cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
-                                                    store.showToast(context.getString(R.string.stage_w1_copied_prompt))
-                                                },
-                                                onRequestRewind = { seq, promptText ->
-                                                    if (currentHostId.isNotBlank() && currentAgentId.isNotBlank()) {
-                                                        rewindRequest = RewindDialogRequest(
-                                                            hostId = currentHostId,
-                                                            agentId = currentAgentId,
-                                                            toSeq = seq,
-                                                            promptText = promptText,
-                                                        )
-                                                    }
-                                                },
-                                            )
-                                        }
-
-                                        is StageDisplayRow.AgentMessage -> {
-                                            AgentMessageBody(
-                                                message = row.message,
-                                                onInterruptDeliver = { store.interruptAgentAndContinue() },
-                                                onOpenSourceAgent = { hId, aId ->
-                                                    store.selectHostAndAgent(hId, aId)
-                                                },
-                                                currentHostId = currentHostId,
-                                            )
-                                        }
-
-                                        is StageDisplayRow.Thinking -> {
-                                            StageThinkingRow(row = row)
-                                        }
-
-                                        is StageDisplayRow.StepGroup -> {
-                                            StageStepGroupRow(
-                                                row = row,
-                                                activeCwd = ui.activeCwd,
-                                                describeStep = { store.describeStep(it) },
-                                                onOpenDiffFile = { filePath -> onOpenDiffForFile(filePath) },
-                                                onQuoteDiffLine = { path, lineLabel, content ->
-                                                    store.addQuotedDiffLine(path, lineLabel, content)
-                                                },
-                                                onInterruptDeliver = { store.interruptAgentAndContinue() },
-                                            )
-                                        }
-
-                                        is StageDisplayRow.Tool -> {
-                                            StageToolStepRow(
-                                                item = row.item,
-                                                stableKey = row.stableKey,
-                                                activeCwd = ui.activeCwd,
-                                                autoExpandForError = row.autoExpandForError,
-                                                isTurnActive = row.isTurnActive,
-                                                describeStep = { store.describeStep(it) },
-                                                onOpenDiffFile = { filePath -> onOpenDiffForFile(filePath) },
-                                                onQuoteDiffLine = { path, lineLabel, content ->
-                                                    store.addQuotedDiffLine(path, lineLabel, content)
-                                                },
-                                            )
-                                        }
-
-                                        is StageDisplayRow.MarkdownBlock -> {
-                                            MarkdownSingleBlockRow(row = row)
-                                        }
-
-                                        is StageDisplayRow.Diagram -> {
-                                            DiagramBlockSurface(
-                                                kind = row.kind,
-                                                block = row.block,
-                                            )
-                                        }
-
-                                        is StageDisplayRow.ChangesBar -> {
-                                            StageChangesBarRow(
-                                                diffs = row.diffs,
-                                                activeCwd = ui.activeCwd,
-                                                onOpenDiffFile = { filePath -> onOpenDiffForFile(filePath) },
-                                            )
-                                        }
-
-                                        is StageDisplayRow.TurnFooter -> {
-                                            StageTurnFooterRow(
-                                                row = row,
-                                                onCopy = { replyText ->
-                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                    cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
-                                                    store.showToast("Copied reply to clipboard")
-                                                },
-                                            )
-                                        }
-
-                                        is StageDisplayRow.Compaction -> {
-                                            StageCompactionDividerRow(label = row.label)
-                                        }
-
-                                        is StageDisplayRow.Wakeup -> {
-                                            StageWakeupDividerRow(label = row.label)
-                                        }
-
-                                        is StageDisplayRow.Notice -> {
-                                            StageNoticeBannerRow(notice = row.notice)
-                                        }
-
-                                        is StageDisplayRow.Working -> {
-                                            StageWorkingRow(label = row.label)
-                                        }
-                                    }
+                                    StageDisplayRowItem(
+                                        row = row,
+                                        hostId = currentHostId,
+                                        agentId = currentAgentId,
+                                        activeCwd = ui.activeCwd,
+                                        store = store,
+                                        allowRewind = true,
+                                        onOpenImageGallery = { items, idx ->
+                                            if (currentHostId.isNotBlank()) {
+                                                galleryRequest = PromptGalleryRequest(
+                                                    hostId = currentHostId,
+                                                    cwd = ui.activeCwd,
+                                                    items = items,
+                                                    initialIndex = idx,
+                                                )
+                                            }
+                                        },
+                                        onOpenFileBadge = { path -> stageLinkHandler(path) },
+                                        onCopyPrompt = { text ->
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
+                                            store.showToast(context.getString(R.string.stage_w1_copied_prompt))
+                                        },
+                                        onCopyReply = { replyText ->
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
+                                            store.showToast(context.getString(R.string.stage_w1_copied_reply))
+                                        },
+                                        onRequestRewind = { seq, promptText ->
+                                            if (currentHostId.isNotBlank() && currentAgentId.isNotBlank()) {
+                                                rewindRequest = RewindDialogRequest(
+                                                    hostId = currentHostId,
+                                                    agentId = currentAgentId,
+                                                    toSeq = seq,
+                                                    promptText = promptText,
+                                                )
+                                            }
+                                        },
+                                        onOpenDiffFile = { filePath -> onOpenDiffForFile(filePath) },
+                                        onQuoteDiffLine = { path, lineLabel, content ->
+                                            store.addQuotedDiffLine(path, lineLabel, content)
+                                        },
+                                        onInterruptDeliver = { store.interruptAgentAndContinue() },
+                                        onOpenSourceAgent = { hId, aId ->
+                                            store.selectHostAndAgent(hId, aId)
+                                        },
+                                    )
                                 }
                             }
 
@@ -1150,9 +1094,19 @@ fun StreamStageScreen(
                                         runningSubagents = runningSubagents,
                                         armedTimersCount = armedTimersCount,
                                         activeGoalRunning = activeGoalRunning,
-                                        onOpenSubagent = { subId ->
-                                            if (currentHostId.isNotBlank()) {
-                                                store.selectHostAndAgent(currentHostId, subId)
+                                        onOpenSubagent = { child ->
+                                            if (onInspectSubagent != null) {
+                                                onInspectSubagent(
+                                                    SubagentInspectorTarget(
+                                                        hostId = child.hostId,
+                                                        parentHostId = child.agent.parentHostId ?: currentHostId,
+                                                        parentAgentId = currentAgentId,
+                                                        childAgentId = child.agent.agentId,
+                                                        title = child.agent.title.ifBlank { child.agent.providerLabel },
+                                                    )
+                                                )
+                                            } else {
+                                                store.selectHostAndAgent(child.hostId, child.agent.agentId)
                                             }
                                         },
                                         onOpenAutomations = onOpenAutomations,
@@ -1320,49 +1274,58 @@ fun StreamStageScreen(
                     Modifier.height((tabletop.upperStageHeightDp - windowTop).coerceAtLeast(0.dp))
                 }
             ) {
-                StageLineage(ui, store)
+                StageLineage(
+                    ui = ui,
+                    store = store,
+                    onOpenDiffFile = onOpenDiffForFile,
+                    onInspectSubagent = onInspectSubagent,
+                )
 
-                // Error Banner
-                ui.lastError?.let { err ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs)
-                            .background(colors.diffRemovedBg, RoundedCornerShape(OrbitSpacing.sm))
-                            .border(
-                                OrbitSpacing.hairline,
-                                colors.dangerRemoved.copy(alpha = 0.45f),
-                                RoundedCornerShape(OrbitSpacing.sm),
-                            )
-                            .padding(start = OrbitSpacing.md),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = err,
-                            style = typography.subhead,
-                            color = colors.dangerRemoved,
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    stageStreamContent(Modifier.fillMaxSize())
+
+                    // Floating error overlay (zero layout jump / zero scroll shift)
+                    ui.lastError?.let { err ->
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .padding(vertical = OrbitSpacing.sm),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clickable { store.dismissError() },
-                            contentAlignment = Alignment.Center,
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs)
+                                .clip(RoundedCornerShape(OrbitSpacing.sm))
+                                .background(colors.diffRemovedBg, RoundedCornerShape(OrbitSpacing.sm))
+                                .border(
+                                    OrbitSpacing.hairline,
+                                    colors.dangerRemoved.copy(alpha = 0.45f),
+                                    RoundedCornerShape(OrbitSpacing.sm),
+                                )
+                                .padding(start = OrbitSpacing.md),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.X,
-                                contentDescription = stringResource(R.string.stage_dismiss_error),
-                                tint = colors.dangerRemoved,
-                                size = OrbitSpacing.iconMd,
+                            Text(
+                                text = err,
+                                style = typography.subhead,
+                                color = colors.dangerRemoved,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(vertical = OrbitSpacing.sm),
                             )
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clickable { store.dismissError() },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.X,
+                                    contentDescription = stringResource(R.string.stage_dismiss_error),
+                                    tint = colors.dangerRemoved,
+                                    size = OrbitSpacing.iconMd,
+                                )
+                            }
                         }
                     }
                 }
-
-                stageStreamContent(Modifier.weight(1f))
             }
 
             if (tabletop != null) {
@@ -1441,6 +1404,130 @@ fun StreamStageScreen(
 }
 
 /**
+ * Single canonical row renderer shared by the main `StreamStageScreen` and secondary conversation
+ * viewports (`SubagentInspectorSheet`), guaranteeing 100% visual & interaction parity with main chat.
+ */
+@Composable
+internal fun StageDisplayRowItem(
+    row: StageDisplayRow,
+    hostId: String,
+    agentId: String,
+    activeCwd: String,
+    store: OrbitAndroidStore,
+    allowRewind: Boolean,
+    onOpenImageGallery: (List<PromptGalleryItem>, Int) -> Unit,
+    onOpenFileBadge: (String) -> Unit,
+    onCopyPrompt: (String) -> Unit,
+    onCopyReply: (String) -> Unit,
+    onRequestRewind: (ULong, String) -> Unit,
+    onOpenDiffFile: (String) -> Unit,
+    onQuoteDiffLine: (String, String, String) -> Unit,
+    onInterruptDeliver: (() -> Unit)? = null,
+    onOpenSourceAgent: (String, String) -> Unit,
+) {
+    when (row) {
+        is StageDisplayRow.Prompt -> {
+            StagePromptBubbleRow(
+                prompt = row.prompt,
+                anchorSeq = row.anchorSeq,
+                hostId = hostId,
+                activeCwd = activeCwd,
+                store = store,
+                showRewindAction = allowRewind &&
+                    row.showRewindAction &&
+                    hostId.isNotBlank() &&
+                    agentId.isNotBlank(),
+                onOpenImageGallery = onOpenImageGallery,
+                onOpenFileBadge = onOpenFileBadge,
+                onCopyPrompt = onCopyPrompt,
+                onRequestRewind = onRequestRewind,
+            )
+        }
+
+        is StageDisplayRow.AgentMessage -> {
+            AgentMessageBody(
+                message = row.message,
+                onInterruptDeliver = onInterruptDeliver,
+                onOpenSourceAgent = onOpenSourceAgent,
+                currentHostId = hostId,
+            )
+        }
+
+        is StageDisplayRow.Thinking -> {
+            StageThinkingRow(row = row)
+        }
+
+        is StageDisplayRow.StepGroup -> {
+            StageStepGroupRow(
+                row = row,
+                activeCwd = activeCwd,
+                describeStep = { store.describeStep(it, activeCwd) },
+                onOpenDiffFile = onOpenDiffFile,
+                onQuoteDiffLine = onQuoteDiffLine,
+                onInterruptDeliver = onInterruptDeliver,
+                currentHostId = hostId,
+                onOpenSourceAgent = onOpenSourceAgent,
+            )
+        }
+
+        is StageDisplayRow.Tool -> {
+            StageToolStepRow(
+                item = row.item,
+                stableKey = row.stableKey,
+                activeCwd = activeCwd,
+                autoExpandForError = row.autoExpandForError,
+                isTurnActive = row.isTurnActive,
+                describeStep = { store.describeStep(it, activeCwd) },
+                onOpenDiffFile = onOpenDiffFile,
+                onQuoteDiffLine = onQuoteDiffLine,
+            )
+        }
+
+        is StageDisplayRow.MarkdownBlock -> {
+            MarkdownSingleBlockRow(row = row)
+        }
+
+        is StageDisplayRow.Diagram -> {
+            DiagramBlockSurface(
+                kind = row.kind,
+                block = row.block,
+            )
+        }
+
+        is StageDisplayRow.ChangesBar -> {
+            StageChangesBarRow(
+                diffs = row.diffs,
+                activeCwd = activeCwd,
+                onOpenDiffFile = onOpenDiffFile,
+            )
+        }
+
+        is StageDisplayRow.TurnFooter -> {
+            StageTurnFooterRow(
+                row = row,
+                onCopy = onCopyReply,
+            )
+        }
+
+        is StageDisplayRow.Compaction -> {
+            StageCompactionDividerRow(label = row.label)
+        }
+
+        is StageDisplayRow.Wakeup -> {
+            StageWakeupDividerRow(label = row.label)
+        }
+
+        is StageDisplayRow.Notice -> {
+            StageNoticeBannerRow(notice = row.notice)
+        }
+
+        is StageDisplayRow.Working -> {
+            StageWorkingRow(label = row.label)
+        }
+    }
+}
+
+/**
  * Exact Desktop/Harmony Jump-to-Bottom Button (`H-11`):
  * - Visual circle: `32.dp` `Surface` (`colors.elevated`, `1.dp` `colors.borderDefault`, subtle shadow)
  * - Centered `16.dp` `OrbitLucideIcon(OrbitLucideIcons.ArrowDown)`
@@ -1449,7 +1536,7 @@ fun StreamStageScreen(
  * - Outer touch target: `48.dp` `Box`.
  */
 @Composable
-private fun OrbitJumpToBottomButton(
+internal fun OrbitJumpToBottomButton(
     isRunning: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1535,10 +1622,10 @@ private fun OrbitJumpToBottomButton(
 
 @Composable
 private fun StageActivityWaveRow(
-    runningSubagents: List<FfiAgentCard>,
+    runningSubagents: List<ScopedChildSubagent>,
     armedTimersCount: Int,
     activeGoalRunning: Boolean,
-    onOpenSubagent: (agentId: String) -> Unit,
+    onOpenSubagent: (ScopedChildSubagent) -> Unit,
     onOpenAutomations: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1560,13 +1647,13 @@ private fun StageActivityWaveRow(
                     .clip(pillShape)
                     .background(colors.subtleFill, pillShape)
                     .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                    .clickable { onOpenSubagent(first.agentId) }
+                    .clickable { onOpenSubagent(first) }
                     .padding(horizontal = 9.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OrbitSubagentAvatar(
-                    seed = first.agentId,
+                    seed = first.agent.agentId,
                     size = 16.dp,
                     statusDotColor = colors.primary,
                 )
@@ -1635,7 +1722,7 @@ private fun StageActivityWaveRow(
  * (`H-14`) when `StreamStageScreen` is invoked without a custom `onOpenWorkspaceFile` handler.
  */
 @Composable
-private fun StageFileLinkPreviewDialog(
+internal fun StageFileLinkPreviewDialog(
     request: StageFilePreviewRequest,
     store: OrbitAndroidStore,
     onDismiss: () -> Unit,

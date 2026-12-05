@@ -39,9 +39,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
@@ -492,6 +496,7 @@ data class OrbitUiState(
     val hostDetailsByHostId: Map<String, FfiHostDetail> = emptyMap(),
     val selectedAgentId: String? = null,
     val isNewSessionMode: Boolean = false,
+    val isNetworkOffline: Boolean = false,
     val draftUseWorktree: Boolean = false,
     val agentStage: FfiAgentStage? = null,
     val sidebarView: FfiFleetSidebar? = null,
@@ -1026,17 +1031,37 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     )
     val state: StateFlow<OrbitUiState> = _state.asStateFlow()
 
+    private val _timelineChangeEvents = MutableSharedFlow<Pair<String, String>>(
+        extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val timelineChangeEvents: SharedFlow<Pair<String, String>> = _timelineChangeEvents.asSharedFlow()
+
+    private val _hostChangeEvents = MutableSharedFlow<String>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val hostChangeEvents: SharedFlow<String> = _hostChangeEvents.asSharedFlow()
+
     @Volatile
     internal var core: OrbitMobileCore? = null
 
     @Volatile
     private var cachedFallbackCatalogs: List<FfiProviderModelCatalog> = emptyList()
 
-    private val networkObserver = NetworkConnectivityObserver(application) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { core?.onNetworkChanged() }
-        }
-    }
+    private val networkObserver = NetworkConnectivityObserver(
+        context = application,
+        onOfflineStateChanged = { offline ->
+            _state.update { cur ->
+                if (cur.isNetworkOffline == offline) cur else cur.copy(isNetworkOffline = offline)
+            }
+        },
+        onNetworkSwitch = {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { core?.onNetworkChanged() }
+            }
+        },
+    )
 
     private val terminalInput = kotlinx.coroutines.channels.Channel<Triple<String, UByte, ByteArray>>(256)
     init {
@@ -1185,6 +1210,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 } else {
                     checkHostNotifications(event.hostId)
                 }
+                _hostChangeEvents.tryEmit(event.hostId)
             }
             is FfiCoreEvent.TimelineChanged -> {
                 val latest = _state.value
@@ -1210,6 +1236,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         }
                     }
                 }
+                _timelineChangeEvents.tryEmit(event.hostId to event.agentId)
             }
             is FfiCoreEvent.GitChanged -> {
                 val latest = _state.value
@@ -3186,21 +3213,50 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             val cur = _state.value
             if (cur.selectedHostId == resolvedHostId && cur.selectedAgentId == agentId) {
                 val defaultMode = loadSavedDefaultPermissionMode(getApplication())
-                contextOccupancyGeneration.incrementAndGet()
-                contextOccupancyPollJob?.cancel()
-                contextOccupancyPollJob = null
+                var clearedActive = false
                 _state.update {
-                    it.copy(
-                        selectedAgentId = null,
-                        isNewSessionMode = true,
-                        agentStage = null,
-                        contextOccupancy = null,
-                        composer = it.composer.copy(mode = defaultMode),
-                    )
+                    if (it.selectedHostId == resolvedHostId && it.selectedAgentId == agentId) {
+                        clearedActive = true
+                        it.copy(
+                            selectedAgentId = null,
+                            isNewSessionMode = true,
+                            agentStage = null,
+                            contextOccupancy = null,
+                            composer = it.composer.copy(mode = defaultMode),
+                        )
+                    } else {
+                        clearedActive = false
+                        it
+                    }
+                }
+                if (clearedActive) {
+                    contextOccupancyGeneration.incrementAndGet()
+                    contextOccupancyPollJob?.cancel()
+                    contextOccupancyPollJob = null
                 }
             }
             reloadHostDetailIfSelected(resolvedHostId)
             refreshSidebarInternal()
+        }
+    }
+
+    fun detachAgent(agentId: String, hostId: String? = null, successMessage: String? = null) {
+        val resolvedHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
+                activeCore.detachAgent(resolvedHostId, agentId)
+            }
+                .onSuccess {
+                    reloadHostDetailIfSelected(resolvedHostId)
+                    refreshSidebarInternal()
+                    if (!successMessage.isNullOrBlank()) {
+                        postToast(successMessage)
+                    }
+                }
+                .onFailure {
+                    postToast(extractErrorMessage(it, "Failed to detach subagent"))
+                }
         }
     }
 
@@ -4786,13 +4842,51 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun interruptAgent(hostId: String, agentId: String) {
+        val cleanHost = hostId.trim()
+        val cleanAgent = agentId.trim()
+        if (cleanHost.isEmpty() || cleanAgent.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { core?.interruptAgent(cleanHost, cleanAgent) }
+            reloadHostDetailIfSelected(cleanHost)
+            if (_state.value.selectedHostId == cleanHost && _state.value.selectedAgentId == cleanAgent) {
+                reloadStageInternal(cleanHost, cleanAgent)
+            }
+            _timelineChangeEvents.tryEmit(cleanHost to cleanAgent)
+        }
+    }
+
+    fun answerQuestionForHost(
+        hostId: String,
+        agentId: String,
+        requestId: String,
+        answers: List<List<String>>,
+    ) {
+        val cleanHost = hostId.trim()
+        val cleanAgent = agentId.trim()
+        if (cleanHost.isEmpty() || cleanAgent.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                core?.answerQuestion(cleanHost, cleanAgent, requestId, answers)
+                reloadHostDetailIfSelected(cleanHost)
+                if (_state.value.selectedHostId == cleanHost && _state.value.selectedAgentId == cleanAgent) {
+                    reloadStageInternal(cleanHost, cleanAgent)
+                }
+                _timelineChangeEvents.tryEmit(cleanHost to cleanAgent)
+                refreshOverviewPendingDecisions()
+            } catch (t: Throwable) {
+                postToast(extractErrorMessage(t, "Failed to submit answer"))
+            }
+        }
+    }
+
     private val stepDescriptorCache = LruCache<String, FfiToolStepDescriptor>(256)
 
-    suspend fun describeStep(item: FfiTimelineItem): FfiToolStepDescriptor? {
+    suspend fun describeStep(item: FfiTimelineItem, cwdOverride: String? = null): FfiToolStepDescriptor? {
         if (item is FfiTimelineItem.ToolCall && item.stepDescriptor != null) {
             return item.stepDescriptor
         }
-        val cwd = _state.value.activeCwd
+        val cwd = cwdOverride ?: _state.value.activeCwd
         val cacheKey = if (item is FfiTimelineItem.ToolCall) {
             "$cwd::${item.callId}::${item.seq}::${item.status.name}"
         } else {
@@ -5946,6 +6040,35 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun copyActiveTranscriptToClipboard(copiedMessage: String) {
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: return
+        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode } ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
+                val exported = activeCore.exportAgentTranscript(
+                    hostId = hostId,
+                    agentId = agentId,
+                    options = FfiExportOptions(
+                        format = FfiExportFormat.MARKDOWN,
+                        includeThinking = false,
+                        includeToolCalls = true,
+                        includeTimestamps = true,
+                    ),
+                )
+                withContext(Dispatchers.Main) {
+                    val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("orbit_transcript", exported.content))
+                    postToast(copiedMessage)
+                }
+            } catch (t: Throwable) {
+                postToast(extractErrorMessage(t, "Failed to copy transcript"))
+            }
+        }
+    }
+
     fun exportActiveTranscriptMarkdown() {
         exportActiveTranscript(FfiExportFormat.MARKDOWN)
     }
@@ -6481,10 +6604,11 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 guardianAuditCache.remove(hostId)
                 core?.resolvePermission(hostId, agentId, requestId, decision)
                 reloadFleetInternal()
-                reloadHostDetailInternal(hostId)
+                reloadHostDetailIfSelected(hostId)
                 if (_state.value.selectedHostId == hostId && _state.value.selectedAgentId == agentId) {
                     reloadStageInternal(hostId, agentId)
                 }
+                _timelineChangeEvents.tryEmit(hostId to agentId)
                 refreshOverviewPendingDecisions()
             } catch (t: Throwable) {
                 postToast(extractErrorMessage(t, "Failed to resolve approval"))
@@ -6643,10 +6767,12 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         draftMarkdown: String,
         feedback: String,
         buildMode: uniffi.orbit_ffi_uniffi.SessionMode? = null,
+        hostIdOverride: String? = null,
+        agentIdOverride: String? = null,
     ) {
         val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
-        val agentId = cur.selectedAgentId ?: return
+        val hostId = hostIdOverride?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val agentId = agentIdOverride?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedAgentId ?: return
         val payload = PlanApprovalReducer.buildSubmitPayload(
             action = action,
             originalMarkdown = originalMarkdown,
@@ -6664,10 +6790,19 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     feedback = payload.feedback,
                     targetMode = payload.targetMode?.let { buildMode },
                 )
-                reloadStageInternal(hostId, agentId)
-                reloadHostDetailInternal(hostId)
+                if (_state.value.selectedHostId == hostId && _state.value.selectedAgentId == agentId) {
+                    reloadStageInternal(hostId, agentId)
+                }
+                reloadHostDetailIfSelected(hostId)
+                _timelineChangeEvents.tryEmit(hostId to agentId)
+                refreshOverviewPendingDecisions()
             } catch (t: Throwable) {
-                _state.update { it.copy(lastError = extractErrorMessage(t, "Failed to resolve plan approval")) }
+                val msg = extractErrorMessage(t, "Failed to resolve plan approval")
+                if (hostIdOverride != null || agentIdOverride != null) {
+                    postToast(msg)
+                } else {
+                    _state.update { it.copy(lastError = msg) }
+                }
             }
         }
     }
@@ -6723,15 +6858,23 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun interruptAgentAndContinue() {
+    fun interruptAgentAndContinue(
+        hostIdOverride: String? = null,
+        agentIdOverride: String? = null,
+    ) {
         val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
-        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode } ?: return
+        val hostId = hostIdOverride?.trim()?.takeIf { it.isNotEmpty() } ?: cur.selectedHostId ?: return
+        val agentId = agentIdOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
+            ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.interruptAgentAndContinue(hostId, agentId) }
                 .onSuccess {
-                    reloadStageInternal(hostId, agentId)
+                    if (_state.value.selectedHostId == hostId && _state.value.selectedAgentId == agentId) {
+                        reloadStageInternal(hostId, agentId)
+                    }
                     reloadHostDetailIfSelected(hostId)
+                    _timelineChangeEvents.tryEmit(hostId to agentId)
                     postToast("Interrupted & delivering queued message")
                 }
                 .onFailure { t ->

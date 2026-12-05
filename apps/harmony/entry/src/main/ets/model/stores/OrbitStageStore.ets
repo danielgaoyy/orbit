@@ -35,7 +35,7 @@ export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
 export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 6;
 export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 60;
-const MAX_CACHED_STAGE_SESSIONS: number = 4;
+const MAX_CACHED_STAGE_SESSIONS: number = 8;
 
 export interface OrbitStageReloadOptions {
   limit: number;
@@ -343,6 +343,53 @@ export class OrbitStageSession {
     this.rebuildStageRows(canForkSession);
   }
 
+  /**
+   * Projects a full `StageTurnDto[]` snapshot (e.g. from `provider_subagent_turns_json`) into this
+   * session's incremental `@ObservedV2` turns & flattened `stageRows` while preserving existing
+   * `OrbitStageTurnModel` instances and user step-disclosure state across live updates.
+   */
+  public applyTurnsSnapshot(
+    turnDtos: StageTurnDto[],
+    isRunning: boolean,
+    canForkSession: boolean = false
+  ): void {
+    const nextModels: OrbitStageTurnModel[] = [];
+    for (let i = 0; i < turnDtos.length; i++) {
+      const dto = turnDtos[i];
+      let model = this.turnByKey.get(dto.key);
+      if (model !== undefined) {
+        model.patchFromDto(dto);
+      } else {
+        model = new OrbitStageTurnModel(dto);
+        this.turnByKey.set(model.turnKey, model);
+      }
+      nextModels.push(model);
+    }
+    if (this.turns.length > 0) {
+      this.turns.splice(0, this.turns.length, ...nextModels);
+    } else if (nextModels.length > 0) {
+      this.turns.push(...nextModels);
+    }
+    this.pruneTurnIndexToCurrentTurns();
+
+    const lastTurn = this.turns.length > 0 ? this.turns[this.turns.length - 1] : null;
+    this.activeTurnKey = isRunning && lastTurn !== null ? lastTurn.turnKey : '';
+    for (let i = 0; i < this.turns.length; i++) {
+      const turnModel = this.turns[i];
+      turnModel.syncActiveTurnFlags(
+        this.activeTurnKey.length > 0 && turnModel.turnKey === this.activeTurnKey
+      );
+    }
+    this.totalTurnCount = this.turns.length;
+    this.windowStartTurnIndex = 0;
+    this.hasOlderTurns = false;
+    this.hasOlderRemoteHistory = false;
+    this.hasOlderHistory = false;
+    this.latestSeq = lastTurn !== null ? lastTurn.anchorSeq : 0;
+    this.rebuildStageRows(canForkSession);
+    this.commitRevision += 1;
+  }
+
   public pruneTurnIndexToCurrentTurns(): void {
     const liveKeys: Set<string> = new Set<string>();
     for (let i = 0; i < this.turns.length; i++) {
@@ -436,6 +483,7 @@ export class OrbitStageStore {
 
   private bridge: OrbitStageBridge | null = null;
   private readonly sessionByKey: Map<string, OrbitStageSession> = new Map<string, OrbitStageSession>();
+  private readonly pinnedSessionRefCounts: Map<string, number> = new Map<string, number>();
   private accessClock: number = 0;
   private currentTailLimit: number = ORBIT_STAGE_TAIL_LIMIT_COMPACT;
   private inFlightGenByKey: Map<string, number> = new Map<string, number>();
@@ -479,6 +527,33 @@ export class OrbitStageStore {
   public getSession(hostId: string, agentId: string): OrbitStageSession | null {
     const found = this.sessionByKey.get(stageSessionKey(hostId, agentId));
     return found !== undefined ? found : null;
+  }
+
+  public pinSession(key: string): void {
+    const clean = key.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    const prev = this.pinnedSessionRefCounts.get(clean) ?? 0;
+    this.pinnedSessionRefCounts.set(clean, prev + 1);
+  }
+
+  public unpinSession(key: string): void {
+    const clean = key.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    const prev = this.pinnedSessionRefCounts.get(clean) ?? 0;
+    if (prev <= 1) {
+      this.pinnedSessionRefCounts.delete(clean);
+    } else {
+      this.pinnedSessionRefCounts.set(clean, prev - 1);
+    }
+  }
+
+  private isSessionPinned(key: string): boolean {
+    const count = this.pinnedSessionRefCounts.get(key) ?? 0;
+    return count > 0;
   }
 
   public activateSession(hostId: string, agentId: string): OrbitStageSession | null {
@@ -530,7 +605,7 @@ export class OrbitStageStore {
     const activeKey = this.activeSession !== null ? this.activeSession.key : '';
     const keysToDrop: string[] = [];
     this.sessionByKey.forEach((_sess: OrbitStageSession, k: string): void => {
-      if (k !== activeKey) {
+      if (k !== activeKey && !this.isSessionPinned(k)) {
         keysToDrop.push(k);
       }
     });
@@ -1360,7 +1435,7 @@ export class OrbitStageStore {
       let oldestKey = '';
       let oldestOrder = Number.MAX_SAFE_INTEGER;
       this.sessionByKey.forEach((sess: OrbitStageSession, k: string): void => {
-        if (k !== activeKey && sess.lastAccessOrder < oldestOrder) {
+        if (k !== activeKey && !this.isSessionPinned(k) && sess.lastAccessOrder < oldestOrder) {
           oldestOrder = sess.lastAccessOrder;
           oldestKey = k;
         }

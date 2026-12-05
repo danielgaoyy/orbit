@@ -132,6 +132,7 @@ import {
   StartGoalRunRequestDto,
   StartMonitorWatchRequestDto,
   StopMonitorWatchRequestDto,
+  StageTurnDto,
   SyncComposerDraftRequestDto,
   SyncedComposerDraftDto,
   TerminalRowDto,
@@ -169,6 +170,7 @@ import {
   isWorkspaceFileEditable,
   modelSupportsFastMode,
   nonBlankPath,
+  resolveScopedCwd,
   normalizeAbsoluteCwd,
   normalizeModeSlug,
   normalizeWorkspaceRelPath,
@@ -870,6 +872,7 @@ export class OrbitHarmonyStore {
   public readonly eventScheduler: OrbitEventFrameScheduler;
 
   @Trace public isNewSessionDraft: boolean = false;
+  @Trace public isNetworkOffline: boolean = false;
   @Trace public directoryBrowserHostId: string = '';
   @Trace public keyProtectionMode: string = 'huks_hardware';
   @Trace public showGlobalOverview: boolean = false;
@@ -887,6 +890,7 @@ export class OrbitHarmonyStore {
   @Trace public gitPanelRevision: number = 0;
   @Trace public terminalPanelRevision: number = 0;
   @Trace public providerSubagentRevision: number = 0;
+  @Trace public providerSubagentResyncRevision: number = 0;
   @Trace public sideQuestionRevision: number = 0;
   @Trace public automationSubmitRevision: number = 0;
   @Trace public archivedSubagentKeys: string[] = [];
@@ -3503,6 +3507,10 @@ export class OrbitHarmonyStore {
     }
   }
 
+  public setNetworkOffline(offline: boolean): void {
+    this.isNetworkOffline = offline;
+  }
+
   public onNetworkChanged(): void {
     if (this.bridge !== null) {
       try {
@@ -3996,6 +4004,7 @@ export class OrbitHarmonyStore {
             });
           } else if (tab.providerSubagentId !== undefined && tab.providerSubagentId !== null && tab.providerSubagentId.length > 0) {
             this.providerSubagentRevision += 1;
+            this.providerSubagentResyncRevision += 1;
           }
         } else {
           this.panelDataRevision += 1;
@@ -8898,12 +8907,12 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public archiveSession(agentId: string, hostIdOverride?: string): void {
+  public archiveSession(agentId: string, hostIdOverride?: string): boolean {
     const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
       ? hostIdOverride.trim()
       : this.selectedHostId;
     if (this.bridge === null || targetHost.length === 0 || agentId.length === 0) {
-      return;
+      return false;
     }
     try {
       this.bridge.archiveAgent(targetHost, agentId);
@@ -8916,23 +8925,103 @@ export class OrbitHarmonyStore {
       }
       this.reloadHost(targetHost);
       this.triggerHaptic('warning');
+      return true;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'archiveSession failed', err as Object);
       this.showToast('Failed to archive session', true);
+      return false;
+    }
+  }
+
+  public detachSession(agentId: string, hostIdOverride?: string): void {
+    const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
+      ? hostIdOverride.trim()
+      : this.selectedHostId;
+    if (this.bridge === null || targetHost.length === 0 || agentId.length === 0) {
+      return;
+    }
+    try {
+      this.bridge.detachAgent(targetHost, agentId);
+      this.reloadHost(targetHost);
+      this.showToastResource($r('app.string.header_subagent_detached'), false);
+      this.triggerHapticPreset('selection');
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'detachSession failed', err as Object);
+      this.showToast((err as Error).message || 'Failed to detach subagent', true);
+    }
+  }
+
+  public openRenameSessionSheet(hostId: string, agentId: string, currentTitle: string = ''): void {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    if (cleanHost.length === 0 || cleanAgent.length === 0) {
+      return;
+    }
+    this.shellStore.openModal({
+      kind: 'rename_session',
+      hostId: cleanHost,
+      agentId: cleanAgent,
+      title: currentTitle
+    });
+  }
+
+  public renameSession(hostId: string, agentId: string, newTitle: string): boolean {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    const cleanTitle = newTitle.trim();
+    if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanTitle.length === 0) {
+      return false;
+    }
+    try {
+      const req: UpdateAgentRequestDto = {
+        host_id: cleanHost,
+        agent_id: cleanAgent,
+        title: cleanTitle
+      };
+      this.bridge.updateAgentJson(JSON.stringify(req));
+      this.reloadHostAsync(cleanHost, false);
+      this.refreshSidebarAsync();
+      return true;
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'renameSession failed', err as Object);
+      this.showToast((err as Error).message || 'Failed to rename session', true);
+      return false;
     }
   }
 
   // Sticky Decision Dock Actions
 
-  public resolvePermission(requestId: string, decision: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
+  public resolvePermission(
+    requestId: string,
+    decision: string,
+    hostIdOverride?: string,
+    agentIdOverride?: string
+  ): void {
+    const targetHostId =
+      hostIdOverride !== undefined && hostIdOverride.trim().length > 0
+        ? hostIdOverride.trim()
+        : this.selectedHostId;
+    const targetAgentId =
+      agentIdOverride !== undefined && agentIdOverride.trim().length > 0
+        ? agentIdOverride.trim()
+        : this.selectedAgentId;
+    if (this.bridge === null || targetHostId.length === 0 || targetAgentId.length === 0) {
       return;
     }
     try {
-      this.bridge.resolvePermission(this.selectedHostId, this.selectedAgentId, requestId, decision);
+      this.bridge.resolvePermission(targetHostId, targetAgentId, requestId, decision);
       const lower = decision.trim().toLowerCase();
       this.triggerHaptic(lower.includes('deny') || lower.includes('reject') ? 'warning' : 'success');
-      this.reloadStage();
+      if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+        this.reloadStage();
+      } else {
+        const scopedSession = this.stageStore.getSession(targetHostId, targetAgentId);
+        if (scopedSession !== null) {
+          this.stageStore.fetchIncremental(scopedSession, 24).catch((_err: Object) => {
+            // Best-effort refresh for scoped subagent/peer session
+          });
+        }
+      }
     } catch (err) {
       orbitLogWarn('OrbitStore', 'resolvePermission failed', err as Object);
       this.showToast('Failed to send approval decision', true);
@@ -8971,6 +9060,13 @@ export class OrbitHarmonyStore {
       this.triggerHapticPreset('success');
       if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
         this.reloadStage();
+      } else {
+        const scopedSession = this.stageStore.getSession(targetHostId, targetAgentId);
+        if (scopedSession !== null) {
+          this.stageStore.fetchIncremental(scopedSession, 24).catch((_err: Object) => {
+            // Best-effort refresh for scoped subagent/peer session
+          });
+        }
       }
       return true;
     } catch (err) {
@@ -9183,7 +9279,7 @@ export class OrbitHarmonyStore {
   }
 
   public hasLiveWorkingTreeChangeForPath(relPath: string): boolean {
-    const clean = relPath.trim();
+    const clean = nonBlankPath(relPath);
     if (clean.length === 0) {
       return false;
     }
@@ -9204,19 +9300,36 @@ export class OrbitHarmonyStore {
     return false;
   }
 
-  public openTurnChangedFile(relPath: string): void {
-    const clean = relPath.trim();
-    if (clean.length === 0) {
-      this.openGitInspector();
+  public openTurnChangedFile(
+    relPath: string,
+    hostIdOverride?: string,
+    cwdOverride?: string
+  ): void {
+    const cleanHost = hostIdOverride !== undefined && hostIdOverride.trim().length > 0
+      ? hostIdOverride.trim()
+      : '';
+    const cleanCwd = cwdOverride !== undefined ? nonBlankPath(cwdOverride) : '';
+    const isScopedOther =
+      (cleanHost.length > 0 && cleanHost !== this.selectedHostId) ||
+      (cleanCwd.length > 0 && !cwdPathsEquivalent(cleanCwd, this.activeCwd));
+    const effHost = cleanHost.length > 0 ? cleanHost : this.selectedHostId;
+    const effCwd = resolveScopedCwd(effHost, cleanCwd, this.selectedHostId, this.activeCwd);
+    const rawPath = nonBlankPath(relPath);
+    if (rawPath.length === 0) {
+      this.openGitInspector(undefined, cleanCwd.length > 0 ? cleanCwd : undefined, cleanHost.length > 0 ? cleanHost : undefined);
       return;
     }
-    if (this.hasLiveWorkingTreeChangeForPath(clean)) {
-      this.openGitInspector(clean);
+    if (isScopedOther) {
+      this.openFileExplorerScoped(effHost, effCwd, rawPath);
+      return;
+    }
+    if (this.hasLiveWorkingTreeChangeForPath(rawPath)) {
+      this.openGitInspector(rawPath);
       return;
     }
     // Historical turn change already committed or clean in working tree: open current file
     // directly in File Viewer instead of dumping user onto an empty 0-file Git Review (BUG-017).
-    void this.openWorkspaceFileInViewer(clean);
+    void this.openWorkspaceFileInViewer(rawPath);
   }
 
   private markdownPreviewCache: Map<string, RichBlockDto[]> = new Map<string, RichBlockDto[]>();
@@ -9729,7 +9842,7 @@ export class OrbitHarmonyStore {
       }
       this.copyToClipboard(
         exported.content,
-        `Copied Markdown (${exported.turn_count} turns)`
+        $r('app.string.header_copied_transcript')
       );
     } catch (err) {
       orbitLogWarn('OrbitStore', 'exportAgentTranscriptJson failed', err as Object);
@@ -11309,10 +11422,18 @@ export class OrbitHarmonyStore {
     action: string,
     editedPlanMarkdown: string | null,
     feedback: string | null,
-    targetMode: string | null
+    targetMode: string | null,
+    hostIdOverride?: string,
+    agentIdOverride?: string
   ): Promise<boolean> {
-    const originHostId = this.selectedHostId;
-    const originAgentId = this.selectedAgentId;
+    const originHostId =
+      hostIdOverride !== undefined && hostIdOverride.trim().length > 0
+        ? hostIdOverride.trim()
+        : this.selectedHostId;
+    const originAgentId =
+      agentIdOverride !== undefined && agentIdOverride.trim().length > 0
+        ? agentIdOverride.trim()
+        : this.selectedAgentId;
     if (
       this.bridge === null ||
       originHostId.length === 0 ||
@@ -11338,6 +11459,14 @@ export class OrbitHarmonyStore {
         }
         this.stageStore.activePendingPlanApproval = null;
         this.reloadStage();
+      } else {
+        const scopedSession = this.stageStore.getSession(originHostId, originAgentId);
+        if (scopedSession !== null) {
+          scopedSession.pendingPlanApproval = null;
+          this.stageStore.fetchIncremental(scopedSession, 24).catch((_err: Object) => {
+            // Best-effort refresh for scoped subagent/peer session
+          });
+        }
       }
       this.showToast(
         action === 'approve_and_build'
@@ -11354,12 +11483,20 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public interruptAndContinueCurrentAgent(): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
+  public interruptAndContinueCurrentAgent(hostIdOverride?: string, agentIdOverride?: string): void {
+    const targetHostId =
+      hostIdOverride !== undefined && hostIdOverride.trim().length > 0
+        ? hostIdOverride.trim()
+        : this.selectedHostId;
+    const targetAgentId =
+      agentIdOverride !== undefined && agentIdOverride.trim().length > 0
+        ? agentIdOverride.trim()
+        : this.selectedAgentId;
+    if (this.bridge === null || targetHostId.length === 0 || targetAgentId.length === 0) {
       return;
     }
     try {
-      this.bridge.interruptAgentAndContinue(this.selectedHostId, this.selectedAgentId);
+      this.bridge.interruptAgentAndContinue(targetHostId, targetAgentId);
       this.showToast('Interrupted & continuing turn', false);
       this.triggerHapticPreset('success');
     } catch (err) {
@@ -11568,7 +11705,7 @@ export class OrbitHarmonyStore {
     focusEndLine?: number | null
   ): void {
     const effHost = hostId.trim().length > 0 ? hostId.trim() : this.selectedHostId.trim();
-    const effCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : nonBlankPath(this.activeCwd);
+    const effCwd = resolveScopedCwd(effHost, cwd, this.selectedHostId, this.activeCwd);
     if (effHost.length === 0) {
       return;
     }
@@ -12700,7 +12837,7 @@ export class OrbitHarmonyStore {
     const hasExplicitHost = hostIdOverride !== undefined && hostIdOverride.trim().length > 0;
     const tabHostId = hasExplicitHost ? hostIdOverride!.trim() : scopeHostId;
     const hasExplicitCwd = cwdOverride !== undefined && cwdOverride.trim().length > 0;
-    const resolvedCwd = hasExplicitCwd ? cwdOverride! : tuple[2];
+    const resolvedCwd = resolveScopedCwd(tabHostId, cwdOverride ?? '', scopeHostId, tuple[2]);
     if (tabHostId.length === 0) {
       return;
     }
@@ -12720,14 +12857,14 @@ export class OrbitHarmonyStore {
       title = explicitTargetDifferent && resolvedCwd.length > 0
         ? `Git · ${basenameOfPath(resolvedCwd)}`
         : 'Git Review';
-      if (explicitTargetDifferent && resolvedCwd.length > 0) {
+      if (explicitTargetDifferent) {
         tabId = canonicalCwdToolTabId('review', tabHostId, resolvedCwd);
       }
     } else if (kind === 'files') {
       title = explicitTargetDifferent && resolvedCwd.length > 0
         ? `Files · ${basenameOfPath(resolvedCwd)}`
         : 'Files';
-      if (explicitTargetDifferent && resolvedCwd.length > 0) {
+      if (explicitTargetDifferent) {
         tabId = canonicalCwdToolTabId('files', tabHostId, resolvedCwd);
       }
     } else if (kind === 'file') {
@@ -12738,7 +12875,7 @@ export class OrbitHarmonyStore {
       title = explicitTargetDifferent && resolvedCwd.length > 0
         ? `Terminal · ${basenameOfPath(resolvedCwd)}`
         : 'Terminal';
-      if (explicitTargetDifferent && resolvedCwd.length > 0) {
+      if (explicitTargetDifferent) {
         tabId = canonicalCwdToolTabId('terminal', tabHostId, resolvedCwd);
       }
     } else if (kind === 'board') {
@@ -17160,6 +17297,60 @@ export class OrbitHarmonyStore {
   }
 
   /**
+   * Fetches provider-native subagent turns projected by Rust Core through the exact same
+   * markdown / thinking / tool-coalescing pipeline as primary conversations (`provider_subagent_turns_json`).
+   */
+  public loadScopedProviderSubagentTurnsJson(
+    directParentHostId: string,
+    directParentAgentId: string,
+    providerSubagentId: string,
+    fallbackPrompt: string | null = null,
+    subscribe: boolean = false
+  ): string {
+    const cleanHost = directParentHostId.trim();
+    const cleanParent = directParentAgentId.trim();
+    const cleanSub = providerSubagentId.trim();
+    if (this.bridge === null || cleanHost.length === 0 || cleanParent.length === 0 || cleanSub.length === 0) {
+      return '[]';
+    }
+    try {
+      if (subscribe) {
+        this.bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
+      }
+      const cleanFallback = fallbackPrompt !== null && fallbackPrompt.trim().length > 0
+        ? fallbackPrompt.trim()
+        : null;
+      return this.bridge.providerSubagentTurnsJson(cleanHost, cleanParent, cleanSub, cleanFallback);
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'loadScopedProviderSubagentTurnsJson failed', err as Object);
+      return '[]';
+    }
+  }
+
+  public loadScopedProviderSubagentTurns(
+    directParentHostId: string,
+    directParentAgentId: string,
+    providerSubagentId: string,
+    fallbackPrompt: string | null = null,
+    subscribe: boolean = false
+  ): StageTurnDto[] {
+    try {
+      const raw = this.loadScopedProviderSubagentTurnsJson(
+        directParentHostId,
+        directParentAgentId,
+        providerSubagentId,
+        fallbackPrompt,
+        subscribe
+      );
+      const parsed = JSON.parse(raw) as StageTurnDto[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'loadScopedProviderSubagentTurns failed', err as Object);
+      return [];
+    }
+  }
+
+  /**
    * Fetches provider-native subagent events using the direct parent `(directParentHostId, directParentAgentId)`
    * and parses the real `Vec<ProviderSubagentEvent>` JSON array serialized by Rust N-API (P1-4).
    */
@@ -17965,14 +18156,21 @@ export class OrbitHarmonyStore {
 
   public findRouterRecommendation(
     requestId: string,
-    agentId?: string
+    agentId?: string,
+    hostId?: string
   ): RouterRecommendationDto | null {
     const cleanId = requestId.trim();
-    if (cleanId.length === 0 || this.currentHostDetail === null) {
+    const targetHost = hostId !== undefined && hostId.trim().length > 0
+      ? hostId.trim()
+      : this.selectedHostId.trim();
+    const detail = targetHost.length > 0
+      ? this.getScopedHostDetail(targetHost)
+      : this.currentHostDetail;
+    if (cleanId.length === 0 || detail === null) {
       return null;
     }
     const cleanAgent = (agentId ?? this.selectedAgentId).trim();
-    const summaries: PendingPermissionSummaryDto[] = this.currentHostDetail.pending_permissions ?? [];
+    const summaries: PendingPermissionSummaryDto[] = detail.pending_permissions ?? [];
     for (let i = 0; i < summaries.length; i++) {
       if (
         summaries[i].request_id === cleanId &&
@@ -18184,6 +18382,13 @@ export class OrbitHarmonyStore {
       }
       if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
         this.reloadStage();
+      } else {
+        const scopedSession = this.stageStore.getSession(targetHostId, targetAgentId);
+        if (scopedSession !== null) {
+          this.stageStore.fetchIncremental(scopedSession, 24).catch((_err: Object) => {
+            // Best-effort refresh for scoped subagent/peer session
+          });
+        }
       }
       this.showToast('Steering active turn', false);
       this.triggerHapticPreset('success');

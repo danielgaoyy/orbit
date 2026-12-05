@@ -18,6 +18,7 @@ import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls
 export struct RenameWorkspaceSheet {
   @Param hostId: string = '';
   @Param workspaceId: string = '';
+  @Param agentId: string = '';
   @Param initialTitle: string = '';
   @Event onClose: () => void = () => {};
 
@@ -29,8 +30,12 @@ export struct RenameWorkspaceSheet {
   private disposed: boolean = false;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
+  private isSessionMode(): boolean {
+    return this.agentId.trim().length > 0;
+  }
+
   private targetSig(): string {
-    return `${this.hostId.trim()}::${this.workspaceId.trim()}`;
+    return `${this.hostId.trim()}::${this.workspaceId.trim()}::${this.agentId.trim()}`;
   }
 
   aboutToAppear(): void {
@@ -42,9 +47,10 @@ export struct RenameWorkspaceSheet {
   aboutToDisappear(): void {
     this.disposed = true;
     this.submitSeq += 1;
+    this.store.shellStore.setTextInputFocused(false);
   }
 
-  @Monitor('hostId', 'workspaceId', 'initialTitle')
+  @Monitor('hostId', 'workspaceId', 'agentId', 'initialTitle')
   onTargetChanged(_mon: IMonitor): void {
     const nextSig = this.targetSig();
     if (nextSig !== this.lastTargetSig) {
@@ -58,8 +64,22 @@ export struct RenameWorkspaceSheet {
   private async submit(): Promise<void> {
     const cleanHost = this.hostId.trim();
     const cleanWs = this.workspaceId.trim();
+    const cleanAgent = this.agentId.trim();
     const cleanTitle = this.titleDraft.trim();
-    if (this.submitting || cleanHost.length === 0 || cleanWs.length === 0 || cleanTitle.length === 0) {
+    if (this.submitting || cleanHost.length === 0 || cleanTitle.length === 0) {
+      return;
+    }
+    if (cleanAgent.length > 0) {
+      dismissHarmonyKeyboard(this.getUIContext());
+      const ok = this.store.renameSession(cleanHost, cleanAgent, cleanTitle);
+      if (ok) {
+        this.store.showToastResource($r('app.string.header_session_renamed'), false);
+        this.store.triggerHapticPreset('success');
+        this.onClose();
+      }
+      return;
+    }
+    if (cleanWs.length === 0) {
       return;
     }
     dismissHarmonyKeyboard(this.getUIContext());
@@ -102,10 +122,10 @@ export struct RenameWorkspaceSheet {
     Column({ space: OrbitTokens.SPACE_MD }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
-          Text($r('app.string.workspace_rename_title'))
+          Text(this.isSessionMode() ? $r('app.string.header_rename_session_title') : $r('app.string.workspace_rename_title'))
             .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
-          Text(this.workspaceId)
+          Text(this.isSessionMode() ? this.agentId : this.workspaceId)
             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -139,7 +159,9 @@ export struct RenameWorkspaceSheet {
 
       Column({ space: OrbitTokens.SPACE_SM }) {
         TextInput({
-          placeholder: $r('app.string.workspace_rename_placeholder'),
+          placeholder: this.isSessionMode()
+            ? $r('app.string.header_rename_session_placeholder')
+            : $r('app.string.workspace_rename_placeholder'),
           text: this.titleDraft
         })
           .attributeModifier(

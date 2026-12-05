@@ -45,6 +45,8 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         return scrollView.map { $0.isDragging || $0.isDecelerating } ?? false
     }
 
+    private var lastReportedScrolledFromTop: Bool = false
+
     /// Resting near the top after a load must not chain more requests.
     var needsFreshUpwardScrollToPrefetch = false
     var onNearBottomChanged: ((Bool, Bool) -> Void)?
@@ -52,6 +54,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     var onShouldCheckPrefetch: (() -> Void)?
     var onUserScrolledUp: (() -> Void)?
     var onContentHeightChanged: (() -> Void)?
+    var onScrolledFromTopChanged: ((Bool) -> Void)?
 
     func attach(to scrollView: UIScrollView) {
         guard self.scrollView !== scrollView else { return }
@@ -96,6 +99,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         prefetchCheckQueued = false
         cancelPrependRestore()
         scrollView = nil
+        lastReportedScrolledFromTop = false
     }
 
     func detachAllAndClearCallbacks() {
@@ -107,6 +111,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         onShouldCheckPrefetch = nil
         onUserScrolledUp = nil
         onContentHeightChanged = nil
+        onScrolledFromTopChanged = nil
     }
 
     func resetForSessionSwitch() {
@@ -117,6 +122,10 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         interactionActive = false
         lastScrollInteractionTime = 0
         lastObservedOffsetY = scrollView?.contentOffset.y ?? 0
+        if lastReportedScrolledFromTop {
+            lastReportedScrolledFromTop = false
+            onScrolledFromTopChanged?(false)
+        }
     }
 
     func rowMounted(_ id: String, view: UIView) {
@@ -276,6 +285,13 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             if movedUp { self.onUserScrolledUp?() }
             let remaining = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.contentOffset.y - sv.bounds.height
             self.onNearBottomChanged?(remaining <= 8, interacting)
+            if let onScrolledFromTopChanged = self.onScrolledFromTopChanged {
+                let scrolledFromTop = (sv.contentOffset.y + sv.adjustedContentInset.top) > 4
+                if scrolledFromTop != self.lastReportedScrolledFromTop {
+                    self.lastReportedScrolledFromTop = scrolledFromTop
+                    onScrolledFromTopChanged(scrolledFromTop)
+                }
+            }
             if movedUp,
                !self.needsFreshUpwardScrollToPrefetch,
                sv.contentOffset.y + sv.adjustedContentInset.top <= sv.bounds.height,
@@ -420,8 +436,11 @@ struct StreamStageView: View {
     @State private var rewindRequest: OrbitRewindRequest? = nil
     @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
 
-    init(store: OrbitIosStore) {
+    private let onScrolledFromTopChanged: ((Bool) -> Void)?
+
+    init(store: OrbitIosStore, onScrolledFromTopChanged: ((Bool) -> Void)? = nil) {
         self.store = store
+        self.onScrolledFromTopChanged = onScrolledFromTopChanged
         self._stageState = ObservedObject(wrappedValue: store.stageState)
         self._isAutocompleteActive = State(initialValue: store.composerState.isAutocompleteActive)
         self.turnActions = StageTurnActions(store: store)
@@ -557,7 +576,6 @@ struct StreamStageView: View {
             if !store.hosts.isEmpty {
                 ConnectionStatusBannerView(store: store)
                 if !store.isShowingGlobalOverview {
-                    SubagentLineageStripView(store: store)
                     WorkspacePeerStripView(store: store)
                 }
             }
@@ -636,6 +654,23 @@ struct StreamStageView: View {
         }
         .onChange(of: store.hosts, perform: updateHostDisplayNames)
         .onChange(of: store.cachedGlobalPendingDecisions, perform: updateLivePermissionIds)
+        .onChange(of: store.selectedAgentId) { _ in
+            onScrolledFromTopChanged?(false)
+        }
+        .onChange(of: store.selectedHostId) { _ in
+            onScrolledFromTopChanged?(false)
+        }
+        .onChange(of: store.isShowingGlobalOverview) { _ in
+            onScrolledFromTopChanged?(false)
+        }
+        .onChange(of: store.isDraftNewSession) { _ in
+            onScrolledFromTopChanged?(false)
+        }
+        .onChange(of: turns.isEmpty) { isEmpty in
+            if isEmpty {
+                onScrolledFromTopChanged?(false)
+            }
+        }
         .onDisappear {
             cancelOlderPrefetch()
             scrollController.detachAllAndClearCallbacks()
@@ -960,7 +995,12 @@ struct StreamStageView: View {
                     .background(StageScrollViewBridge(controller: scrollController))
                 }
                 .id(sessionKey)
-                .modifier(StageScrollObserverModifier(controller: scrollController))
+                .modifier(
+                    StageScrollObserverModifier(
+                        controller: scrollController,
+                        onScrolledFromTopChanged: onScrolledFromTopChanged
+                    )
+                )
                 .frame(width: outerGeo.size.width, height: outerGeo.size.height)
                 .clipped()
                 .accessibilityIdentifier("orbit.stage.scrollView")
@@ -1110,6 +1150,11 @@ struct StreamStageView: View {
             }
         }
         scrollController.onContentHeightChanged = bottomFollowCallback(proxy: proxy, animated: false, initial: false)
+        if #available(iOS 18.0, *) {
+            scrollController.onScrolledFromTopChanged = nil
+        } else {
+            scrollController.onScrolledFromTopChanged = onScrolledFromTopChanged
+        }
     }
 
     private func restoreReadingAnchor(proxy: ScrollViewProxy) {
@@ -1898,12 +1943,19 @@ private struct StageJumpToBottomButton: View {
 
 private struct StageScrollObserverModifier: ViewModifier {
     let controller: StageScrollAnchorController
+    let onScrolledFromTopChanged: ((Bool) -> Void)?
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.onScrollPhaseChange { _, phase in
-                controller.markInteraction(phase == .interacting || phase == .decelerating)
-            }
+            content
+                .onScrollPhaseChange { _, phase in
+                    controller.markInteraction(phase == .interacting || phase == .decelerating)
+                }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    (geo.contentOffset.y + geo.contentInsets.top) > 4
+                } action: { _, scrolled in
+                    onScrolledFromTopChanged?(scrolled)
+                }
         } else {
             content
         }

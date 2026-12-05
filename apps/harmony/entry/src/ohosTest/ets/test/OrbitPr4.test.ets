@@ -2,6 +2,7 @@ import { describe, expect, it } from '@ohos/hypium';
 import {
   PersonalAgentBriefingDto,
   SessionSubagentEntryDto,
+  StageTurnDto,
   WorkspaceFileViewDto,
   cwdPathsEquivalent,
   gitStatusMayHaveDiffForSlot,
@@ -25,6 +26,7 @@ import {
 import { OrbitHarmonyStore } from '../../../main/ets/model/OrbitHarmonyStore';
 import { OrbitFleetStore } from '../../../main/ets/model/stores/OrbitFleetStore';
 import { OrbitPersonalAgentStore } from '../../../main/ets/model/stores/OrbitPersonalAgentStore';
+import { OrbitStageSession } from '../../../main/ets/model/stores/OrbitStageStore';
 import {
   ORBIT_SIDE_PANEL_MAX_CLOSED_TABS,
   ORBIT_SIDE_PANEL_MAX_SCOPES,
@@ -257,6 +259,8 @@ class FakeOrbitCoreBridgeForStore extends OrbitCoreBridge {
   public deferHostDetailForHosts: Set<string> = new Set<string>();
   public deferredHostDetailQueue: DeferredHostDetailEntry[] = [];
   public openedTimelines: string[] = [];
+  public openedProviderTimelines: string[] = [];
+  public providerSubagentTurnsPayload: string = '[]';
   public gitReviewJsonCalls: number = 0;
   public workspaceFilesJsonCalls: number = 0;
   public fetchGitDiffCalls: string[] = [];
@@ -383,6 +387,19 @@ class FakeOrbitCoreBridgeForStore extends OrbitCoreBridge {
 
   public override openAgentTimeline(hostId: string, agentId: string): void {
     this.openedTimelines.push(`${hostId}::${agentId}`);
+  }
+
+  public override openProviderSubagentTimeline(hostId: string, parentAgentId: string, subagentId: string): void {
+    this.openedProviderTimelines.push(`${hostId}::${parentAgentId}::${subagentId}`);
+  }
+
+  public override providerSubagentTurnsJson(
+    _hostId: string,
+    _parentAgentId: string,
+    _subagentId: string,
+    _fallbackPrompt?: string | null
+  ): string {
+    return this.providerSubagentTurnsPayload;
   }
 
   public override fetchGitStatus(_hostId: string, _cwd: string): void {}
@@ -4192,6 +4209,77 @@ export default function orbitPr4Test(): void {
       expect(t3bFinal?.diff_revision).assertEqual(5);
       expect(t3bFinal?.status_reverify_pending).assertEqual(false);
       expect(t3bFinal?.diff_files[0].lines.length).assertEqual(6);
+
+      store.sidePanelStore.dispose();
+    });
+
+    it('providerSubagentTurnsReuseMainStageSessionRows', 0, () => {
+      const bridge = new FakeOrbitCoreBridgeForStore();
+      const store = new OrbitHarmonyStore();
+      store.initializeWithTestBridge(bridge);
+      const turnJson =
+        '[{' +
+        '"key":"prov-turn-1",' +
+        '"turn_index":0,' +
+        '"anchor_seq":1,' +
+        '"user_prompt":{"item_type":"user_prompt","seq":1,"message_id":"msg-p1","text":"Audit Stage rows","display_text":"Audit Stage rows","badges":[],"inferred_badges":[],"blocks":[]},' +
+        '"agent_message":null,' +
+        '"is_compaction_command":false,' +
+        '"folded_steps":[],' +
+        '"work_counts":{"edited_file_count":0,"created_file_count":0,"command_count":0,"read_file_count":0,"search_count":0,"subagent_count":0,"mcp_server_count":0,"other_tool_count":0,"thought_count":0,"narration_count":0,"action_steps":0,"total_steps":0,"failed_count":0,"denied_count":0,"unrecovered_failure_count":0,"additions":0,"deletions":0},' +
+        '"work_summary_label":"",' +
+        '"work_summary_live_label":"",' +
+        '"work_summary_live_detail":null,' +
+        '"work_summary_includes_failure":false,' +
+        '"thought_duration_ms":null,' +
+        '"work_duration_ms":null,' +
+        '"turn_duration_ms":null,' +
+        '"live_segments":[{"kind":"assistant_message","key":"seg-a1","item":{"item_type":"assistant_message","seq":2,"item_id":"msg-a1","text":"Reusing canonical Stage rows.","streaming":false,"blocks":[{"kind":"paragraph","spans":[{"text":"Reusing canonical Stage rows.","bold":false,"italic":false,"strikethrough":false,"inline_code":false,"link_url":null}]}]}}],' +
+        '"terminal_reply":{"item_type":"assistant_message","seq":2,"item_id":"msg-a1","text":"Reusing canonical Stage rows.","streaming":false,"blocks":[{"kind":"paragraph","spans":[{"text":"Reusing canonical Stage rows.","bold":false,"italic":false,"strikethrough":false,"inline_code":false,"link_url":null}]}]},' +
+        '"last_assistant_reply":null,' +
+        '"notices":[],' +
+        '"compactions":[],' +
+        '"turn_diffs":[],' +
+        '"has_error":false,' +
+        '"has_unrecovered_error":false,' +
+        '"has_active_item":false,' +
+        '"started_at_ms":null,' +
+        '"completed_at_ms":null,' +
+        '"latest_activity_ms":null,' +
+        '"latest_visible_progress_ms":null' +
+        '}]';
+      bridge.providerSubagentTurnsPayload = turnJson;
+
+      const loaded: StageTurnDto[] = store.loadScopedProviderSubagentTurns(
+        'host-1',
+        'parent-ag',
+        'prov-sub-1',
+        null,
+        true
+      );
+      expect(loaded.length).assertEqual(1);
+      expect(bridge.openedProviderTimelines.length).assertEqual(1);
+      expect(bridge.openedProviderTimelines[0]).assertEqual('host-1::parent-ag::prov-sub-1');
+
+      const session = new OrbitStageSession('host-1', 'prov-sub-1');
+      session.applyTurnsSnapshot(loaded, false, false);
+      expect(session.turns.length).assertEqual(1);
+      expect(session.stageRows.length > 0).assertTrue();
+      expect(session.stageRows[0].kind).assertEqual('user_prompt');
+      expect(session.stageRowsDataSource.totalCount()).assertEqual(session.stageRows.length);
+
+      const firstModel = session.turns[0];
+      session.applyTurnsSnapshot(loaded, false, false);
+      expect(session.turns[0] === firstModel).assertTrue();
+
+      // Verify refcounted session pinning protects mounted subagent sessions from cache trim
+      const pinned = store.stageStore.getOrCreateSession('host-1', 'child-sub-1');
+      store.stageStore.pinSession(pinned.key);
+      store.stageStore.trimBackgroundCaches();
+      expect(store.stageStore.getSession('host-1', 'child-sub-1') === pinned).assertTrue();
+      store.stageStore.unpinSession(pinned.key);
+      store.stageStore.trimBackgroundCaches();
+      expect(store.stageStore.getSession('host-1', 'child-sub-1') === null).assertTrue();
 
       store.sidePanelStore.dispose();
     });

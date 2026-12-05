@@ -1182,25 +1182,73 @@ public struct OrbitPendingArchiveUndo: Equatable, Identifiable, Sendable {
 public struct OrbitSubagentInspectorTarget: Equatable, Identifiable, Sendable {
     public let id: String
     public let hostId: String
+    public let parentHostId: String?
     public let parentAgentId: String
     public let childAgentId: String?
     public let providerSubagentId: String?
     public let title: String
+    public let fallbackPrompt: String?
+
+    public var resolvedParentHostId: String {
+        if let parentHostId {
+            let trimmed = parentHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return hostId
+    }
 
     public init(
         hostId: String,
+        parentHostId: String? = nil,
         parentAgentId: String,
         childAgentId: String? = nil,
         providerSubagentId: String? = nil,
-        title: String
+        title: String,
+        fallbackPrompt: String? = nil
     ) {
         let subKey = childAgentId ?? providerSubagentId ?? UUID().uuidString
         self.id = "\(hostId)::\(parentAgentId)::\(subKey)"
         self.hostId = hostId
+        self.parentHostId = parentHostId
         self.parentAgentId = parentAgentId
         self.childAgentId = childAgentId
         self.providerSubagentId = providerSubagentId
         self.title = title
+        self.fallbackPrompt = fallbackPrompt
+    }
+}
+
+public enum OrbitSubagentDisplayLogic {
+    /// Mirrors Desktop `SubagentTab`'s `projectedPromptOnly` guard:
+    /// returns true when `providerSubagentTurns` only contains a single synthetic fallback prompt
+    /// (`seq == 0`, `messageId == "sub_prompt_<providerSubagentId>"`) and no actual work or reply rows.
+    public static func isProjectedProviderPromptOnly(
+        turnCount: Int,
+        hasContent: Bool,
+        promptSeq: UInt64?,
+        promptMessageId: String?,
+        providerSubagentId: String
+    ) -> Bool {
+        guard turnCount == 1, !hasContent, let promptSeq, let promptMessageId else {
+            return false
+        }
+        return promptSeq == 0 && promptMessageId == "sub_prompt_\(providerSubagentId)"
+    }
+
+    /// Matches `orbit-client-core` placeholder provider-name filter so passing an explicit
+    /// `fallbackPrompt` never bypasses Rust Core's subtitle filtering.
+    public static func sanitizedProviderFallbackPrompt(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        switch trimmed.lowercased() {
+        case "antigravity", "codex", "claude", "claude code", "opencode", "gemini", "gemini cli", "pi":
+            return nil
+        default:
+            return trimmed
+        }
     }
 }
 
@@ -2593,7 +2641,6 @@ public enum OrbitExternalLinkLogic {
     }
 }
 
-
 public enum OrbitModalQueueLogic {
     public static func enqueue<T: Equatable>(
         _ next: T, into queue: [T], currentlyPresented: T?, isDismissing: Bool
@@ -2815,5 +2862,455 @@ public enum OrbitTokenReplacementLogic {
         }
         let endOffset = end.utf16Offset(in: text)
         return NSRange(location: trigger.rangeLocationUtf16, length: endOffset - trigger.rangeLocationUtf16)
+    }
+}
+
+// MARK: - Unified Mobile Header Display Model (Silent-When-Healthy Parity Across iOS / Android / HarmonyOS)
+
+public enum OrbitHeaderMode: Equatable, Sendable {
+    case unpaired
+    case overview
+    case paSetup
+    case draft
+    case subagent
+    case personalAgent
+    case activeSession
+}
+
+public enum OrbitHeaderTitleKind: Equatable, Sendable {
+    case orbit
+    case overview
+    case personalAgent
+    case newConversation
+    case text
+}
+
+public enum OrbitHeaderSubtitleKind: Equatable, Sendable {
+    case none
+    case hostsCount
+    case networkOffline
+    case connecting
+    case offline
+    case subagentParent
+    case worktreeBranch
+    case hostWorktree
+    case hostRepo
+    case repoBranch
+    case repo
+    case hostSelectProject
+    case selectProject
+}
+
+public enum OrbitHeaderDegradedTone: Equatable, Sendable {
+    case none
+    case warning
+    case connecting
+    case danger
+}
+
+public enum OrbitHeaderTitleAction: Equatable, Sendable {
+    case none
+    case pairHost
+    case reconnect
+    case workspaceMenu
+}
+
+public struct OrbitHeaderDisplayInput: Equatable, Sendable {
+    public let hasPairedHosts: Bool
+    public let isShowingGlobalOverview: Bool
+    public let isShowingPaSetup: Bool
+    public let isPersonalAgentSession: Bool
+    public let isDraft: Bool
+    public let isNetworkOffline: Bool
+    public let agentTitle: String
+    public let parentAgentTitle: String?
+    public let activeCwd: String
+    public let hostName: String
+    public let hostCount: Int
+    public let isConnectionHealthy: Bool
+    public let isConnecting: Bool
+    public let gitBranch: String
+    public let isWorktree: Bool
+
+    public init(
+        hasPairedHosts: Bool,
+        isShowingGlobalOverview: Bool = false,
+        isShowingPaSetup: Bool = false,
+        isPersonalAgentSession: Bool = false,
+        isDraft: Bool = false,
+        isNetworkOffline: Bool = false,
+        agentTitle: String = "",
+        parentAgentTitle: String? = nil,
+        activeCwd: String = "",
+        hostName: String = "",
+        hostCount: Int = 0,
+        isConnectionHealthy: Bool = true,
+        isConnecting: Bool = false,
+        gitBranch: String = "",
+        isWorktree: Bool = false
+    ) {
+        self.hasPairedHosts = hasPairedHosts
+        self.isShowingGlobalOverview = isShowingGlobalOverview
+        self.isShowingPaSetup = isShowingPaSetup
+        self.isPersonalAgentSession = isPersonalAgentSession
+        self.isDraft = isDraft
+        self.isNetworkOffline = isNetworkOffline
+        self.agentTitle = agentTitle
+        self.parentAgentTitle = parentAgentTitle
+        self.activeCwd = activeCwd
+        self.hostName = hostName
+        self.hostCount = hostCount
+        self.isConnectionHealthy = isConnectionHealthy
+        self.isConnecting = isConnecting
+        self.gitBranch = gitBranch
+        self.isWorktree = isWorktree
+    }
+}
+
+public struct OrbitHeaderDisplayModel: Equatable, Sendable {
+    public let mode: OrbitHeaderMode
+    public let titleKind: OrbitHeaderTitleKind
+    public let titleText: String
+    public let subtitleKind: OrbitHeaderSubtitleKind
+    public let subtitlePrimary: String
+    public let subtitleSecondary: String
+    public let degradedTone: OrbitHeaderDegradedTone
+    public let showsLeadingBack: Bool
+    public let showsTitleChevron: Bool
+    public let titleAction: OrbitHeaderTitleAction
+    public let allowsScrollDivider: Bool
+    public let showsOverviewButton: Bool
+    public let isCwdUnset: Bool
+}
+
+public enum OrbitHeaderDisplayLogic {
+    public static func isWorkspaceCwdUnset(_ activeCwd: String) -> Bool {
+        let clean = activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty || clean == "~"
+    }
+
+    public static func basenameOfCwd(_ activeCwd: String) -> String {
+        let trimmed = activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "~" else { return "" }
+        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        let stripped = normalized.reversed().drop(while: { $0 == "/" }).reversed()
+        let str = String(stripped)
+        if str.isEmpty { return "/" }
+        if let idx = str.lastIndex(of: "/") {
+            let tail = String(str[str.index(after: idx)...])
+            return tail.isEmpty ? str : tail
+        }
+        return str
+    }
+
+    public static func resolve(_ input: OrbitHeaderDisplayInput) -> OrbitHeaderDisplayModel {
+        let hostName = input.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cwdUnset = isWorkspaceCwdUnset(input.activeCwd)
+        let repo = basenameOfCwd(input.activeCwd)
+        let branch = input.gitBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = input.agentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !input.hasPairedHosts {
+            return OrbitHeaderDisplayModel(
+                mode: .unpaired,
+                titleKind: .orbit,
+                titleText: "Orbit",
+                subtitleKind: .none,
+                subtitlePrimary: "",
+                subtitleSecondary: "",
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: false,
+                titleAction: .pairHost,
+                allowsScrollDivider: false,
+                showsOverviewButton: false,
+                isCwdUnset: cwdUnset
+            )
+        }
+
+        if input.isShowingGlobalOverview {
+            return OrbitHeaderDisplayModel(
+                mode: .overview,
+                titleKind: .overview,
+                titleText: "",
+                subtitleKind: .none,
+                subtitlePrimary: "",
+                subtitleSecondary: "",
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: false,
+                titleAction: .none,
+                allowsScrollDivider: true,
+                showsOverviewButton: false,
+                isCwdUnset: cwdUnset
+            )
+        }
+
+        if input.isShowingPaSetup {
+            return OrbitHeaderDisplayModel(
+                mode: .paSetup,
+                titleKind: .personalAgent,
+                titleText: "",
+                subtitleKind: input.hostCount > 1 ? .hostsCount : .none,
+                subtitlePrimary: hostName,
+                subtitleSecondary: "",
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: false,
+                titleAction: .none,
+                allowsScrollDivider: false,
+                showsOverviewButton: false,
+                isCwdUnset: cwdUnset
+            )
+        }
+
+        if input.isDraft {
+            return OrbitHeaderDisplayModel(
+                mode: .draft,
+                titleKind: .newConversation,
+                titleText: "",
+                subtitleKind: .none,
+                subtitlePrimary: "",
+                subtitleSecondary: "",
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: false,
+                titleAction: .none,
+                allowsScrollDivider: false,
+                showsOverviewButton: false,
+                isCwdUnset: cwdUnset
+            )
+        }
+
+        if let rawParent = input.parentAgentTitle {
+            let cleanParent = rawParent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let titleKind: OrbitHeaderTitleKind = cleanTitle.isEmpty ? .newConversation : .text
+            if input.isNetworkOffline {
+                return OrbitHeaderDisplayModel(
+                    mode: .subagent,
+                    titleKind: titleKind,
+                    titleText: cleanTitle,
+                    subtitleKind: .networkOffline,
+                    subtitlePrimary: "",
+                    subtitleSecondary: "",
+                    degradedTone: .warning,
+                    showsLeadingBack: true,
+                    showsTitleChevron: false,
+                    titleAction: .none,
+                    allowsScrollDivider: true,
+                    showsOverviewButton: false,
+                    isCwdUnset: cwdUnset
+                )
+            }
+            if !input.isConnectionHealthy {
+                return OrbitHeaderDisplayModel(
+                    mode: .subagent,
+                    titleKind: titleKind,
+                    titleText: cleanTitle,
+                    subtitleKind: input.isConnecting ? .connecting : .offline,
+                    subtitlePrimary: hostName,
+                    subtitleSecondary: "",
+                    degradedTone: input.isConnecting ? .connecting : .danger,
+                    showsLeadingBack: true,
+                    showsTitleChevron: false,
+                    titleAction: input.isConnecting ? .none : .reconnect,
+                    allowsScrollDivider: true,
+                    showsOverviewButton: false,
+                    isCwdUnset: cwdUnset
+                )
+            }
+            return OrbitHeaderDisplayModel(
+                mode: .subagent,
+                titleKind: titleKind,
+                titleText: cleanTitle,
+                subtitleKind: .subagentParent,
+                subtitlePrimary: cleanParent,
+                subtitleSecondary: "",
+                degradedTone: .none,
+                showsLeadingBack: true,
+                showsTitleChevron: false,
+                titleAction: .none,
+                allowsScrollDivider: true,
+                showsOverviewButton: false,
+                isCwdUnset: cwdUnset
+            )
+        }
+
+        if input.isPersonalAgentSession {
+            if input.isNetworkOffline {
+                return OrbitHeaderDisplayModel(
+                    mode: .personalAgent,
+                    titleKind: .personalAgent,
+                    titleText: "",
+                    subtitleKind: .networkOffline,
+                    subtitlePrimary: "",
+                    subtitleSecondary: "",
+                    degradedTone: .warning,
+                    showsLeadingBack: false,
+                    showsTitleChevron: false,
+                    titleAction: .none,
+                    allowsScrollDivider: true,
+                    showsOverviewButton: true,
+                    isCwdUnset: cwdUnset
+                )
+            }
+            if !input.isConnectionHealthy {
+                return OrbitHeaderDisplayModel(
+                    mode: .personalAgent,
+                    titleKind: .personalAgent,
+                    titleText: "",
+                    subtitleKind: input.isConnecting ? .connecting : .offline,
+                    subtitlePrimary: hostName,
+                    subtitleSecondary: "",
+                    degradedTone: input.isConnecting ? .connecting : .danger,
+                    showsLeadingBack: false,
+                    showsTitleChevron: false,
+                    titleAction: input.isConnecting ? .none : .reconnect,
+                    allowsScrollDivider: true,
+                    showsOverviewButton: true,
+                    isCwdUnset: cwdUnset
+                )
+            }
+            return OrbitHeaderDisplayModel(
+                mode: .personalAgent,
+                titleKind: .personalAgent,
+                titleText: "",
+                subtitleKind: input.hostCount > 1 ? .hostsCount : .none,
+                subtitlePrimary: hostName,
+                subtitleSecondary: "",
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: false,
+                titleAction: .none,
+                allowsScrollDivider: true,
+                showsOverviewButton: true,
+                isCwdUnset: cwdUnset
+            )
+        }
+
+        let titleKind: OrbitHeaderTitleKind = cleanTitle.isEmpty ? .newConversation : .text
+        if input.isNetworkOffline {
+            return OrbitHeaderDisplayModel(
+                mode: .activeSession,
+                titleKind: titleKind,
+                titleText: cleanTitle,
+                subtitleKind: .networkOffline,
+                subtitlePrimary: "",
+                subtitleSecondary: "",
+                degradedTone: .warning,
+                showsLeadingBack: false,
+                showsTitleChevron: false,
+                titleAction: .none,
+                allowsScrollDivider: true,
+                showsOverviewButton: true,
+                isCwdUnset: cwdUnset
+            )
+        }
+        if !input.isConnectionHealthy {
+            return OrbitHeaderDisplayModel(
+                mode: .activeSession,
+                titleKind: titleKind,
+                titleText: cleanTitle,
+                subtitleKind: input.isConnecting ? .connecting : .offline,
+                subtitlePrimary: hostName,
+                subtitleSecondary: "",
+                degradedTone: input.isConnecting ? .connecting : .danger,
+                showsLeadingBack: false,
+                showsTitleChevron: false,
+                titleAction: input.isConnecting ? .none : .reconnect,
+                allowsScrollDivider: true,
+                showsOverviewButton: true,
+                isCwdUnset: cwdUnset
+            )
+        }
+
+        let isMultiHost = input.hostCount > 1
+        if cwdUnset {
+            return OrbitHeaderDisplayModel(
+                mode: .activeSession,
+                titleKind: titleKind,
+                titleText: cleanTitle,
+                subtitleKind: (!hostName.isEmpty) ? .hostSelectProject : .selectProject,
+                subtitlePrimary: hostName,
+                subtitleSecondary: "",
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: true,
+                titleAction: .workspaceMenu,
+                allowsScrollDivider: true,
+                showsOverviewButton: true,
+                isCwdUnset: true
+            )
+        }
+
+        if input.isWorktree && !branch.isEmpty {
+            return OrbitHeaderDisplayModel(
+                mode: .activeSession,
+                titleKind: titleKind,
+                titleText: cleanTitle,
+                subtitleKind: (isMultiHost && !hostName.isEmpty) ? .hostWorktree : .worktreeBranch,
+                subtitlePrimary: (isMultiHost && !hostName.isEmpty) ? hostName : branch,
+                subtitleSecondary: (isMultiHost && !hostName.isEmpty) ? branch : "",
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: true,
+                titleAction: .workspaceMenu,
+                allowsScrollDivider: true,
+                showsOverviewButton: true,
+                isCwdUnset: false
+            )
+        }
+
+        if isMultiHost && !hostName.isEmpty {
+            return OrbitHeaderDisplayModel(
+                mode: .activeSession,
+                titleKind: titleKind,
+                titleText: cleanTitle,
+                subtitleKind: .hostRepo,
+                subtitlePrimary: hostName,
+                subtitleSecondary: repo,
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: true,
+                titleAction: .workspaceMenu,
+                allowsScrollDivider: true,
+                showsOverviewButton: true,
+                isCwdUnset: false
+            )
+        }
+
+        if !branch.isEmpty {
+            return OrbitHeaderDisplayModel(
+                mode: .activeSession,
+                titleKind: titleKind,
+                titleText: cleanTitle,
+                subtitleKind: .repoBranch,
+                subtitlePrimary: repo,
+                subtitleSecondary: branch,
+                degradedTone: .none,
+                showsLeadingBack: false,
+                showsTitleChevron: true,
+                titleAction: .workspaceMenu,
+                allowsScrollDivider: true,
+                showsOverviewButton: true,
+                isCwdUnset: false
+            )
+        }
+
+        return OrbitHeaderDisplayModel(
+            mode: .activeSession,
+            titleKind: titleKind,
+            titleText: cleanTitle,
+            subtitleKind: .repo,
+            subtitlePrimary: repo,
+            subtitleSecondary: "",
+            degradedTone: .none,
+            showsLeadingBack: false,
+            showsTitleChevron: true,
+            titleAction: .workspaceMenu,
+            allowsScrollDivider: true,
+            showsOverviewButton: true,
+            isCwdUnset: false
+        )
     }
 }

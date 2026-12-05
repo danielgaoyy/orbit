@@ -5763,5 +5763,75 @@
     "en": "Loading…",
     "zh-CN": "正在加载…",
     "ja": "読み込み中…"
+  },
+  "header_reconnecting": {
+    "en": "Connecting…",
+    "zh-CN": "正在连接…",
+    "ja": "接続中…"
+  },
+  "header_no_internet": {
+    "en": "No Internet",
+    "zh-CN": "无网络连接",
+    "ja": "インターネット接続なし"
+  },
+  "header_offline_tap_reconnect": {
+    "en": "Offline · Tap to reconnect",
+    "zh-CN": "已离线 · 点击重连",
+    "ja": "オフライン · タップして再接続"
+  },
+  "header_subagent_parent": {
+    "en": "Subagent · %1$s",
+    "zh-CN": "子代理 · %1$s",
+    "ja": "サブエージェント · %1$s"
+  },
+  "header_back_to_parent": {
+    "en": "Back to parent session",
+    "zh-CN": "返回父会话",
+    "ja": "親セッションに戻る"
+  },
+  "header_find_in_chat": {
+    "en": "Find in Chat",
+    "zh-CN": "在对话中查找",
+    "ja": "チャット内を検索"
+  },
+  "header_rename_session": {
+    "en": "Rename",
+    "zh-CN": "重命名",
+    "ja": "名前を変更"
+  },
+  "header_rename_session_title": {
+    "en": "Rename Conversation",
+    "zh-CN": "重命名对话",
+    "ja": "会話の名前を変更"
+  },
+  "header_rename_session_placeholder": {
+    "en": "Conversation title",
+    "zh-CN": "对话标题",
+    "ja": "会話タイトル"
+  },
+  "header_session_renamed": {
+    "en": "Conversation renamed",
+    "zh-CN": "已重命名对话",
+    "ja": "会話の名前を変更しました"
+  },
+  "header_detach_subagent": {
+    "en": "Detach Subagent",
+    "zh-CN": "解除子代理关联",
+    "ja": "サブエージェントを切り離す"
+  },
+  "header_subagent_detached": {
+    "en": "Subagent detached",
+    "zh-CN": "已解除子代理关联",
+    "ja": "サブエージェントを切り離しました"
+  },
+  "header_copy_transcript": {
+    "en": "Copy Transcript",
+    "zh-CN": "复制对话记录",
+    "ja": "会話記録をコピー"
+  },
+  "header_copied_transcript": {
+    "en": "Copied transcript",
+    "zh-CN": "已复制对话记录",
+    "ja": "会話記録をコピーしました"
   }
 }

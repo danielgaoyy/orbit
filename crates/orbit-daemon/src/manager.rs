@@ -86275,7 +86275,7 @@ while True:
         )
         .await;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         let mut settled_session_ids = Vec::new();
         while tokio::time::Instant::now() < deadline {
             while let Ok(ev) = rx.try_recv() {
@@ -86284,7 +86284,8 @@ while True:
                 }
             }
             let r_now = store.get_agent("ag_root").expect("get").expect("some");
-            if r_now.attention == AttentionState::Finished
+            if settled_session_ids.iter().any(|id| id == "ag_root")
+                && r_now.attention == AttentionState::Finished
                 && !orch.cached_has_pending_async_work(&r_now)
             {
                 break;

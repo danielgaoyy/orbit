@@ -1290,7 +1290,7 @@ struct StageDisplayRowView: View, Equatable {
                 onCopy: {
                     actions.copyPromptText(resolvedCopyText)
                 },
-                onRewind: !isActiveAgentTurnBusy ? {
+                onRewind: (actions.allowRewind && !isActiveAgentTurnBusy) ? {
                     onRequestRewind(seq, resolvedCopyText)
                 } : nil,
                 onOpenFileLink: { path, line, endLine in
@@ -1551,5 +1551,387 @@ private struct StageRowStepGroupHostView: View {
         )
         .onAppear { expansion.expandByDefaultIfNeeded(shouldDefaultExpand) }
         .onChange(of: shouldDefaultExpand) { expansion.expandByDefaultIfNeeded($0) }
+    }
+}
+
+// MARK: - Shared Scoped Stage Conversation Stream (Main-Stage Parity for Subagents)
+
+private struct ScopedStageFilePreviewRequest: Identifiable, Equatable {
+    let id = UUID()
+    let hostId: String
+    let cwd: String
+    let path: String
+    let line: Int?
+    let endLine: Int?
+}
+
+/// Read-only in-sheet file preview used by `StageScopedConversationView` so tapping a file link or
+/// diff path inside a subagent never mutates the main Stage's `selectedHostId` or `activeCwd`.
+private struct ScopedStageFilePreviewSheet: View {
+    @ObservedObject var store: OrbitIosStore
+    let request: ScopedStageFilePreviewRequest
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.orbitPalette) private var palette
+    @State private var file: FfiWorkspaceFile? = nil
+    @State private var errorMessage: String? = nil
+    @State private var isLoading: Bool = true
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isLoading {
+                    VStack(spacing: OrbitSpacing.sm) {
+                        OrbitSpinnerRingView(color: palette.fgMuted, size: 20)
+                        Text(OrbitL10n.tr("Loading file…"))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorMessage {
+                    VStack(spacing: OrbitSpacing.sm) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 22))
+                            .foregroundStyle(palette.warning)
+                        Text(errorMessage)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, OrbitSpacing.lg)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let file {
+                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                        Text(file.content)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(OrbitSpacing.md)
+                    }
+                } else {
+                    Text(OrbitL10n.tr("File unavailable"))
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(palette.canvas.ignoresSafeArea())
+            .navigationTitle((request.path as NSString).lastPathComponent)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(OrbitL10n.tr("Done")) { dismiss() }
+                        .font(OrbitTypography.subhead(.semibold))
+                        .foregroundStyle(palette.primary)
+                }
+            }
+            .task(id: request.id) {
+                isLoading = true
+                errorMessage = nil
+                let outcome = await store.readWorkspaceFileChunk(
+                    hostId: request.hostId,
+                    cwd: request.cwd,
+                    path: request.path
+                )
+                file = outcome.value
+                if file == nil {
+                    errorMessage = outcome.errorMessage ?? OrbitL10n.tr("Unable to load file")
+                }
+                isLoading = false
+            }
+        }
+    }
+}
+
+/// Reusable conversation stream viewport shared by secondary viewports (`SubagentInspectorSheet`)
+/// so subagents render with the exact same `OrbitStageRowBuilder.flatten` + `StageDisplayRowView`
+/// pipeline as the main `StreamStageView` (matching Desktop `SidePanelTurnList` / `SubagentTab`).
+struct StageScopedConversationView: View {
+    @ObservedObject var store: OrbitIosStore
+    let scopeKey: String
+    let turns: [FfiStageTurn]
+    let contentRevisionToken: String
+    let hostId: String
+    let agentId: String
+    let activeCwd: String
+    let isLatestTurnActive: Bool
+    let agentStatusLabel: String?
+    let hasLiveBackgroundTasks: Bool
+    let isHostOnline: Bool
+    let allowInterrupt: Bool
+    let bottomInset: CGFloat
+    var onQuoteIntoSteer: ((String) -> Void)? = nil
+    var onNavigateAgent: ((String, String) -> Void)? = nil
+
+    @StateObject private var expansionStore = StageRowExpansionStore()
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isBottomAnchorVisible: Bool = true
+    @State private var wasPinnedToBottom: Bool = true
+    @State private var isUserDragging: Bool = false
+    @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
+    @State private var filePreviewRequest: ScopedStageFilePreviewRequest? = nil
+    @State private var cachedActions: StageTurnActions? = nil
+    @State private var cachedActionsScopeKey: String = ""
+
+    private let bottomAnchorId = "scoped_stage_bottom_anchor"
+
+    private var flattenedRows: [StageDisplayRow] {
+        OrbitStageRowBuilder.flatten(
+            turns: turns,
+            isLatestTurnActive: isLatestTurnActive,
+            agentStatusLabel: agentStatusLabel,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+            coalesceExploration: store.coalesceExploration,
+            isPersonalAgentSession: false
+        )
+    }
+
+    private var livePendingPermissionIds: Set<String> {
+        Set(store.cachedGlobalPendingDecisions.lazy.filter { !$0.isQuestion }.map(\.id))
+    }
+
+    private var hostDisplayNames: [String: String] {
+        Dictionary(
+            store.hosts.map { h in
+                (h.hostId, h.displayName.isEmpty ? h.hostname : h.displayName)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    @MainActor
+    private func resolveActions() -> StageTurnActions {
+        let key = "\(hostId)::\(agentId)::\(activeCwd)::\(allowInterrupt)"
+        if let existing = cachedActions, cachedActionsScopeKey == key {
+            existing.onQuoteReply = { _, text in handleScopedQuote(text) }
+            existing.onOpenFile = { path, line, endLine in handleScopedOpenFile(path: path, line: line, endLine: endLine) }
+            existing.onOpenDiff = { path in handleScopedOpenFile(path: path, line: nil, endLine: nil) }
+            existing.onNavigateAgent = { hId, aId in
+                if let onNavigateAgent {
+                    onNavigateAgent(hId, aId)
+                } else {
+                    store.selectAgent(hostId: hId, agentId: aId)
+                }
+            }
+            return existing
+        }
+        return StageTurnActions(
+            store: store,
+            scopedHostId: hostId,
+            scopedAgentId: agentId,
+            scopedCwd: activeCwd,
+            allowRewind: false,
+            allowInterrupt: allowInterrupt,
+            onQuoteReply: { _, text in handleScopedQuote(text) },
+            onOpenFile: { path, line, endLine in handleScopedOpenFile(path: path, line: line, endLine: endLine) },
+            onOpenDiff: { path in handleScopedOpenFile(path: path, line: nil, endLine: nil) },
+            onNavigateAgent: { hId, aId in
+                if let onNavigateAgent {
+                    onNavigateAgent(hId, aId)
+                } else {
+                    store.selectAgent(hostId: hId, agentId: aId)
+                }
+            }
+        )
+    }
+
+    private func handleScopedQuote(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let onQuoteIntoSteer {
+            store.hapticLight()
+            onQuoteIntoSteer(trimmed)
+        } else {
+            store.copyAssistantReply(trimmed)
+        }
+    }
+
+    private func handleScopedOpenFile(path: String?, line: Int?, endLine: Int?) {
+        guard let rawPath = path?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty,
+              !hostId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let resolved = OrbitPathLogic.resolveWorkspaceFilePath(rawPath, rootCwd: activeCwd)
+        filePreviewRequest = ScopedStageFilePreviewRequest(
+            hostId: hostId,
+            cwd: activeCwd,
+            path: resolved,
+            line: line,
+            endLine: endLine
+        )
+    }
+
+    var body: some View {
+        let rows = flattenedRows
+        let actions = resolveActions()
+        let pendingPermIds = livePendingPermissionIds
+        let hostNames = hostDisplayNames
+
+        ZStack(alignment: .bottom) {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows, id: \.id) { row in
+                            StageDisplayRowView(
+                                row: row,
+                                activeCwd: activeCwd,
+                                selectedHostId: hostId,
+                                isHostOnline: isHostOnline,
+                                isActiveAgentTurnBusy: isLatestTurnActive,
+                                expandAllWorkGroupsByDefault: store.expandAllWorkGroupsByDefault,
+                                expandFirstStepByDefault: store.expandFirstStepByDefault,
+                                expandFirstTurnByDefault: store.expandFirstTurnByDefault,
+                                isPermissionLive: row.permissionContext.map { context in
+                                    let targetHost = context.childHostId ?? hostId
+                                    return pendingPermIds.contains(
+                                        "\(targetHost)::\(context.childAgentId)::\(context.permissionRequestId)"
+                                    )
+                                } ?? false,
+                                hostName: row.isPersonalAgentReport && hostNames.count > 1
+                                    ? hostNames[row.reportSourceHostId ?? hostId]
+                                    : nil,
+                                actions: actions,
+                                expansionStore: expansionStore,
+                                onRequestRewind: { _, _ in },
+                                onOpenImageGallery: { presentation in
+                                    imageGalleryPresentation = presentation
+                                }
+                            )
+                            .equatable()
+                            .id(row.id)
+                        }
+
+                        Color.clear
+                            .frame(height: max(OrbitSpacing.lg, bottomInset))
+                            .id(bottomAnchorId)
+                            .onAppear {
+                                isBottomAnchorVisible = true
+                                if !isUserDragging {
+                                    wasPinnedToBottom = true
+                                }
+                            }
+                            .onDisappear {
+                                isBottomAnchorVisible = false
+                                if isUserDragging {
+                                    wasPinnedToBottom = false
+                                }
+                            }
+                    }
+                    .padding(.horizontal, OrbitSpacing.lg)
+                    .padding(.top, OrbitSpacing.sm)
+                }
+                .id(scopeKey)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { value in
+                            isUserDragging = true
+                            if value.translation.height > 12 {
+                                wasPinnedToBottom = false
+                            }
+                        }
+                        .onEnded { _ in
+                            isUserDragging = false
+                            if isBottomAnchorVisible {
+                                wasPinnedToBottom = true
+                            }
+                        }
+                )
+                .scrollDismissesKeyboard(.interactively)
+                .onAppear {
+                    let key = "\(hostId)::\(agentId)::\(activeCwd)::\(allowInterrupt)"
+                    cachedActions = actions
+                    cachedActionsScopeKey = key
+                    wasPinnedToBottom = true
+                    isBottomAnchorVisible = true
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        guard wasPinnedToBottom, !isUserDragging else { return }
+                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    }
+                }
+                .onChange(of: scopeKey) { _ in
+                    expansionStore.reset()
+                    let key = "\(hostId)::\(agentId)::\(activeCwd)::\(allowInterrupt)"
+                    cachedActions = actions
+                    cachedActionsScopeKey = key
+                    wasPinnedToBottom = true
+                    isBottomAnchorVisible = true
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        guard wasPinnedToBottom, !isUserDragging else { return }
+                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    }
+                }
+                .onChange(of: contentRevisionToken) { _ in
+                    guard wasPinnedToBottom, !isUserDragging else { return }
+                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                }
+                .overlay(alignment: .bottom) {
+                    if !isBottomAnchorVisible && !rows.isEmpty {
+                        Button {
+                            store.hapticLight()
+                            wasPinnedToBottom = true
+                            if reduceMotion {
+                                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                            } else {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                                }
+                            }
+                        } label: {
+                            ZStack {
+                                if isLatestTurnActive {
+                                    OrbitSpinnerRingView(color: palette.fgMuted, size: 26)
+                                }
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                            }
+                            .frame(width: 34, height: 34)
+                            .background(palette.elevated, in: Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                            )
+                            .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.1), radius: 8, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, OrbitSpacing.sm)
+                        .accessibilityLabel(OrbitL10n.tr("Scroll to latest"))
+                    }
+                }
+            }
+        }
+        .sheet(item: $filePreviewRequest) { req in
+            ScopedStageFilePreviewSheet(store: store, request: req)
+                .environment(\.orbitPalette, palette)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .fullScreenCover(item: $imageGalleryPresentation) { presentation in
+            PromptImageGalleryView(
+                presentation: presentation,
+                reader: { reqHostId, reqCwd, path in
+                    await actions.readWorkspaceFile(hostId: reqHostId, cwd: reqCwd, path: path)
+                },
+                onOpenFile: { path in
+                    imageGalleryPresentation = nil
+                    DispatchQueue.main.async {
+                        actions.openWorkspaceFiles(initialPath: path, line: nil)
+                    }
+                },
+                onDismiss: {
+                    imageGalleryPresentation = nil
+                }
+            )
+            .environment(\.orbitPalette, palette)
+        }
     }
 }

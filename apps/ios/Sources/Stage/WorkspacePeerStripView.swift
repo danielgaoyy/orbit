@@ -35,7 +35,12 @@ struct WorkspacePeerStripView: View {
 
     private var shouldRenderStrip: Bool {
         guard let agent = activeAgent, !store.isDraftNewSession else { return false }
-        if agent.parentAgentId != nil || agent.clusterSuggestion != nil {
+        // Child subagent back-navigation and Detach/Archive now live cleanly inside the Top Header
+        // (`<` leading button + `Subagent · Parent` subtitle + `•••` menu), keeping 0pt sub-header tax.
+        if let parentId = agent.parentAgentId, !parentId.isEmpty {
+            return false
+        }
+        if agent.clusterSuggestion != nil {
             return true
         }
         return OrbitSidebarLogic.shouldShowWorkspacePeerStrip(
@@ -54,14 +59,16 @@ struct WorkspacePeerStripView: View {
         let scope = WorkspaceScope(hostId: store.selectedHostId, workspaceId: activeWorkspace?.workspaceId)
         if shouldRenderStrip, let agent = activeAgent {
             VStack(spacing: 0) {
-                if let parentId = agent.parentAgentId, !parentId.isEmpty {
-                    subagentModeHeader(agent: agent, parentId: parentId)
-                } else {
+                if OrbitSidebarLogic.shouldShowWorkspacePeerStrip(
+                    isExplicitCluster: isCuratedWorkspace,
+                    peerCount: peers.count,
+                    groupTitle: activeWorkspace?.title
+                ) {
                     workspaceStripRow(agent: agent)
+                }
 
-                    if let suggestion = agent.clusterSuggestion {
-                        clusterSuggestionBar(agent: agent, suggestion: suggestion)
-                    }
+                if let suggestion = agent.clusterSuggestion {
+                    clusterSuggestionBar(agent: agent, suggestion: suggestion)
                 }
                 OrbitHairline()
             }
@@ -71,67 +78,6 @@ struct WorkspacePeerStripView: View {
                 store.scheduleWorkspaceEventsRefresh(for: workspaceId, hostId: hostId)
             }
         }
-    }
-
-    // MARK: - Subagent Mode Banner
-
-    private func subagentModeHeader(agent: FfiAgentCard, parentId: String) -> some View {
-        let parentTitle = store.currentHostDetail?.agents.first(where: { $0.agentId == parentId })?.title
-            ?? "Parent Session"
-        return HStack(spacing: OrbitSpacing.sm) {
-            Button {
-                store.selectAgent(parentId)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(parentTitle)
-                        .font(OrbitTypography.meta(.semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(palette.primary)
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(palette.subtleFill, in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            Text("Subagent")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.accentViolet)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(palette.accentViolet.opacity(0.14), in: Capsule())
-
-            Spacer(minLength: 4)
-
-            Button {
-                store.detachAgent(agent.agentId)
-            } label: {
-                Text("Detach")
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(palette.fgSecondary)
-                    .padding(.horizontal, 8)
-                    .frame(height: 28)
-                    .background(palette.subtleFill, in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                store.archiveManagedSubagent(agent.agentId)
-                store.selectAgent(parentId)
-            } label: {
-                Image(systemName: "archivebox")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.danger)
-                    .frame(width: 28, height: 28)
-                    .background(palette.danger.opacity(0.12), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Archive Subagent")
-        }
-        .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 6)
     }
 
     // MARK: - Workspace Switcher + Peer Tabs + Board & +Peer

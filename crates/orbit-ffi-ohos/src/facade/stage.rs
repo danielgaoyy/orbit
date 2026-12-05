@@ -382,6 +382,25 @@ impl OhosCoreFacade {
         .map_err(|e| e.to_string())
     }
 
+    pub fn provider_subagent_turns_json(
+        &self,
+        host_id: String,
+        parent_agent_id: String,
+        subagent_id: String,
+        fallback_prompt: Option<String>,
+    ) -> Result<String, String> {
+        let mut turns = self.inner.provider_subagent_turns(
+            &host_id,
+            &parent_agent_id,
+            &subagent_id,
+            fallback_prompt.as_deref(),
+        );
+        for turn in turns.iter_mut() {
+            compact_stage_turn_for_ohos(turn);
+        }
+        serde_json::to_string(&turns).map_err(|e| e.to_string())
+    }
+
     pub fn rewind_agent_request_json(&self, req_json: String) -> Result<String, String> {
         let r: orbit_client_core::contract::RewindAgentRequest =
             serde_json::from_str(&req_json).map_err(|e| e.to_string())?;

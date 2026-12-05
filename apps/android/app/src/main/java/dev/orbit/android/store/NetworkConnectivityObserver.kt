@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class NetworkConnectivityObserver(
     context: Context,
+    private val onOfflineStateChanged: (Boolean) -> Unit = {},
     private val onNetworkSwitch: () -> Unit,
 ) {
     private val connectivityManager =
@@ -26,6 +27,7 @@ class NetworkConnectivityObserver(
         override fun onAvailable(network: Network) {
             val prev = lastNetworkHandle.getAndSet(network.networkHandle)
             val alreadyInitialized = !hasSeenInitialNetwork.compareAndSet(false, true)
+            onOfflineStateChanged(false)
             if (alreadyInitialized && prev != network.networkHandle) {
                 onNetworkSwitch()
             }
@@ -33,8 +35,14 @@ class NetworkConnectivityObserver(
 
         override fun onLost(network: Network) {
             if (lastNetworkHandle.compareAndSet(network.networkHandle, 0L)) {
+                onOfflineStateChanged(true)
                 onNetworkSwitch()
             }
+        }
+
+        override fun onUnavailable() {
+            lastNetworkHandle.set(0L)
+            onOfflineStateChanged(true)
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -43,6 +51,9 @@ class NetworkConnectivityObserver(
             if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask = mask or 2L
             if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) mask = mask or 4L
             if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask = mask or 8L
+            if (mask != 0L) {
+                onOfflineStateChanged(false)
+            }
             val prevMask = lastTransportsMask.getAndSet(mask)
             if (prevMask != 0L && prevMask != mask) {
                 onNetworkSwitch()
@@ -54,6 +65,10 @@ class NetworkConnectivityObserver(
         val cm = connectivityManager ?: return
         if (registered.compareAndSet(false, true)) {
             runCatching {
+                val active = cm.activeNetwork
+                val caps = active?.let { cm.getNetworkCapabilities(it) }
+                val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                onOfflineStateChanged(!hasInternet)
                 cm.registerDefaultNetworkCallback(callback)
             }.onFailure {
                 registered.set(false)

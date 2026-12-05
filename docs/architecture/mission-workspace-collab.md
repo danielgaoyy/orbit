@@ -48,3 +48,13 @@ Mission Workspace 中会话标题与 `@handle` 会根据进展自动或手动更
 - **跨主机项目 + Workspace 目标全景地图（Fleet Atlas）**：`PersonalRouterManager`（`crates/orbit-daemon/src/personal_router.rs`）聚合全部在线远端主机的能力摘要、项目、精编 Workspace（含 `mission_goal`）与活跃 `Conversation` 注入 `<orbit-fleet-state>` / `<orbit-fleet-delta>`，配合 `orbit_control(action="list_projects" | "inspect_project_context")` 实现零盲区跨设备精准派单。
 - **后台定时器（Timer）空闲可对话不变量**：仅持有关闭后待触发定时器（`schedule` / `orbit_timer` / `waiting:N timer`）的会话与子代理保持 Idle 可随时继续对话（`is_running == false`，`has_background_tasks == true`，`has_armed_timers == true`），禁止在对话输入框或侧边栏显示阻塞性停止按钮或旋转加载圈。
 - **三级风控与飞书双向闭环**：Tier-1 低危由 `GuardianManager`（需底层认证就绪，且默认放行只读 Orbit MCP / 看板工具）自动放行；Tier-2 中危可由分工师结合上下文预审（严格校验目标会话归属当前分工师 `parent_agent_id` 或 `orbit.routed_by_agent`）；Tier-3 高危（`High` / `Critical`）在协议层硬禁止分工师自动放行并剥离 `allow_always`，强制交由人类在原生端或飞书交互卡片拍板。飞书通道支持 `ImRoutingMode::PersonalRouter` 直接路由至唯一常驻分工师会话。
+
+## 5. Barrier-First 子代理编排与非侵入对话边界
+
+- **同步 Barrier 等待原语（`orbit_agent(action="wait")` + 内联 `wait=true`）**：
+  - `orbit_agent(action="wait" | "await", agent_ids, wait_mode="all" | "any", timeout_seconds=1..=300, break_on_permission=true, suppress_finish_notifications=true, max_response_chars=200..=16000)` 允许主控会话在单轮次内同步等待单个、扇出并行或跨主机的子代理收敛；`create_agent`、`send_agent_prompt` 与 `spawn_workspace_peer` 同步暴露内联 `wait=true` 参数。
+  - **零虚晃轮次（`min_settled_seq` + `flush_recipient`）**：`send_agent_prompt(wait=true)` 在投递前捕获目标当前 `latest_seq` 基线（含跨主机 RPC 预取），本地调用即时冲刷接收者队列并要求新轮次真正执行完结后才返回；超时且调用方未显式禁用 `notify_on_finish` 时自动回退注册异步完成订阅，保证不丢尾通知。
+  - **审批断点（`break_on_permission`）与 Guardian Tier-1 自动放行**：目标子代理进入 `AwaitingPermission` 时立即中断等待（即便是 `wait_mode="all"`）并携 `pending_permissions` 返回，避免主从死锁；`GuardianManager` 在无敏感凭证引用前提下对 `orbit_agent(list|status|activity|wait|await)` Tier-1 自动放行。`orbit mcp` stdio 桥接 HTTP 超时提升至 `360s` 以覆盖 `300s` 最大等待窗口。
+- **父会话主动销毁静音与多端合并修复**：
+  - `archive_agent`、`reclaim_conversation` 与 `kill_agent` 在由调用方发起时调用 `FinishSubscriptionManager::cancel_for_pair` 静默撤销对应监视，禁止将 `"was closed"` / `"was archived"` 回声反向注入父会话对话流。
+  - 队列阻塞中的跨代理 `AgentMessage` 不再触发未定稿 turn 追踪或割裂 `ToolCall` 同源 `call_id` 合并；客户端 `stage` / `subagents` 按 `call_id -> child_agent_id` 升级去重并在父会话前台已收敛时自动结算无绑定幽灵行。

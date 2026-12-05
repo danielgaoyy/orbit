@@ -15,6 +15,7 @@
 //! 14. Cross-provider alignment: Claude bgwait_* Stage persistence + Codex synthetic plan gate Queue-Strip flush (zero deadlock) + Option A Steer during pending permission
 //! 15. Stale cursor reopen tail-jump & backward pagination (`SubscribeTimeline.tail_limit` + `FetchTimelineBefore`)
 //! 16. Daemon hot-upgrade restart clears wedged `AwaitingPermission` shim & stale timeline gate while keeping sibling `Idle` shim alive at original PID
+//! 19. Caller-initiated archive/kill suppresses "was closed" echo, queued mid-turn AgentMessage does not split ToolCall coalescing, and timer-waiting parent settles unbound ghost subagents
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -6555,6 +6556,407 @@ async fn pitfall_18_antigravity_bg_still_running_notification_preserves_bg_wait(
     assert_ne!(started_entry.0, checked_entry.0);
     assert_ne!(checked_entry.0, finished_entry.0);
     assert_ne!(started_entry.0, finished_entry.0);
+
+    drop_core(core).await;
+    drop(rt);
+}
+
+// ============================================================================
+// PITFALL 19: Ghost Subagent & Mid-Turn Coalesce Split Regression
+// ============================================================================
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo() {
+    init_orbit_exe_override();
+    install_mock_script(
+        &MOCK_CLAUDE_PATH,
+        ProviderKind::ClaudeCode,
+        "mock_claude_p19.py",
+        MOCK_CLAUDE_SCRIPT,
+    );
+    let home = new_temp_dir("p19_h");
+    let work = new_temp_dir("p19_w");
+
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+    let uri = rt
+        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+        .expect("offer")
+        .to_qr_uri()
+        .expect("uri");
+    let (core, host_id) = open_and_connect_core(home.join("c19.db"), uri).await;
+
+    core.create_agent(
+        &host_id,
+        &work.to_string_lossy(),
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "ECHO=PARENT_P19_READY",
+        None,
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            async move {
+                c.host_detail(&hid).is_some_and(|d| {
+                    d.agents.iter().any(|a| {
+                        !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::ClaudeCode
+                    })
+                })
+            }
+        })
+        .await,
+        "parent agent must be created"
+    );
+    let parent_id = core
+        .host_detail(&host_id)
+        .expect("host detail")
+        .agents
+        .into_iter()
+        .find(|a| !a.agent_id.starts_with("opt_") && a.provider == ProviderKind::ClaudeCode)
+        .expect("parent card")
+        .agent_id;
+    core.open_agent_timeline(&host_id, &parent_id);
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let pid = parent_id.clone();
+            async move { stage_settled_with_text(&c, &hid, &pid, "REPLY=PARENT_P19_READY") }
+        })
+        .await,
+        "parent must finish initial turn"
+    );
+
+    // Phase A: Caller spawns R1 (notify_on_finish=true), archives R1 mid-flight, and spawns R2 (wait=true).
+    // Assert zero "was closed" echo lands in parent's timeline and no dangling finish subscription remains.
+    let spawn_r1 = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent_id),
+        "create_agent",
+        serde_json::json!({
+            "provider": "claude_code",
+            "cwd": work.to_string_lossy(),
+            "title": "Debate R1",
+            "initial_prompt": "SLEEP_MS=600 ECHO=R1_DONE",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(!spawn_r1.is_error, "spawn R1 failed: {}", spawn_r1.text);
+    let r1_id = spawn_r1.structured["agent_id"]
+        .as_str()
+        .expect("r1 agent_id")
+        .to_string();
+
+    let arch_r1 = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent_id),
+        "orbit_agent",
+        serde_json::json!({
+            "action": "archive",
+            "agent_id": r1_id
+        }),
+    )
+    .await;
+    assert!(!arch_r1.is_error, "archive R1 failed: {}", arch_r1.text);
+
+    let spawn_r2 = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent_id),
+        "create_agent",
+        serde_json::json!({
+            "provider": "claude_code",
+            "cwd": work.to_string_lossy(),
+            "title": "Debate R2",
+            "initial_prompt": "ECHO=R2_DONE",
+            "notify_on_finish": false,
+            "wait": true,
+            "timeout_seconds": 20
+        }),
+    )
+    .await;
+    assert!(
+        !spawn_r2.is_error,
+        "spawn R2 wait failed: {}",
+        spawn_r2.text
+    );
+    assert_eq!(spawn_r2.structured["outcome"], "completed");
+    assert!(
+        spawn_r2.structured["last_assistant_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("REPLY=R2_DONE")),
+        "expected R2 reply in barrier result, got: {}",
+        spawn_r2.structured
+    );
+    let r2_id = spawn_r2.structured["agent_id"]
+        .as_str()
+        .expect("r2 agent_id")
+        .to_string();
+
+    // Give any would-be background finish watch plenty of time to misfire; confirm zero close echoes.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let has_sub = rt
+        .store
+        .has_finish_subscriptions_for_caller(&parent_id)
+        .expect("check subs");
+    assert!(
+        !has_sub,
+        "caller-initiated archive of R1 + barrier wait on R2 must leave zero dangling finish subscriptions"
+    );
+    let (events_a, _) = rt
+        .store
+        .fetch_timeline_since(&parent_id, 0, 500)
+        .expect("timeline A");
+    let has_close_echo = events_a.iter().any(|ev| match &ev.payload {
+        TimelinePayload::AgentMessage { text, event, .. } => {
+            text.contains("was closed")
+                || text.contains("was archived")
+                || event.as_deref() == Some("was closed")
+        }
+        _ => false,
+    });
+    assert!(
+        !has_close_echo,
+        "archiving child R1 from parent must never inject 'was closed' echo into parent timeline"
+    );
+
+    // Phase B: Replay the exact production coalesce-split + orphan-timer scenario:
+    // Active turn starts -> Subagent ToolCall(call_r2_split, child=None, Running) ->
+    // Queued mid-turn AgentMessage(blocking_turn_id=Some(...)) ->
+    // Subagent ToolCall(call_r2_split, child=Some(r2_id), Completed) ->
+    // Parent archives R2 and arms conditional timer (waiting:1 timer).
+    core.send_prompt(&host_id, &parent_id, "SLEEP_MS=800 ECHO=ACTIVE_P19_SPLIT");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let r = Arc::clone(&rt);
+            let pid = parent_id.clone();
+            async move {
+                r.store
+                    .get_agent(&pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| matches!(a.status, AgentStatus::Running { .. }))
+                    && r.store
+                        .fetch_timeline_tail_budgeted(&pid, 4, usize::MAX)
+                        .ok()
+                        .is_some_and(|(evs, _)| {
+                            evs.iter().any(|e| {
+                                matches!(
+                                    &e.payload,
+                                    TimelinePayload::UserPrompt { text, .. }
+                                        if text.contains("ACTIVE_P19_SPLIT")
+                                )
+                            })
+                        })
+            }
+        })
+        .await,
+        "parent must enter running turn with ACTIVE_P19_SPLIT UserPrompt persisted"
+    );
+
+    let parent_now = rt
+        .store
+        .get_agent(&parent_id)
+        .expect("get parent")
+        .expect("parent exists");
+    let epoch = parent_now.timeline_epoch as u32;
+    let active_turn_id = match &parent_now.status {
+        AgentStatus::Running { turn_id } => Some(turn_id.clone()),
+        _ => None,
+    };
+
+    let ev_start = rt
+        .store
+        .append_timeline_event(
+            &parent_id,
+            epoch,
+            active_turn_id.as_deref(),
+            TimelinePayload::ToolCall {
+                call_id: "call_r2_split".into(),
+                status: ToolCallStatus::Running,
+                detail: ToolCallDetail::Subagent {
+                    child_agent_id: None,
+                    role: "Debate R2 Split".into(),
+                    prompt_preview: "Run R2".into(),
+                },
+                background_task: None,
+            },
+        )
+        .expect("append running subagent");
+    let _ = rt
+        .orchestrator
+        .broadcast_tx
+        .send(DaemonBroadcast::TimelineLive(ev_start));
+
+    let ev_queued = rt
+        .store
+        .append_timeline_event(
+            &parent_id,
+            epoch,
+            active_turn_id.as_deref(),
+            TimelinePayload::AgentMessage {
+                message_id: "am_queued_split_mid".into(),
+                kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                source_agent_id: Some(r1_id.clone()),
+                source_host_id: None,
+                source_title: Some("Debate R1".into()),
+                event: Some("finished".into()),
+                text: "queued mid turn".into(),
+                permission_context: None,
+                delivery_status: Some(AgentMessageDeliveryStatus::Queued),
+                delivery_turn_id: None,
+                blocking_turn_id: Some(active_turn_id.clone().unwrap_or_else(|| "turn_mid".into())),
+                queued_at_ms: Some(1_700_000_000_000),
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        )
+        .expect("append queued mid-turn agent message");
+    let _ = rt
+        .orchestrator
+        .broadcast_tx
+        .send(DaemonBroadcast::TimelineLive(ev_queued));
+
+    let ev_finish = rt
+        .store
+        .append_timeline_event(
+            &parent_id,
+            epoch,
+            active_turn_id.as_deref(),
+            TimelinePayload::ToolCall {
+                call_id: "call_r2_split".into(),
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::Subagent {
+                    child_agent_id: Some(r2_id.clone()),
+                    role: "Debate R2 Split".into(),
+                    prompt_preview: "Run R2".into(),
+                },
+                background_task: None,
+            },
+        )
+        .expect("append completed subagent");
+    let _ = rt
+        .orchestrator
+        .broadcast_tx
+        .send(DaemonBroadcast::TimelineLive(ev_finish));
+
+    let _ = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent_id),
+        "orbit_agent",
+        serde_json::json!({ "action": "archive", "agent_id": r2_id }),
+    )
+    .await;
+
+    let settled_split = wait_until(Duration::from_secs(12), || {
+        let c = Arc::clone(&core);
+        let hid = host_id.clone();
+        let pid = parent_id.clone();
+        async move { stage_settled_with_text(&c, &hid, &pid, "STREAMING=ACTIVE_P19_SPLIT") }
+    })
+    .await;
+    if !settled_split {
+        let detail_dbg = core.host_detail(&host_id).and_then(|d| {
+            d.agents
+                .into_iter()
+                .find(|a| a.agent_id == parent_id)
+                .map(|a| {
+                    (
+                        a.status,
+                        a.is_running,
+                        a.is_foreground_running,
+                        a.latest_seq,
+                    )
+                })
+        });
+        let store_evs = rt.store.fetch_timeline_since(&parent_id, 0, 500).ok();
+        let stage_dbg = core.agent_stage(&host_id, &parent_id);
+        panic!(
+            "parent active turn must settle: detail={detail_dbg:?}, turns={}, store_tail={:?}",
+            stage_dbg.turns.len(),
+            store_evs.map(|(v, _)| v.into_iter().rev().take(6).collect::<Vec<_>>())
+        );
+    }
+
+    // Arm conditional timer so parent enters `AutonomousWakeup { source: "waiting:1 timer" }`
+    let arm_timer = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent_id),
+        "orbit_timer",
+        serde_json::json!({
+            "action": "create",
+            "duration_seconds": 60,
+            "condition": "never",
+            "prompt": "check"
+        }),
+    )
+    .await;
+    assert!(!arm_timer.is_error, "arm timer failed: {}", arm_timer.text);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let c = Arc::clone(&core);
+            let hid = host_id.clone();
+            let pid = parent_id.clone();
+            async move {
+                c.host_detail(&hid)
+                    .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == pid))
+                    .is_some_and(|a| {
+                        a.has_armed_timers && !a.has_running_subagents && !a.is_foreground_running
+                    })
+            }
+        })
+        .await,
+        "parent waiting on timer must report has_armed_timers=true and has_running_subagents=false"
+    );
+
+    // 1. Daemon store coalescing must have collapsed `call_r2_split` across the queued AgentMessage!
+    let (events_b, _) = rt
+        .store
+        .fetch_timeline_since(&parent_id, 0, 500)
+        .expect("timeline B");
+    let matching_calls: Vec<_> = events_b
+        .iter()
+        .filter(|ev| {
+            matches!(
+                &ev.payload,
+                TimelinePayload::ToolCall { call_id, .. } if call_id == "call_r2_split"
+            )
+        })
+        .collect();
+    assert_eq!(
+        matching_calls.len(),
+        1,
+        "queued mid-turn AgentMessage must NOT split call_r2_split coalescing: {matching_calls:?}"
+    );
+    assert!(
+        matches!(
+            &matching_calls[0].payload,
+            TimelinePayload::ToolCall {
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::Subagent { child_agent_id: Some(cid), .. },
+                ..
+            } if cid == &r2_id
+        ),
+        "coalesced ToolCall must hold final Completed state with child_agent_id"
+    );
+
+    // 2. OrbitAppCore stage insights + fleet lineage must show 0 running/ghost subagents!
+    let final_stage = core.agent_stage(&host_id, &parent_id);
+    let running_subs: Vec<_> = final_stage
+        .insights
+        .subagents
+        .iter()
+        .filter(|s| s.status == ToolCallStatus::Running)
+        .collect();
+    assert!(
+        running_subs.is_empty(),
+        "must have zero running ghost subagents when timer-waiting parent has no active children: {running_subs:?}"
+    );
 
     drop_core(core).await;
     drop(rt);

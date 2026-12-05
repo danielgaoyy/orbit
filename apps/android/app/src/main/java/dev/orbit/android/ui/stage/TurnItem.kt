@@ -637,6 +637,9 @@ internal fun StagePromptBubbleRow(
 /**
  * Delegated incoming agent dispatch rendered as a right-aligned prompt bubble with a calm
  * `"From <source>"` provenance pill (`H-12`).
+/**
+ * Left-aligned recessed hairline directive card for incoming inter-agent / Personal Agent
+ * direct messages (never right-aligned human user bubbles).
  */
 @Composable
 internal fun DelegatedPromptBubbleRow(
@@ -656,6 +659,10 @@ internal fun DelegatedPromptBubbleRow(
     val cleanBody = message.cleanText
     val useRawBlocks = canRenderAgentMessageBlocks(message)
     val resolvedBody = cleanBody ?: message.text
+    val isLong = remember(resolvedBody) {
+        resolvedBody.length > 240 || resolvedBody.count { it == '\n' } >= 4
+    }
+    var expanded by rememberSaveable(message.messageId) { mutableStateOf(false) }
     var copied by remember(message.messageId) { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -665,133 +672,168 @@ internal fun DelegatedPromptBubbleRow(
         }
     }
 
-    val bubbleShape = RoundedCornerShape(20.dp)
-    val hairlineColor = if (colors.isDark) {
-        Color.White.copy(alpha = 0.09f)
-    } else {
-        Color.Black.copy(alpha = 0.075f)
-    }
+    val cardShape = RoundedCornerShape(10.dp)
     val timestampSecs = (message.timestampMs ?: 0L) / 1000L
     val relTime = remember(timestampSecs) {
         if (timestampSecs > 0L) OrbitFormatters.relativeTimeLabel(timestampSecs) else ""
     }
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.End,
-        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+    Surface(
+        shape = cardShape,
+        color = colors.subtleFill,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(OrbitSpacing.hairline, colors.hairline, cardShape),
     ) {
-        // Delegated "From <source>" badge
-        if (sourceTitle.isNotEmpty()) {
-            val pillShape = CircleShape
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+        ) {
             Row(
-                modifier = Modifier
-                    .clip(pillShape)
-                    .background(colors.subtleFill, pillShape)
-                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
-                    .then(
-                        if (sourceAgentId != null && !targetHostId.isNullOrBlank() && onOpenSourceAgent != null) {
-                            Modifier.clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenSourceAgent(targetHostId, sourceAgentId)
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                OrbitLucideIcon(
-                    iconRes = OrbitLucideIcons.Bot,
-                    contentDescription = null,
-                    tint = colors.fgSecondary,
-                    size = 11.dp,
-                )
-                Text(
-                    text = stringResource(R.string.stage_w1_from_source, sourceTitle),
-                    style = typography.metaMedium,
-                    color = colors.fgSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(6.dp))
+                        .then(
+                            if (sourceAgentId != null && !targetHostId.isNullOrBlank() && onOpenSourceAgent != null) {
+                                Modifier.clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onOpenSourceAgent(targetHostId, sourceAgentId)
+                                }
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.Bot,
+                        contentDescription = null,
+                        tint = colors.fgMuted,
+                        size = 12.dp,
+                    )
+                    Text(
+                        text = if (sourceTitle.isNotEmpty()) {
+                            stringResource(R.string.stage_w1_from_source, sourceTitle)
+                        } else {
+                            stringResource(R.string.stage_lineage_subagents)
+                        },
+                        style = typography.metaMedium,
+                        color = colors.fgSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
 
-        Surface(
-            shape = bubbleShape,
-            color = colors.elevated,
-            tonalElevation = 0.dp,
-            shadowElevation = 1.dp,
-            modifier = Modifier
-                .widthIn(max = 320.dp)
-                .border(OrbitSpacing.hairline, hairlineColor, bubbleShape),
-        ) {
-            Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                if (resolvedBody.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("delegated_directive", resolvedBody))
+                                copied = true
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                            contentDescription = stringResource(R.string.nav_copy),
+                            tint = if (copied) colors.directAdded else colors.fgMuted,
+                            size = 12.dp,
+                        )
+                    }
+                }
+
+                if (isLong) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                expanded = !expanded
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = if (expanded) OrbitLucideIcons.ChevronDown else OrbitLucideIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.fgMuted,
+                            size = 13.dp,
+                        )
+                    }
+                }
+            }
+
+            if (isLong && !expanded) {
+                Text(
+                    text = resolvedBody,
+                    style = typography.body,
+                    color = colors.fgSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { expanded = true },
+                )
+            } else {
                 MarkdownBlocks(
                     blocks = if (useRawBlocks) message.blocks else emptyList(),
                     fallbackText = resolvedBody,
-                    textColor = colors.fgPrimary,
+                    textColor = colors.fgSecondary,
                 )
             }
-        }
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(end = 4.dp),
-        ) {
-            message.deliveryStatus?.let { status ->
-                val statusLabel = when (status) {
-                    FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued
-                    FfiAgentMessageDeliveryStatus.DISPATCHED -> R.string.stage_delivery_dispatched
-                    FfiAgentMessageDeliveryStatus.SETTLED -> R.string.stage_delivery_settled
-                    FfiAgentMessageDeliveryStatus.DROPPED -> R.string.stage_delivery_dropped
-                }
-                Text(
-                    text = stringResource(statusLabel),
-                    style = typography.meta,
-                    color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.fgMuted,
-                )
-                if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
-                    Text(
-                        text = stringResource(R.string.stage_interrupt_deliver),
-                        style = typography.metaMedium,
-                        color = colors.primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onInterruptDeliver)
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                    )
-                }
-            }
-            if (relTime.isNotEmpty()) {
-                Text(
-                    text = relTime,
-                    style = typography.meta,
-                    color = colors.fgMuted,
-                )
-            }
-            if (resolvedBody.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("delegated_prompt", resolvedBody))
-                            copied = true
-                        },
-                    contentAlignment = Alignment.Center,
+            if (message.deliveryStatus != null || relTime.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OrbitLucideIcon(
-                        iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
-                        contentDescription = stringResource(R.string.nav_copy),
-                        tint = if (copied) colors.directAdded else colors.fgMuted,
-                        size = 13.dp,
-                    )
+                    message.deliveryStatus?.let { status ->
+                        val statusLabel = when (status) {
+                            FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued
+                            FfiAgentMessageDeliveryStatus.DISPATCHED -> R.string.stage_delivery_dispatched
+                            FfiAgentMessageDeliveryStatus.SETTLED -> R.string.stage_delivery_settled
+                            FfiAgentMessageDeliveryStatus.DROPPED -> R.string.stage_delivery_dropped
+                        }
+                        Text(
+                            text = stringResource(statusLabel),
+                            style = typography.meta,
+                            color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.fgMuted,
+                        )
+                        if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
+                            Text(
+                                text = stringResource(R.string.stage_interrupt_deliver),
+                                style = typography.metaMedium,
+                                color = colors.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onInterruptDeliver)
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    if (relTime.isNotEmpty()) {
+                        Text(
+                            text = relTime,
+                            style = typography.meta,
+                            color = colors.fgMuted,
+                        )
+                    }
                 }
             }
         }

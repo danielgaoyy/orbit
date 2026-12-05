@@ -1395,49 +1395,6 @@ struct StageDisplayRowView: View, Equatable {
                         hostDisplayNames: hostDisplayNames,
                         actions: actions
                     )
-                } else if visibility == .directPromptBubble || (kind == .directMessage && permissionContext == nil && visibility != .hidden) {
-                    // H-15: Incoming delegated directMessage renders as right-aligned delegated prompt bubble
-                    // with subtle `"From <source>"` caption.
-                    let rawSender = resolvedSourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let senderLabel = rawSender.isEmpty ? OrbitL10n.tr("Peer") : rawSender
-                    let canJumpToSource: Bool = {
-                        guard let aid = resolvedSourceAgentId, !aid.isEmpty else { return false }
-                        if let shid = resolvedSourceHostId, !shid.isEmpty, shid != selectedHostId {
-                            return false
-                        }
-                        return true
-                    }()
-                    UserPromptBubbleView(
-                        text: resolvedBody,
-                        badges: [FfiPromptBadge(kind: "source", label: senderLabel, path: nil)],
-                        displayText: resolvedBody,
-                        blocks: blocks,
-                        timestampMs: timestampMs,
-                        hostId: selectedHostId,
-                        cwd: activeCwd,
-                        isBusy: isActiveAgentTurnBusy,
-                        onCopy: {
-                            actions.copyPromptText(resolvedBody)
-                        },
-                        onRewind: nil,
-                        onOpenFileLink: { path, line, endLine in
-                            actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
-                        },
-                        onOpenImageGallery: onOpenImageGallery,
-                        imageReader: { hostId, cwd, path in
-                            await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
-                        },
-                        onOpenProvenanceSource: (canJumpToSource && resolvedSourceAgentId != nil) ? {
-                            if let aid = resolvedSourceAgentId {
-                                actions.hapticLight()
-                                if let shid = resolvedSourceHostId, !shid.isEmpty {
-                                    actions.openSourceAgent(shid, aid)
-                                } else {
-                                    actions.selectAgent(aid)
-                                }
-                            }
-                        } : nil
-                    )
                 } else if visibility != .hidden {
                     AgentMessageCardView(
                         selectedHostId: selectedHostId,

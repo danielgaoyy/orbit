@@ -8,19 +8,20 @@
 //! plugin operations add one shared catalog entry. Legacy tool names remain available through
 //! `execute_tool`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageKind, ArtifactKind, BestOfNCandidateSpec, BrowserActionRequest,
-    DagStepSpec, ForkTarget, McpToolPack, McpToolPolicy, MeshScope, MonitorKind, ProviderKind,
-    ReasoningEffort, ScheduleNewAgentConfig, ScheduleStatus, ScheduleTarget, SessionMode,
-    TimelinePayload, ToolCallDetail, WireMessage, WorkspaceIsolation, WorktreeCreateMode,
-    WorktreeHandoffDirection, WorktreeHandoffMode,
+    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentMessageKind, AgentStatus, AgentSummary,
+    ArtifactKind, BestOfNCandidateSpec, BrowserActionRequest, DagStepSpec, ForkTarget, McpToolPack,
+    McpToolPolicy, MeshScope, MonitorKind, PendingPermissionSummary, ProviderKind, ReasoningEffort,
+    ScheduleNewAgentConfig, ScheduleStatus, ScheduleTarget, SessionMode, TimelinePayload,
+    ToolCallDetail, WireMessage, WorkspaceIsolation, WorktreeCreateMode, WorktreeHandoffDirection,
+    WorktreeHandoffMode,
 };
 use orbit_store::{ReceiptOutcome, UpsertArtifactInput};
 use serde_json::{Value, json};
@@ -29,10 +30,11 @@ use uuid::Uuid;
 
 use crate::DaemonRuntime;
 use crate::browser::CreateBrowserSessionSpec;
+use crate::connected_hosts::RemoteHostEvent;
 use crate::goals::{GoalCriterionPatch, StartGoalSpec, StartMonitorSpec, authorize_agent_control};
 use crate::manager::{
-    CreateAgentSpec, CreateWorkspaceSpec, DaemonBroadcast, ExecuteWorktreeHandoffSpec,
-    ForkAgentSpec,
+    AgentOrchestrator, CreateAgentSpec, CreateWorkspaceSpec, DaemonBroadcast,
+    ExecuteWorktreeHandoffSpec, ForkAgentSpec,
 };
 use crate::messaging::{AgentPromptSource, QueuedAgentMessage};
 use crate::workflows::{
@@ -398,6 +400,7 @@ fn resolve_composite_dispatch(name: &str, args: &Value) -> anyhow::Result<&'stat
             "list" => Ok("list_agents"),
             "status" => Ok("get_agent_status"),
             "activity" => Ok("get_agent_activity"),
+            "wait" | "await" => Ok("wait_agents"),
             "fork" => Ok("fork_agent"),
             "update" => Ok("update_agent"),
             "set_mode" | "mode" => Ok("set_agent_mode"),
@@ -590,6 +593,13 @@ fn is_read_only_mcp_invocation_non_search(bare: &str, args: &Value) -> bool {
         Ok(canonical) => canonical,
         Err(_) => return false,
     };
+
+    if resolved == "wait_agents" {
+        return args
+            .get("suppress_finish_notifications")
+            .and_then(Value::as_bool)
+            == Some(false);
+    }
 
     matches!(
         resolved,
@@ -1244,10 +1254,13 @@ async fn execute_tool_inner(
                 .get("auto_archive")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let notify_on_finish = args
-                .get("notify_on_finish")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(caller_agent_id.is_some());
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            let explicit_notify = args.get("notify_on_finish").and_then(Value::as_bool);
+            let mut notify_on_finish = if wait {
+                explicit_notify.unwrap_or(false)
+            } else {
+                explicit_notify.unwrap_or(caller_agent_id.is_some())
+            };
             let idempotency_key = opt_str(args, "idempotency_key");
 
             // Check local idempotency receipt when supplied
@@ -1583,7 +1596,28 @@ async fn execute_tool_inner(
                     .await?;
             }
 
-            let result = json!({
+            let wait_payload = if wait {
+                let (barrier, reg_fallback) = Box::pin(run_inline_wait_with_fallback(
+                    rt,
+                    caller_agent_id,
+                    target_mesh_id.as_deref(),
+                    target_host.as_deref(),
+                    &created_agent.agent_id,
+                    None,
+                    explicit_notify,
+                    true,
+                    args,
+                ))
+                .await?;
+                if reg_fallback {
+                    notify_on_finish = true;
+                }
+                Some(barrier)
+            } else {
+                None
+            };
+
+            let mut result = json!({
                 "agent_id": created_agent.agent_id,
                 "workspace_id": created_agent.workspace_id,
                 "host_id": target_host.unwrap_or_else(|| rt.host_info.host_id.clone()),
@@ -1595,6 +1629,9 @@ async fn execute_tool_inner(
                 "status": created_agent.status,
                 "notify_on_finish": notify_on_finish,
             });
+            if let Some(wait_res) = wait_payload {
+                merge_inline_wait_fields(&mut result, wait_res, true);
+            }
             if let Some(ref idem) = idempotency_key {
                 let _ = rt
                     .store
@@ -1604,7 +1641,7 @@ async fn execute_tool_inner(
         })
         .await,
 
-        "send_agent_prompt" => {
+        "send_agent_prompt" => Box::pin(async move {
             let agent_id = str_arg(args, "agent_id")?;
             let prompt = str_arg(args, "prompt")?;
             let behavior = parse_turn_behavior(opt_str(args, "active_turn_behavior").as_deref());
@@ -1631,10 +1668,13 @@ async fn execute_tool_inner(
                 )
                 .await?;
             }
-            let notify_on_finish = args
-                .get("notify_on_finish")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(caller_agent_id.is_some());
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            let explicit_notify = args.get("notify_on_finish").and_then(Value::as_bool);
+            let mut notify_on_finish = if wait {
+                explicit_notify.unwrap_or(false)
+            } else {
+                explicit_notify.unwrap_or(caller_agent_id.is_some())
+            };
             let message_id = opt_str(args, "message_id")
                 .unwrap_or_else(|| format!("am_{}", Uuid::new_v4().simple()));
 
@@ -1652,6 +1692,18 @@ async fn execute_tool_inner(
             });
 
             if let Some(ref remote_host_id) = target_host {
+                let baseline_latest_seq = if wait {
+                    let remote_ag = fetch_remote_agent_summary(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        &agent_id,
+                    )
+                    .await?;
+                    Some(remote_ag.latest_seq)
+                } else {
+                    None
+                };
                 let req_id = Uuid::new_v4();
                 let resp = send_scoped_peer_rpc(
                     rt,
@@ -1687,18 +1739,48 @@ async fn execute_tool_inner(
                         )
                         .await?;
                 }
-                return Ok(json!({
+                let wait_payload = if wait {
+                    let (barrier, reg_fallback) = Box::pin(run_inline_wait_with_fallback(
+                        rt,
+                        caller_agent_id,
+                        target_mesh_id.as_deref(),
+                        Some(remote_host_id.as_str()),
+                        &agent_id,
+                        baseline_latest_seq,
+                        explicit_notify,
+                        false,
+                        args,
+                    ))
+                    .await?;
+                    if reg_fallback {
+                        notify_on_finish = true;
+                    }
+                    Some(barrier)
+                } else {
+                    None
+                };
+                let mut res = json!({
                     "status": "queued",
                     "agent_id": agent_id,
                     "host_id": remote_host_id,
                     "message_id": message_id,
                     "notify_on_finish": notify_on_finish,
-                }));
+                });
+                if let Some(wait_res) = wait_payload {
+                    merge_inline_wait_fields(&mut res, wait_res, false);
+                }
+                return Ok(res);
             }
 
-            if rt.store.get_agent(&agent_id)?.is_none() {
-                anyhow::bail!("agent `{agent_id}` not found");
-            }
+            let target_agent = rt
+                .store
+                .get_agent(&agent_id)?
+                .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
+            let baseline_latest_seq = if wait {
+                Some(local_agent_max_seq(rt, &target_agent))
+            } else {
+                None
+            };
             if notify_on_finish && let Some(cid) = caller_agent_id {
                 rt.finish_subs
                     .register(cid.to_string(), agent_id.clone(), None, false)
@@ -1723,14 +1805,72 @@ async fn execute_tool_inner(
                     unarchive: true,
                 })
                 .await?;
-            Ok(json!({
+            let wait_payload = if wait {
+                let (barrier, reg_fallback) = Box::pin(run_inline_wait_with_fallback(
+                    rt,
+                    caller_agent_id,
+                    None,
+                    None,
+                    &agent_id,
+                    baseline_latest_seq,
+                    explicit_notify,
+                    false,
+                    args,
+                ))
+                .await?;
+                if reg_fallback {
+                    notify_on_finish = true;
+                }
+                Some(barrier)
+            } else {
+                None
+            };
+            let mut res = json!({
                 "status": "queued",
                 "agent_id": agent_id,
                 "host_id": rt.host_info.host_id,
                 "message_id": queued_id,
                 "notify_on_finish": notify_on_finish,
-            }))
-        }
+            });
+            if let Some(wait_res) = wait_payload {
+                merge_inline_wait_fields(&mut res, wait_res, false);
+            }
+            Ok(res)
+        })
+        .await,
+
+        "wait_agents" | "wait_subagents" => Box::pin(async move {
+            let mut targets = Vec::new();
+            if let Some(arr) = args.get("agent_ids").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        targets.push(WaitTargetSpec {
+                            agent_id: id.to_string(),
+                            min_settled_seq: None,
+                        });
+                    }
+                }
+            }
+            if targets.is_empty()
+                && let Some(single) = opt_str(args, "agent_id")
+            {
+                targets.push(WaitTargetSpec {
+                    agent_id: single,
+                    min_settled_seq: None,
+                });
+            }
+            let opts = WaitBarrierOptions::from_args(args, true)?;
+            await_agents_barrier(
+                rt,
+                caller_agent_id,
+                target_mesh_id.as_deref(),
+                target_host.as_deref(),
+                &targets,
+                &opts,
+            )
+            .await
+        })
+        .await,
 
         "get_agent_status" => {
             let agent_id = str_arg(args, "agent_id")?;
@@ -1904,6 +2044,11 @@ async fn execute_tool_inner(
 
         "archive_agent" => {
             let agent_id = str_arg(args, "agent_id")?;
+            if let Some(cid) = caller_agent_id {
+                rt.finish_subs
+                    .cancel_for_pair(cid, &agent_id, target_host.as_deref())
+                    .await;
+            }
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
                 let _ = send_scoped_peer_rpc(
@@ -1932,6 +2077,11 @@ async fn execute_tool_inner(
                 .get("append_to_workspace_board")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if let Some(cid) = caller_agent_id {
+                rt.finish_subs
+                    .cancel_for_pair(cid, &agent_id, target_host.as_deref())
+                    .await;
+            }
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
                 let resp = send_scoped_peer_rpc(
@@ -1987,6 +2137,11 @@ async fn execute_tool_inner(
 
         "kill_agent" => {
             let agent_id = str_arg(args, "agent_id")?;
+            if let Some(cid) = caller_agent_id {
+                rt.finish_subs
+                    .cancel_for_pair(cid, &agent_id, target_host.as_deref())
+                    .await;
+            }
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
                 let _ = send_scoped_peer_rpc(
@@ -2002,6 +2157,7 @@ async fn execute_tool_inner(
                     )
                     .await?;
             } else {
+                rt.finish_subs.cancel_for_caller(&agent_id).await;
                 rt.orchestrator.kill_agent(&agent_id).await?;
             }
             Ok(json!({ "ok": true, "agent_id": agent_id, "killed": true }))
@@ -3905,186 +4061,220 @@ async fn execute_tool_inner_collab(
         }
 
         "spawn_workspace_peer" => {
-            let ws_id = opt_str(args, "workspace_id")
-                .or_else(|| caller.as_ref().map(|c| c.workspace_id.clone()))
-                .ok_or_else(|| anyhow::anyhow!("`workspace_id` is required"))?;
-            let ws = rt
-                .store
-                .get_workspace(&ws_id)?
-                .ok_or_else(|| anyhow::anyhow!("workspace `{ws_id}` not found"))?;
-            let handle = opt_str(args, "handle");
-            let profile_id = opt_str(args, "profile_id").or_else(|| opt_str(args, "profile"));
-            let local_profile = if let Some(pid) = profile_id.as_deref() {
-                let found = match rt.store.get_profile(pid)? {
-                    Some(p) => Some(p),
-                    None => rt.store.get_profile_by_name(pid)?,
-                }
-                .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
-                Some(found)
-            } else {
-                None
-            };
-            let explicit_provider = opt_str(args, "provider");
-            let explicit_acp_agent_id = opt_str(args, "acp_agent_id");
-            let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
-            let (provider, inline_model) = if let Some(provider_raw) = explicit_provider {
-                parse_provider_and_model(&provider_raw)?
-            } else if let Some(ref prof) = local_profile {
-                (prof.provider, None)
-            } else if caller_is_router
-                && caller
-                    .as_ref()
-                    .is_some_and(|c| c.provider == ProviderKind::Acp)
-            {
-                (
-                    pick_router_fallback_coding_provider(rt, target_mesh_id.as_deref(), None).await,
-                    None,
-                )
-            } else if let Some(ref c) = caller {
-                (c.provider, None)
-            } else {
-                (ProviderKind::ClaudeCode, None)
-            };
-            let resolved_acp_agent_id = explicit_acp_agent_id.or_else(|| {
-                (provider == ProviderKind::Acp)
-                    .then(|| caller.as_ref().and_then(|c| c.acp_agent_id.clone()))
-                    .flatten()
-            });
-            let model = opt_str(args, "model")
-                .or(inline_model)
-                .or_else(|| local_profile.as_ref().and_then(|p| p.model.clone()));
-            let effort = opt_str(args, "effort")
-                .and_then(|s| ReasoningEffort::from_slug(&s))
-                .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
-            let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
-            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
-            let caller_ceiling = resolve_caller_authority_ceiling(
-                caller_agent_id,
-                caller.as_ref(),
-                account_default_mode.clone(),
-            )?;
-            let explicit_mode_req = parse_spawn_mode_arg(opt_str(args, "mode").as_deref());
-            let resolved_mode = resolve_spawned_session_mode(
-                explicit_mode_req.clone(),
-                local_profile.as_ref().map(|p| p.mode.clone()),
-                caller.as_ref(),
-                account_default_mode,
-            );
-            let mode = enforce_spawn_mode_authority(
-                &explicit_mode_req,
-                resolved_mode,
-                caller_ceiling.as_ref(),
-            )?;
-            let initial_prompt = opt_str(args, "initial_prompt")
-                .or_else(|| opt_str(args, "prompt"))
-                .unwrap_or_default();
-            let title = opt_str(args, "title");
-            let worktree = args
-                .get("worktree")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let notify_on_finish = args
-                .get("notify_on_finish")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(caller_agent_id.is_some());
-            let cwd = opt_str(args, "cwd")
-                .or_else(|| ws.source_cwd.clone())
-                .unwrap_or_else(|| ws.cwd.clone());
-
-            let initial_prompt_source = caller_agent_id.map(|cid| AgentPromptSource {
-                kind: AgentMessageKind::DirectMessage,
-                source_agent_id: Some(cid.to_string()),
-                source_host_id: Some(rt.host_info.host_id.clone()),
-                source_title: caller.as_ref().map(|c| {
-                    if c.is_personal_router() {
-                        c.title.clone()
-                    } else {
-                        c.handle
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|h| !h.is_empty())
-                            .map(|h| format!("@{h}"))
-                            .unwrap_or_else(|| c.title.clone())
+            Box::pin(async move {
+                let ws_id = opt_str(args, "workspace_id")
+                    .or_else(|| caller.as_ref().map(|c| c.workspace_id.clone()))
+                    .ok_or_else(|| anyhow::anyhow!("`workspace_id` is required"))?;
+                let ws = rt
+                    .store
+                    .get_workspace(&ws_id)?
+                    .ok_or_else(|| anyhow::anyhow!("workspace `{ws_id}` not found"))?;
+                let handle = opt_str(args, "handle");
+                let profile_id = opt_str(args, "profile_id").or_else(|| opt_str(args, "profile"));
+                let local_profile = if let Some(pid) = profile_id.as_deref() {
+                    let found = match rt.store.get_profile(pid)? {
+                        Some(p) => Some(p),
+                        None => rt.store.get_profile_by_name(pid)?,
                     }
-                }),
-                event: Some("initial_prompt".into()),
-                permission_context: None,
-            });
-            let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
-            let creates_primary = caller_agent_id.is_none() || caller_is_router;
-            let mut peer_labels = HashMap::new();
-            if caller_is_router && let Some(cid) = caller_agent_id {
-                peer_labels.insert(
-                    orbit_protocol::LABEL_ROUTED_BY_AGENT.to_string(),
-                    cid.to_string(),
+                    .ok_or_else(|| anyhow::anyhow!("profile `{pid}` not found"))?;
+                    Some(found)
+                } else {
+                    None
+                };
+                let explicit_provider = opt_str(args, "provider");
+                let explicit_acp_agent_id = opt_str(args, "acp_agent_id");
+                let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
+                let (provider, inline_model) = if let Some(provider_raw) = explicit_provider {
+                    parse_provider_and_model(&provider_raw)?
+                } else if let Some(ref prof) = local_profile {
+                    (prof.provider, None)
+                } else if caller_is_router
+                    && caller
+                        .as_ref()
+                        .is_some_and(|c| c.provider == ProviderKind::Acp)
+                {
+                    (
+                        pick_router_fallback_coding_provider(rt, target_mesh_id.as_deref(), None)
+                            .await,
+                        None,
+                    )
+                } else if let Some(ref c) = caller {
+                    (c.provider, None)
+                } else {
+                    (ProviderKind::ClaudeCode, None)
+                };
+                let resolved_acp_agent_id = explicit_acp_agent_id.or_else(|| {
+                    (provider == ProviderKind::Acp)
+                        .then(|| caller.as_ref().and_then(|c| c.acp_agent_id.clone()))
+                        .flatten()
+                });
+                let model = opt_str(args, "model")
+                    .or(inline_model)
+                    .or_else(|| local_profile.as_ref().and_then(|p| p.model.clone()));
+                let effort = opt_str(args, "effort")
+                    .and_then(|s| ReasoningEffort::from_slug(&s))
+                    .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
+                let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
+                let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+                let caller_ceiling = resolve_caller_authority_ceiling(
+                    caller_agent_id,
+                    caller.as_ref(),
+                    account_default_mode.clone(),
+                )?;
+                let explicit_mode_req = parse_spawn_mode_arg(opt_str(args, "mode").as_deref());
+                let resolved_mode = resolve_spawned_session_mode(
+                    explicit_mode_req.clone(),
+                    local_profile.as_ref().map(|p| p.mode.clone()),
+                    caller.as_ref(),
+                    account_default_mode,
                 );
-                peer_labels.insert(
-                    orbit_protocol::LABEL_SESSION_TIER.to_string(),
-                    orbit_protocol::SESSION_TIER_CONVERSATION.to_string(),
-                );
-            } else if !creates_primary {
-                peer_labels.insert(
-                    orbit_protocol::LABEL_SESSION_TIER.to_string(),
-                    orbit_protocol::SESSION_TIER_SUBAGENT.to_string(),
-                );
-                peer_labels.insert("orbit.workspace_helper".to_string(), "1".to_string());
-            }
+                let mode = enforce_spawn_mode_authority(
+                    &explicit_mode_req,
+                    resolved_mode,
+                    caller_ceiling.as_ref(),
+                )?;
+                let initial_prompt = opt_str(args, "initial_prompt")
+                    .or_else(|| opt_str(args, "prompt"))
+                    .unwrap_or_default();
+                let title = opt_str(args, "title");
+                let worktree = args
+                    .get("worktree")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+                let explicit_notify = args.get("notify_on_finish").and_then(Value::as_bool);
+                let mut notify_on_finish = if wait {
+                    explicit_notify.unwrap_or(false)
+                } else {
+                    explicit_notify.unwrap_or(caller_agent_id.is_some())
+                };
+                let cwd = opt_str(args, "cwd")
+                    .or_else(|| ws.source_cwd.clone())
+                    .unwrap_or_else(|| ws.cwd.clone());
 
-            let peer = Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
-                CreateAgentSpec {
-                    cwd,
-                    extra_dirs: Vec::new(),
-                    title,
-                    provider,
-                    model,
-                    effort,
-                    fast_mode,
-                    mode,
-                    profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
-                    initial_prompt,
-                    initial_display_prompt: None,
-                    initial_badges: Vec::new(),
-                    worktree,
-                    workspace_id: Some(ws_id.clone()),
-                    // Only Human / PersonalRouter create top-level Sidebar Conversations;
-                    // worker-spawned peers stay hidden as Subagents in the Sidebar while retaining `@handle` coordination.
-                    parent_agent_id: if creates_primary {
-                        None
-                    } else {
-                        caller_agent_id.map(ToOwned::to_owned)
+                let initial_prompt_source = caller_agent_id.map(|cid| AgentPromptSource {
+                    kind: AgentMessageKind::DirectMessage,
+                    source_agent_id: Some(cid.to_string()),
+                    source_host_id: Some(rt.host_info.host_id.clone()),
+                    source_title: caller.as_ref().map(|c| {
+                        if c.is_personal_router() {
+                            c.title.clone()
+                        } else {
+                            c.handle
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|h| !h.is_empty())
+                                .map(|h| format!("@{h}"))
+                                .unwrap_or_else(|| c.title.clone())
+                        }
+                    }),
+                    event: Some("initial_prompt".into()),
+                    permission_context: None,
+                });
+                let caller_is_router = caller.as_ref().is_some_and(|c| c.is_personal_router());
+                let creates_primary = caller_agent_id.is_none() || caller_is_router;
+                let mut peer_labels = HashMap::new();
+                if caller_is_router && let Some(cid) = caller_agent_id {
+                    peer_labels.insert(
+                        orbit_protocol::LABEL_ROUTED_BY_AGENT.to_string(),
+                        cid.to_string(),
+                    );
+                    peer_labels.insert(
+                        orbit_protocol::LABEL_SESSION_TIER.to_string(),
+                        orbit_protocol::SESSION_TIER_CONVERSATION.to_string(),
+                    );
+                } else if !creates_primary {
+                    peer_labels.insert(
+                        orbit_protocol::LABEL_SESSION_TIER.to_string(),
+                        orbit_protocol::SESSION_TIER_SUBAGENT.to_string(),
+                    );
+                    peer_labels.insert("orbit.workspace_helper".to_string(), "1".to_string());
+                }
+
+                let peer = Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
+                    CreateAgentSpec {
+                        cwd,
+                        extra_dirs: Vec::new(),
+                        title,
+                        provider,
+                        model,
+                        effort,
+                        fast_mode,
+                        mode,
+                        profile_mode_resolution: crate::manager::ProfileModeResolution::Exact,
+                        initial_prompt,
+                        initial_display_prompt: None,
+                        initial_badges: Vec::new(),
+                        worktree,
+                        workspace_id: Some(ws_id.clone()),
+                        // Only Human / PersonalRouter create top-level Sidebar Conversations;
+                        // worker-spawned peers stay hidden as Subagents in the Sidebar while retaining `@handle` coordination.
+                        parent_agent_id: if creates_primary {
+                            None
+                        } else {
+                            caller_agent_id.map(ToOwned::to_owned)
+                        },
+                        parent_host_id: None,
+                        initial_prompt_source,
+                        initial_prompt_from_human: false,
+                        profile_id,
+                        background: false,
+                        auto_archive: false,
+                        base_ref: opt_str(args, "base_ref"),
+                        worktree_mode: parse_worktree_mode(
+                            opt_str(args, "worktree_mode").as_deref(),
+                        ),
+                        branch: opt_str(args, "branch"),
+                        pr_number: None,
+                        handle,
+                        auto_cluster: Some(false),
+                        acp_agent_id: resolved_acp_agent_id,
+                        mesh_scope: caller_scope.clone(),
                     },
-                    parent_host_id: None,
-                    initial_prompt_source,
-                    initial_prompt_from_human: false,
-                    profile_id,
-                    background: false,
-                    auto_archive: false,
-                    base_ref: opt_str(args, "base_ref"),
-                    worktree_mode: parse_worktree_mode(opt_str(args, "worktree_mode").as_deref()),
-                    branch: opt_str(args, "branch"),
-                    pr_number: None,
-                    handle,
-                    auto_cluster: Some(false),
-                    acp_agent_id: resolved_acp_agent_id,
-                    mesh_scope: caller_scope.clone(),
-                },
-                peer_labels,
-            ))
-            .await?;
-            if notify_on_finish && let Some(cid) = caller_agent_id {
-                let _ = rt
-                    .finish_subs
-                    .register(cid.to_string(), peer.agent_id.clone(), None, false)
-                    .await;
-            }
-            Ok(json!({
-                "ok": true,
-                "workspace_id": ws_id,
-                "agent_id": peer.agent_id,
-                "handle": peer.handle,
-                "cwd": peer.cwd,
-                "agent": peer,
-            }))
+                    peer_labels,
+                ))
+                .await?;
+                if notify_on_finish && let Some(cid) = caller_agent_id {
+                    let _ = rt
+                        .finish_subs
+                        .register(cid.to_string(), peer.agent_id.clone(), None, false)
+                        .await;
+                }
+                let wait_payload = if wait {
+                    let (barrier, reg_fallback) = Box::pin(run_inline_wait_with_fallback(
+                        rt,
+                        caller_agent_id,
+                        None,
+                        None,
+                        &peer.agent_id,
+                        None,
+                        explicit_notify,
+                        false,
+                        args,
+                    ))
+                    .await?;
+                    if reg_fallback {
+                        notify_on_finish = true;
+                    }
+                    Some(barrier)
+                } else {
+                    None
+                };
+                let mut res = json!({
+                    "ok": true,
+                    "workspace_id": ws_id,
+                    "agent_id": peer.agent_id,
+                    "handle": peer.handle,
+                    "cwd": peer.cwd,
+                    "agent": peer,
+                    "notify_on_finish": notify_on_finish,
+                });
+                if let Some(wait_res) = wait_payload {
+                    merge_inline_wait_fields(&mut res, wait_res, false);
+                }
+                Ok(res)
+            })
+            .await
         }
 
         "fork_agent" => {
@@ -6921,6 +7111,1108 @@ fn summarize_timeline_event(ev: &orbit_protocol::TimelineEvent) -> Value {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitMode {
+    All,
+    Any,
+}
+
+impl WaitMode {
+    fn parse(raw: Option<&str>) -> anyhow::Result<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::All),
+            Some(s) if s.eq_ignore_ascii_case("all") => Ok(Self::All),
+            Some(s) if s.eq_ignore_ascii_case("any") => Ok(Self::Any),
+            Some(other) => {
+                anyhow::bail!("unsupported wait_mode `{other}` (expected `all` or `any`)")
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WaitTargetSpec {
+    agent_id: String,
+    min_settled_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct WaitBarrierOptions {
+    wait_mode: WaitMode,
+    timeout: Duration,
+    break_on_permission: bool,
+    suppress_finish_notifications: bool,
+    max_response_chars: usize,
+}
+
+impl WaitBarrierOptions {
+    fn from_args(args: &Value, default_suppress: bool) -> anyhow::Result<Self> {
+        let wait_mode = WaitMode::parse(opt_str(args, "wait_mode").as_deref())?;
+        let timeout_secs = args
+            .get("timeout_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(120)
+            .clamp(1, 300);
+        let break_on_permission = args
+            .get("break_on_permission")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let suppress_finish_notifications = args
+            .get("suppress_finish_notifications")
+            .and_then(Value::as_bool)
+            .unwrap_or(default_suppress);
+        let max_response_chars = args
+            .get("max_response_chars")
+            .and_then(Value::as_u64)
+            .unwrap_or(4000)
+            .clamp(200, 16_000) as usize;
+        Ok(Self {
+            wait_mode,
+            timeout: Duration::from_secs(timeout_secs),
+            break_on_permission,
+            suppress_finish_notifications,
+            max_response_chars,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WaitSettledResult {
+    agent_id: String,
+    host_id: String,
+    title: Option<String>,
+    outcome: &'static str,
+    status: Option<AgentStatus>,
+    error: Option<String>,
+    last_assistant_message: Option<String>,
+    truncated: bool,
+    pending_permissions: Vec<PendingPermissionSummary>,
+}
+
+impl WaitSettledResult {
+    fn is_terminal_for_suppression(&self) -> bool {
+        matches!(
+            self.outcome,
+            "completed" | "error" | "closed" | "archived" | "not_found" | "deleted"
+        )
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "agent_id": self.agent_id,
+            "host_id": self.host_id,
+            "title": self.title,
+            "outcome": self.outcome,
+            "status": self.status,
+            "error": self.error,
+            "last_assistant_message": self.last_assistant_message,
+            "truncated": self.truncated,
+            "pending_permissions": self.pending_permissions,
+        })
+    }
+}
+
+struct WaitTargetState {
+    spec: WaitTargetSpec,
+    saw_active: bool,
+    existed_at_start: bool,
+    disappeared: bool,
+    settled: Option<WaitSettledResult>,
+}
+
+fn clip_wait_response(raw: Option<String>, max_chars: usize) -> (Option<String>, bool) {
+    let Some(text) = raw else {
+        return (None, false);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (None, false);
+    }
+    let total = trimmed.chars().count();
+    if total > max_chars {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        let omitted = total - max_chars;
+        (
+            Some(format!(
+                "{head}\n[truncated {omitted} chars; use get_agent_activity for full response]"
+            )),
+            true,
+        )
+    } else {
+        (Some(trimmed.to_string()), false)
+    }
+}
+
+fn timeline_ready_for_wait(
+    events: &[orbit_protocol::TimelineEvent],
+    min_settled_seq: Option<u64>,
+    saw_active: bool,
+) -> bool {
+    let latest_prompt = events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::UserPrompt { .. } => Some((e.seq, false)),
+        TimelinePayload::AgentMessage {
+            delivery_status, ..
+        } => Some((
+            e.seq,
+            matches!(delivery_status, Some(AgentMessageDeliveryStatus::Queued)),
+        )),
+        _ => None,
+    });
+    if matches!(latest_prompt, Some((_, true))) {
+        return false;
+    }
+    let last_prompt_seq = latest_prompt.map(|(s, _)| s);
+    let last_reply_seq = events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::AssistantMessage {
+            streaming: false, ..
+        } => Some(e.seq),
+        _ => None,
+    });
+    if let Some(base_seq) = min_settled_seq {
+        let completed_after_base =
+            last_reply_seq.is_some_and(|r| r > base_seq && last_prompt_seq.is_none_or(|p| r > p));
+        let active_after_base = saw_active && last_prompt_seq.is_some_and(|p| p > base_seq);
+        completed_after_base || active_after_base
+    } else {
+        saw_active || crate::finish_subscriptions::timeline_has_completed_latest_turn(events)
+    }
+}
+
+fn latest_non_streaming_assistant_text(events: &[orbit_protocol::TimelineEvent]) -> Option<String> {
+    events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::AssistantMessage {
+            streaming: false,
+            text,
+            ..
+        } if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    })
+}
+
+fn local_agent_max_seq(rt: &Arc<DaemonRuntime>, ag: &AgentSummary) -> u64 {
+    let tail_seq = rt
+        .store
+        .fetch_timeline_tail_budgeted(&ag.agent_id, 4, usize::MAX)
+        .ok()
+        .and_then(|(evs, _)| evs.last().map(|e| e.seq))
+        .unwrap_or(0);
+    ag.latest_seq.max(tail_seq)
+}
+
+async fn fetch_remote_agent_summary(
+    rt: &Arc<DaemonRuntime>,
+    mesh_id: Option<&str>,
+    remote_host_id: &str,
+    agent_id: &str,
+) -> anyhow::Result<AgentSummary> {
+    let req_id = Uuid::new_v4();
+    let resp = send_scoped_peer_rpc(
+        rt,
+        mesh_id,
+        remote_host_id,
+        req_id,
+        WireMessage::ListAgents {
+            request_id: req_id,
+            workspace_id: None,
+            include_archived: true,
+            include_background: true,
+            parent_agent_id: None,
+        },
+        Duration::from_secs(15),
+    )
+    .await?;
+    match resp {
+        WireMessage::AgentsSnapshot { agents, .. } => agents
+            .into_iter()
+            .find(|a| a.agent_id == agent_id)
+            .ok_or_else(|| anyhow::anyhow!("remote agent `{agent_id}` not found")),
+        WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("unexpected remote response to ListAgents"),
+    }
+}
+
+async fn local_child_has_pending_async_work(rt: &Arc<DaemonRuntime>, ag: &AgentSummary) -> bool {
+    if ag.archived_at.is_some()
+        || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+    {
+        return false;
+    }
+    if ag.has_pending_async_work || rt.orchestrator.cached_has_pending_async_work(ag) {
+        return true;
+    }
+    let aid = ag.agent_id.clone();
+    let status = ag.status.clone();
+    let grace_ids = rt.orchestrator.active_deferred_grace_ids();
+    rt.orchestrator
+        .with_store(move |s| {
+            AgentOrchestrator::compute_pending_async_work_in_store_with_grace(
+                s,
+                &aid,
+                &status,
+                Some(&grace_ids),
+            )
+            .any()
+        })
+        .await
+        .unwrap_or(false)
+}
+
+async fn fetch_local_permissions_with_retry(
+    rt: &Arc<DaemonRuntime>,
+    agent_id: &str,
+    request_id: &str,
+    deadline: Instant,
+) -> Vec<PendingPermissionSummary> {
+    for attempt in 0..6u32 {
+        let perms = rt
+            .orchestrator
+            .list_pending_permissions(Some(agent_id))
+            .await;
+        if perms.iter().any(|p| p.request_id == request_id) || attempt == 5 {
+            return perms;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return perms;
+        }
+        let sleep_dur = Duration::from_millis(100).min(deadline - now);
+        tokio::time::sleep(sleep_dur).await;
+    }
+    Vec::new()
+}
+
+async fn fetch_remote_permissions_with_retry(
+    rt: &Arc<DaemonRuntime>,
+    mesh_id: Option<&str>,
+    remote_host_id: &str,
+    agent_id: &str,
+    request_id: &str,
+    deadline: Instant,
+) -> Vec<PendingPermissionSummary> {
+    for attempt in 0..6u32 {
+        let req_id = Uuid::new_v4();
+        let resp = send_scoped_peer_rpc(
+            rt,
+            mesh_id,
+            remote_host_id,
+            req_id,
+            WireMessage::ListPendingPermissions {
+                request_id: req_id,
+                agent_id: Some(agent_id.to_string()),
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        match resp {
+            Ok(WireMessage::PendingPermissionsSnapshot { permissions, .. }) => {
+                if permissions.iter().any(|p| p.request_id == request_id) || attempt == 5 {
+                    return permissions;
+                }
+            }
+            _ => return Vec::new(),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Vec::new();
+        }
+        let sleep_dur = Duration::from_millis(100).min(deadline - now);
+        tokio::time::sleep(sleep_dur).await;
+    }
+    Vec::new()
+}
+
+async fn fetch_remote_timeline_tail(
+    rt: &Arc<DaemonRuntime>,
+    mesh_id: Option<&str>,
+    remote_host_id: &str,
+    agent_id: &str,
+    tail_limit: u32,
+) -> anyhow::Result<Vec<orbit_protocol::TimelineEvent>> {
+    let req_id = Uuid::new_v4();
+    let resp = send_scoped_peer_rpc(
+        rt,
+        mesh_id,
+        remote_host_id,
+        req_id,
+        WireMessage::SubscribeTimeline {
+            request_id: req_id,
+            agent_id: agent_id.to_string(),
+            since_seq: 0,
+            tail_limit: Some(tail_limit),
+        },
+        Duration::from_secs(15),
+    )
+    .await?;
+    match resp {
+        WireMessage::TimelineCatchup { events, .. } => Ok(events),
+        WireMessage::RpcError { message, .. } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("unexpected remote response to SubscribeTimeline"),
+    }
+}
+
+async fn evaluate_local_wait_target(
+    rt: &Arc<DaemonRuntime>,
+    state: &mut WaitTargetState,
+    opts: &WaitBarrierOptions,
+    deadline: Instant,
+    is_initial: bool,
+    final_snapshot: bool,
+) -> bool {
+    let aid = state.spec.agent_id.clone();
+    let host_id = rt.host_info.host_id.clone();
+    let ag_opt = rt.store.get_agent(&aid).ok().flatten();
+    let Some(ag) = ag_opt else {
+        let outcome = if state.disappeared || (!is_initial && state.existed_at_start) {
+            "deleted"
+        } else {
+            "not_found"
+        };
+        if !final_snapshot || state.settled.is_none() {
+            state.settled = Some(WaitSettledResult {
+                agent_id: aid,
+                host_id,
+                title: None,
+                outcome,
+                status: None,
+                error: None,
+                last_assistant_message: None,
+                truncated: false,
+                pending_permissions: Vec::new(),
+            });
+        }
+        return false;
+    };
+    if is_initial {
+        state.existed_at_start = true;
+    }
+
+    if ag.archived_at.is_some() {
+        let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
+        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+        state.settled = Some(WaitSettledResult {
+            agent_id: aid,
+            host_id,
+            title: Some(ag.title),
+            outcome: "archived",
+            status: Some(ag.status),
+            error: None,
+            last_assistant_message: msg,
+            truncated,
+            pending_permissions: Vec::new(),
+        });
+        return false;
+    }
+
+    let build_result = |outcome: &'static str,
+                        error: Option<String>,
+                        msg: Option<String>,
+                        truncated: bool,
+                        perms: Vec<PendingPermissionSummary>,
+                        ag_ref: &AgentSummary| WaitSettledResult {
+        agent_id: ag_ref.agent_id.clone(),
+        host_id: host_id.clone(),
+        title: Some(ag_ref.title.clone()),
+        outcome,
+        status: Some(ag_ref.status.clone()),
+        error,
+        last_assistant_message: msg,
+        truncated,
+        pending_permissions: perms,
+    };
+
+    match &ag.status {
+        AgentStatus::Initializing => {}
+        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+            state.saw_active = true;
+        }
+        AgentStatus::AwaitingPermission { request_id, .. } => {
+            state.saw_active = true;
+            if opts.break_on_permission {
+                let perms =
+                    fetch_local_permissions_with_retry(rt, &aid, request_id, deadline).await;
+                let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
+                let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+                state.settled = Some(build_result(
+                    "awaiting_permission",
+                    None,
+                    msg,
+                    truncated,
+                    perms,
+                    &ag,
+                ));
+                return true;
+            }
+        }
+        AgentStatus::Error { message, .. } => {
+            let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
+            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+            state.settled = Some(build_result(
+                "error",
+                Some(message.clone()),
+                msg,
+                truncated,
+                Vec::new(),
+                &ag,
+            ));
+            return false;
+        }
+        AgentStatus::Closed => {
+            let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
+            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+            state.settled = Some(build_result(
+                "closed",
+                None,
+                msg,
+                truncated,
+                Vec::new(),
+                &ag,
+            ));
+            return false;
+        }
+        AgentStatus::Idle => {
+            let has_delivery = rt.delivery.has_pending(&aid).await;
+            let has_async = local_child_has_pending_async_work(rt, &ag).await;
+            if has_delivery || has_async {
+                state.saw_active = true;
+            } else {
+                let events = rt
+                    .store
+                    .fetch_timeline_tail_budgeted(&aid, 80, usize::MAX)
+                    .map(|(evs, _)| evs)
+                    .unwrap_or_default();
+                if timeline_ready_for_wait(&events, state.spec.min_settled_seq, state.saw_active) {
+                    let raw = rt
+                        .store
+                        .last_assistant_message_text(&aid)
+                        .ok()
+                        .flatten()
+                        .or_else(|| latest_non_streaming_assistant_text(&events));
+                    let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+                    state.settled = Some(build_result(
+                        "completed",
+                        None,
+                        msg,
+                        truncated,
+                        Vec::new(),
+                        &ag,
+                    ));
+                    return false;
+                }
+            }
+        }
+    }
+
+    if final_snapshot && state.settled.is_none() {
+        let perms = rt.orchestrator.list_pending_permissions(Some(&aid)).await;
+        let raw = rt.store.last_assistant_message_text(&aid).ok().flatten();
+        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+        state.settled = Some(build_result("pending", None, msg, truncated, perms, &ag));
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_remote_wait_target(
+    rt: &Arc<DaemonRuntime>,
+    mesh_id: Option<&str>,
+    remote_host_id: &str,
+    ag_opt: Option<&AgentSummary>,
+    state: &mut WaitTargetState,
+    opts: &WaitBarrierOptions,
+    deadline: Instant,
+    is_initial: bool,
+    final_snapshot: bool,
+) -> bool {
+    let aid = state.spec.agent_id.clone();
+    let host_id = remote_host_id.to_string();
+    let Some(ag) = ag_opt else {
+        let outcome = if state.disappeared || (!is_initial && state.existed_at_start) {
+            "deleted"
+        } else {
+            "not_found"
+        };
+        if !final_snapshot || state.settled.is_none() {
+            state.settled = Some(WaitSettledResult {
+                agent_id: aid,
+                host_id,
+                title: None,
+                outcome,
+                status: None,
+                error: None,
+                last_assistant_message: None,
+                truncated: false,
+                pending_permissions: Vec::new(),
+            });
+        }
+        return false;
+    };
+    if is_initial {
+        state.existed_at_start = true;
+    }
+
+    if ag.archived_at.is_some() {
+        let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
+            .await
+            .ok()
+            .and_then(|evs| latest_non_streaming_assistant_text(&evs));
+        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+        state.settled = Some(WaitSettledResult {
+            agent_id: aid,
+            host_id,
+            title: Some(ag.title.clone()),
+            outcome: "archived",
+            status: Some(ag.status.clone()),
+            error: None,
+            last_assistant_message: msg,
+            truncated,
+            pending_permissions: Vec::new(),
+        });
+        return false;
+    }
+
+    match &ag.status {
+        AgentStatus::Initializing => {}
+        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+            state.saw_active = true;
+        }
+        AgentStatus::AwaitingPermission { request_id, .. } => {
+            state.saw_active = true;
+            if opts.break_on_permission {
+                let perms = fetch_remote_permissions_with_retry(
+                    rt,
+                    mesh_id,
+                    remote_host_id,
+                    &aid,
+                    request_id,
+                    deadline,
+                )
+                .await;
+                let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
+                    .await
+                    .ok()
+                    .and_then(|evs| latest_non_streaming_assistant_text(&evs));
+                let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+                state.settled = Some(WaitSettledResult {
+                    agent_id: aid,
+                    host_id,
+                    title: Some(ag.title.clone()),
+                    outcome: "awaiting_permission",
+                    status: Some(ag.status.clone()),
+                    error: None,
+                    last_assistant_message: msg,
+                    truncated,
+                    pending_permissions: perms,
+                });
+                return true;
+            }
+        }
+        AgentStatus::Error { message, .. } => {
+            let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
+                .await
+                .ok()
+                .and_then(|evs| latest_non_streaming_assistant_text(&evs));
+            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+            state.settled = Some(WaitSettledResult {
+                agent_id: aid,
+                host_id,
+                title: Some(ag.title.clone()),
+                outcome: "error",
+                status: Some(ag.status.clone()),
+                error: Some(message.clone()),
+                last_assistant_message: msg,
+                truncated,
+                pending_permissions: Vec::new(),
+            });
+            return false;
+        }
+        AgentStatus::Closed => {
+            let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
+                .await
+                .ok()
+                .and_then(|evs| latest_non_streaming_assistant_text(&evs));
+            let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+            state.settled = Some(WaitSettledResult {
+                agent_id: aid,
+                host_id,
+                title: Some(ag.title.clone()),
+                outcome: "closed",
+                status: Some(ag.status.clone()),
+                error: None,
+                last_assistant_message: msg,
+                truncated,
+                pending_permissions: Vec::new(),
+            });
+            return false;
+        }
+        AgentStatus::Idle => {
+            if ag.has_pending_async_work {
+                state.saw_active = true;
+            } else {
+                let events = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 80)
+                    .await
+                    .unwrap_or_default();
+                if timeline_ready_for_wait(&events, state.spec.min_settled_seq, state.saw_active) {
+                    let raw = latest_non_streaming_assistant_text(&events);
+                    let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+                    state.settled = Some(WaitSettledResult {
+                        agent_id: aid,
+                        host_id,
+                        title: Some(ag.title.clone()),
+                        outcome: "completed",
+                        status: Some(ag.status.clone()),
+                        error: None,
+                        last_assistant_message: msg,
+                        truncated,
+                        pending_permissions: Vec::new(),
+                    });
+                    return false;
+                }
+            }
+        }
+    }
+
+    if final_snapshot && state.settled.is_none() {
+        let perm_req_id = Uuid::new_v4();
+        let perms = if let Ok(WireMessage::PendingPermissionsSnapshot { permissions, .. }) =
+            send_scoped_peer_rpc(
+                rt,
+                mesh_id,
+                remote_host_id,
+                perm_req_id,
+                WireMessage::ListPendingPermissions {
+                    request_id: perm_req_id,
+                    agent_id: Some(aid.clone()),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            permissions
+        } else {
+            Vec::new()
+        };
+        let raw = fetch_remote_timeline_tail(rt, mesh_id, remote_host_id, &aid, 60)
+            .await
+            .ok()
+            .and_then(|evs| latest_non_streaming_assistant_text(&evs));
+        let (msg, truncated) = clip_wait_response(raw, opts.max_response_chars);
+        state.settled = Some(WaitSettledResult {
+            agent_id: aid,
+            host_id,
+            title: Some(ag.title.clone()),
+            outcome: "pending",
+            status: Some(ag.status.clone()),
+            error: None,
+            last_assistant_message: msg,
+            truncated,
+            pending_permissions: perms,
+        });
+    }
+    false
+}
+
+async fn await_agents_barrier(
+    rt: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
+    target_mesh_id: Option<&str>,
+    target_host: Option<&str>,
+    targets: &[WaitTargetSpec],
+    opts: &WaitBarrierOptions,
+) -> anyhow::Result<Value> {
+    let mut seen = HashSet::new();
+    let mut states: Vec<WaitTargetState> = Vec::new();
+    for spec in targets {
+        let aid = spec.agent_id.trim();
+        if aid.is_empty() {
+            continue;
+        }
+        if caller_agent_id.is_some_and(|cid| cid == aid) {
+            anyhow::bail!("cannot wait on self (`{aid}`)");
+        }
+        if seen.insert(aid.to_string()) {
+            states.push(WaitTargetState {
+                spec: WaitTargetSpec {
+                    agent_id: aid.to_string(),
+                    min_settled_seq: spec.min_settled_seq,
+                },
+                saw_active: false,
+                existed_at_start: false,
+                disappeared: false,
+                settled: None,
+            });
+        }
+    }
+    if states.is_empty() {
+        anyhow::bail!("missing required non-empty `agent_ids` or `agent_id` for wait");
+    }
+
+    let tracked_ids: HashSet<String> = states.iter().map(|s| s.spec.agent_id.clone()).collect();
+    let started_at = Instant::now();
+    let deadline = started_at + opts.timeout;
+    let mut timed_out = false;
+    let mut broken_on_permission = false;
+
+    if let Some(remote_host_id) = target_host {
+        let mut remote_rx = rt.connected_hosts.remote_events_tx.subscribe();
+        let mut first_eval = true;
+        loop {
+            let req_id = Uuid::new_v4();
+            let snapshot_map: HashMap<String, AgentSummary> = match send_scoped_peer_rpc(
+                rt,
+                target_mesh_id,
+                remote_host_id,
+                req_id,
+                WireMessage::ListAgents {
+                    request_id: req_id,
+                    workspace_id: None,
+                    include_archived: true,
+                    include_background: true,
+                    parent_agent_id: None,
+                },
+                Duration::from_secs(15),
+            )
+            .await
+            {
+                Ok(WireMessage::AgentsSnapshot { agents, .. }) => agents
+                    .into_iter()
+                    .map(|a| (a.agent_id.clone(), a))
+                    .collect(),
+                _ => HashMap::new(),
+            };
+
+            for st in &mut states {
+                if st.settled.is_some() {
+                    continue;
+                }
+                let ag_opt = snapshot_map.get(&st.spec.agent_id);
+                if evaluate_remote_wait_target(
+                    rt,
+                    target_mesh_id,
+                    remote_host_id,
+                    ag_opt,
+                    st,
+                    opts,
+                    deadline,
+                    first_eval,
+                    false,
+                )
+                .await
+                {
+                    broken_on_permission = true;
+                }
+            }
+            first_eval = false;
+
+            let settled_count = states.iter().filter(|s| s.settled.is_some()).count();
+            let done = broken_on_permission
+                || match opts.wait_mode {
+                    WaitMode::All => settled_count == states.len(),
+                    WaitMode::Any => settled_count > 0,
+                };
+            if done {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(500));
+            match tokio::time::timeout(wait_for, remote_rx.recv()).await {
+                Ok(Ok(RemoteHostEvent::AgentUpdated {
+                    mesh_id: ev_mesh,
+                    host_id,
+                    agent,
+                })) if target_mesh_id.is_none_or(|m| m == ev_mesh)
+                    && host_id == remote_host_id
+                    && tracked_ids.contains(&agent.agent_id) =>
+                {
+                    if let Some(st) = states
+                        .iter_mut()
+                        .find(|s| s.spec.agent_id == agent.agent_id)
+                        && matches!(
+                            agent.status,
+                            AgentStatus::Running { .. }
+                                | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::AwaitingPermission { .. }
+                        )
+                    {
+                        st.saw_active = true;
+                    }
+                }
+                Ok(Ok(RemoteHostEvent::HostRemoved {
+                    mesh_id: ev_mesh,
+                    host_id,
+                })) if target_mesh_id.is_none_or(|m| m == ev_mesh) && host_id == remote_host_id => {
+                    for st in &mut states {
+                        if st.settled.is_none() {
+                            st.disappeared = true;
+                        }
+                    }
+                    break;
+                }
+                Ok(Ok(_)) => {
+                    // Drain closely spaced unrelated events briefly before re-polling? No, loop checks
+                    // deadline/poll cleanly; unrelated events simply wake or re-wait next iter.
+                }
+                _ => {}
+            }
+        }
+
+        if states.iter().any(|s| s.settled.is_none()) {
+            let final_req_id = Uuid::new_v4();
+            let final_map: HashMap<String, AgentSummary> = match send_scoped_peer_rpc(
+                rt,
+                target_mesh_id,
+                remote_host_id,
+                final_req_id,
+                WireMessage::ListAgents {
+                    request_id: final_req_id,
+                    workspace_id: None,
+                    include_archived: true,
+                    include_background: true,
+                    parent_agent_id: None,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            {
+                Ok(WireMessage::AgentsSnapshot { agents, .. }) => agents
+                    .into_iter()
+                    .map(|a| (a.agent_id.clone(), a))
+                    .collect(),
+                _ => HashMap::new(),
+            };
+            for st in &mut states {
+                if st.settled.is_none() {
+                    let ag_opt = final_map.get(&st.spec.agent_id);
+                    evaluate_remote_wait_target(
+                        rt,
+                        target_mesh_id,
+                        remote_host_id,
+                        ag_opt,
+                        st,
+                        opts,
+                        deadline,
+                        false,
+                        true,
+                    )
+                    .await;
+                    if timed_out
+                        && let Some(ref mut res) = st.settled
+                        && res.outcome == "pending"
+                    {
+                        res.outcome = "timed_out";
+                    }
+                }
+            }
+        }
+    } else {
+        let mut rx = rt.orchestrator.broadcast_tx.subscribe();
+        for st in &states {
+            rt.delivery.flush_recipient(&st.spec.agent_id).await;
+        }
+        let mut first_eval = true;
+        loop {
+            for st in &mut states {
+                if st.settled.is_some() {
+                    continue;
+                }
+                if evaluate_local_wait_target(rt, st, opts, deadline, first_eval, false).await {
+                    broken_on_permission = true;
+                }
+            }
+            first_eval = false;
+
+            let settled_count = states.iter().filter(|s| s.settled.is_some()).count();
+            let done = broken_on_permission
+                || match opts.wait_mode {
+                    WaitMode::All => settled_count == states.len(),
+                    WaitMode::Any => settled_count > 0,
+                };
+            if done {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(200));
+            match tokio::time::timeout(wait_for, rx.recv()).await {
+                Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if tracked_ids.contains(&ag.agent_id) => {
+                    if let Some(st) = states.iter_mut().find(|s| s.spec.agent_id == ag.agent_id)
+                        && matches!(
+                            ag.status,
+                            AgentStatus::Running { .. }
+                                | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::AwaitingPermission { .. }
+                        )
+                    {
+                        st.saw_active = true;
+                    }
+                }
+                Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id)))
+                    if tracked_ids.contains(&deleted_id) =>
+                {
+                    if let Some(st) = states.iter_mut().find(|s| s.spec.agent_id == deleted_id) {
+                        st.disappeared = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if states.iter().any(|s| s.settled.is_none()) {
+            for st in &mut states {
+                if st.settled.is_none() {
+                    evaluate_local_wait_target(rt, st, opts, deadline, false, true).await;
+                    if timed_out
+                        && let Some(ref mut res) = st.settled
+                        && res.outcome == "pending"
+                    {
+                        res.outcome = "timed_out";
+                    }
+                }
+            }
+        }
+    }
+
+    let mut settled_pairs: Vec<(String, Option<String>)> = Vec::new();
+    let mut results_json = Vec::with_capacity(states.len());
+    let mut terminal_count = 0usize;
+    let mut pending_count = 0usize;
+    for st in &states {
+        if let Some(ref res) = st.settled {
+            if matches!(res.outcome, "pending" | "timed_out") {
+                pending_count += 1;
+            } else {
+                terminal_count += 1;
+            }
+            if opts.suppress_finish_notifications && res.is_terminal_for_suppression() {
+                settled_pairs.push((res.agent_id.clone(), target_host.map(ToOwned::to_owned)));
+            }
+            results_json.push(res.to_json());
+        }
+    }
+
+    let suppressed = if opts.suppress_finish_notifications && !settled_pairs.is_empty() {
+        if let Some(cid) = caller_agent_id {
+            rt.finish_subs.cancel_for_pairs(cid, &settled_pairs).await;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let completed = !timed_out
+        && !broken_on_permission
+        && match opts.wait_mode {
+            WaitMode::All => pending_count == 0,
+            WaitMode::Any => terminal_count > 0,
+        };
+
+    Ok(json!({
+        "ok": true,
+        "wait_mode": opts.wait_mode.as_str(),
+        "completed": completed,
+        "timed_out": timed_out,
+        "broken_on_permission": broken_on_permission,
+        "elapsed_ms": started_at.elapsed().as_millis() as u64,
+        "settled_count": terminal_count,
+        "pending_count": pending_count,
+        "suppressed_finish_notifications": suppressed,
+        "results": results_json,
+    }))
+}
+
+fn merge_inline_wait_fields(target: &mut Value, wait_res: Value, update_status: bool) {
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    obj.insert("waited".to_string(), Value::Bool(true));
+    if let Some(v) = wait_res.get("timed_out").cloned() {
+        obj.insert("timed_out".to_string(), v);
+    }
+    if let Some(v) = wait_res.get("broken_on_permission").cloned() {
+        obj.insert("broken_on_permission".to_string(), v);
+    }
+    if let Some(first) = wait_res
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        if let Some(v) = first.get("outcome").cloned() {
+            obj.insert("outcome".to_string(), v);
+        }
+        if let Some(v) = first.get("last_assistant_message").cloned() {
+            obj.insert("last_assistant_message".to_string(), v);
+        }
+        if let Some(v) = first.get("pending_permissions").cloned() {
+            obj.insert("pending_permissions".to_string(), v);
+        }
+        if update_status && let Some(status) = first.get("status").filter(|s| !s.is_null()).cloned()
+        {
+            obj.insert("status".to_string(), status);
+        }
+    }
+    obj.insert("wait_result".to_string(), wait_res);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inline_wait_with_fallback(
+    rt: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
+    target_mesh_id: Option<&str>,
+    target_host: Option<&str>,
+    child_agent_id: &str,
+    min_settled_seq: Option<u64>,
+    explicit_notify: Option<bool>,
+    require_parent_owner: bool,
+    args: &Value,
+) -> anyhow::Result<(Value, bool)> {
+    let opts = WaitBarrierOptions::from_args(args, explicit_notify != Some(true))?;
+    let target = WaitTargetSpec {
+        agent_id: child_agent_id.to_string(),
+        min_settled_seq,
+    };
+    let barrier = Box::pin(await_agents_barrier(
+        rt,
+        caller_agent_id,
+        target_mesh_id,
+        target_host,
+        &[target],
+        &opts,
+    ))
+    .await?;
+    let registered_fallback = if barrier["timed_out"].as_bool() == Some(true)
+        && explicit_notify.is_none()
+        && let Some(cid) = caller_agent_id
+    {
+        rt.finish_subs
+            .register(
+                cid.to_string(),
+                child_agent_id.to_string(),
+                target_host.map(ToOwned::to_owned),
+                require_parent_owner,
+            )
+            .await?;
+        true
+    } else {
+        false
+    };
+    Ok((barrier, registered_fallback))
+}
+
 /// Search deferred capability-pack tools on demand (aligned with Claude Code `ToolSearch` and
 /// Codex `tool_search`).
 ///
@@ -7098,15 +8390,15 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "orbit_tool_search",
-                description: "Discover and invoke Orbit's deferred capability tools on demand (`orbit_browser`, `orbit_schedule`, `orbit_workflow`, `orbit_goal`, `orbit_terminal`, `orbit_artifact`, `orbit_lsp`). Call with `action=\"search\"` (supports `select:name1,name2`, `+required keyword`, keywords, or empty query) to fetch exact schemas, then `action=\"call\"` with `tool` and JSON-encoded `arguments`.",
+                description: "Discover and call deferred capability packs (`orbit_browser`, `orbit_schedule`, `orbit_workflow`, `orbit_goal`, `orbit_terminal`, `orbit_artifact`, `orbit_lsp`) via `action=\"search\"` or `\"call\"`.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["search", "call"] },
-                        "query": { "type": "string", "description": "For action=search: `select:orbit_goal,orbit_browser`, `+term keyword`, keywords, or empty to list all available deferred tools." },
+                        "query": { "type": "string", "description": "Search query (`select:...`, `+term`, keywords, or empty)." },
                         "max_results": { "type": "integer", "minimum": 1, "maximum": 20 },
-                        "tool": { "type": "string", "description": "Deferred tool name to invoke when action=call." },
-                        "arguments": { "type": "string", "description": "JSON-encoded object of arguments for the deferred tool when action=call." }
+                        "tool": { "type": "string", "description": "Deferred tool name for action=call." },
+                        "arguments": { "type": "string", "description": "JSON arguments string for action=call." }
                     },
                     "required": ["action"],
                     "additionalProperties": false
@@ -7117,12 +8409,12 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "workspace_peers",
-                description: "Inspect Mission Workspace sibling peers, Shared Blackboard revision, and recent events/conflicts; pass `handle` to peek a specific peer's edited files and recent entries without waking it.",
+                description: "Inspect workspace peers, board revision, and recent conflicts; pass `handle` to peek a peer without waking it.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "workspace_id": { "type": "string" },
-                        "handle": { "type": "string", "description": "Optional @handle or agent_id to inspect a single peer's context." },
+                        "handle": { "type": "string", "description": "Optional @handle or agent_id to inspect a peer." },
                         "limit": { "type": "integer", "default": 20 }
                     }
                 }),
@@ -7132,13 +8424,13 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "message_peer",
-                description: "Send a collaborative message to a sibling peer by `@handle` (historical handle aliases resolve automatically) or `all` in the same Mission Workspace (with optional finish notification).",
+                description: "Send a message to a sibling peer (`@handle`, historical alias, or `all`) in the current Mission Workspace.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "handle": { "type": "string", "description": "Peer @handle or `all`." },
                         "message": { "type": "string" },
-                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "Mid-turn delivery: `queue` waits; `steer` injects natively where supported (else queues); `interrupt` preempts." },
+                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue" },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "workspace_id": { "type": "string" }
                     },
@@ -7167,7 +8459,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "spawn_workspace_peer",
-                description: "Spawn a sibling peer in the current Mission Workspace with a `@handle` (set `worktree=true` for isolated parallel file edits).",
+                description: "Spawn a sibling peer in the current Mission Workspace with `@handle` (`worktree=true` isolates edits, `wait=true` awaits completion inline).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -7185,6 +8477,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "base_ref": { "type": "string" },
                         "title": { "type": "string" },
                         "initial_prompt": { "type": "string" },
+                        "wait": { "type": "boolean" },
+                        "timeout_seconds": { "type": "integer" },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "workspace_id": { "type": "string" }
                     },
@@ -7219,7 +8513,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "create_agent",
-                description: "Launch a new child/remote Orbit coding agent asynchronously with automatic finish notification.",
+                description: "Launch a child/remote agent (`wait=true` awaits completion inline; default async notify).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -7239,6 +8533,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "initial_prompt": { "type": "string" },
                         "background": { "type": "boolean" },
                         "auto_archive": { "type": "boolean" },
+                        "wait": { "type": "boolean" },
+                        "timeout_seconds": { "type": "integer" },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "host_id": { "type": "string" },
                         "mesh_id": { "type": "string" },
@@ -7252,14 +8548,16 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "send_agent_prompt",
-                description: "Send a follow-up prompt to another agent by ID (`steer`, `queue`, or `interrupt`).",
+                description: "Send a follow-up prompt (`queue`, `steer`, or `interrupt`; `wait=true` awaits reply inline).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "agent_id": { "type": "string" },
                         "prompt": { "type": "string" },
-                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "Mid-turn: `queue` waits, `steer` injects (or queues), `interrupt` preempts." },
+                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue" },
                         "session_mode": { "type": "string", "enum": ["plan", "ask", "auto", "accept_edits", "full_access"], "description": "Omit=keep." },
+                        "wait": { "type": "boolean" },
+                        "timeout_seconds": { "type": "integer" },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "host_id": { "type": "string" },
                         "mesh_id": { "type": "string" },
@@ -7273,12 +8571,18 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
             pack: McpToolPack::Core,
             def: ToolDefinition {
                 name: "orbit_agent",
-                description: "Manage Orbit agents: list, status, activity, fork, update, set_mode, move_workspace, cancel, harvest (user-requested reclaim), archive, or kill.",
+                description: "Manage agents: list, status, activity, wait, fork, update, set_mode, move_workspace, cancel, harvest, archive, kill.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "status", "activity", "fork", "update", "set_mode", "move_workspace", "cancel", "harvest", "archive", "kill"] },
+                        "action": { "type": "string", "enum": ["list", "status", "activity", "wait", "fork", "update", "set_mode", "move_workspace", "cancel", "harvest", "archive", "kill"] },
                         "agent_id": { "type": "string" },
+                        "agent_ids": { "type": "array", "items": { "type": "string" } },
+                        "wait_mode": { "type": "string", "enum": ["all", "any"] },
+                        "timeout_seconds": { "type": "integer" },
+                        "break_on_permission": { "type": "boolean" },
+                        "suppress_finish_notifications": { "type": "boolean" },
+                        "max_response_chars": { "type": "integer" },
                         "workspace_id": { "type": "string" },
                         "target_workspace_id": { "type": "string" },
                         "new_workspace_title": { "type": "string" },
@@ -8040,6 +9344,33 @@ mod tests {
             .expect("map kill");
         assert_eq!(mapped, "kill_agent");
         assert_eq!(tool_pack_for_canonical_name(mapped), McpToolPack::Core);
+
+        for wait_action in ["wait", "await"] {
+            let mapped_wait =
+                resolve_composite_dispatch("orbit_agent", &json!({"action": wait_action}))
+                    .expect("map wait");
+            assert_eq!(mapped_wait, "wait_agents");
+            assert_eq!(tool_pack_for_canonical_name(mapped_wait), McpToolPack::Core);
+        }
+
+        assert!(
+            !is_read_only_mcp_invocation("orbit_agent", &json!({"action": "wait"})),
+            "default wait_agents suppresses finish notifications and must not be treated as strictly read-only"
+        );
+        assert!(
+            !is_read_only_mcp_invocation(
+                "orbit_agent",
+                &json!({"action": "wait", "suppress_finish_notifications": true})
+            ),
+            "mutating wait_agents must not be read-only"
+        );
+        assert!(
+            is_read_only_mcp_invocation(
+                "orbit_agent",
+                &json!({"action": "wait", "suppress_finish_notifications": false})
+            ),
+            "non-suppressing wait_agents must be allowed as read-only"
+        );
 
         let board_up =
             resolve_composite_dispatch("workspace_board", &json!({"content": "Updated contract"}))

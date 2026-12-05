@@ -43,7 +43,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 ## 2. `e2e_pitfall_regressions` 历史踩坑回归清单
 
-[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 14 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
+[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 15 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
 
 | 用例名 | 平台 | 覆盖的历史生产故障 |
 | --- | --- | --- |
@@ -65,6 +65,11 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 | `pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_preserves_siblings` | Unix | Daemon 热升级重启时仅终止卡在 `AwaitingPermission` 无法应答的 `shim`、结算时间线未决审批并清零 `Personal Agent` `needs_you` 角标、后续发消息无损续跑，同时保持同机健康 `Idle` 兄弟 `shim` 进程原 PID 无损重连 |
 | `pitfall_17_shared_devbox_mesh_isolation_and_token_revocation` | Unix | 共享宿主多用户 Mesh 隔离与 Scoped Token 吊销实时断连 |
 | `pitfall_18_antigravity_bg_still_running_notification_preserves_bg_wait` | Unix | Antigravity 后台命令触发 `NotificationTimeoutSeconds`（`Background command is still running...`）时保留运行态，回复即时收敛 `streaming: false` 并二次回落 `Waiting for 1 background task`，直到真正结束后转 `Idle` |
+| `pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo` | Unix | 父会话归档/终止子代理静音撤销完成订阅（0 `"was closed"` 回声）、队列阻塞中的跨代理 `AgentMessage` 不打断 `ToolCall` 同源 `call_id` 合并，且仅在等定时器的父会话自动结算无绑定幽灵子代理 |
+
+`crates/orbit-cli/tests/e2e_orchestration.rs` 同时覆盖 Barrier-First 多代理量化基准与高压混沌场景：
+- **`scenario_14_multi_agent_barrier_vs_async_quantitative_benchmark`**：在同一 4 并行子代理 + 追问汇总负载下对比传统异步唤醒与 Barrier-First（`create_agent(notify_on_finish=false)` + `orbit_agent(action="wait")` + `send_agent_prompt(wait=true)`），量化校验主会话 LLM 唤醒轮次、`AgentMessage` 打断次数、端到端耗时、0 幽灵子代理与 0 悬挂订阅。
+- **`scenario_15_multi_agent_violence_stress_test`**：并发压测 16 个两级嵌套子代理/协调器、快速/慢速/报错/等待中归档混合结果、`break_on_permission` 审批断点续等、超时后切 `wait_mode="any"` 再排空、5 轮高速往返 `send_agent_prompt(wait=true)`、跨主机 Fleet Mesh `wait=true`，以及全链路 SQLite 与 `orbit-client-core` Stage 折叠审计。
 
 > **编写规则**：凡修复涉及消息流转、分端状态同步、Relay 建连或并行协作的生产 Bug，必须在同一 PR 中新增最小复现回归用例。
 

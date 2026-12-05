@@ -428,13 +428,13 @@ it("reuses dispatch maps until a resolved entry or timeline key changes", async 
   assert.notEqual(results[4], results[5]);
 });
 
-it("renders direct agent dispatches via shared UserPromptBubble with source provenance and hides routine finish/protocol noise", async () => {
+it("renders direct agent dispatches via left-aligned DelegatedDirectiveCard with source provenance and hides routine finish/conditional-timer noise", async () => {
   const { TurnStageSection } = await server.ssrLoadModule("/src/components/stage/stage-turn-card.tsx");
-  const { UserPromptBubble } = await server.ssrLoadModule("/src/components/stage/stage-prompt-controls.tsx");
+  const { DelegatedDirectiveCard } = await server.ssrLoadModule("/src/components/stage/subagents-track.tsx");
   const { selected } = await server.ssrLoadModule("/src/state/orbit-store.ts");
   const { translate } = await server.ssrLoadModule("/src/lib/i18n/index.ts");
 
-  // 1. Routine finish notifications and pure fleet/protocol noise stay silent (no ghost footer or bubble)
+  // 1. Routine finish notifications, pure fleet/protocol noise, and internal conditional_timer heartbeats stay silent
   for (const opening of [
     {
       item_type: "agent_message", kind: "finish_notification", seq: 10, message_id: "fin-10",
@@ -449,6 +449,12 @@ it("renders direct agent dispatches via shared UserPromptBubble with source prov
       item_type: "agent_message", kind: "direct_message", seq: 12, message_id: "noise-12",
       source_agent_id: "ag_router", source_title: "Personal Router",
       text: '<orbit-system version="1" kind="agent-notification" event="finished">\nAgent finished.\n</orbit-system>',
+      blocks: [],
+    },
+    {
+      item_type: "agent_message", kind: "heartbeat", seq: 13, message_id: "ct-13",
+      source_title: "Conditional timer", event: "conditional_timer",
+      text: "[Conditional Timer timer_1 resolved: all_subagents]\n\nAll subagents finished.",
       blocks: [],
     },
   ]) {
@@ -476,13 +482,13 @@ it("renders direct agent dispatches via shared UserPromptBubble with source prov
       live_segments: [{ kind: "agent_message", key: "finish", item: failedFinish }],
     },
   }).html;
-  assert.doesNotMatch(failedHtml, /data-slot="subagent-avatar"|prompt-bubble-surface/);
+  assert.doesNotMatch(failedHtml, /data-slot="subagent-avatar"|prompt-bubble-surface|delegated-directive-card/);
   assert.match(failedHtml, />failed</i);
   assert.match(failedHtml, /border-signal-danger-border bg-signal-danger-bg\/45/);
   assert.match(failedHtml, /Final notification/);
 
-  // 3. Direct message from Personal Agent (even wrapped in <orbit-system>) renders in global UserPromptBubble
-  //    with localized source label and clickable jump to Personal Agent
+  // 3. Direct message from Personal Agent (even wrapped in <orbit-system>) renders in left-aligned
+  //    DelegatedDirectiveCard (never human UserPromptBubble) with clickable jump to source
   const personalDispatch = {
     item_type: "agent_message", kind: "direct_message", seq: 1, message_id: "dm-personal",
     source_agent_id: "ag_router", source_host_id: "local", source_title: "Personal Router",
@@ -497,7 +503,8 @@ it("renders direct agent dispatches via shared UserPromptBubble with source prov
   const personalEn = renderRow(TurnStageSection, {
     hostId: "local", agentId: "ag_worker", cwd: "/", hostArtifacts: [], turn: personalTurn, isTurnActive: false,
   });
-  assert.match(personalEn.html, /prompt-bubble-surface/);
+  assert.match(personalEn.html, /data-slot="delegated-directive-card"/);
+  assert.doesNotMatch(personalEn.html, /prompt-bubble-surface/);
   assert.match(personalEn.html, /data-slot="prompt-source"/);
   assert.match(personalEn.html, /From Personal Agent/);
   assert.match(personalEn.html, /Investigate &lt;Trace&gt; icon alignment\./);
@@ -505,13 +512,12 @@ it("renders direct agent dispatches via shared UserPromptBubble with source prov
 
   // Clicking the source button navigates directly to the source agent session
   const beforeJump = selected.length;
-  const bubbleRender = renderRow(UserPromptBubble, {
-    hostId: "local", agentId: "ag_worker", cwd: "/",
+  const directiveRender = renderRow(DelegatedDirectiveCard, {
+    hostId: "local", agentId: "ag_worker",
     item: personalDispatch,
     holdViewport: (_a: unknown, apply: () => void) => apply(),
-    onPreviewImage: () => {},
   });
-  bubbleRender.clicks[0]();
+  directiveRender.clicks[0]();
   assert.equal(selected.length, beforeJump + 1);
   assert.deepEqual(selected.at(-1), { hostId: "local", agentId: "ag_router" });
 
@@ -529,7 +535,7 @@ it("renders direct agent dispatches via shared UserPromptBubble with source prov
     "パーソナルエージェント から",
   );
 
-  // 4. Inline peer message (e.g. message_peer from @backend) renders via UserPromptBubble with @handle
+  // 4. Inline peer message (e.g. message_peer from @backend) renders via left-aligned DelegatedDirectiveCard
   const peerMsg = {
     item_type: "agent_message", kind: "direct_message", seq: 20, message_id: "pm-1",
     source_agent_id: "ag_backend", source_host_id: "local", source_title: "@backend", event: "peer_message",
@@ -543,7 +549,8 @@ it("renders direct agent dispatches via shared UserPromptBubble with source prov
   const peerHtml = renderRow(TurnStageSection, {
     hostId: "local", agentId: "ag_frontend", cwd: "/", hostArtifacts: [], turn: peerTurn, isTurnActive: false,
   }).html;
-  assert.match(peerHtml, /prompt-bubble-surface/);
+  assert.match(peerHtml, /data-slot="delegated-directive-card"/);
+  assert.doesNotMatch(peerHtml, /prompt-bubble-surface/);
   assert.match(peerHtml, /From @backend/);
   assert.match(peerHtml, /Updated OpenAPI schema for login\./);
 

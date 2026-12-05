@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { TimelineItemView, TurnLiveSegmentView } from "./orbit-ipc.ts";
+import { describeToolStep } from "./timeline-coalesce.ts";
 import {
   coalescePeerFinishes,
   computeWorkChunkDurationMs,
@@ -450,9 +451,69 @@ it("renders readable direct messages as sourced user bubbles while hiding routin
     }
   }
 
-  // Heartbeats and permission-context direct messages remain visible as system cards (not user bubbles)
+  // Regular schedule heartbeats and permission-context direct messages remain visible as system cards (not user bubbles)
   assert.equal(isTimelineAgentMessageHidden(message(4, "heartbeat")), false);
   assert.equal(isDirectAgentPromptBubble(message(4, "heartbeat")), false);
+  // Internal conditional_timer heartbeats without permission context stay hidden
+  assert.equal(
+    isTimelineAgentMessageHidden(
+      message(41, "heartbeat", {
+        event: "conditional_timer",
+        text: "[Conditional Timer timer_1 resolved: all_subagents]",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isTimelineAgentMessageHidden(
+      message(42, "heartbeat", {
+        event: null,
+        text: "[Conditional Timer timer_2 fired]",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isTimelineAgentMessageHidden(
+      message(43, "heartbeat", {
+        event: "conditional_timer",
+        permission_context: permission,
+      }),
+    ),
+    false,
+  );
+  // Barrier wait tool formats cleanly in en / zh-CN / ja and stays inside folded step groups
+  const waitSingleTool: Extract<TimelineItemView, { item_type: "tool_call" }> = {
+    item_type: "tool_call",
+    seq: 50,
+    call_id: "wait-1",
+    status: "running",
+    summary_title: "Orbit agent",
+    detail: {
+      kind: "generic",
+      tool_name: "mcp__orbit__orbit_agent",
+      arguments_json: '{"action":"wait","agent_id":"ag_1"}',
+    },
+    diff_files: [],
+    timestamp_ms: 5000,
+  };
+  assert.equal(describeToolStep(waitSingleTool, undefined, "en").verb, "Waiting for subagent");
+  assert.equal(describeToolStep(waitSingleTool, undefined, "zh-CN").verb, "正在等待子代理");
+  assert.equal(describeToolStep(waitSingleTool, undefined, "ja").verb, "サブエージェントを待機中");
+  const waitMultiTool: Extract<TimelineItemView, { item_type: "tool_call" }> = {
+    ...waitSingleTool,
+    seq: 51,
+    status: "completed",
+    detail: {
+      kind: "generic",
+      tool_name: "mcp__orbit__orbit_agent",
+      arguments_json: '{"action":"wait","agent_ids":["ag_1","ag_2","ag_3"]}',
+    },
+  };
+  assert.equal(describeToolStep(waitMultiTool, undefined, "en").verb, "Waited for 3 subagents");
+  assert.equal(describeToolStep(waitMultiTool, undefined, "zh-CN").verb, "已等待 3 个子代理完成");
+  assert.equal(describeToolStep(waitMultiTool, undefined, "ja").verb, "3 件のサブエージェントを待機しました");
+  assert.equal(isDelegationMilestoneToolCall(waitMultiTool), false);
   assert.equal(isTimelineAgentMessageHidden(message(6, "direct_message", { permission_context: permission })), false);
   assert.equal(isDirectAgentPromptBubble(message(6, "direct_message", { permission_context: permission })), false);
   const heartbeatSeg = segment(message(4, "heartbeat"));

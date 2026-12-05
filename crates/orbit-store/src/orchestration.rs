@@ -996,6 +996,28 @@ impl OrbitStore {
         Ok(())
     }
 
+    pub fn delete_finish_subscription_for_pair(
+        &self,
+        caller_agent_id: &str,
+        child_agent_id: &str,
+        target_host_id: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let removed = match target_host_id.filter(|h| !h.trim().is_empty()) {
+            Some(host_id) => conn.execute(
+                "DELETE FROM finish_subscriptions
+                 WHERE caller_agent_id = ?1 AND child_agent_id = ?2 AND target_host_id = ?3",
+                params![caller_agent_id, child_agent_id, host_id],
+            )?,
+            None => conn.execute(
+                "DELETE FROM finish_subscriptions
+                 WHERE caller_agent_id = ?1 AND child_agent_id = ?2 AND target_host_id IS NULL",
+                params![caller_agent_id, child_agent_id],
+            )?,
+        };
+        Ok(removed)
+    }
+
     pub fn has_finish_subscriptions_for_caller(
         &self,
         caller_agent_id: &str,

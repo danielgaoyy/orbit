@@ -137,6 +137,67 @@ impl FinishSubscriptionManager {
             .await;
     }
 
+    /// Silently cancel an active finish subscription for a specific `(caller, child, host)` pair
+    /// (used when the caller archives/kills its child or settles it synchronously via `wait`).
+    pub async fn cancel_for_pair(
+        &self,
+        caller_agent_id: &str,
+        child_agent_id: &str,
+        target_host_id: Option<&str>,
+    ) {
+        let pair = [(
+            child_agent_id.to_string(),
+            target_host_id.map(ToOwned::to_owned),
+        )];
+        self.cancel_for_pairs(caller_agent_id, &pair).await;
+    }
+
+    /// Silently cancel active finish subscriptions for multiple `(child, host)` pairs owned by `caller_agent_id`.
+    pub async fn cancel_for_pairs(
+        &self,
+        caller_agent_id: &str,
+        pairs: &[(String, Option<String>)],
+    ) {
+        if pairs.is_empty() {
+            return;
+        }
+        let normalized: Vec<(String, Option<String>)> = pairs
+            .iter()
+            .map(|(cid, host)| {
+                let norm_host = host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty() && *h != self.self_host_id)
+                    .map(ToOwned::to_owned);
+                (cid.clone(), norm_host)
+            })
+            .collect();
+        for (child_id, host_opt) in &normalized {
+            let _ = self.store.delete_finish_subscription_for_pair(
+                caller_agent_id,
+                child_id,
+                host_opt.as_deref(),
+            );
+        }
+        let mut guard = self.active_watches.lock().await;
+        guard.retain(|k, abort| {
+            let matches = k.caller_agent_id == caller_agent_id
+                && normalized
+                    .iter()
+                    .any(|(cid, host)| k.child_agent_id == *cid && k.target_host_id == *host);
+            if matches {
+                abort.abort();
+                false
+            } else {
+                true
+            }
+        });
+        drop(guard);
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(caller_agent_id)
+            .await;
+    }
+
     async fn spawn_watch(self: &Arc<Self>, sub: StoredFinishSubscription, is_recovery: bool) {
         let key = WatchKey {
             caller_agent_id: sub.caller_agent_id.clone(),
@@ -1168,7 +1229,7 @@ fn format_terminal_notification_body(
     sections.join("\n\n")
 }
 
-fn timeline_has_completed_latest_turn(events: &[orbit_protocol::TimelineEvent]) -> bool {
+pub(crate) fn timeline_has_completed_latest_turn(events: &[orbit_protocol::TimelineEvent]) -> bool {
     let last_prompt_seq = events.iter().rev().find_map(|e| match &e.payload {
         TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. } => Some(e.seq),
         _ => None,

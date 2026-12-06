@@ -92,8 +92,8 @@ function parseLineHash(rawHash: string): ParsedLineRange {
       githubMatch[2] !== undefined ? parsePositiveInt(githubMatch[2]) : null
     );
   }
-  // `#12-40`, `#12:5`, `#12`
-  const plainMatch = /^(\d+)(?::\d+)?(?:-(\d+))?$/.exec(clean);
+  // `#12-40`, `#12:5`, `#12:5-40:8`, `#12`
+  const plainMatch = /^(\d+)(?::\d+)?(?:-(\d+)(?::\d+)?)?$/.exec(clean);
   if (plainMatch !== null) {
     return normalizeRange(
       parsePositiveInt(plainMatch[1]),
@@ -104,7 +104,7 @@ function parseLineHash(rawHash: string): ParsedLineRange {
 }
 
 function stripPathLineSuffix(rawPath: string): StrippedPathLine {
-  let working = rawPath.trim();
+  let working = rawPath;
   let startLine: number | null = null;
   let endLine: number | null = null;
 
@@ -124,23 +124,38 @@ function stripPathLineSuffix(rawPath: string): StrippedPathLine {
     working = working.substring(0, queryIdx);
   }
 
-  // Strip trailing `:12-20`, `:12:5`, or `:12` (never stripping Windows drive `C:\`)
-  const colonRangeMatch = /^(.*?):(\d+)(?::(\d+)|-(\d+))?$/.exec(working);
-  if (colonRangeMatch !== null && colonRangeMatch[1].length > 1) {
-    const lineStart = parsePositiveInt(colonRangeMatch[2]);
-    const lineEnd = colonRangeMatch[4] !== undefined ? parsePositiveInt(colonRangeMatch[4]) : null;
+  // Strip trailing `:L10-L20` / `:L10` / `:L10C5-L20C8` (never stripping Windows drive `C:\`)
+  const colonLRangeMatch = /^(.*?):[lL](\d+)(?:[cC]\d+)?(?:-[lL]?(\d+)(?:[cC]\d+)?)?$/.exec(working);
+  if (colonLRangeMatch !== null && colonLRangeMatch[1].length > 1) {
+    const lineStart = parsePositiveInt(colonLRangeMatch[2]);
+    const lineEnd = colonLRangeMatch[3] !== undefined ? parsePositiveInt(colonLRangeMatch[3]) : null;
     if (lineStart !== null) {
-      working = colonRangeMatch[1];
+      working = colonLRangeMatch[1];
       if (startLine === null) {
         const range = normalizeRange(lineStart, lineEnd);
         startLine = range.startLine;
         endLine = range.endLine;
       }
     }
+  } else {
+    // Strip trailing `:12:5-20:8`, `:12:5-20`, `:12-20:8`, `:12-20`, `:12:5`, or `:12`
+    const colonRangeMatch = /^(.*?):(\d+)(?::(\d+))?(?:-(\d+)(?::(\d+))?)?$/.exec(working);
+    if (colonRangeMatch !== null && colonRangeMatch[1].length > 1) {
+      const lineStart = parsePositiveInt(colonRangeMatch[2]);
+      const lineEnd = colonRangeMatch[4] !== undefined ? parsePositiveInt(colonRangeMatch[4]) : null;
+      if (lineStart !== null) {
+        working = colonRangeMatch[1];
+        if (startLine === null) {
+          const range = normalizeRange(lineStart, lineEnd);
+          startLine = range.startLine;
+          endLine = range.endLine;
+        }
+      }
+    }
   }
 
   return {
-    path: working.trim(),
+    path: working,
     startLine: startLine,
     endLine: endLine
   };
@@ -153,20 +168,24 @@ function normalizeWindowsDriveLeadingSlash(pathVal: string): string {
   return pathVal;
 }
 
-function parseFileSchemeUri(trimmed: string): StageLinkTarget | null {
-  // Handle `file:///abs/path#L10-L20`, `file://localhost/abs/path`, `file://rel/path`
-  const rest = trimmed.substring('file:'.length);
+function parseFileSchemeUri(rawUri: string): StageLinkTarget | null {
+  // Handle `file:///abs/path#L10-L20`, `FILE://LOCALHOST/abs/path`, `file://rel/path`
+  const rest = rawUri.substring('file:'.length);
+  const localhostPrefix = '//localhost/';
   let body = rest;
   if (body.startsWith('///')) {
     body = body.substring(2); // Keep single leading `/`
-  } else if (body.startsWith('//localhost/')) {
+  } else if (
+    body.length >= localhostPrefix.length &&
+    body.substring(0, localhostPrefix.length).toLowerCase() === localhostPrefix
+  ) {
     body = body.substring('//localhost'.length); // Keep leading `/`
   } else if (body.startsWith('//')) {
     body = body.substring(2);
   }
   const stripped = stripPathLineSuffix(body);
-  const decoded = normalizeWindowsDriveLeadingSlash(safeDecodeUriSegment(stripped.path)).trim();
-  if (decoded.length === 0) {
+  const decoded = normalizeWindowsDriveLeadingSlash(safeDecodeUriSegment(stripped.path));
+  if (decoded.trim().length === 0) {
     return null;
   }
   return {
@@ -179,8 +198,8 @@ function parseFileSchemeUri(trimmed: string): StageLinkTarget | null {
   };
 }
 
-function parseEditorFileSchemeUri(trimmed: string, schemeLength: number): StageLinkTarget | null {
-  const rest = trimmed.substring(schemeLength);
+function parseEditorFileSchemeUri(rawUri: string, schemeLength: number): StageLinkTarget | null {
+  const rest = rawUri.substring(schemeLength);
   if (!rest.startsWith('//')) {
     return null;
   }
@@ -198,8 +217,8 @@ function parseEditorFileSchemeUri(trimmed: string, schemeLength: number): StageL
     pathname = pathname.substring(1);
   }
   const stripped = stripPathLineSuffix(pathname);
-  const decoded = normalizeWindowsDriveLeadingSlash(safeDecodeUriSegment(stripped.path)).trim();
-  if (decoded.length === 0) {
+  const decoded = normalizeWindowsDriveLeadingSlash(safeDecodeUriSegment(stripped.path));
+  if (decoded.trim().length === 0) {
     return null;
   }
   return {
@@ -269,8 +288,8 @@ export function parseStageLinkTarget(rawHref: string): StageLinkTarget | null {
 
   // Bare file path (`apps/harmony/...`, `./foo.ets#L10`, `/abs/path/file.rs:42`, `~/notes.md`)
   const stripped = stripPathLineSuffix(trimmed);
-  const decoded = safeDecodeUriSegment(stripped.path).trim();
-  if (decoded.length === 0) {
+  const decoded = safeDecodeUriSegment(stripped.path);
+  if (decoded.trim().length === 0) {
     return null;
   }
   return {
@@ -284,7 +303,10 @@ export function parseStageLinkTarget(rawHref: string): StageLinkTarget | null {
 }
 
 function normalizeSlashes(input: string): string {
-  return input.trim().replace(/\\/g, '/');
+  if (input.trim().length === 0) {
+    return '';
+  }
+  return input.replace(/\\/g, '/');
 }
 
 function resolveAgainstBaseFile(linkPath: string, baseFilePath: string): string {

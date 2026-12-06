@@ -43,6 +43,37 @@ const STEP_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg
   true
 );
 
+const NOOP_HIDE_EARLIER: () => void = (): void => {};
+
+class StageStepHeaderRowModifier implements AttributeModifier<CommonAttribute> {
+  private readonly label: ResourceStr;
+  private readonly failureCount: number;
+
+  constructor(label: ResourceStr, failureCount: number) {
+    this.label = label;
+    this.failureCount = failureCount;
+  }
+
+  applyNormalAttribute(instance: CommonAttribute): void {
+    instance.backgroundColor(Color.Transparent);
+    const text: ResourceStr = this.label;
+    if (typeof text === 'string') {
+      instance.accessibilityText(text);
+    } else {
+      instance.accessibilityText(text);
+    }
+    if (this.failureCount > 0) {
+      instance.accessibilityDescription($r('app.string.stage_failed_count_suffix', this.failureCount));
+    } else {
+      instance.accessibilityDescription('');
+    }
+  }
+
+  applyPressedAttribute(instance: CommonAttribute): void {
+    instance.backgroundColor(ORBIT_COLOR.headerBtnPressed);
+  }
+}
+
 // Matches sibling `orbitTextMeta` chrome font scaling (1.45x) on live elapsed timers.
 const STEP_LIVE_ELAPSED_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
   OrbitTokens.FONT_META,
@@ -186,26 +217,49 @@ export struct StageStepGroup {
   @Param crewAgentId: string = '';
   @Param onToggleStepsExpanded: (nextExpanded: boolean) => void = (_next: boolean) => {};
   @Param onRevealEarlier: () => void = () => {};
+  @Param onHideEarlier: () => void = NOOP_HIDE_EARLIER;
 
   @Local private shimmerOpacity: number = 1.0;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
   private isHeaderAttached: boolean = false;
   private shimmerRunning: boolean = false;
+  private reuseShimmerTimerId: number = -1;
+
+  private clearReuseShimmerTimer(): void {
+    if (this.reuseShimmerTimerId !== -1) {
+      clearTimeout(this.reuseShimmerTimerId);
+      this.reuseShimmerTimerId = -1;
+    }
+  }
 
   aboutToReuse(): void {
+    this.clearReuseShimmerTimer();
     this.isHeaderAttached = this.showSummaryHeader && this.items.length > 0;
-    this.syncShimmerAnimation();
+    if (!this.isHeaderAttached || !this.isActive || this.shellStore.reducedMotion) {
+      this.stopShimmerAnimation(false);
+      return;
+    }
+    // Defer starting implicit animation out of `@ReusableV2` Measure/Layout reuse pass to avoid
+    // re-entrant `PipelineContext::FlushUITasks()` on active rows.
+    this.reuseShimmerTimerId = setTimeout((): void => {
+      this.reuseShimmerTimerId = -1;
+      if (this.isHeaderAttached) {
+        this.syncShimmerAnimation();
+      }
+    }, 0);
   }
 
   aboutToRecycle(): void {
+    this.clearReuseShimmerTimer();
     this.isHeaderAttached = false;
-    this.stopShimmerAnimation();
+    this.stopShimmerAnimation(false);
   }
 
   aboutToDisappear(): void {
+    this.clearReuseShimmerTimer();
     this.isHeaderAttached = false;
-    this.stopShimmerAnimation();
+    this.stopShimmerAnimation(false);
   }
 
   @Monitor('isActive', 'shellStore.reducedMotion')
@@ -213,8 +267,18 @@ export struct StageStepGroup {
     this.syncShimmerAnimation();
   }
 
-  private stopShimmerAnimation(): void {
+  private stopShimmerAnimation(allowFlush: boolean = true): void {
+    const wasActive = this.shimmerRunning || this.shimmerOpacity !== 1.0;
     this.shimmerRunning = false;
+    if (!wasActive) {
+      return;
+    }
+    if (!allowFlush) {
+      // Never call `flushUIUpdates()` / `animateTo()` during teardown (`~CustomNodeBase` / recycle),
+      // as re-entrant `PipelineContext::FlushUITasks()` triggers `__cxa_pure_virtual` SIGABRT.
+      this.shimmerOpacity = 1.0;
+      return;
+    }
     try {
       const uiCtx: UIContext = this.getUIContext();
       flushStepUiUpdatesSafely();
@@ -461,6 +525,57 @@ export struct StageStepGroup {
     return this.items.slice(startIdx);
   }
 
+  @Computed
+  get visibleThinkingItemCount(): number {
+    let count: number = 0;
+    const list: OrbitTimelineItemModel[] = this.visibleItems;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].itemType === 'assistant_thinking') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  @Computed
+  get totalThinkingItemCount(): number {
+    let count: number = 0;
+    const list: OrbitTimelineItemModel[] = this.items;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].itemType === 'assistant_thinking') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  @Computed
+  get summaryHeaderRowModifier(): StageStepHeaderRowModifier {
+    const title: ResourceStr = this.isActive ? this.activeHeaderTitle : this.settledHeaderTitle;
+    const a11yLabel: ResourceStr =
+      typeof title === 'string' && this.isActive && this.liveElapsedLabel.length > 0
+        ? `${title} ${this.liveElapsedLabel}`
+        : title;
+    const failCount: number = this.showFailureSuffix ? this.effectiveUnrecoveredCount : 0;
+    return new StageStepHeaderRowModifier(a11yLabel, failCount);
+  }
+
+  @Computed
+  get revealEarlierAccessibilityLabel(): Resource {
+    return this.foldSlice.hiddenCount === 1
+      ? $r('app.string.stage_show_earlier_step')
+      : $r('app.string.stage_show_earlier_steps', this.foldSlice.hiddenCount);
+  }
+
+  @Computed
+  get canHideEarlierSteps(): boolean {
+    return (
+      this.earlierStepsRevealed &&
+      this.foldSlice.isCollapsible &&
+      this.onHideEarlier !== NOOP_HIDE_EARLIER
+    );
+  }
+
   @Builder
   private renderSummaryHeaderContent() {
     if (this.isActive) {
@@ -472,6 +587,7 @@ export struct StageStepGroup {
           slotSize: TRACE_ICON_SLOT_VP
         })
           .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
+          .accessibilityLevel('no')
       } else {
         Stack({ alignContent: Alignment.Center }) {
           OrbitIcon({
@@ -479,11 +595,13 @@ export struct StageStepGroup {
             iconSize: 13,
             iconColor: ORBIT_COLOR.fgMuted
           })
+            .accessibilityLevel('no')
         }
         .width(TRACE_ICON_SLOT_VP)
         .height(TRACE_ICON_SLOT_VP)
         .flexShrink(0)
         .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
+        .accessibilityLevel('no')
       }
     } else if (this.isThoughtOnly) {
       Stack({ alignContent: Alignment.Center }) {
@@ -492,10 +610,12 @@ export struct StageStepGroup {
           iconSize: 13,
           iconColor: ORBIT_COLOR.fgMuted
         })
+          .accessibilityLevel('no')
       }
       .width(TRACE_ICON_SLOT_VP)
       .height(TRACE_ICON_SLOT_VP)
       .flexShrink(0)
+      .accessibilityLevel('no')
     } else if (this.hasUnrecoveredFailure) {
       StageToolStepGlyph({
         spec: STAGE_ALERT_ICON_SPEC,
@@ -503,6 +623,7 @@ export struct StageStepGroup {
         iconColor: ORBIT_COLOR.statusDanger,
         slotSize: TRACE_ICON_SLOT_VP
       })
+        .accessibilityLevel('no')
     }
 
     Text(this.isActive ? this.activeHeaderTitle : this.settledHeaderTitle)
@@ -532,6 +653,7 @@ export struct StageStepGroup {
       Text('·') // i18n-ignore
         .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
         .flexShrink(0)
+        .accessibilityLevel('no')
       Text($r('app.string.stage_failed_count_suffix', this.effectiveUnrecoveredCount))
         .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Medium))
         .fontFeature('"tnum" 1')
@@ -548,6 +670,7 @@ export struct StageStepGroup {
           ? ORBIT_COLOR.statusDanger
           : ORBIT_COLOR.fgMuted
       })
+        .accessibilityLevel('no')
     }
   }
 
@@ -564,9 +687,16 @@ export struct StageStepGroup {
               .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
               .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
               .borderRadius(OrbitTokens.RADIUS_SM)
-              .attributeModifier(STEP_ROW_PRESS_BG_MOD)
+              .attributeModifier(this.summaryHeaderRowModifier)
               .hoverEffect(HoverEffect.Highlight)
               .alignItems(VerticalAlign.Center)
+              .accessibilityGroup(true)
+              .accessibilityRole(AccessibilityRoleType.BUTTON)
+              .accessibilityStateDescription(
+                this.effectiveExpanded
+                  ? $r('app.string.a11y_state_expanded')
+                  : $r('app.string.a11y_state_collapsed')
+              )
               .onClick((): void => {
                 this.onToggleStepsExpanded(!this.effectiveExpanded);
               })
@@ -590,8 +720,9 @@ export struct StageStepGroup {
             this.syncShimmerAnimation();
           })
           .onDisAppear((): void => {
+            this.clearReuseShimmerTimer();
             this.isHeaderAttached = false;
-            this.stopShimmerAnimation();
+            this.stopShimmerAnimation(false);
           })
         }
 
@@ -617,16 +748,14 @@ export struct StageStepGroup {
                         iconSize: 12,
                         iconColor: ORBIT_COLOR.fgMuted
                       })
+                        .accessibilityLevel('no')
                     }
                     .width(TRACE_ICON_SLOT_VP)
                     .height(TRACE_ICON_SLOT_VP)
                     .flexShrink(0)
+                    .accessibilityLevel('no')
 
-                    Text(
-                      this.foldSlice.hiddenCount === 1
-                        ? $r('app.string.stage_show_earlier_step')
-                        : $r('app.string.stage_show_earlier_steps', this.foldSlice.hiddenCount)
-                    )
+                    Text(this.revealEarlierAccessibilityLabel)
                       .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
                       .fontFeature('"tnum" 1')
                       .maxLines(1)
@@ -640,8 +769,48 @@ export struct StageStepGroup {
                   .attributeModifier(STEP_ROW_PRESS_BG_MOD)
                   .hoverEffect(HoverEffect.Highlight)
                   .alignItems(VerticalAlign.Center)
+                  .accessibilityGroup(true)
+                  .accessibilityRole(AccessibilityRoleType.BUTTON)
+                  .accessibilityText(this.revealEarlierAccessibilityLabel)
+                  .accessibilityStateDescription($r('app.string.a11y_state_collapsed'))
                   .onClick((): void => {
                     this.onRevealEarlier();
+                    this.store.triggerHapticPreset('selection');
+                  })
+                } else if (this.canHideEarlierSteps) {
+                  Row({ space: OrbitTokens.SPACE_SM }) {
+                    Stack({ alignContent: Alignment.Center }) {
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_chevrons_up_down'),
+                        iconSize: 12,
+                        iconColor: ORBIT_COLOR.fgMuted
+                      })
+                        .accessibilityLevel('no')
+                    }
+                    .width(TRACE_ICON_SLOT_VP)
+                    .height(TRACE_ICON_SLOT_VP)
+                    .flexShrink(0)
+                    .accessibilityLevel('no')
+
+                    Text($r('app.string.stage_hide_earlier_steps'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .flexShrink(1)
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                  .borderRadius(OrbitTokens.RADIUS_SM)
+                  .attributeModifier(STEP_ROW_PRESS_BG_MOD)
+                  .hoverEffect(HoverEffect.Highlight)
+                  .alignItems(VerticalAlign.Center)
+                  .accessibilityGroup(true)
+                  .accessibilityRole(AccessibilityRoleType.BUTTON)
+                  .accessibilityText($r('app.string.stage_hide_earlier_steps'))
+                  .accessibilityStateDescription($r('app.string.a11y_state_expanded'))
+                  .onClick((): void => {
+                    this.onHideEarlier();
                     this.store.triggerHapticPreset('selection');
                   })
                 }
@@ -653,7 +822,10 @@ export struct StageStepGroup {
                       StageThinkingRow({
                         item: item,
                         isGroupActive: this.isActive,
-                        thoughtDurationMs: this.thoughtDurationMs,
+                        thoughtDurationMs:
+                          this.visibleThinkingItemCount === 1 && this.totalThinkingItemCount === 1
+                            ? (item.durationMs > 0 ? item.durationMs : this.thoughtDurationMs)
+                            : (item.durationMs > 0 ? item.durationMs : 0),
                         startedAtMs: this.startedAtMs
                       })
                     } else if (item.itemType === 'tool_call') {
@@ -673,7 +845,8 @@ export struct StageStepGroup {
                           fallbackText: item.rawText,
                           turnIndex: this.turnIndex,
                           hostId: this.hostId,
-                          cwd: this.cwd
+                          cwd: this.cwd,
+                          isStreaming: this.isActive && item.streaming
                         })
                       }
                     } else if (item.itemType === 'agent_message') {
@@ -706,7 +879,6 @@ export struct StageStepGroup {
           .width('100%')
           .padding(this.showSummaryHeader ? { left: 7 } : { left: 0 })
           .alignItems(HorizontalAlign.Start)
-          .transition(OrbitTheme.disclosureTransition(this.shellStore.reducedMotion))
         }
       }
       .width('100%')

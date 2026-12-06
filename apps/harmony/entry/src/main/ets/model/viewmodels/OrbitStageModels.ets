@@ -113,6 +113,73 @@ function normalizeTableRows(rawRows: (string[] | TableRowDto)[] | undefined): Ta
   return out;
 }
 
+function hashInlineSpanDto(hash: number, sp: InlineSpanDto): number {
+  let h = fnv1aSep(hash);
+  h = fnv1aUpdate(h, sp.text);
+  h = fnv1aUpdate(
+    h,
+    `${sp.bold ? 1 : 0}${sp.italic ? 1 : 0}${sp.strikethrough ? 1 : 0}${sp.inline_code ? 1 : 0}${sp.math_complex === true ? 1 : 0}${sp.link_url ?? ''}${sp.math_unicode ?? ''}${sp.math_ml ?? ''}`
+  );
+  return h;
+}
+
+function inlineSpanDtoEqual(a: InlineSpanDto, b: InlineSpanDto): boolean {
+  return (
+    a.text === b.text &&
+    (a.link_url ?? '') === (b.link_url ?? '') &&
+    a.inline_code === b.inline_code &&
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.strikethrough === b.strikethrough &&
+    (a.math_ml ?? '') === (b.math_ml ?? '') &&
+    (a.math_unicode ?? '') === (b.math_unicode ?? '') &&
+    (a.math_complex === true) === (b.math_complex === true)
+  );
+}
+
+function tableCellSpanListsEqual(a: InlineSpanDto[][], b: InlineSpanDto[][]): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const ca = a[i];
+    const cb = b[i];
+    if (ca.length !== cb.length) {
+      return false;
+    }
+    for (let j = 0; j < ca.length; j++) {
+      if (!inlineSpanDtoEqual(ca[j], cb[j])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function formatInlineCodeQuoteSource(code: string): string {
+  if (code.indexOf('`') < 0) {
+    return `\`${code}\``;
+  }
+  let maxRun = 1;
+  let cur = 0;
+  for (let i = 0; i < code.length; i++) {
+    if (code.charCodeAt(i) === 96) {
+      cur += 1;
+      if (cur > maxRun) {
+        maxRun = cur;
+      }
+    } else {
+      cur = 0;
+    }
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const pad = code.startsWith('`') || code.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${code}${pad}${fence}`;
+}
+
 /**
  * Deterministic content signature computed strictly inside `patchFromDto` (never in `build()`).
  */
@@ -152,13 +219,7 @@ export function computeRichBlockContentSig(dto: RichBlockDto): string {
   const spans = dto.spans ?? [];
   h = fnv1aUpdate(h, `s${spans.length}`);
   for (let i = 0; i < spans.length; i++) {
-    const sp = spans[i];
-    h = fnv1aSep(h);
-    h = fnv1aUpdate(h, sp.text);
-    h = fnv1aUpdate(
-      h,
-      `${sp.bold ? 1 : 0}${sp.italic ? 1 : 0}${sp.strikethrough ? 1 : 0}${sp.inline_code ? 1 : 0}${sp.math_complex === true ? 1 : 0}${sp.link_url ?? ''}${sp.math_unicode ?? ''}`
-    );
+    h = hashInlineSpanDto(h, spans[i]);
   }
   const lines = dto.lines ?? [];
   if (lines.length > 0) {
@@ -192,8 +253,7 @@ export function computeRichBlockContentSig(dto: RichBlockDto): string {
         h = fnv1aUpdate(h, hd);
       } else {
         for (let j = 0; j < hd.spans.length; j++) {
-          h = fnv1aSep(h);
-          h = fnv1aUpdate(h, hd.spans[j].text);
+          h = hashInlineSpanDto(h, hd.spans[j]);
         }
       }
     }
@@ -217,8 +277,7 @@ export function computeRichBlockContentSig(dto: RichBlockDto): string {
           h = fnv1aSep(h);
           const cellSpans = row.cells[c].spans;
           for (let j = 0; j < cellSpans.length; j++) {
-            h = fnv1aSep(h);
-            h = fnv1aUpdate(h, cellSpans[j].text);
+            h = hashInlineSpanDto(h, cellSpans[j]);
           }
         }
       }
@@ -386,6 +445,7 @@ function pushAllChunked<T>(target: T[], items: T[]): void {
 
 let stageResourceResolver: ((res: Resource) => string) | null = null;
 let cachedMathCapsulePiece: string | null = null;
+let nextTurnPatchToken: number = 1;
 
 export function setStageResourceResolver(resolver: ((res: Resource) => string) | null): void {
   stageResourceResolver = resolver;
@@ -404,11 +464,11 @@ export function resolveInlineMathCapsulePiece(): string {
   if (stageResourceResolver !== null) {
     const resolved = stageResourceResolver(res).trim();
     if (resolved.length > 0) {
-      cachedMathCapsulePiece = ` ${resolved} `;
+      cachedMathCapsulePiece = `\u202F${resolved}\u202F`;
       return cachedMathCapsulePiece;
     }
   }
-  return ' Formula '; // i18n-ignore
+  return '\u202FFormula\u202F'; // i18n-ignore
 }
 
 function quoteMappingsEqual(
@@ -476,7 +536,20 @@ function buildRenderedPlainTextWithMappings(
         out += hasMathUni ? (sp.math_unicode as string) : sp.text;
       }
     } else if (sp.inline_code) {
+      const displayStart = out.length;
+      // Preserve exact 1:1 UTF-16 offset alignment with `OrbitStyledTextCache` (`\u202F${text}\u202F`, len + 2)
+      // while mapping selections back to clean Markdown `` `code` `` without doubled padding spaces.
       out += ` ${sp.text} `;
+      if (sp.text.length > 0) {
+        if (mappings === null) {
+          mappings = [];
+        }
+        mappings.push({
+          displayStart: displayStart,
+          displayEnd: out.length,
+          sourceText: formatInlineCodeQuoteSource(sp.text)
+        });
+      }
     } else {
       out += sp.text;
     }
@@ -489,8 +562,8 @@ function buildRenderedPlainTextWithMappings(
 
 /**
  * Resolves a user text-selection range `[start, end)` on `renderedPlainText` back to original
- * quotable source text, substituting any complex-formula capsule (`' 公式 '`) that intersects
- * the selection with its original LaTeX TeX source (P1-10).
+ * quotable source text, substituting any complex-formula capsule (`'\u202F公式\u202F'`) with its
+ * original LaTeX TeX source and any inline-code pill with clean Markdown `` `code` `` (P1-10, M2 #8).
  */
 export function extractQuotedSourceText(
   renderedText: string,
@@ -557,12 +630,7 @@ export class OrbitTableRowModel {
           break;
         }
         for (let j = 0; j < nextCell.length; j++) {
-          if (
-            prevCell[j].text !== nextCell[j].text ||
-            (prevCell[j].link_url ?? '') !== (nextCell[j].link_url ?? '') ||
-            prevCell[j].inline_code !== nextCell[j].inline_code ||
-            prevCell[j].bold !== nextCell[j].bold
-          ) {
+          if (!inlineSpanDtoEqual(prevCell[j], nextCell[j])) {
             changed = true;
             break;
           }
@@ -884,8 +952,6 @@ export class OrbitRichBlockModel {
   @Trace listIndex: number = 0;
   @Trace depth: number = 0;
   @Trace tableAlignments: string[] = [];
-  @Trace tableHeaders: TableCellDto[] = [];
-  @Trace tableRows: TableRowDto[] = [];
   @Trace tableHeaderTexts: string[] = [];
   @Trace tableRowTexts: string[][] = [];
   @Trace tableRowModels: OrbitTableRowModel[] = [];
@@ -898,27 +964,37 @@ export class OrbitRichBlockModel {
   @Trace isPlainSingleSpan: boolean = false;
   @Trace blockVersion: number = 0;
   contentSig: string = '';
-  rawDto: RichBlockDto;
+  tableHeaderSpans: InlineSpanDto[][] = [];
+  cachedTableColWidthsKey: string = '';
+  cachedTableNaturalWidths: number[] = [];
 
   constructor(blockKey: string, dto: RichBlockDto) {
     this.blockKey = blockKey;
-    this.rawDto = dto;
     this.patchFromDto(dto);
   }
 
-  public patchFromDto(dto: RichBlockDto): void {
+  /**
+   * Patches this block in place from `dto`.
+   * Returns `true` iff fields affecting flattened `OrbitStageRow` classification or block-gap
+   * geometry (`kind`, heading `level`, `diagramKind`, `isPlainSingleSpan`) changed.
+   */
+  public patchFromDto(dto: RichBlockDto): boolean {
     const nextSig = computeRichBlockContentSig(dto);
     if (nextSig === this.contentSig && this.contentSig.length > 0) {
-      return;
+      return false;
     }
     this.contentSig = nextSig;
-    this.rawDto = dto;
+    let structureChanged = this.blockVersion === 0;
 
     if (this.kind !== dto.kind) {
       this.kind = dto.kind;
+      structureChanged = true;
     }
     const nextLevel = dto.level ?? 0;
     if (this.level !== nextLevel) {
+      if (dto.kind === 'heading' && (this.level <= 2) !== (nextLevel <= 2)) {
+        structureChanged = true;
+      }
       this.level = nextLevel;
     }
     const nextLang = dto.language ?? '';
@@ -967,6 +1043,7 @@ export class OrbitRichBlockModel {
     const nextDiagram = dto.diagram_kind ?? '';
     if (this.diagramKind !== nextDiagram) {
       this.diagramKind = nextDiagram;
+      structureChanged = true;
     }
     if (incomingCodeLines.length > 0 || this.codeLines.length > 0) {
       this.codeLines = incomingCodeLines;
@@ -1000,19 +1077,33 @@ export class OrbitRichBlockModel {
       this.mathUnicode = nextMathUni;
     }
     if (dto.kind === 'table') {
-      this.tableAlignments = dto.alignments ?? [];
-      this.tableHeaders = normalizeTableHeaders(dto.headers);
-      this.tableRows = normalizeTableRows(dto.rows);
-      this.tableHeaderTexts = tableHeadersToStrings(this.tableHeaders);
-      this.tableRowTexts = tableRowsToStrings(this.tableRows);
+      const nextAlignments = dto.alignments ?? [];
+      const tableHeaders = normalizeTableHeaders(dto.headers);
+      const tableRows = normalizeTableRows(dto.rows);
+      const nextHeaderTexts = tableHeadersToStrings(tableHeaders);
+      const nextHeaderSpans: InlineSpanDto[][] = [];
+      for (let h = 0; h < tableHeaders.length; h++) {
+        nextHeaderSpans.push(tableHeaders[h].spans);
+      }
+      const nextRowTexts = tableRowsToStrings(tableRows);
+      const headersOrAlignChanged =
+        !stringArrayEqual(this.tableAlignments, nextAlignments) ||
+        !stringArrayEqual(this.tableHeaderTexts, nextHeaderTexts) ||
+        !tableCellSpanListsEqual(this.tableHeaderSpans, nextHeaderSpans);
+      if (!stringArrayEqual(this.tableAlignments, nextAlignments)) {
+        this.tableAlignments = nextAlignments;
+      }
+      this.tableHeaderSpans = nextHeaderSpans;
+      this.tableHeaderTexts = nextHeaderTexts;
+      this.tableRowTexts = nextRowTexts;
       const prevRowModelCount = this.tableRowModels.length;
       let addedTableRows: OrbitTableRowModel[] | null = null;
-      let tableMutated = prevRowModelCount !== this.tableRowTexts.length;
-      for (let r = 0; r < this.tableRowTexts.length; r++) {
-        const rowCells = this.tableRowTexts[r];
+      let tableMutated = prevRowModelCount !== nextRowTexts.length;
+      for (let r = 0; r < nextRowTexts.length; r++) {
+        const rowCells = nextRowTexts[r];
         const rowCellSpans: InlineSpanDto[][] = [];
-        if (r < this.tableRows.length) {
-          const dtoCells = this.tableRows[r].cells;
+        if (r < tableRows.length) {
+          const dtoCells = tableRows[r].cells;
           for (let c = 0; c < dtoCells.length; c++) {
             rowCellSpans.push(dtoCells[c].spans);
           }
@@ -1031,23 +1122,30 @@ export class OrbitRichBlockModel {
       }
       if (addedTableRows !== null) {
         pushAllChunked<OrbitTableRowModel>(this.tableRowModels, addedTableRows);
-      } else if (prevRowModelCount > this.tableRowTexts.length) {
+      } else if (prevRowModelCount > nextRowTexts.length) {
         this.tableRowModels.splice(
-          this.tableRowTexts.length,
-          prevRowModelCount - this.tableRowTexts.length
+          nextRowTexts.length,
+          prevRowModelCount - nextRowTexts.length
         );
         tableMutated = true;
       }
-      if (tableMutated || this.tableContentVersion === 0) {
+      if (tableMutated || headersOrAlignChanged || this.tableContentVersion === 0) {
         this.tableContentVersion += 1;
+        this.cachedTableColWidthsKey = '';
+        this.cachedTableNaturalWidths = [];
       }
-    } else if (this.tableRowModels.length > 0 || this.tableHeaderTexts.length > 0) {
+    } else if (
+      this.tableRowModels.length > 0 ||
+      this.tableHeaderTexts.length > 0 ||
+      this.tableHeaderSpans.length > 0
+    ) {
       this.tableAlignments = [];
-      this.tableHeaders = [];
-      this.tableRows = [];
+      this.tableHeaderSpans = [];
       this.tableHeaderTexts = [];
       this.tableRowTexts = [];
       this.tableRowModels = [];
+      this.cachedTableColWidthsKey = '';
+      this.cachedTableNaturalWidths = [];
     }
 
     const incomingSpans = dto.spans ?? [];
@@ -1074,6 +1172,7 @@ export class OrbitRichBlockModel {
     }
     if (this.isPlainSingleSpan !== nextIsPlainSingle) {
       this.isPlainSingleSpan = nextIsPlainSingle;
+      structureChanged = true;
     }
     if (nextIsPlainSingle || incomingSpans.length === 0) {
       if (this.renderedPlainText !== nextPlain) {
@@ -1125,6 +1224,7 @@ export class OrbitRichBlockModel {
       }
     }
     this.blockVersion += 1;
+    return structureChanged;
   }
 }
 
@@ -1139,13 +1239,16 @@ export class OrbitCompactionModel {
     this.patchFromDto(dto);
   }
 
-  public patchFromDto(dto: TurnCompactionItemDto): void {
+  public patchFromDto(dto: TurnCompactionItemDto): boolean {
+    let labelChanged = false;
     if (this.seq !== dto.seq) {
       this.seq = dto.seq;
     }
     if (this.label !== dto.label) {
       this.label = dto.label;
+      labelChanged = true;
     }
+    return labelChanged;
   }
 }
 
@@ -1157,8 +1260,9 @@ export class OrbitTimelineItemModel {
   @Trace status: string = '';
   @Trace title: string = '';
   @Trace detailExpanded: boolean = false;
+  @Trace userDetailExpandState: number = 0; // 0 = auto, 1 = expanded, -1 = collapsed
+  @Trace promptExpanded: boolean = false;
   @Trace blocks: OrbitRichBlockModel[] = [];
-  @Trace rawBlocks: RichBlockDto[] = [];
   @Trace rawText: string = '';
   @Trace displayText: string = '';
   @Trace slashDirective: string = '';
@@ -1194,23 +1298,36 @@ export class OrbitTimelineItemModel {
   @Trace isTrailingFailure: boolean = false;
   @Trace isActiveThinking: boolean = false;
   @Trace showStallBanner: boolean = false;
-  rawDto: TimelineItemDto;
+  /** Internal monotonic token for zero-Set item deduplication inside `OrbitStageTurnModel.patchFromDto`. */
+  lastTurnPatchToken: number = 0;
+  /** Set during `patchFromDto` when `seq` or `rawText` changed (settled footer/fork metadata). */
+  lastPatchMetaChanged: boolean = false;
 
   private blockByKey: Map<string, OrbitRichBlockModel> = new Map<string, OrbitRichBlockModel>();
-  private blocksCompositeSig: string = '';
 
   constructor(dto: TimelineItemDto) {
     this.itemKey = deriveTimelineItemKey(dto);
-    this.rawDto = dto;
     this.patchFromDto(dto);
   }
 
-  public patchFromDto(dto: TimelineItemDto): void {
-    this.rawDto = dto;
+  /**
+   * Patches this timeline item in place from `dto` while preserving user expand state
+   * (`detailExpanded`, `userDetailExpandState`, `promptExpanded`) across live updates and row recycling.
+   * Returns `true` iff fields affecting flattened `OrbitStageRow` structure changed.
+   */
+  public patchFromDto(dto: TimelineItemDto): boolean {
     const prevItemType = this.itemType;
+    const prevSeq = this.seq;
+    const prevStatus = this.status;
+    const prevRawText = this.rawText;
+    const prevVisibility = this.agentVisibility;
+    const prevLevel = this.level;
+    const prevDescRunning = this.stepDescriptor !== null && this.stepDescriptor.is_running;
+    let structureChanged = prevItemType.length === 0;
 
     if (this.itemType !== dto.item_type) {
       this.itemType = dto.item_type;
+      structureChanged = true;
     }
     if (this.seq !== dto.seq) {
       this.seq = dto.seq;
@@ -1218,6 +1335,9 @@ export class OrbitTimelineItemModel {
     const nextStatus = dto.status ?? '';
     if (this.status !== nextStatus) {
       this.status = nextStatus;
+      if (dto.item_type === 'tool_call') {
+        structureChanged = true;
+      }
     }
     const nextTitle = dto.title ?? dto.summary_title ?? '';
     if (this.title !== nextTitle) {
@@ -1290,6 +1410,14 @@ export class OrbitTimelineItemModel {
     const nextStartedAtMs = dto.timestamp_ms ?? 0;
     if (this.startedAtMs !== nextStartedAtMs) {
       this.startedAtMs = nextStartedAtMs;
+    }
+    const dispatchedMs = dto.dispatched_at_ms ?? 0;
+    const settledMs = dto.settled_at_ms ?? 0;
+    if (dispatchedMs > 0 && settledMs > dispatchedMs) {
+      const nextDurationMs = settledMs - dispatchedMs;
+      if (this.durationMs !== nextDurationMs) {
+        this.durationMs = nextDurationMs;
+      }
     }
     const nextCallId = dto.call_id ?? '';
     if (this.callId !== nextCallId) {
@@ -1383,39 +1511,64 @@ export class OrbitTimelineItemModel {
       }
     }
 
-    this.patchBlocks(dto.blocks ?? []);
+    const blocksStructureChanged = this.patchBlocks(dto.blocks ?? []);
+    if (blocksStructureChanged) {
+      structureChanged = true;
+    }
+    const nextDescRunning = this.stepDescriptor !== null && this.stepDescriptor.is_running;
+    if (dto.item_type === 'tool_call' && prevDescRunning !== nextDescRunning) {
+      structureChanged = true;
+    }
+    if (dto.item_type === 'agent_message' && prevVisibility !== this.agentVisibility) {
+      structureChanged = true;
+    }
+    if (dto.item_type === 'notice' && (prevLevel !== this.level || prevRawText !== this.rawText)) {
+      structureChanged = true;
+    }
+    if (dto.item_type === 'assistant_message' && prevRawText !== this.rawText) {
+      if (
+        this.blocks.length === 0 ||
+        (prevRawText.trim().length > 0) !== (this.rawText.trim().length > 0)
+      ) {
+        structureChanged = true;
+      }
+    }
+    this.lastPatchMetaChanged = prevSeq !== this.seq || prevRawText !== this.rawText || prevStatus !== this.status;
+    return structureChanged;
   }
 
-  private patchBlocks(incoming: RichBlockDto[]): void {
+  private patchBlocks(incoming: RichBlockDto[]): boolean {
     if (incoming.length === 0) {
+      let changed = false;
       if (this.blocks.length > 0) {
         this.blocks.splice(0, this.blocks.length);
+        changed = true;
       }
       if (this.blockByKey.size > 0) {
         this.blockByKey.clear();
       }
-      if (this.blocksCompositeSig.length > 0) {
-        this.blocksCompositeSig = '';
-        this.rawBlocks = [];
-      }
-      return;
+      return changed;
     }
     const prevBlockCount = this.blocks.length;
     let addedBlocks: OrbitRichBlockModel[] | null = null;
-    let sigParts = '';
+    let structureChanged = prevBlockCount !== incoming.length;
     for (let i = 0; i < incoming.length; i++) {
       const blkDto = incoming[i];
       const key = deriveRichBlockKey(blkDto, i);
       let model = this.blockByKey.get(key);
       if (model !== undefined) {
-        model.patchFromDto(blkDto);
+        if (model.patchFromDto(blkDto)) {
+          structureChanged = true;
+        }
       } else {
         model = new OrbitRichBlockModel(key, blkDto);
         this.blockByKey.set(key, model);
+        structureChanged = true;
       }
       if (i < prevBlockCount) {
         if (this.blocks[i] !== model) {
           this.blocks[i] = model;
+          structureChanged = true;
         }
       } else {
         if (addedBlocks === null) {
@@ -1423,7 +1576,6 @@ export class OrbitTimelineItemModel {
         }
         addedBlocks.push(model);
       }
-      sigParts += `${model.contentSig}|`;
     }
     if (addedBlocks !== null) {
       pushAllChunked<OrbitRichBlockModel>(this.blocks, addedBlocks);
@@ -1447,10 +1599,7 @@ export class OrbitTimelineItemModel {
         this.blockByKey.delete(staleKeys[i]);
       }
     }
-    if (sigParts !== this.blocksCompositeSig) {
-      this.blocksCompositeSig = sigParts;
-      this.rawBlocks = incoming;
-    }
+    return structureChanged;
   }
 }
 
@@ -1494,25 +1643,31 @@ export class OrbitLiveSegmentModel {
   public patchFromDto(
     dto: TurnLiveSegmentDto,
     resolveItem?: (itemDto: TimelineItemDto) => OrbitTimelineItemModel
-  ): void {
+  ): boolean {
+    let structureChanged = this.kind.length === 0;
     if (this.kind !== dto.kind) {
       this.kind = dto.kind;
+      structureChanged = true;
     }
     const nextSummary = dto.summary?.label ?? '';
     if (this.summary !== nextSummary) {
       this.summary = nextSummary;
+      structureChanged = true;
     }
     const nextLiveSummary = dto.summary?.live_label ?? '';
     if (this.liveSummaryLabel !== nextLiveSummary) {
       this.liveSummaryLabel = nextLiveSummary;
+      structureChanged = true;
     }
     const nextIncludesFailure = dto.summary?.label_includes_failure === true;
     if (this.summaryIncludesFailure !== nextIncludesFailure) {
       this.summaryIncludesFailure = nextIncludesFailure;
+      structureChanged = true;
     }
     const nextActionSteps = dto.summary?.counts?.action_steps ?? 0;
     if (this.actionSteps !== nextActionSteps) {
       this.actionSteps = nextActionSteps;
+      structureChanged = true;
     }
     const nextThoughtCount = dto.summary?.counts?.thought_count ?? 0;
     if (this.thoughtCount !== nextThoughtCount) {
@@ -1521,18 +1676,22 @@ export class OrbitLiveSegmentModel {
     const nextUnrecovered = dto.summary?.counts?.unrecovered_failure_count ?? 0;
     if (this.unrecoveredFailureCount !== nextUnrecovered) {
       this.unrecoveredFailureCount = nextUnrecovered;
+      structureChanged = true;
     }
     const nextThoughtMs = dto.thought_duration_ms ?? 0;
     if (this.thoughtDurationMs !== nextThoughtMs) {
       this.thoughtDurationMs = nextThoughtMs;
+      structureChanged = true;
     }
     const nextWorkMs = dto.work_duration_ms ?? 0;
     if (this.workDurationMs !== nextWorkMs) {
       this.workDurationMs = nextWorkMs;
+      structureChanged = true;
     }
     const nextStartedMs = dto.started_at_ms ?? 0;
     if (this.startedAtMs !== nextStartedMs) {
       this.startedAtMs = nextStartedMs;
+      structureChanged = true;
     }
     const nextLatestActMs = dto.latest_activity_ms ?? 0;
     if (this.latestActivityMs !== nextLatestActMs) {
@@ -1541,14 +1700,17 @@ export class OrbitLiveSegmentModel {
     const nextLabel = dto.label ?? '';
     if (this.label !== nextLabel) {
       this.label = nextLabel;
+      structureChanged = true;
     }
     const nextRunning = dto.has_running_step === true;
     if (this.isRunning !== nextRunning) {
       this.isRunning = nextRunning;
+      structureChanged = true;
     }
     const nextFollowing = dto.has_following_content === true;
     if (this.hasFollowingContent !== nextFollowing) {
       this.hasFollowingContent = nextFollowing;
+      structureChanged = true;
     }
     const nextWorkOrdinal = dto.work_ordinal ?? 0;
     if (this.workOrdinal !== nextWorkOrdinal) {
@@ -1557,6 +1719,7 @@ export class OrbitLiveSegmentModel {
     const nextFoldHint = dto.fold_hint ?? null;
     if (!foldHintsEqual(this.foldHint, nextFoldHint)) {
       this.foldHint = nextFoldHint;
+      structureChanged = true;
     }
 
     if (dto.item !== undefined) {
@@ -1564,35 +1727,45 @@ export class OrbitLiveSegmentModel {
         const resolved = resolveItem(dto.item);
         if (this.item !== resolved) {
           this.item = resolved;
+          structureChanged = true;
         }
       } else {
         const incomingKey = deriveTimelineItemKey(dto.item);
         if (this.item !== null && this.item.itemKey === incomingKey) {
-          this.item.patchFromDto(dto.item);
+          if (this.item.patchFromDto(dto.item)) {
+            structureChanged = true;
+          }
         } else {
           this.item = new OrbitTimelineItemModel(dto.item);
+          structureChanged = true;
         }
       }
     } else if (this.item !== null) {
       this.item = null;
+      structureChanged = true;
     }
 
     const incomingItems = dto.items ?? [];
     if (incomingItems.length === 0) {
       if (this.items.length > 0) {
         this.items.splice(0, this.items.length);
+        structureChanged = true;
       }
       if (this.itemByKey.size > 0) {
         this.itemByKey.clear();
       }
     } else if (resolveItem !== undefined) {
       const prevItemCount = this.items.length;
+      if (prevItemCount !== incomingItems.length) {
+        structureChanged = true;
+      }
       let addedItems: OrbitTimelineItemModel[] | null = null;
       for (let i = 0; i < incomingItems.length; i++) {
         const model = resolveItem(incomingItems[i]);
         if (i < prevItemCount) {
           if (this.items[i] !== model) {
             this.items[i] = model;
+            structureChanged = true;
           }
         } else {
           if (addedItems === null) {
@@ -1611,6 +1784,9 @@ export class OrbitLiveSegmentModel {
       }
     } else {
       const prevItemCount = this.items.length;
+      if (prevItemCount !== incomingItems.length) {
+        structureChanged = true;
+      }
       let replacedOrRemoved = prevItemCount > incomingItems.length;
       let addedItems: OrbitTimelineItemModel[] | null = null;
       for (let i = 0; i < incomingItems.length; i++) {
@@ -1618,15 +1794,19 @@ export class OrbitLiveSegmentModel {
         const key = deriveTimelineItemKey(itemDto);
         let model = this.itemByKey.get(key);
         if (model !== undefined) {
-          model.patchFromDto(itemDto);
+          if (model.patchFromDto(itemDto)) {
+            structureChanged = true;
+          }
         } else {
           model = new OrbitTimelineItemModel(itemDto);
           this.itemByKey.set(key, model);
+          structureChanged = true;
         }
         if (i < prevItemCount) {
           if (this.items[i] !== model) {
             this.items[i] = model;
             replacedOrRemoved = true;
+            structureChanged = true;
           }
         } else {
           if (addedItems === null) {
@@ -1658,6 +1838,7 @@ export class OrbitLiveSegmentModel {
         }
       }
     }
+    return structureChanged;
   }
 
   /**
@@ -1796,6 +1977,10 @@ export class OrbitStageTurnModel {
   @Trace footerReplyText: string = '';
   @Trace effectiveWorkDurationMs: number = 0;
   patchRevision: number = 0;
+  /** Bumped only when turn structure/segments/block count/kind/`isPlainSingleSpan`/fold/step/stall/error changes (NOT pure in-place streaming text growth). */
+  structureRevision: number = 0;
+  /** Bumped when settled-only footer/changes-bar metadata (`footerReplyText`, `forkUpToSeq`, `turnDiffs`, `completedAtMs`, `anchorSeq`, item `seq`/`rawText`) changes. */
+  settledMetaRevision: number = 0;
   /** Non-reactive turn index mirror updated during remote history prepends without re-building visible rows. */
   plainTurnIndex: number = 0;
 
@@ -1814,21 +1999,29 @@ export class OrbitStageTurnModel {
   }
 
   public patchFromDto(dto: StageTurnDto, syncFlags: boolean = true): void {
+    let structureChanged = this.patchRevision === 0;
+    let settledMetaChanged = this.patchRevision === 0;
+
     if (this.turnIndex !== dto.turn_index) {
       this.turnIndex = dto.turn_index;
     }
     this.plainTurnIndex = dto.turn_index;
     if (this.anchorSeq !== dto.anchor_seq) {
       this.anchorSeq = dto.anchor_seq;
+      settledMetaChanged = true;
     }
     if (this.isCompactionCommand !== dto.is_compaction_command) {
       this.isCompactionCommand = dto.is_compaction_command;
+      structureChanged = true;
+      settledMetaChanged = true;
     }
     if (this.workSummaryLabel !== dto.work_summary_label) {
       this.workSummaryLabel = dto.work_summary_label;
+      structureChanged = true;
     }
     if (this.workSummaryLiveLabel !== dto.work_summary_live_label) {
       this.workSummaryLiveLabel = dto.work_summary_live_label;
+      structureChanged = true;
     }
     const nextLiveDetail = dto.work_summary_live_detail ?? '';
     if (this.workSummaryLiveDetail !== nextLiveDetail) {
@@ -1836,24 +2029,30 @@ export class OrbitStageTurnModel {
     }
     if (this.workSummaryIncludesFailure !== dto.work_summary_includes_failure) {
       this.workSummaryIncludesFailure = dto.work_summary_includes_failure;
+      structureChanged = true;
     }
     const nextThoughtMs = dto.thought_duration_ms ?? 0;
     if (this.thoughtDurationMs !== nextThoughtMs) {
       this.thoughtDurationMs = nextThoughtMs;
+      structureChanged = true;
     }
     const nextWorkMs = dto.work_duration_ms ?? 0;
     if (this.workDurationMs !== nextWorkMs) {
       this.workDurationMs = nextWorkMs;
+      structureChanged = true;
     }
     const nextTurnMs = dto.turn_duration_ms ?? 0;
     if (this.turnDurationMs !== nextTurnMs) {
       this.turnDurationMs = nextTurnMs;
+      structureChanged = true;
     }
     if (this.hasError !== dto.has_error) {
       this.hasError = dto.has_error;
+      structureChanged = true;
     }
     if (this.hasUnrecoveredError !== dto.has_unrecovered_error) {
       this.hasUnrecoveredError = dto.has_unrecovered_error;
+      structureChanged = true;
     }
     if (this.hasActiveItem !== dto.has_active_item) {
       this.hasActiveItem = dto.has_active_item;
@@ -1861,22 +2060,37 @@ export class OrbitStageTurnModel {
     const nextStarted = dto.started_at_ms ?? 0;
     if (this.startedAtMs !== nextStarted) {
       this.startedAtMs = nextStarted;
+      structureChanged = true;
     }
     const nextCompleted = dto.completed_at_ms ?? 0;
     if (this.completedAtMs !== nextCompleted) {
       this.completedAtMs = nextCompleted;
+      structureChanged = true;
+      settledMetaChanged = true;
     }
     const nextLatestAct = dto.latest_activity_ms ?? 0;
+    const nextLatestVis = dto.latest_visible_progress_ms ?? 0;
+    const prevStalled =
+      this.latestActivityMs > 0 &&
+      this.latestVisibleProgressMs > 0 &&
+      (this.latestActivityMs - this.latestVisibleProgressMs) >= STAGE_STALL_THRESHOLD_MS;
+    const nextStalled =
+      nextLatestAct > 0 &&
+      nextLatestVis > 0 &&
+      (nextLatestAct - nextLatestVis) >= STAGE_STALL_THRESHOLD_MS;
+    if (prevStalled !== nextStalled) {
+      structureChanged = true;
+    }
     if (this.latestActivityMs !== nextLatestAct) {
       this.latestActivityMs = nextLatestAct;
     }
-    const nextLatestVis = dto.latest_visible_progress_ms ?? 0;
     if (this.latestVisibleProgressMs !== nextLatestVis) {
       this.latestVisibleProgressMs = nextLatestVis;
     }
     const nextFoldHint = dto.fold_hint ?? null;
     if (!foldHintsEqual(this.foldHint, nextFoldHint)) {
       this.foldHint = nextFoldHint;
+      structureChanged = true;
     }
     // Preserve earlierStepsRevealed across optimistic anchorSeq (0 -> >0); reset on rewind/change.
     if (this.earlierStepsRevealed && this.earlierStepsAnchorSeq >= 0) {
@@ -1889,23 +2103,32 @@ export class OrbitStageTurnModel {
     }
 
     // Deduplicate TimelineItemModel construction/patching across user_prompt, terminal_reply,
-    // last_assistant_reply, folded_steps, live_segments, display_segments, and notices (cuts
-    // per-turn allocations and rich-block hashing by 60–75%).
-    const patchedItemKeys: Set<string> = new Set<string>();
-    const liveItemKeys: Set<string> = new Set<string>();
+    // last_assistant_reply, folded_steps, live_segments, display_segments, and notices using a
+    // monotonic integer stamp (zero per-delta Set allocations on the 40Hz streaming hot path).
+    const patchToken = nextTurnPatchToken;
+    nextTurnPatchToken += 1;
+    let liveUniqueCount = 0;
     const resolvePooledItem = (itemDto: TimelineItemDto): OrbitTimelineItemModel => {
       const key = deriveTimelineItemKey(itemDto);
-      liveItemKeys.add(key);
       let model = this.turnItemPool.get(key);
       if (model !== undefined) {
-        if (!patchedItemKeys.has(key)) {
-          model.patchFromDto(itemDto);
-          patchedItemKeys.add(key);
+        if (model.lastTurnPatchToken !== patchToken) {
+          model.lastTurnPatchToken = patchToken;
+          liveUniqueCount += 1;
+          if (model.patchFromDto(itemDto)) {
+            structureChanged = true;
+          }
+          if (model.lastPatchMetaChanged) {
+            settledMetaChanged = true;
+          }
         }
       } else {
         model = new OrbitTimelineItemModel(itemDto);
+        model.lastTurnPatchToken = patchToken;
         this.turnItemPool.set(key, model);
-        patchedItemKeys.add(key);
+        liveUniqueCount += 1;
+        structureChanged = true;
+        settledMetaChanged = true;
       }
       return model;
     };
@@ -1914,40 +2137,50 @@ export class OrbitStageTurnModel {
       const resolvedPrompt = resolvePooledItem(dto.user_prompt);
       if (this.userPrompt !== resolvedPrompt) {
         this.userPrompt = resolvedPrompt;
+        structureChanged = true;
       }
     } else if (this.userPrompt !== null) {
       this.userPrompt = null;
+      structureChanged = true;
     }
 
     if (dto.agent_message !== undefined && dto.agent_message !== null) {
       const resolvedAgentMsg = resolvePooledItem(dto.agent_message);
       if (this.agentMessage !== resolvedAgentMsg) {
         this.agentMessage = resolvedAgentMsg;
+        structureChanged = true;
       }
     } else if (this.agentMessage !== null) {
       this.agentMessage = null;
+      structureChanged = true;
     }
 
     if (dto.terminal_reply !== null) {
       const resolvedTerminal = resolvePooledItem(dto.terminal_reply);
       if (this.terminalReply !== resolvedTerminal) {
         this.terminalReply = resolvedTerminal;
+        structureChanged = true;
       }
     } else if (this.terminalReply !== null) {
       this.terminalReply = null;
+      structureChanged = true;
     }
 
     if (dto.last_assistant_reply !== undefined && dto.last_assistant_reply !== null) {
       const resolvedLastReply = resolvePooledItem(dto.last_assistant_reply);
       if (this.lastAssistantReply !== resolvedLastReply) {
         this.lastAssistantReply = resolvedLastReply;
+        settledMetaChanged = true;
       }
     } else if (this.lastAssistantReply !== null) {
       this.lastAssistantReply = null;
+      settledMetaChanged = true;
     }
 
-    this.patchTimelineItemListPooled(this.foldedSteps, dto.folded_steps, resolvePooledItem);
-    this.patchSegmentList(
+    if (this.patchTimelineItemListPooled(this.foldedSteps, dto.folded_steps, resolvePooledItem)) {
+      structureChanged = true;
+    }
+    const liveSegsStructChanged = this.patchSegmentList(
       this.liveSegments,
       this.segmentByKey,
       dto.live_segments,
@@ -1956,15 +2189,22 @@ export class OrbitStageTurnModel {
       this.displaySegmentByKey.size > 0 ? this.displaySegmentByKey : undefined
     );
     if (dto.display_segments !== undefined && dto.display_segments !== null) {
-      this.patchSegmentList(
-        this.displaySegments,
-        this.displaySegmentByKey,
-        dto.display_segments,
-        dto.anchor_seq,
-        resolvePooledItem,
-        this.segmentByKey
-      );
+      if (
+        this.patchSegmentList(
+          this.displaySegments,
+          this.displaySegmentByKey,
+          dto.display_segments,
+          dto.anchor_seq,
+          resolvePooledItem,
+          this.segmentByKey
+        )
+      ) {
+        structureChanged = true;
+      }
     } else {
+      if (liveSegsStructChanged) {
+        structureChanged = true;
+      }
       // Reuse the exact `liveSegments` model instances in place so normal streaming deltas do NOT
       // allocate or patch a second identical set of segment/item/block models (P1-11).
       // Migrate any user fold state held in `displaySegmentByKey` back onto matching live models
@@ -1982,12 +2222,16 @@ export class OrbitStageTurnModel {
         this.displaySegmentByKey.clear();
       }
       const prevDispCount = this.displaySegments.length;
+      if (prevDispCount !== this.liveSegments.length) {
+        structureChanged = true;
+      }
       let addedDisp: OrbitLiveSegmentModel[] | null = null;
       for (let i = 0; i < this.liveSegments.length; i++) {
         const seg = this.liveSegments[i];
         if (i < prevDispCount) {
           if (this.displaySegments[i] !== seg) {
             this.displaySegments[i] = seg;
+            structureChanged = true;
           }
         } else {
           if (addedDisp === null) {
@@ -2006,32 +2250,45 @@ export class OrbitStageTurnModel {
       }
     }
     if (dto.has_visible_body !== undefined) {
-      this.hasVisibleBodyKnown = true;
+      if (!this.hasVisibleBodyKnown) {
+        this.hasVisibleBodyKnown = true;
+        settledMetaChanged = true;
+      }
       if (this.hasVisibleBody !== dto.has_visible_body) {
         this.hasVisibleBody = dto.has_visible_body;
+        settledMetaChanged = true;
       }
-    } else {
+    } else if (this.hasVisibleBodyKnown) {
       this.hasVisibleBodyKnown = false;
+      settledMetaChanged = true;
     }
     const nextForkSeq = dto.fork_up_to_seq !== undefined ? dto.fork_up_to_seq : null;
     if (this.forkUpToSeq !== nextForkSeq) {
       this.forkUpToSeq = nextForkSeq;
+      settledMetaChanged = true;
     }
     const nextFooterReply = dto.footer_reply_text ?? '';
     if (this.footerReplyText !== nextFooterReply) {
       this.footerReplyText = nextFooterReply;
+      settledMetaChanged = true;
     }
     const nextEffectiveWorkMs = dto.effective_work_duration_ms ?? 0;
     if (this.effectiveWorkDurationMs !== nextEffectiveWorkMs) {
       this.effectiveWorkDurationMs = nextEffectiveWorkMs;
+      structureChanged = true;
     }
-    this.patchTimelineItemListPooled(this.notices, dto.notices, resolvePooledItem);
-    this.patchCompactions(dto.compactions ?? []);
+    if (this.patchTimelineItemListPooled(this.notices, dto.notices, resolvePooledItem)) {
+      structureChanged = true;
+    }
+    if (this.patchCompactions(dto.compactions ?? [])) {
+      structureChanged = true;
+      settledMetaChanged = true;
+    }
 
-    if (this.turnItemPool.size > liveItemKeys.size) {
+    if (this.turnItemPool.size > liveUniqueCount) {
       const stalePoolKeys: string[] = [];
-      this.turnItemPool.forEach((_val: OrbitTimelineItemModel, k: string): void => {
-        if (!liveItemKeys.has(k)) {
+      this.turnItemPool.forEach((val: OrbitTimelineItemModel, k: string): void => {
+        if (val.lastTurnPatchToken !== patchToken) {
           stalePoolKeys.push(k);
         }
       });
@@ -2042,8 +2299,15 @@ export class OrbitStageTurnModel {
 
     if (!turnDiffsEqual(this.turnDiffs, dto.turn_diffs)) {
       this.turnDiffs = dto.turn_diffs;
+      settledMetaChanged = true;
     }
     this.patchRevision += 1;
+    if (structureChanged) {
+      this.structureRevision += 1;
+    }
+    if (structureChanged || settledMetaChanged) {
+      this.settledMetaRevision += 1;
+    }
     if (syncFlags) {
       this.syncActiveTurnFlags(dto.has_active_item);
     }
@@ -2105,20 +2369,23 @@ export class OrbitStageTurnModel {
     target: OrbitTimelineItemModel[],
     incoming: TimelineItemDto[],
     resolveItem: (itemDto: TimelineItemDto) => OrbitTimelineItemModel
-  ): void {
+  ): boolean {
     const prevCount = target.length;
     if (incoming.length === 0) {
       if (prevCount > 0) {
         target.splice(0, prevCount);
+        return true;
       }
-      return;
+      return false;
     }
+    let changed = prevCount !== incoming.length;
     let added: OrbitTimelineItemModel[] | null = null;
     for (let i = 0; i < incoming.length; i++) {
       const model = resolveItem(incoming[i]);
       if (i < prevCount) {
         if (target[i] !== model) {
           target[i] = model;
+          changed = true;
         }
       } else {
         if (added === null) {
@@ -2132,6 +2399,7 @@ export class OrbitStageTurnModel {
     } else if (prevCount > incoming.length) {
       target.splice(incoming.length, prevCount - incoming.length);
     }
+    return changed;
   }
 
   private patchSegmentList(
@@ -2141,10 +2409,12 @@ export class OrbitStageTurnModel {
     nextAnchorSeq: number,
     resolveItem: (itemDto: TimelineItemDto) => OrbitTimelineItemModel,
     fallbackStateSource?: Map<string, OrbitLiveSegmentModel>
-  ): void {
+  ): boolean {
     if (incoming.length === 0) {
+      let changed = false;
       if (target.length > 0) {
         target.splice(0, target.length);
+        changed = true;
       }
       if (indexMap.size > 0) {
         indexMap.clear();
@@ -2152,9 +2422,10 @@ export class OrbitStageTurnModel {
       if (target === this.displaySegments && this.workOrdinal !== 0) {
         this.workOrdinal = 0;
       }
-      return;
+      return changed;
     }
     const prevCount = target.length;
+    let structureChanged = prevCount !== incoming.length;
     let replacedOrRemoved = prevCount > incoming.length;
     let added: OrbitLiveSegmentModel[] | null = null;
     let workGroupCount = 0;
@@ -2166,9 +2437,12 @@ export class OrbitStageTurnModel {
       const key = segDto.key;
       let model = indexMap.get(key);
       if (model !== undefined) {
-        model.patchFromDto(segDto, resolveItem);
+        if (model.patchFromDto(segDto, resolveItem)) {
+          structureChanged = true;
+        }
       } else {
         model = new OrbitLiveSegmentModel(segDto, resolveItem);
+        structureChanged = true;
         // Preserve user-controlled fold/reveal state across `live_segments` <-> `display_segments`
         // transitions for the same stable segment key (e.g. when a hidden agent message arrives
         // mid-stream and creates the first `display_segments` rail, R3-08).
@@ -2188,6 +2462,7 @@ export class OrbitStageTurnModel {
         if (target[i] !== model) {
           target[i] = model;
           replacedOrRemoved = true;
+          structureChanged = true;
         }
       } else {
         if (added === null) {
@@ -2221,19 +2496,23 @@ export class OrbitStageTurnModel {
     if (target === this.displaySegments && this.workOrdinal !== workGroupCount) {
       this.workOrdinal = workGroupCount;
     }
+    return structureChanged;
   }
 
-  private patchCompactions(incoming: TurnCompactionItemDto[]): void {
+  private patchCompactions(incoming: TurnCompactionItemDto[]): boolean {
     if (incoming.length === 0) {
+      let changed = false;
       if (this.compactions.length > 0) {
         this.compactions.splice(0, this.compactions.length);
+        changed = true;
       }
       if (this.compactionByKey.size > 0) {
         this.compactionByKey.clear();
       }
-      return;
+      return changed;
     }
     const prevCount = this.compactions.length;
+    let changed = prevCount !== incoming.length;
     let replacedOrRemoved = prevCount > incoming.length;
     let added: OrbitCompactionModel[] | null = null;
     for (let i = 0; i < incoming.length; i++) {
@@ -2241,15 +2520,19 @@ export class OrbitStageTurnModel {
       const key = `compaction:${compDto.seq}`;
       let model = this.compactionByKey.get(key);
       if (model !== undefined) {
-        model.patchFromDto(compDto);
+        if (model.patchFromDto(compDto)) {
+          changed = true;
+        }
       } else {
         model = new OrbitCompactionModel(compDto);
         this.compactionByKey.set(key, model);
+        changed = true;
       }
       if (i < prevCount) {
         if (this.compactions[i] !== model) {
           this.compactions[i] = model;
           replacedOrRemoved = true;
+          changed = true;
         }
       } else {
         if (added === null) {
@@ -2280,5 +2563,6 @@ export class OrbitStageTurnModel {
         }
       }
     }
+    return changed;
   }
 }

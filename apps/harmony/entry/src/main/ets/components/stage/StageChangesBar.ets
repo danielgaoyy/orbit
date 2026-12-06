@@ -13,6 +13,14 @@ import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls
 
 // Chrome-scale mono modifiers (1.45x maxFontScale) keep counters and paths aligned with
 // sibling `orbitTextMeta` chrome labels instead of jumping to 2.0x body scale.
+const CHANGES_HEADER_PATH_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
+  OrbitTokens.FONT_META,
+  ORBIT_COLOR.fgSecondary,
+  FontWeight.Medium,
+  true,
+  OrbitTokens.MAX_FONT_SCALE_CHROME
+);
+
 const CHANGES_PATH_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
   OrbitTokens.FONT_META,
   ORBIT_COLOR.fgPrimary,
@@ -100,10 +108,11 @@ export struct StageChangesBar {
       iconSize: 13,
       iconColor: ORBIT_COLOR.iconSecondary
     })
+      .accessibilityLevel('no')
 
     if (this.turn.turnDiffs.length === 1) {
       Text(this.turn.turnDiffs[0].path)
-        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+        .attributeModifier(CHANGES_HEADER_PATH_MONO_MOD)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .ellipsisMode(EllipsisMode.CENTER)
@@ -134,7 +143,7 @@ export struct StageChangesBar {
 
     if (this.turn.turnDiffs.length === 1) {
       Text($r('app.string.stage_review_changes'))
-        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
         .maxLines(1)
         .flexShrink(0)
     }
@@ -145,6 +154,7 @@ export struct StageChangesBar {
       slotSize: 16,
       iconColor: ORBIT_COLOR.fgMuted
     })
+      .accessibilityLevel('no')
   }
 
   build() {
@@ -191,6 +201,11 @@ export struct StageChangesBar {
             .accessibilityGroup(true)
             .accessibilityRole(AccessibilityRoleType.BUTTON)
             .accessibilityText($r('app.string.stage_files_changed', this.turn.turnDiffs.length))
+            .accessibilityStateDescription(
+              this.turn.changesExpanded
+                ? $r('app.string.a11y_state_expanded')
+                : $r('app.string.a11y_state_collapsed')
+            )
             .accessibilityDescription(
               this.turn.changesExpanded
                 ? $r('app.string.action_collapse')

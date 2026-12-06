@@ -26,9 +26,14 @@ export function orbitBindThemeApplicationContext(ctx: common.ApplicationContext 
   lastAppliedColorMode = null;
 }
 
+export function resetCachedWindowDensityPx(): void {
+  cachedWindowDensityPx = 0;
+  cachedFallbackDensityPx = 0;
+}
+
 export function orbitBindThemeWindow(win: window.Window | null): void {
   boundMainWindow = win;
-  cachedWindowDensityPx = 0;
+  resetCachedWindowDensityPx();
   if (win !== null) {
     try {
       const px100 = win.getUIContext().vp2px(100);

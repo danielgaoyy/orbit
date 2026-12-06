@@ -76,14 +76,42 @@ export function updateQuestionOptionSelection(
     }
     return out;
   }
-  // Single-select: replace any prior selection belonging to this questionId only.
+  // Single-select: toggle off when tapping the already-selected option; otherwise
+  // replace any prior selection belonging to this questionId only.
+  let wasAlreadySelected: boolean = false;
+  for (let i = 0; i < current.length; i++) {
+    if (current[i] === targetKey) {
+      wasAlreadySelected = true;
+    } else if (!current[i].startsWith(questionPrefix)) {
+      out.push(current[i]);
+    }
+  }
+  if (!wasAlreadySelected) {
+    out.push(targetKey);
+  }
+  return out;
+}
+
+/**
+ * Pure helper removing every selected option belonging to a single question within a request.
+ */
+export function clearQuestionOptionSelection(
+  current: string[],
+  scopePrefix: string,
+  reqId: string,
+  questionId: string
+): string[] {
+  if (current.length === 0) {
+    return current;
+  }
+  const questionPrefix: string = `${scopePrefix}::${reqId}::${questionId}::`;
+  const out: string[] = [];
   for (let i = 0; i < current.length; i++) {
     if (!current[i].startsWith(questionPrefix)) {
       out.push(current[i]);
     }
   }
-  out.push(targetKey);
-  return out;
+  return out.length === current.length ? current : out;
 }
 
 function matchesAnyPrefix(value: string, prefixes: string[]): boolean {
@@ -164,11 +192,40 @@ export class QuestionDraftCoordinator {
     return this.selectedOptions.indexOf(this.optionSelectionKey(scopePrefix, reqId, qId, opt)) >= 0;
   }
 
+  public clearCustomDraft(scopePrefix: string, reqId: string, qId: string): void {
+    const draft: OrbitCustomAnswerDraftModel | undefined =
+      this.customDraftsByKey.get(`${scopePrefix}::${reqId}::${qId}`);
+    if (draft !== undefined && draft.text.length > 0) {
+      draft.text = '';
+    }
+  }
+
+  public clearOptionsForQuestion(scopePrefix: string, reqId: string, qId: string): void {
+    const next: string[] = clearQuestionOptionSelection(this.selectedOptions, scopePrefix, reqId, qId);
+    if (next !== this.selectedOptions) {
+      this.selectedOptions = next;
+    }
+  }
+
+  public updateCustomDraftText(
+    scopePrefix: string,
+    reqId: string,
+    q: QuestionItemDto,
+    text: string
+  ): void {
+    const draft: OrbitCustomAnswerDraftModel = this.getOrCreateCustomDraft(scopePrefix, reqId, q.id);
+    draft.text = text;
+    if (!q.is_multi_select && text.trim().length > 0) {
+      this.clearOptionsForQuestion(scopePrefix, reqId, q.id);
+    }
+  }
+
   public selectOption(
     scopePrefix: string,
     reqId: string,
     q: QuestionItemDto,
-    opt: string
+    opt: string,
+    clearSingleSelectCustom: boolean = false
   ): void {
     this.selectedOptions = updateQuestionOptionSelection(
       this.selectedOptions,
@@ -178,6 +235,9 @@ export class QuestionDraftCoordinator {
       opt,
       q.is_multi_select
     );
+    if (clearSingleSelectCustom && !q.is_multi_select) {
+      this.clearCustomDraft(scopePrefix, reqId, q.id);
+    }
   }
 
   /**

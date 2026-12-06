@@ -51,6 +51,23 @@ export function isGoalActiveOrPaused(status: string): boolean {
   return status === 'running' || status === 'verifying' || status === 'paused';
 }
 
+export function shouldConfirmGoalDismiss(status: string): boolean {
+  return isGoalActiveOrPaused(status);
+}
+
+export function hasVisibleGoalPauseReason(goal: GoalRunRecordDto): boolean {
+  return (
+    goal.status === 'paused' &&
+    goal.pause_reason !== undefined &&
+    goal.pause_reason !== null &&
+    goal.pause_reason.trim().length > 0
+  );
+}
+
+export function hasGoalVerifyExitCode(goal: GoalRunRecordDto): boolean {
+  return goal.last_verify_exit_code !== undefined && goal.last_verify_exit_code !== null;
+}
+
 export function countGoalCriteria(goal: GoalRunRecordDto): GoalCriteriaCounts {
   let passed = 0;
   for (let i = 0; i < goal.criteria.length; i++) {

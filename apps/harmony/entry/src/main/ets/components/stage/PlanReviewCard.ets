@@ -1,4 +1,10 @@
-import { PendingPlanApprovalDto, nonBlankPath, resolveScopedCwd, stripWorkspacePrefix } from '../../model/OrbitTypes';
+import {
+  PendingPlanApprovalDto,
+  RichBlockDto,
+  nonBlankPath,
+  resolveScopedCwd,
+  stripWorkspacePrefix
+} from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
 import {
@@ -19,6 +25,7 @@ import { OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonContr
 import { RichMarkdownView } from './RichMarkdownView';
 
 const PLAN_NARROW_ACTION_THRESHOLD_VP: number = 460;
+const EMPTY_RICH_BLOCKS: RichBlockDto[] = [];
 
 const PLAN_TOGGLE_BTN_MOD: OrbitButtonModifier = orbitButtonMeta(
   ORBIT_COLOR.fgSecondary,
@@ -54,6 +61,7 @@ export struct PlanReviewCard {
   @Param scopedHostId: string = '';
   @Param scopedAgentId: string = '';
   @Param scopedCwd: string = '';
+  @Param maxCardHeightVp: number = 0;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private isEditingPlan: boolean = false;
@@ -107,6 +115,36 @@ export struct PlanReviewCard {
       return '';
     }
     return `${pending.request_id}:${pending.plan_markdown.length}`;
+  }
+
+  @Computed
+  get hasLocalEdits(): boolean {
+    const pending: PendingPlanApprovalDto | null = this.effectivePendingPlan;
+    if (pending === null || pending.request_id !== this.activeRequestId) {
+      return false;
+    }
+    return this.editedMarkdown.trim() !== pending.plan_markdown.trim();
+  }
+
+  private resolvePlanContentMaxHeight(pending: PendingPlanApprovalDto, isEditing: boolean): number {
+    const kbOpen: boolean = this.store.keyboardHeightVp > 0;
+    const defaultMax: number = isEditing
+      ? (kbOpen ? 120 : 260)
+      : (kbOpen ? 104 : 220);
+    if (this.maxCardHeightVp <= 0) {
+      return defaultMax;
+    }
+    const hasSummary: boolean =
+      pending.summary !== undefined && pending.summary !== null && pending.summary.trim().length > 0;
+    const baseChromeVp: number = this.isNarrowCardWidth ? 236 : 188;
+    const chromeVp: number = baseChromeVp + (hasSummary ? 54 : 0);
+    const budgetVp: number = Math.max(56, Math.floor(this.maxCardHeightVp - chromeVp));
+    return Math.min(defaultMax, budgetVp);
+  }
+
+  private resolvePlanEditorMinHeight(pending: PendingPlanApprovalDto): number {
+    const defaultMin: number = this.store.keyboardHeightVp > 0 ? 72 : 140;
+    return Math.min(defaultMin, this.resolvePlanContentMaxHeight(pending, true));
   }
 
   private clearEditorFocusGuard(): void {
@@ -179,10 +217,11 @@ export struct PlanReviewCard {
     dismissHarmonyKeyboard(this.getUIContext());
     this.isResolving = true;
     this.resolvingAction = action;
-    const editedArg: string | null =
-      this.editedMarkdown.trim() !== pending.plan_markdown.trim()
-        ? this.editedMarkdown
-        : null;
+    const submittedRequestId: string = pending.request_id;
+    const hasEdits: boolean =
+      pending.request_id === this.activeRequestId &&
+      this.editedMarkdown.trim() !== pending.plan_markdown.trim();
+    const editedArg: string | null = hasEdits ? this.editedMarkdown : null;
     const feedbackArg: string | null =
       this.feedbackText.trim().length > 0 ? this.feedbackText.trim() : null;
     try {
@@ -196,17 +235,68 @@ export struct PlanReviewCard {
         this.scopedSession !== null ? this.effectiveAgentId : undefined
       );
     } finally {
-      this.isResolving = false;
-      this.resolvingAction = '';
+      if (submittedRequestId === this.activeRequestId) {
+        this.isResolving = false;
+        this.resolvingAction = '';
+      }
     }
   }
 
   private submitActiveResolution(action: string, targetMode: string | null): void {
     const active: PendingPlanApprovalDto | null = this.effectivePendingPlan;
-    if (active === null) {
+    if (active === null || this.isResolving) {
       return;
     }
     void this.submitResolution(active, action, targetMode);
+  }
+
+  private requestPlanChanges(): void {
+    const active: PendingPlanApprovalDto | null = this.effectivePendingPlan;
+    if (active === null || this.isResolving) {
+      return;
+    }
+    if (!this.hasLocalEdits && this.feedbackText.trim().length === 0) {
+      this.store.showToastResource($r('app.string.plan_request_changes_hint'), false);
+      return;
+    }
+    void this.submitResolution(active, 'request_changes', 'plan');
+  }
+
+  private requestDismissPlan(): void {
+    const active: PendingPlanApprovalDto | null = this.effectivePendingPlan;
+    if (active === null || this.isResolving) {
+      return;
+    }
+    if (this.hasLocalEdits || this.feedbackText.trim().length > 0) {
+      const capturedRequestId: string = active.request_id;
+      const buttons: AlertDialogButtonOptions[] = [
+        {
+          value: $r('app.string.plan_dismiss'),
+          fontColor: ORBIT_COLOR.statusDanger,
+          action: (): void => {
+            const latest: PendingPlanApprovalDto | null = this.effectivePendingPlan;
+            if (latest !== null && latest.request_id === capturedRequestId) {
+              void this.submitResolution(latest, 'dismiss', 'plan');
+            }
+          }
+        },
+        {
+          value: $r('app.string.action_cancel'),
+          fontColor: ORBIT_COLOR.fgSecondary,
+          action: (): void => {}
+        }
+      ];
+      this.getUIContext().showAlertDialog({
+        title: $r('app.string.plan_dismiss_confirm_title'),
+        message: $r('app.string.plan_dismiss_confirm_message'),
+        autoCancel: true,
+        alignment: DialogAlignment.Center,
+        buttonDirection: DialogButtonDirection.VERTICAL,
+        buttons: buttons
+      });
+      return;
+    }
+    void this.submitResolution(active, 'dismiss', 'plan');
   }
 
   @Builder
@@ -268,7 +358,7 @@ export struct PlanReviewCard {
     .opacity(this.isResolving ? 0.65 : 1)
     .enabled(!this.isResolving)
     .onClick((): void => {
-      this.submitActiveResolution('request_changes', 'plan');
+      this.requestPlanChanges();
     })
   }
 
@@ -298,7 +388,7 @@ export struct PlanReviewCard {
     .opacity(this.isResolving ? 0.65 : 1)
     .enabled(!this.isResolving)
     .onClick((): void => {
-      this.submitActiveResolution('dismiss', 'plan');
+      this.requestDismissPlan();
     })
   }
 
@@ -316,14 +406,35 @@ export struct PlanReviewCard {
           .flexShrink(0)
 
         Column({ space: 2 }) {
-          Text(
-            pending.plan_title !== undefined && pending.plan_title !== null && pending.plan_title.trim().length > 0
-              ? pending.plan_title.trim()
-              : (pending.title.trim().length > 0 ? pending.title.trim() : $r('app.string.plan_review_title'))
-          )
-            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            Text(
+              pending.plan_title !== undefined && pending.plan_title !== null && pending.plan_title.trim().length > 0
+                ? pending.plan_title.trim()
+                : (pending.title.trim().length > 0 ? pending.title.trim() : $r('app.string.plan_review_title'))
+            )
+              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (this.hasLocalEdits) {
+              Text($r('app.string.plan_edited_badge'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+                .maxLines(1)
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .padding({
+                  left: OrbitTokens.SPACE_SM,
+                  right: OrbitTokens.SPACE_SM,
+                  top: OrbitTokens.SPACE_MICRO,
+                  bottom: OrbitTokens.SPACE_MICRO
+                })
+                .backgroundColor(ORBIT_COLOR.accentPrimarySoft)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+                .flexShrink(0)
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
 
           if (
             pending.plan_file_path !== undefined &&
@@ -353,8 +464,13 @@ export struct PlanReviewCard {
           })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis, minFontSize: OrbitTokens.FONT_META })
           .responseRegion(PLAN_TOGGLE_HIT_REGION)
+          .opacity(this.isResolving ? 0.65 : 1)
+          .enabled(!this.isResolving)
           .accessibilitySelected(this.isEditingPlan)
           .onClick((): void => {
+            if (this.isResolving) {
+              return;
+            }
             this.store.triggerHapticPreset('selection');
             if (this.isEditingPlan) {
               this.clearEditorFocusGuard();
@@ -394,9 +510,11 @@ export struct PlanReviewCard {
           .padding(OrbitTokens.SPACE_SM)
           .width('100%')
           .constraintSize({
-            minHeight: this.store.keyboardHeightVp > 0 ? 96 : 140,
-            maxHeight: this.store.keyboardHeightVp > 0 ? 140 : 260
+            minHeight: this.resolvePlanEditorMinHeight(pending),
+            maxHeight: this.resolvePlanContentMaxHeight(pending, true)
           })
+          .opacity(this.isResolving ? 0.65 : 1)
+          .enabled(!this.isResolving)
           .accessibilityText($r('app.string.plan_edit_markdown'))
           .onFocus((): void => {
             this.isEditorFocused = true;
@@ -413,8 +531,9 @@ export struct PlanReviewCard {
         Scroll() {
           Column() {
             RichMarkdownView({
-              blocks: pending.blocks ?? [],
-              fallbackText: this.editedMarkdown.length > 0 ? this.editedMarkdown : pending.plan_markdown,
+              blocks: this.hasLocalEdits ? EMPTY_RICH_BLOCKS : (pending.blocks ?? EMPTY_RICH_BLOCKS),
+              fallbackText: this.hasLocalEdits ? this.editedMarkdown : pending.plan_markdown,
+              turnIndex: -1,
               hostId: this.effectiveHostId,
               cwd: this.effectiveCwd
             })
@@ -425,7 +544,7 @@ export struct PlanReviewCard {
         }
         .align(Alignment.TopStart)
         .width('100%')
-        .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 120 : 220 })
+        .constraintSize({ maxHeight: this.resolvePlanContentMaxHeight(pending, false) })
         .backgroundColor(ORBIT_COLOR.recessed)
         .borderRadius(OrbitTokens.RADIUS_SM)
         .clip(true)
@@ -449,6 +568,8 @@ export struct PlanReviewCard {
           bottom: OrbitTokens.SPACE_XS
         })
         .width('100%')
+        .opacity(this.isResolving ? 0.65 : 1)
+        .enabled(!this.isResolving)
         .onFocus((): void => {
           this.isFeedbackFocused = true;
           this.store.shellStore.setTextInputFocused(true);
@@ -495,6 +616,7 @@ export struct PlanReviewCard {
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_XL)
     .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
+    .onTouch((_ev: TouchEvent): void => {})
     .onAreaChange((_oldArea: Area, newArea: Area): void => {
       const measuredW: number = typeof newArea.width === 'number' ? newArea.width : 0;
       if (measuredW > 0) {
@@ -516,9 +638,10 @@ export struct PlanReviewCard {
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_SM,
-        bottom: OrbitTokens.SPACE_XS
+        bottom: 0
       })
       .alignItems(HorizontalAlign.Center)
+      .hitTestBehavior(HitTestMode.Transparent)
     }
   }
 }

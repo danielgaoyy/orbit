@@ -45,8 +45,24 @@
       "value": "快速模式已开启"
     },
     {
+      "name": "a11y_fork_menu_hint",
+      "value": "打开分叉选项菜单"
+    },
+    {
+      "name": "a11y_header_badge_active",
+      "value": "有运行中的子代理"
+    },
+    {
+      "name": "a11y_header_badge_attention",
+      "value": "有待处理审批"
+    },
+    {
       "name": "a11y_hide_line_numbers",
       "value": "隐藏行号"
+    },
+    {
+      "name": "a11y_model_selector",
+      "value": "模型：%s"
     },
     {
       "name": "a11y_move_queued_prompt_down",
@@ -73,12 +89,24 @@
       "value": "上一条待处理决策"
     },
     {
+      "name": "a11y_preview_item",
+      "value": "预览 %s"
+    },
+    {
       "name": "a11y_queue_prompt",
       "value": "发送或排队消息"
     },
     {
+      "name": "a11y_remove_item",
+      "value": "移除 %s"
+    },
+    {
       "name": "a11y_remove_queued_prompt",
       "value": "移除排队消息"
+    },
+    {
+      "name": "a11y_remove_slash_directive",
+      "value": "移除 %s 指令"
     },
     {
       "name": "a11y_scroll_latest_message",
@@ -87,6 +115,10 @@
     {
       "name": "a11y_scroll_latest_streaming",
       "value": "滚动到最新流式输出"
+    },
+    {
+      "name": "a11y_send_long_press_hint",
+      "value": "长按可选择引导、排队或停止"
     },
     {
       "name": "a11y_show_line_numbers",
@@ -99,6 +131,18 @@
     {
       "name": "a11y_stage_project",
       "value": "项目：%s"
+    },
+    {
+      "name": "a11y_state_collapsed",
+      "value": "已折叠"
+    },
+    {
+      "name": "a11y_state_expanded",
+      "value": "已展开"
+    },
+    {
+      "name": "a11y_steer_prompt",
+      "value": "引导当前回合"
     },
     {
       "name": "a11y_stop_agent",
@@ -263,6 +307,18 @@
     {
       "name": "approval_viewDiff",
       "value": "查看 Diff"
+    },
+    {
+      "name": "archive_confirm_message",
+      "value": "当前会话仍在运行、待审批或包含未发送草稿，归档后可在「已归档」中恢复。"
+    },
+    {
+      "name": "archive_confirm_title",
+      "value": "归档当前对话？"
+    },
+    {
+      "name": "archive_done_toast",
+      "value": "已归档对话"
     },
     {
       "name": "archived_delete_a11y",
@@ -1761,6 +1817,14 @@
       "value": "照片"
     },
     {
+      "name": "composer_autocomplete_empty",
+      "value": "无匹配项"
+    },
+    {
+      "name": "composer_autocomplete_searching",
+      "value": "搜索中…"
+    },
+    {
       "name": "composer_delivery_header",
       "value": "消息发送方式"
     },
@@ -1789,6 +1853,10 @@
       "value": "已排队"
     },
     {
+      "name": "composer_draft_truncated_toast",
+      "value": "草稿过长，已按存储上限截断"
+    },
+    {
       "name": "composer_editQueuedAria",
       "value": "编辑排队消息"
     },
@@ -1799,6 +1867,22 @@
     {
       "name": "composer_imageCountOne",
       "value": "1 张图片"
+    },
+    {
+      "name": "composer_loading_files",
+      "value": "正在加载工作区文件…"
+    },
+    {
+      "name": "composer_no_matches_query",
+      "value": "未找到匹配文件"
+    },
+    {
+      "name": "composer_offline_label",
+      "value": "离线"
+    },
+    {
+      "name": "composer_paste_failed_toast",
+      "value": "无法读取剪贴板图片"
     },
     {
       "name": "composer_perm_accept_edits_hint",
@@ -1825,8 +1909,16 @@
       "value": "执行权限"
     },
     {
+      "name": "composer_picker_failed_toast",
+      "value": "无法打开选择器"
+    },
+    {
       "name": "composer_placeholder",
       "value": "输入指令，@ 引用上下文，/ 执行操作"
+    },
+    {
+      "name": "composer_plan_placeholder",
+      "value": "描述要规划的任务…"
     },
     {
       "name": "composer_plan_progress",
@@ -1839,6 +1931,14 @@
     {
       "name": "composer_queue_waiting",
       "value": "等待中"
+    },
+    {
+      "name": "composer_select_host_toast",
+      "value": "请先选择主机"
+    },
+    {
+      "name": "composer_staging_wait_toast",
+      "value": "附件正在上传，请稍候…"
     },
     {
       "name": "composer_steerAction",
@@ -1922,15 +2022,27 @@
     },
     {
       "name": "context_occupancy_compact",
-      "value": "/compact 压缩上下文"
+      "value": "压缩上下文"
     },
     {
       "name": "context_occupancy_compact_now",
-      "value": "立即执行 /compact 压缩"
+      "value": "立即压缩上下文"
     },
     {
       "name": "context_occupancy_compacting",
       "value": "正在压缩…"
+    },
+    {
+      "name": "context_occupancy_error_hint",
+      "value": "无法从主机获取上下文占用数据。"
+    },
+    {
+      "name": "context_occupancy_loading",
+      "value": "正在获取上下文…"
+    },
+    {
+      "name": "context_occupancy_stale",
+      "value": "上次记录"
     },
     {
       "name": "context_occupancy_title",
@@ -1939,6 +2051,10 @@
     {
       "name": "context_occupancy_tokens_ratio",
       "value": "%1$s / %2$s tokens"
+    },
+    {
+      "name": "context_occupancy_unavailable",
+      "value": "暂无法获取上下文"
     },
     {
       "name": "context_picker_attach_action",
@@ -2021,8 +2137,20 @@
       "value": "工具输出"
     },
     {
+      "name": "decision_collapse_command",
+      "value": "收起命令"
+    },
+    {
       "name": "decision_custom_answer_placeholder",
       "value": "输入自定义回答…"
+    },
+    {
+      "name": "decision_guardian_banner",
+      "value": "Guardian · %s 风险（%s）"
+    },
+    {
+      "name": "decision_inspect_command",
+      "value": "查看完整命令"
     },
     {
       "name": "decision_inspect_full_command",
@@ -2073,6 +2201,10 @@
       "value": "全屏查看图表"
     },
     {
+      "name": "diagram_open_lightbox_hint",
+      "value": "全屏查看"
+    },
+    {
       "name": "diagram_preview_unavailable",
       "value": "代码视图 · 图表预览不可用"
     },
@@ -2087,6 +2219,10 @@
     {
       "name": "diagram_rendering",
       "value": "正在渲染 %s…"
+    },
+    {
+      "name": "diagram_retrying",
+      "value": "正在重新渲染…"
     },
     {
       "name": "diagram_tab_code",
@@ -2211,6 +2347,30 @@
     {
       "name": "effort_off",
       "value": "关闭"
+    },
+    {
+      "name": "effort_short_high",
+      "value": "高"
+    },
+    {
+      "name": "effort_short_low",
+      "value": "低"
+    },
+    {
+      "name": "effort_short_max",
+      "value": "最大"
+    },
+    {
+      "name": "effort_short_medium",
+      "value": "中"
+    },
+    {
+      "name": "effort_short_off",
+      "value": "关"
+    },
+    {
+      "name": "effort_short_xhigh",
+      "value": "极高"
     },
     {
       "name": "effort_ultra",
@@ -2729,6 +2889,18 @@
       "value": "工作区"
     },
     {
+      "name": "goal_dismiss_confirm_message",
+      "value": "隐藏后目标仍会在后台继续运行。"
+    },
+    {
+      "name": "goal_dismiss_confirm_title",
+      "value": "隐藏目标横幅？"
+    },
+    {
+      "name": "goal_dismiss_toast",
+      "value": "已隐藏目标横幅（后台继续运行）"
+    },
+    {
       "name": "goal_shelf_criteria_label",
       "value": "验收条件（每行一条）"
     },
@@ -2743,6 +2915,18 @@
     {
       "name": "goal_shelf_status_complete",
       "value": "目标已完成"
+    },
+    {
+      "name": "goal_stop_confirm_message",
+      "value": "将取消当前正在运行的目标任务。"
+    },
+    {
+      "name": "goal_stop_confirm_title",
+      "value": "停止目标执行？"
+    },
+    {
+      "name": "goal_verify_exit_code",
+      "value": "校验退出码 %d"
     },
     {
       "name": "handoff_allow_three_way",
@@ -3181,8 +3365,20 @@
       "value": "暂不执行"
     },
     {
+      "name": "plan_dismiss_confirm_message",
+      "value": "未保存的计划编辑与修改意见将会丢失。"
+    },
+    {
+      "name": "plan_dismiss_confirm_title",
+      "value": "放弃计划修改？"
+    },
+    {
       "name": "plan_edit_markdown",
       "value": "编辑计划"
+    },
+    {
+      "name": "plan_edited_badge",
+      "value": "已编辑"
     },
     {
       "name": "plan_feedback_placeholder",
@@ -3195,6 +3391,10 @@
     {
       "name": "plan_request_changes",
       "value": "要求修改"
+    },
+    {
+      "name": "plan_request_changes_hint",
+      "value": "请先填写修改意见或编辑计划"
     },
     {
       "name": "plan_review_title",
@@ -3223,6 +3423,18 @@
     {
       "name": "push_title",
       "value": "推送与通知"
+    },
+    {
+      "name": "queue_count_label",
+      "value": "待发送队列（%d）"
+    },
+    {
+      "name": "queue_remove_confirm_message",
+      "value": "该排队消息及附带的草稿文件将被移除。"
+    },
+    {
+      "name": "queue_remove_confirm_title",
+      "value": "移除排队消息？"
     },
     {
       "name": "router_agent_ready_badge",
@@ -3375,6 +3587,14 @@
     {
       "name": "search_remote_action",
       "value": "检索远端主机"
+    },
+    {
+      "name": "search_scope_all_hosts",
+      "value": "全部主机"
+    },
+    {
+      "name": "search_scope_current_chat",
+      "value": "当前对话"
     },
     {
       "name": "search_subtitle_hits",
@@ -4905,7 +5125,23 @@
       "value": "放弃未保存的更改？"
     },
     {
+      "name": "slash_copied_toast",
+      "value": "已复制最新回复"
+    },
+    {
+      "name": "slash_fast_toggled_toast",
+      "value": "已切换极速模式"
+    },
+    {
+      "name": "slash_unsupported_toast",
+      "value": "当前暂不支持 %s 指令"
+    },
+    {
       "name": "stage_activity_awaiting_subagents",
+      "value": "%d 个子代理等待审批"
+    },
+    {
+      "name": "stage_activity_awaiting_subagents_plural",
       "value": "%d 个子代理等待审批"
     },
     {
@@ -4917,12 +5153,32 @@
       "value": "%d 个子代理运行中"
     },
     {
+      "name": "stage_activity_running_subagents_plural",
+      "value": "%d 个子代理运行中"
+    },
+    {
       "name": "stage_activity_timers",
       "value": "%d 个定时器等待中"
     },
     {
+      "name": "stage_activity_timers_plural",
+      "value": "%d 个定时器等待中"
+    },
+    {
+      "name": "stage_anchor_not_supported",
+      "value": "暂不支持页内锚点跳转"
+    },
+    {
       "name": "stage_browse_directories",
       "value": "浏览目录…"
+    },
+    {
+      "name": "stage_code_collapse",
+      "value": "收起代码"
+    },
+    {
+      "name": "stage_collapse_output",
+      "value": "收起"
     },
     {
       "name": "stage_context_compacted",
@@ -4961,6 +5217,10 @@
       "value": "已处理"
     },
     {
+      "name": "stage_diff_more_lines",
+      "value": "还有 %d 行未显示"
+    },
+    {
       "name": "stage_discover_local_daemon",
       "value": "发现本机守护进程"
     },
@@ -4989,8 +5249,16 @@
       "value": "来自 %s"
     },
     {
+      "name": "stage_hide_earlier_steps",
+      "value": "收起更早步骤"
+    },
+    {
       "name": "stage_image_gallery_counter",
       "value": "%d / %d"
+    },
+    {
+      "name": "stage_image_too_large_short",
+      "value": "图片过大"
     },
     {
       "name": "stage_interrupt_and_continue",
@@ -5025,6 +5293,14 @@
       "value": "主机已离线 · 重连后自动同步"
     },
     {
+      "name": "stage_open_subagent",
+      "value": "查看子代理"
+    },
+    {
+      "name": "stage_output_truncated_hint",
+      "value": "预览已截断（共 %d 字符）"
+    },
+    {
       "name": "stage_pair_first_host_body",
       "value": "通过局域网、SSH 或端到端加密 Noise Relay 连接到工作站、Linux 开发机或 Mac mini 上的 orbit daemon。"
     },
@@ -5041,6 +5317,14 @@
       "value": "预览 %s"
     },
     {
+      "name": "stage_quoted_reply_toast",
+      "value": "已引用回复到输入框"
+    },
+    {
+      "name": "stage_quoted_text_toast",
+      "value": "已引用所选内容到输入框"
+    },
+    {
       "name": "stage_reconnecting_banner",
       "value": "正在重连主机…"
     },
@@ -5053,12 +5337,20 @@
       "value": "查看"
     },
     {
+      "name": "stage_rewind_failed",
+      "value": "撤回失败，请重试"
+    },
+    {
       "name": "stage_rewind_message",
       "value": "会将对话回退到此消息之前，并将原输入内容恢复到输入框。"
     },
     {
       "name": "stage_rewind_messages_only",
       "value": "仅撤销消息"
+    },
+    {
+      "name": "stage_rewind_preview_turns",
+      "value": "将撤回 %d 个回合及其后的消息。"
     },
     {
       "name": "stage_rewind_restore_files",
@@ -5069,12 +5361,24 @@
       "value": "撤销到此消息？"
     },
     {
+      "name": "stage_session_empty",
+      "value": "暂无消息"
+    },
+    {
+      "name": "stage_session_loading",
+      "value": "正在加载对话…"
+    },
+    {
       "name": "stage_show_earlier_step",
       "value": "展开更早的 1 个步骤"
     },
     {
       "name": "stage_show_earlier_steps",
       "value": "展开更早的 %d 个步骤"
+    },
+    {
+      "name": "stage_show_full_output",
+      "value": "显示全部"
     },
     {
       "name": "stage_show_less",
@@ -5086,7 +5390,15 @@
     },
     {
       "name": "stage_stalled_hint",
-      "value": "超过 2 分钟无可见进展"
+      "value": "超过 90 秒无可见进展"
+    },
+    {
+      "name": "stage_table_dimensions",
+      "value": "%d × %d"
+    },
+    {
+      "name": "stage_table_fullscreen",
+      "value": "表格"
     },
     {
       "name": "stage_thinking_active",
@@ -5491,6 +5803,18 @@
     {
       "name": "topbar_showOverview",
       "value": "显示概览"
+    },
+    {
+      "name": "voice_interrupted",
+      "value": "语音识别已中断"
+    },
+    {
+      "name": "voice_permission_denied",
+      "value": "未授予麦克风权限"
+    },
+    {
+      "name": "voice_unavailable",
+      "value": "当前设备暂不支持语音输入"
     },
     {
       "name": "workspace_archive",

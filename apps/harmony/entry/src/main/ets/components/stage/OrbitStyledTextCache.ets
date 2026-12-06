@@ -6,14 +6,99 @@ import {
 } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitTokens } from '../../theme/OrbitTokens';
 
-const CODE_STYLED_CACHE_LIMIT: number = 96;
-const RICH_STYLED_CACHE_LIMIT: number = 256;
-const CODE_STYLE_POOL_LIMIT: number = 256;
-const INLINE_STYLE_POOL_LIMIT: number = 256;
+const CODE_STYLED_CACHE_LIMIT: number = 256;
+const RICH_STYLED_CACHE_LIMIT: number = 1024;
+const CODE_STYLE_POOL_LIMIT: number = 512;
+const INLINE_STYLE_POOL_LIMIT: number = 512;
 const INLINE_DECORATION_POOL_LIMIT: number = 64;
+const MAX_CACHED_CODE_CHARS: number = 65536;
+const MAX_CACHED_RICH_CHARS: number = 16384;
+const CODE_STYLED_CACHE_MAX_BYTES: number = 4 * 1024 * 1024;
+const RICH_STYLED_CACHE_MAX_BYTES: number = 4 * 1024 * 1024;
 
-const codeStyledCache: Map<string, StyledString> = new Map<string, StyledString>();
-const richStyledCache: Map<string, StyledString> = new Map<string, StyledString>();
+// Aligned with `orbit_ink_tertiary` WCAG AA tokens in `base/element/color.json` & `dark/element/color.json`.
+const MUTED_HEX_LIGHT: string = '#606678';
+const MUTED_HEX_DARK: string = '#9197AB';
+
+// Exact 1-char UTF-16 padding per side preserves `sp.text.length + 2` offset parity with
+// `OrbitStageModels.buildRenderedPlainTextWithMappings`. Leading `\u202F` (GL) keeps left pill
+// padding attached to the token; trailing `\u2009` (BA) stays attached to the token (`AL × BA`)
+// while allowing CJK line breaks immediately after the pill (`BA ÷ ID`).
+export const INLINE_CODE_LEAD_PAD: string = '\u202F';
+export const INLINE_CODE_TRAIL_PAD: string = '\u2009';
+
+export function stripInlineCodePadding(raw: string): string {
+  return raw.replace(/[\u202F\u2009]/g, '');
+}
+
+interface StyledCacheEntry {
+  styled: StyledString;
+  utf16Bytes: number;
+}
+
+class ByteBudgetStyledCache {
+  private readonly maxEntries: number;
+  private readonly maxBytes: number;
+  private readonly map: Map<string, StyledCacheEntry> = new Map<string, StyledCacheEntry>();
+  private totalBytes: number = 0;
+
+  constructor(maxEntries: number, maxBytes: number) {
+    this.maxEntries = maxEntries;
+    this.maxBytes = maxBytes;
+  }
+
+  public get(key: string): StyledString | undefined {
+    const hit = this.map.get(key);
+    if (hit !== undefined) {
+      this.map.delete(key);
+      this.map.set(key, hit);
+      return hit.styled;
+    }
+    return undefined;
+  }
+
+  public put(key: string, styled: StyledString, charCount: number): void {
+    const entryBytes: number = Math.max(0, charCount * 2);
+    if (entryBytes > this.maxBytes) {
+      return;
+    }
+    const existing = this.map.get(key);
+    if (existing !== undefined) {
+      this.totalBytes = Math.max(0, this.totalBytes - existing.utf16Bytes);
+      this.map.delete(key);
+    }
+    while (
+      this.map.size >= this.maxEntries ||
+      (this.totalBytes + entryBytes > this.maxBytes && this.map.size > 0)
+    ) {
+      const firstKey = this.map.keys().next();
+      if (firstKey.done) {
+        break;
+      }
+      const oldest = this.map.get(firstKey.value);
+      this.map.delete(firstKey.value);
+      if (oldest !== undefined) {
+        this.totalBytes = Math.max(0, this.totalBytes - oldest.utf16Bytes);
+      }
+    }
+    this.map.set(key, { styled: styled, utf16Bytes: entryBytes });
+    this.totalBytes += entryBytes;
+  }
+
+  public clear(): void {
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+}
+
+const codeStyledCache: ByteBudgetStyledCache = new ByteBudgetStyledCache(
+  CODE_STYLED_CACHE_LIMIT,
+  CODE_STYLED_CACHE_MAX_BYTES
+);
+const richStyledCache: ByteBudgetStyledCache = new ByteBudgetStyledCache(
+  RICH_STYLED_CACHE_LIMIT,
+  RICH_STYLED_CACHE_MAX_BYTES
+);
 const codeTextStylePool: Map<string, TextStyle> = new Map<string, TextStyle>();
 const inlineTextStylePool: Map<string, TextStyle> = new Map<string, TextStyle>();
 const inlineDecorationPool: Map<string, DecorationStyle> = new Map<string, DecorationStyle>();
@@ -147,18 +232,75 @@ function getPooledInlineTextStyle(
   return style;
 }
 
-function getPooledDecoration(type: TextDecorationType, hex: string): DecorationStyle {
-  const key = `${type}|${hex}`;
+function getPooledDecoration(
+  type: TextDecorationType,
+  hex: string,
+  enableMultiType: boolean = false
+): DecorationStyle {
+  const key = `${type}|${hex}|${enableMultiType ? 1 : 0}`;
   const hit = getMapLru<DecorationStyle>(inlineDecorationPool, key);
   if (hit !== undefined) {
     return hit;
   }
-  const dec = new DecorationStyle({
-    type: type,
-    color: hex
-  });
+  const dec = enableMultiType
+    ? new DecorationStyle({ type: type, color: hex }, { enableMultiType: true })
+    : new DecorationStyle({ type: type, color: hex });
   putMapLru<DecorationStyle>(inlineDecorationPool, key, dec, INLINE_DECORATION_POOL_LIMIT);
   return dec;
+}
+
+function resolveSpanWeight(
+  baseWeight: FontWeight,
+  headingLevel: number,
+  isBold: boolean,
+  defaultWeight: FontWeight
+): FontWeight {
+  if (headingLevel > 0) {
+    if (headingLevel <= 3) {
+      return FontWeight.Bold;
+    }
+    return isBold ? FontWeight.Bold : baseWeight;
+  }
+  return isBold ? FontWeight.Bold : defaultWeight;
+}
+
+function pushSpanDecorations(
+  overlayStyles: StyleOptions[],
+  start: number,
+  length: number,
+  hasUnderline: boolean,
+  hasStrike: boolean,
+  underlineHex: string,
+  strikeHex: string
+): void {
+  if (hasUnderline && hasStrike) {
+    overlayStyles.push({
+      start: start,
+      length: length,
+      styledKey: StyledStringKey.DECORATION,
+      styledValue: getPooledDecoration(TextDecorationType.Underline, underlineHex, true)
+    });
+    overlayStyles.push({
+      start: start,
+      length: length,
+      styledKey: StyledStringKey.DECORATION,
+      styledValue: getPooledDecoration(TextDecorationType.LineThrough, strikeHex, true)
+    });
+  } else if (hasUnderline) {
+    overlayStyles.push({
+      start: start,
+      length: length,
+      styledKey: StyledStringKey.DECORATION,
+      styledValue: getPooledDecoration(TextDecorationType.Underline, underlineHex, false)
+    });
+  } else if (hasStrike) {
+    overlayStyles.push({
+      start: start,
+      length: length,
+      styledKey: StyledStringKey.DECORATION,
+      styledValue: getPooledDecoration(TextDecorationType.LineThrough, strikeHex, false)
+    });
+  }
 }
 
 function fnv1aMixStr(hash: number, str: string, prime: number): number {
@@ -255,19 +397,20 @@ export function buildOrGetCodeStyledString(
   rawCode: string = '',
   cacheable: boolean = true
 ): StyledString {
-  const canCache = cacheable && cacheKey.length > 0;
+  const oversizedRawCode =
+    lines.length === 0 && rawLines.length === 0 && rawCode.length > MAX_CACHED_CODE_CHARS;
+  const canCache = cacheable && cacheKey.length > 0 && !oversizedRawCode;
   let fullKey = '';
   if (canCache) {
     fullKey = `${cacheKey}|${isDark ? 'd' : 'l'}|${showLineNumbers ? '1' : '0'}`;
-    const cached = getMapLru<StyledString>(codeStyledCache, fullKey);
+    const cached = codeStyledCache.get(fullKey);
     if (cached !== undefined) {
       return cached;
     }
   }
 
   const defaultHex = isDark ? '#E2E8F0' : '#24292F';
-  // `#61677A` on `#F5F6F8` (`orbit_code_bg`) = 5.21:1; `#83889C` on `#121318` = 5.27:1 (WCAG AA).
-  const mutedHex = isDark ? '#83889C' : '#61677A';
+  const mutedHex = isDark ? MUTED_HEX_DARK : MUTED_HEX_LIGHT;
   const defaultStyle = getPooledCodeTextStyle(defaultHex, false, false);
   const mutedStyle = getPooledCodeTextStyle(mutedHex, false, false);
 
@@ -411,8 +554,8 @@ export function buildOrGetCodeStyledString(
       orderedStyles.push(styles[i]);
     }
     const built = new StyledString(fullText, orderedStyles);
-    if (canCache) {
-      putMapLru<StyledString>(codeStyledCache, fullKey, built, CODE_STYLED_CACHE_LIMIT);
+    if (canCache && fullText.length <= MAX_CACHED_CODE_CHARS) {
+      codeStyledCache.put(fullKey, built, fullText.length);
     }
     return built;
   }
@@ -432,7 +575,7 @@ function resolveInlineBaseHex(colorKind: InlineDefaultColorKind, isDark: boolean
     return isDark ? '#B2B6C7' : '#4A5060';
   }
   if (colorKind === 'muted') {
-    return isDark ? '#83889C' : '#6E7487';
+    return isDark ? MUTED_HEX_DARK : MUTED_HEX_LIGHT;
   }
   return isDark ? '#F1F2F7' : '#14161D';
 }
@@ -450,27 +593,51 @@ export function buildOrGetInlineStyledString(
   colorKind: InlineDefaultColorKind,
   onTapLink?: (href: string) => void,
   onTapMath?: (tex: string, mathMl: string) => void,
-  cacheable: boolean = true
+  cacheable: boolean = true,
+  interactiveScopeKey: string = ''
 ): StyledString {
-  const hasLinkTap = onTapLink !== undefined;
-  const hasMathTap = onTapMath !== undefined;
-  let hasInteractive = false;
+  const hasLinkTap: boolean = onTapLink !== undefined;
+  const hasMathTap: boolean = onTapMath !== undefined;
+  let hasLinkInteractive: boolean = false;
+  let hasMathInteractive: boolean = false;
+  let hasComplexMath: boolean = false;
+  let capsuleKeyPiece: string = '';
   for (let i = 0; i < spans.length; i++) {
     const sp = spans[i];
-    if (
-      (hasLinkTap && sp.href.length > 0) ||
-      (hasMathTap && (sp.mathComplex || sp.mathMl.length > 0))
-    ) {
-      hasInteractive = true;
-      break;
+    if (hasLinkTap && sp.href.length > 0) {
+      hasLinkInteractive = true;
+    }
+    if (hasMathTap && (sp.mathComplex || sp.mathMl.length > 0)) {
+      hasMathInteractive = true;
+    }
+    if (sp.mathComplex) {
+      hasComplexMath = true;
+      const resolvedPiece = sp.mathCapsulePiece.length > 0
+        ? sp.mathCapsulePiece
+        : resolveInlineMathCapsulePiece();
+      if (capsuleKeyPiece.length === 0) {
+        capsuleKeyPiece = resolvedPiece;
+      } else if (capsuleKeyPiece !== resolvedPiece) {
+        capsuleKeyPiece = `${capsuleKeyPiece}\u0001${resolvedPiece}`;
+      }
     }
   }
 
-  const canCache = cacheable && !hasInteractive && cacheKey.length > 0;
-  let fullKey = '';
+  // Interactive paragraphs are LRU-cached when the caller provides stateless handlers plus a
+  // non-empty `interactiveScopeKey`. Only link-bearing paragraphs include `interactiveScopeKey`
+  // in the key so math-only paragraphs share a single entry across workspaces; complex math spans
+  // include their resolved capsule text so locale changes never hit stale localized labels.
+  const hasInteractive: boolean = hasLinkInteractive || hasMathInteractive;
+  const canCache: boolean =
+    cacheable && cacheKey.length > 0 && (!hasInteractive || interactiveScopeKey.length > 0);
+  let fullKey: string = '';
   if (canCache) {
-    fullKey = `${cacheKey}|h${headingLevel}|${colorKind}|${isDark ? 'd' : 'l'}`;
-    const cached = getMapLru<StyledString>(richStyledCache, fullKey);
+    const themeTag: string = isDark ? 'd' : 'l';
+    const scopeSuffix: string = hasLinkInteractive ? `|i:${interactiveScopeKey}` : '';
+    const mathTapSuffix: string = hasMathInteractive ? '|mt' : '';
+    const capsuleSuffix: string = hasComplexMath ? `|m:${capsuleKeyPiece}` : '';
+    fullKey = `${cacheKey}|h${headingLevel}|${colorKind}|${themeTag}${scopeSuffix}${mathTapSuffix}${capsuleSuffix}`;
+    const cached = richStyledCache.get(fullKey);
     if (cached !== undefined) {
       return cached;
     }
@@ -482,12 +649,15 @@ export function buildOrGetInlineStyledString(
   const inlineCodeSizeFp = headingLevel > 0 && headingLevel <= 2
     ? OrbitTokens.FONT_BODY
     : OrbitTokens.FONT_META;
+  const inlineMathSizeFp = headingLevel > 0 && headingLevel <= 2
+    ? OrbitTokens.FONT_BODY
+    : OrbitTokens.FONT_META;
   const baseWeight = headingLevel > 0
     ? (headingLevel <= 3 ? FontWeight.Bold : FontWeight.Medium)
     : FontWeight.Normal;
   const baseHex = resolveInlineBaseHex(colorKind, isDark);
   const accentHex = isDark ? '#F1F2F7' : '#14161D';
-  const mutedHex = isDark ? '#83889C' : '#6E7487';
+  const mutedHex = isDark ? MUTED_HEX_DARK : MUTED_HEX_LIGHT;
   const codeFgHex = isDark ? '#F1F2F7' : '#14161D';
   const defaults = getStyleDefaults();
   const lineHeightStyle = headingLevel > 0
@@ -511,10 +681,10 @@ export function buildOrGetInlineStyledString(
           length: piece.length,
           styledKey: StyledStringKey.FONT,
           styledValue: getPooledInlineTextStyle(
-            accentHex,
-            OrbitTokens.FONT_META,
-            FontWeight.Medium,
-            false,
+            sp.strikethrough ? mutedHex : accentHex,
+            inlineMathSizeFp,
+            resolveSpanWeight(baseWeight, headingLevel, sp.bold, FontWeight.Medium),
+            sp.italic,
             true
           )
         });
@@ -524,6 +694,9 @@ export function buildOrGetInlineStyledString(
           styledKey: StyledStringKey.BACKGROUND_COLOR,
           styledValue: isDark ? defaults.mathCapsuleBgDark : defaults.mathCapsuleBgLight
         });
+        if (sp.strikethrough) {
+          pushSpanDecorations(overlayStyles, offset, piece.length, false, true, mutedHex, mutedHex);
+        }
         if (onTapMath !== undefined) {
           const capturedTex = sp.text;
           const capturedMl = sp.mathMl;
@@ -532,7 +705,7 @@ export function buildOrGetInlineStyledString(
             length: piece.length,
             styledKey: StyledStringKey.GESTURE,
             styledValue: new GestureStyle({
-              onClick: () => {
+              onClick: (): void => {
                 onTapMath(capturedTex, capturedMl);
               }
             })
@@ -548,13 +721,16 @@ export function buildOrGetInlineStyledString(
             length: piece.length,
             styledKey: StyledStringKey.FONT,
             styledValue: getPooledInlineTextStyle(
-              baseHex,
-              OrbitTokens.FONT_META,
-              FontWeight.Normal,
+              sp.strikethrough ? mutedHex : baseHex,
+              inlineMathSizeFp,
+              resolveSpanWeight(baseWeight, headingLevel, sp.bold, FontWeight.Normal),
               true,
               true
             )
           });
+          if (sp.strikethrough) {
+            pushSpanDecorations(overlayStyles, offset, piece.length, false, true, mutedHex, mutedHex);
+          }
           if (sp.mathMl.length > 0 && onTapMath !== undefined) {
             const capturedTex = sp.text;
             const capturedMl = sp.mathMl;
@@ -563,7 +739,7 @@ export function buildOrGetInlineStyledString(
               length: piece.length,
               styledKey: StyledStringKey.GESTURE,
               styledValue: new GestureStyle({
-                onClick: () => {
+                onClick: (): void => {
                   onTapMath(capturedTex, capturedMl);
                 }
               })
@@ -573,17 +749,19 @@ export function buildOrGetInlineStyledString(
         }
       }
     } else if (sp.inlineCode) {
-      const piece = `\u202F${sp.text}\u202F`;
+      const piece = `${INLINE_CODE_LEAD_PAD}${sp.text}${INLINE_CODE_TRAIL_PAD}`;
+      const isLink = sp.href.length > 0;
+      const fgHex = sp.strikethrough ? mutedHex : (isLink ? accentHex : codeFgHex);
       chunks.push(piece);
       overlayStyles.push({
         start: offset,
         length: piece.length,
         styledKey: StyledStringKey.FONT,
         styledValue: getPooledInlineTextStyle(
-          sp.href.length > 0 ? accentHex : codeFgHex,
+          fgHex,
           inlineCodeSizeFp,
-          FontWeight.Medium,
-          false,
+          resolveSpanWeight(baseWeight, headingLevel, sp.bold, FontWeight.Medium),
+          sp.italic,
           true
         )
       });
@@ -593,51 +771,56 @@ export function buildOrGetInlineStyledString(
         styledKey: StyledStringKey.BACKGROUND_COLOR,
         styledValue: isDark ? defaults.inlineCodeBgDark : defaults.inlineCodeBgLight
       });
-      if (sp.href.length > 0) {
+      if (isLink || sp.strikethrough) {
+        pushSpanDecorations(
+          overlayStyles,
+          offset,
+          piece.length,
+          isLink,
+          sp.strikethrough,
+          sp.strikethrough ? mutedHex : accentHex,
+          mutedHex
+        );
+      }
+      if (isLink && onTapLink !== undefined) {
+        const capturedHref = sp.href;
         overlayStyles.push({
           start: offset,
           length: piece.length,
-          styledKey: StyledStringKey.DECORATION,
-          styledValue: getPooledDecoration(TextDecorationType.Underline, accentHex)
+          styledKey: StyledStringKey.GESTURE,
+          styledValue: new GestureStyle({
+            onClick: (): void => {
+              onTapLink(capturedHref);
+            }
+          })
         });
-        if (onTapLink !== undefined) {
-          const capturedHref = sp.href;
-          overlayStyles.push({
-            start: offset,
-            length: piece.length,
-            styledKey: StyledStringKey.GESTURE,
-            styledValue: new GestureStyle({
-              onClick: () => {
-                onTapLink(capturedHref);
-              }
-            })
-          });
-        }
       }
       offset += piece.length;
     } else if (sp.href.length > 0) {
       if (sp.text.length > 0) {
+        const fgHex = sp.strikethrough ? mutedHex : accentHex;
         chunks.push(sp.text);
         overlayStyles.push({
           start: offset,
           length: sp.text.length,
           styledKey: StyledStringKey.FONT,
           styledValue: getPooledInlineTextStyle(
-            accentHex,
+            fgHex,
             baseSizeFp,
-            headingLevel > 0
-              ? (headingLevel > 3 && sp.bold ? FontWeight.Bold : baseWeight)
-              : (sp.bold ? FontWeight.Bold : FontWeight.Medium),
+            resolveSpanWeight(baseWeight, headingLevel, sp.bold, FontWeight.Medium),
             sp.italic,
             false
           )
         });
-        overlayStyles.push({
-          start: offset,
-          length: sp.text.length,
-          styledKey: StyledStringKey.DECORATION,
-          styledValue: getPooledDecoration(TextDecorationType.Underline, accentHex)
-        });
+        pushSpanDecorations(
+          overlayStyles,
+          offset,
+          sp.text.length,
+          true,
+          sp.strikethrough,
+          fgHex,
+          mutedHex
+        );
         if (onTapLink !== undefined) {
           const capturedHref = sp.href;
           overlayStyles.push({
@@ -645,7 +828,7 @@ export function buildOrGetInlineStyledString(
             length: sp.text.length,
             styledKey: StyledStringKey.GESTURE,
             styledValue: new GestureStyle({
-              onClick: () => {
+              onClick: (): void => {
                 onTapLink(capturedHref);
               }
             })
@@ -653,45 +836,25 @@ export function buildOrGetInlineStyledString(
         }
         offset += sp.text.length;
       }
-    } else if (sp.strikethrough) {
-      if (sp.text.length > 0) {
-        chunks.push(sp.text);
-        overlayStyles.push({
-          start: offset,
-          length: sp.text.length,
-          styledKey: StyledStringKey.FONT,
-          styledValue: getPooledInlineTextStyle(
-            mutedHex,
-            baseSizeFp,
-            FontWeight.Normal,
-            sp.italic,
-            false
-          )
-        });
-        overlayStyles.push({
-          start: offset,
-          length: sp.text.length,
-          styledKey: StyledStringKey.DECORATION,
-          styledValue: getPooledDecoration(TextDecorationType.LineThrough, mutedHex)
-        });
-        offset += sp.text.length;
-      }
     } else if (sp.text.length > 0) {
       chunks.push(sp.text);
-      const needsBold = sp.bold && (headingLevel === 0 || headingLevel > 3);
-      if (needsBold || sp.italic) {
+      const weight = resolveSpanWeight(baseWeight, headingLevel, sp.bold, FontWeight.Normal);
+      if (sp.strikethrough || weight !== baseWeight || sp.italic) {
         overlayStyles.push({
           start: offset,
           length: sp.text.length,
           styledKey: StyledStringKey.FONT,
           styledValue: getPooledInlineTextStyle(
-            baseHex,
+            sp.strikethrough ? mutedHex : baseHex,
             baseSizeFp,
-            needsBold ? FontWeight.Bold : baseWeight,
+            weight,
             sp.italic,
             false
           )
         });
+      }
+      if (sp.strikethrough) {
+        pushSpanDecorations(overlayStyles, offset, sp.text.length, false, true, mutedHex, mutedHex);
       }
       offset += sp.text.length;
     }
@@ -726,8 +889,8 @@ export function buildOrGetInlineStyledString(
     baseStyles.push(overlayStyles[i]);
   }
   const built = new StyledString(fullText, baseStyles);
-  if (canCache) {
-    putMapLru<StyledString>(richStyledCache, fullKey, built, RICH_STYLED_CACHE_LIMIT);
+  if (canCache && fullText.length <= MAX_CACHED_RICH_CHARS) {
+    richStyledCache.put(fullKey, built, fullText.length);
   }
   return built;
 }

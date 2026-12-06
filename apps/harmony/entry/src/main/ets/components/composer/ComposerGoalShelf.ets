@@ -18,7 +18,7 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitIcon, OrbitSpinner } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import {
   GOAL_SUCCEEDED_AUTO_DISMISS_MS,
   GoalCriteriaCounts,
@@ -28,12 +28,22 @@ import {
   createInitialGoalShelfState,
   detectNewTurnAppendedForScope,
   formatGoalDuration,
+  hasGoalVerifyExitCode,
+  hasVisibleGoalPauseReason,
   reconcileGoalShelf,
-  resolveGoalElapsedSecs
+  resolveGoalElapsedSecs,
+  shouldConfirmGoalDismiss
 } from './ComposerGoalShelfModel';
+
+const GOAL_BODY_NESTED_SCROLL: NestedScrollOptions = {
+  scrollForward: NestedScrollMode.SELF_FIRST,
+  scrollBackward: NestedScrollMode.SELF_FIRST
+};
 
 @ComponentV2
 export struct ComposerGoalShelf {
+  @Param forceCollapsed: boolean = false;
+
   @Local private shelfState: GoalShelfState = createInitialGoalShelfState();
   @Local private editing: boolean = false;
   @Local private editHostId: string = '';
@@ -42,6 +52,7 @@ export struct ComposerGoalShelf {
   @Local private editObjective: string = '';
   @Local private editCriteriaText: string = '';
   @Local private savingEdit: boolean = false;
+  @Local private activeControlAction: string = '';
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
   @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
@@ -49,6 +60,8 @@ export struct ComposerGoalShelf {
   private autoDismissTimerId: number = -1;
   private lastTailTurn: GoalTailTurnSnapshot | null = null;
   private editGeneration: number = 0;
+  private isObjectiveFocused: boolean = false;
+  private isCriteriaFocused: boolean = false;
 
   aboutToAppear(): void {
     this.lastTailTurn = this.captureTailTurnSnapshot();
@@ -56,7 +69,87 @@ export struct ComposerGoalShelf {
   }
 
   aboutToDisappear(): void {
+    this.clearEditFocusGuards();
     this.clearAutoDismissTimer();
+  }
+
+  @Computed
+  get isEffectivelyExpanded(): boolean {
+    return !this.forceCollapsed && this.shelfState.expanded;
+  }
+
+  private clearEditFocusGuards(): void {
+    if (this.isObjectiveFocused || this.isCriteriaFocused) {
+      this.isObjectiveFocused = false;
+      this.isCriteriaFocused = false;
+      this.store.shellStore.setTextInputFocused(false);
+    }
+  }
+
+  private isGoalControlBusy(goalId: string): boolean {
+    return goalId.length > 0 && this.store.goalControlBusyId === goalId;
+  }
+
+  private runGoalControl(goalId: string, action: string): void {
+    if (goalId.length === 0 || this.isGoalControlBusy(goalId)) {
+      return;
+    }
+    this.activeControlAction = action;
+    void this.executeGoalControl(goalId, action);
+  }
+
+  private async executeGoalControl(goalId: string, action: string): Promise<void> {
+    try {
+      await this.store.controlGoalRun(goalId, action);
+    } finally {
+      if (this.activeControlAction === action) {
+        this.activeControlAction = '';
+      }
+    }
+  }
+
+  private confirmStopGoal(goal: GoalRunRecordDto): void {
+    if (this.isGoalControlBusy(goal.goal_id)) {
+      return;
+    }
+    const capturedGoalId: string = goal.goal_id;
+    const buttons: AlertDialogButtonOptions[] = [
+      {
+        value: $r('app.string.action_stop'),
+        fontColor: ORBIT_COLOR.statusDanger,
+        action: (): void => {
+          this.runGoalControl(capturedGoalId, 'cancel');
+        }
+      },
+      {
+        value: $r('app.string.action_cancel'),
+        fontColor: ORBIT_COLOR.fgSecondary,
+        action: (): void => {}
+      }
+    ];
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.goal_stop_confirm_title'),
+      message: $r('app.string.goal_stop_confirm_message'),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      buttonDirection: DialogButtonDirection.VERTICAL,
+      buttons: buttons
+    });
+  }
+
+  @Monitor('forceCollapsed')
+  onForceCollapsedChanged(_mon: IMonitor): void {
+    if (this.forceCollapsed && (this.shelfState.expanded || this.editing)) {
+      const wasEditing: boolean = this.editing;
+      this.cancelEditing(wasEditing);
+      this.shelfState = {
+        visibleGoal: this.shelfState.visibleGoal,
+        seenLiveActiveGoalId: this.shelfState.seenLiveActiveGoalId,
+        pendingSucceededSinceMs: this.shelfState.pendingSucceededSinceMs,
+        expanded: false
+      };
+      this.scheduleAutoDismissIfNeeded(Date.now());
+    }
   }
 
   private currentScopeKey(): string {
@@ -75,7 +168,11 @@ export struct ComposerGoalShelf {
     };
   }
 
-  private cancelEditing(): void {
+  private cancelEditing(shouldDismissKeyboard: boolean = false): void {
+    this.clearEditFocusGuards();
+    if (shouldDismissKeyboard) {
+      dismissHarmonyKeyboard(this.getUIContext());
+    }
     this.editGeneration += 1;
     this.editing = false;
     this.savingEdit = false;
@@ -88,7 +185,8 @@ export struct ComposerGoalShelf {
 
   @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId')
   onSessionScopeChanged(_mon: IMonitor): void {
-    this.cancelEditing();
+    this.cancelEditing(false);
+    this.activeControlAction = '';
     this.clearAutoDismissTimer();
     this.shelfState = createInitialGoalShelfState();
     this.lastTailTurn = this.captureTailTurnSnapshot();
@@ -155,7 +253,7 @@ export struct ComposerGoalShelf {
       state.visibleGoal !== null &&
       state.visibleGoal.status === 'succeeded' &&
       state.pendingSucceededSinceMs !== null &&
-      !state.expanded
+      (!state.expanded || this.forceCollapsed)
     ) {
       const elapsed = Math.max(0, nowMs - state.pendingSucceededSinceMs);
       const remaining = Math.max(0, GOAL_SUCCEEDED_AUTO_DISMISS_MS - elapsed);
@@ -167,7 +265,14 @@ export struct ComposerGoalShelf {
   }
 
   private toggleExpanded(): void {
+    if (this.forceCollapsed) {
+      return;
+    }
     const nextExpanded = !this.shelfState.expanded;
+    if (!nextExpanded) {
+      this.clearEditFocusGuards();
+      dismissHarmonyKeyboard(this.getUIContext());
+    }
     OrbitTheme.animateDisclosure(
       this.getUIContext(),
       this.store.shellStore.reducedMotion,
@@ -179,7 +284,7 @@ export struct ComposerGoalShelf {
           expanded: nextExpanded
         };
         if (!nextExpanded) {
-          this.cancelEditing();
+          this.cancelEditing(false);
         }
       }
     );
@@ -191,16 +296,53 @@ export struct ComposerGoalShelf {
     this.store.triggerHapticPreset('selection');
   }
 
+  private performDismissGoal(goalId: string, showHiddenToast: boolean): void {
+    const current = this.shelfState.visibleGoal;
+    const wasEditing: boolean = this.editing;
+    this.clearAutoDismissTimer();
+    this.cancelEditing(wasEditing);
+    this.store.dismissGoalInShelf(goalId);
+    if (current !== null && current.goal_id === goalId) {
+      this.shelfState = createInitialGoalShelfState();
+    }
+    this.store.triggerHapticPreset('selection');
+    if (showHiddenToast) {
+      this.store.showToastResource($r('app.string.goal_dismiss_toast'), false);
+    }
+  }
+
   private dismissCurrentGoal(): void {
     const goal = this.shelfState.visibleGoal;
     if (goal === null) {
       return;
     }
-    this.clearAutoDismissTimer();
-    this.cancelEditing();
-    this.store.dismissGoalInShelf(goal.goal_id);
-    this.shelfState = createInitialGoalShelfState();
-    this.store.triggerHapticPreset('selection');
+    if (shouldConfirmGoalDismiss(goal.status)) {
+      const capturedGoalId: string = goal.goal_id;
+      const buttons: AlertDialogButtonOptions[] = [
+        {
+          value: $r('app.string.common_hide'),
+          fontColor: ORBIT_COLOR.fgPrimary,
+          action: (): void => {
+            this.performDismissGoal(capturedGoalId, true);
+          }
+        },
+        {
+          value: $r('app.string.action_cancel'),
+          fontColor: ORBIT_COLOR.fgSecondary,
+          action: (): void => {}
+        }
+      ];
+      this.getUIContext().showAlertDialog({
+        title: $r('app.string.goal_dismiss_confirm_title'),
+        message: $r('app.string.goal_dismiss_confirm_message'),
+        autoCancel: true,
+        alignment: DialogAlignment.Center,
+        buttonDirection: DialogButtonDirection.VERTICAL,
+        buttons: buttons
+      });
+      return;
+    }
+    this.performDismissGoal(goal.goal_id, false);
   }
 
   private beginEditing(goal: GoalRunRecordDto): void {
@@ -251,6 +393,8 @@ export struct ComposerGoalShelf {
         cleanCriteria.push(line);
       }
     }
+    this.clearEditFocusGuards();
+    dismissHarmonyKeyboard(this.getUIContext());
     this.savingEdit = true;
     // Always send explicit array (`[]` when cleared) so daemon actually clears criteria instead of treating `null` as unchanged.
     const req: UpdateGoalRunRequestDto = {
@@ -269,7 +413,7 @@ export struct ComposerGoalShelf {
     }
     this.savingEdit = false;
     if (ok) {
-      this.cancelEditing();
+      this.cancelEditing(true);
     }
   }
 
@@ -338,6 +482,17 @@ export struct ComposerGoalShelf {
             })
             .borderRadius(OrbitTokens.RADIUS_SM)
             .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .enabled(!this.savingEdit)
+            .onFocus((): void => {
+              this.isObjectiveFocused = true;
+              this.store.shellStore.setTextInputFocused(true);
+            })
+            .onBlur((): void => {
+              this.isObjectiveFocused = false;
+              if (!this.isCriteriaFocused) {
+                this.store.shellStore.setTextInputFocused(false);
+              }
+            })
             .onChange((val: string): void => {
               this.editObjective = val;
             })
@@ -358,6 +513,17 @@ export struct ComposerGoalShelf {
             .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
             .constraintSize({ minHeight: 60, maxHeight: 112 })
             .padding(OrbitTokens.SPACE_XS)
+            .enabled(!this.savingEdit)
+            .onFocus((): void => {
+              this.isCriteriaFocused = true;
+              this.store.shellStore.setTextInputFocused(true);
+            })
+            .onBlur((): void => {
+              this.isCriteriaFocused = false;
+              if (!this.isObjectiveFocused) {
+                this.store.shellStore.setTextInputFocused(false);
+              }
+            })
             .onChange((val: string): void => {
               this.editCriteriaText = val;
             })
@@ -377,7 +543,7 @@ export struct ComposerGoalShelf {
                 bottom: OrbitTokens.SPACE_XS
               })
               .onClick((): void => {
-                this.cancelEditing();
+                this.cancelEditing(true);
               })
             Button(
               this.savingEdit ? $r('app.string.action_saving') : $r('app.string.action_save'),
@@ -408,6 +574,77 @@ export struct ComposerGoalShelf {
         Text(goal.objective)
           .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
           .width('100%')
+
+        if (hasVisibleGoalPauseReason(goal)) {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            SymbolGlyph($r('sys.symbol.pause_circle'))
+              .fontSize(12)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.statusWarning])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+            Text((goal.pause_reason ?? '').trim())
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning))
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({
+            left: OrbitTokens.SPACE_SM,
+            right: OrbitTokens.SPACE_SM,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .backgroundColor(ORBIT_COLOR.statusWarningSoft)
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .alignItems(VerticalAlign.Top)
+        }
+
+        if (hasGoalVerifyExitCode(goal)) {
+          Row() {
+            Text($r('app.string.goal_verify_exit_code', goal.last_verify_exit_code ?? 0))
+              .attributeModifier(
+                orbitTextMono(
+                  goal.last_verify_exit_code === 0
+                    ? ORBIT_COLOR.statusDirect
+                    : ORBIT_COLOR.statusDanger,
+                  FontWeight.Medium
+                )
+              )
+              .fontFeature('"tnum" 1')
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .padding({
+                left: OrbitTokens.SPACE_SM,
+                right: OrbitTokens.SPACE_SM,
+                top: OrbitTokens.SPACE_MICRO,
+                bottom: OrbitTokens.SPACE_MICRO
+              })
+              .backgroundColor(
+                goal.last_verify_exit_code === 0
+                  ? ORBIT_COLOR.statusDirectSoft
+                  : ORBIT_COLOR.statusDangerSoft
+              )
+              .borderRadius(OrbitTokens.RADIUS_LG)
+          }
+          .width('100%')
+        }
+
+        if (this.criteriaCounts.total > 0) {
+          Progress({
+            value: Math.min(this.criteriaCounts.passed, this.criteriaCounts.total),
+            total: this.criteriaCounts.total,
+            type: ProgressType.Linear
+          })
+            .width('100%')
+            .height(3)
+            .color(
+              goal.status === 'succeeded' || this.criteriaCounts.passed === this.criteriaCounts.total
+                ? ORBIT_COLOR.statusDirect
+                : this.statusDotColor(goal.status)
+            )
+            .backgroundColor(ORBIT_COLOR.subtleSurface)
+        }
 
         if (this.visibleCriteria.length > 0) {
           Column({ space: 4 }) {
@@ -458,7 +695,20 @@ export struct ComposerGoalShelf {
               }
             }) {
               if (goal.status === 'paused') {
-                Button($r('app.string.action_resume'), { type: ButtonType.Capsule, stateEffect: true })
+                Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    if (this.isGoalControlBusy(goal.goal_id) && this.activeControlAction === 'resume') {
+                      OrbitSpinner({ spinnerSize: 12, tone: 'onAccent' })
+                    }
+                    Text($r('app.string.action_resume'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.onAccent, FontWeight.Medium))
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(VerticalAlign.Center)
+                  .justifyContent(FlexAlign.Center)
+                }
                   .attributeModifier(
                     orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                   )
@@ -470,11 +720,26 @@ export struct ComposerGoalShelf {
                     top: OrbitTokens.SPACE_XS,
                     bottom: OrbitTokens.SPACE_XS
                   })
+                  .opacity(this.isGoalControlBusy(goal.goal_id) ? 0.65 : 1)
+                  .enabled(!this.isGoalControlBusy(goal.goal_id))
                   .onClick((): void => {
-                    void this.store.controlGoalRun(goal.goal_id, 'resume');
+                    this.runGoalControl(goal.goal_id, 'resume');
                   })
               } else {
-                Button($r('app.string.action_pause'), { type: ButtonType.Capsule, stateEffect: true })
+                Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    if (this.isGoalControlBusy(goal.goal_id) && this.activeControlAction === 'pause') {
+                      OrbitSpinner({ spinnerSize: 12, tone: 'primary' })
+                    }
+                    Text($r('app.string.action_pause'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(VerticalAlign.Center)
+                  .justifyContent(FlexAlign.Center)
+                }
                   .attributeModifier(
                     orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
                   )
@@ -486,12 +751,27 @@ export struct ComposerGoalShelf {
                     top: OrbitTokens.SPACE_XS,
                     bottom: OrbitTokens.SPACE_XS
                   })
+                  .opacity(this.isGoalControlBusy(goal.goal_id) ? 0.65 : 1)
+                  .enabled(!this.isGoalControlBusy(goal.goal_id))
                   .onClick((): void => {
-                    void this.store.controlGoalRun(goal.goal_id, 'pause');
+                    this.runGoalControl(goal.goal_id, 'pause');
                   })
               }
 
-              Button($r('app.string.action_stop'), { type: ButtonType.Capsule, stateEffect: true })
+              Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  if (this.isGoalControlBusy(goal.goal_id) && this.activeControlAction === 'cancel') {
+                    OrbitSpinner({ spinnerSize: 12, tone: 'warning' })
+                  }
+                  Text($r('app.string.action_stop'))
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Medium))
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(VerticalAlign.Center)
+                .justifyContent(FlexAlign.Center)
+              }
                 .attributeModifier(
                   orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.statusDangerSoft)
                 )
@@ -503,8 +783,10 @@ export struct ComposerGoalShelf {
                   top: OrbitTokens.SPACE_XS,
                   bottom: OrbitTokens.SPACE_XS
                 })
+                .opacity(this.isGoalControlBusy(goal.goal_id) ? 0.65 : 1)
+                .enabled(!this.isGoalControlBusy(goal.goal_id))
                 .onClick((): void => {
-                  void this.store.controlGoalRun(goal.goal_id, 'cancel');
+                  this.confirmStopGoal(goal);
                 })
 
               Button($r('app.string.common_edit'), { type: ButtonType.Capsule, stateEffect: true })
@@ -519,6 +801,8 @@ export struct ComposerGoalShelf {
                   top: OrbitTokens.SPACE_XS,
                   bottom: OrbitTokens.SPACE_XS
                 })
+                .opacity(this.isGoalControlBusy(goal.goal_id) ? 0.65 : 1)
+                .enabled(!this.isGoalControlBusy(goal.goal_id))
                 .onClick((): void => {
                   this.beginEditing(goal);
                 })
@@ -545,7 +829,6 @@ export struct ComposerGoalShelf {
       bottom: OrbitTokens.SPACE_SM
     })
     .alignItems(HorizontalAlign.Start)
-    .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
   }
 
   build() {
@@ -634,7 +917,7 @@ export struct ComposerGoalShelf {
               .fontColor([ORBIT_COLOR.fgMuted])
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
               .flexShrink(0)
-              .rotate({ angle: this.shelfState.expanded ? 180 : 0 })
+              .rotate({ angle: this.isEffectivelyExpanded ? 180 : 0 })
               .animation(
                 OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
               )
@@ -651,6 +934,12 @@ export struct ComposerGoalShelf {
           .hoverEffect(HoverEffect.Highlight)
           .alignItems(VerticalAlign.Center)
           .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityStateDescription(
+            this.isEffectivelyExpanded
+              ? $r('app.string.a11y_state_expanded')
+              : $r('app.string.a11y_state_collapsed')
+          )
           .onClick((): void => {
             this.toggleExpanded();
           })
@@ -685,8 +974,16 @@ export struct ComposerGoalShelf {
         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
         .alignItems(VerticalAlign.Center)
 
-        if (this.shelfState.expanded) {
-          this.renderGoalBody(this.shelfState.visibleGoal)
+        if (this.isEffectivelyExpanded) {
+          Scroll() {
+            this.renderGoalBody(this.shelfState.visibleGoal)
+          }
+          .align(Alignment.TopStart)
+          .width('100%')
+          .constraintSize({ maxHeight: this.store.keyboardHeightVp > 0 ? 132 : 210 })
+          .scrollBar(BarState.Auto)
+          .nestedScroll(GOAL_BODY_NESTED_SCROLL)
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
@@ -694,6 +991,7 @@ export struct ComposerGoalShelf {
       .borderRadius(OrbitTokens.RADIUS_LG)
       .clip(true)
       .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+      .onTouch((_ev: TouchEvent): void => {})
     }
   }
 }

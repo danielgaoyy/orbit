@@ -374,6 +374,10 @@ export async function readAuthorizedClipboardImagePngAsync(
   if (arrayBuf === null) {
     return null;
   }
+  if (arrayBuf.byteLength > MAX_ATTACHMENT_BYTES) {
+    const mb = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+    throw new Error(`Attachment exceeds ${mb} MB limit.`);
+  }
   const bytes = new Uint8Array(arrayBuf);
   clipboardPreviewCounter += 1;
   const filename = `clipboard_${Date.now()}_${clipboardPreviewCounter}.png`;
@@ -582,7 +586,11 @@ export async function readUriBytesAsync(
   }
 }
 
-export function openExternalWebUrl(context: common.Context | undefined, rawUrl: string): boolean {
+export function openExternalWebUrl(
+  context: common.Context | undefined,
+  rawUrl: string,
+  onFailure?: () => void
+): boolean {
   const trimmed = rawUrl.trim();
   const kind = classifyExternalLink(trimmed);
   if (kind === 'blocked_or_invalid') {
@@ -604,8 +612,11 @@ export function openExternalWebUrl(context: common.Context | undefined, rawUrl: 
           action: 'ohos.want.action.viewData',
           uri: trimmed
         };
-    uiAbilityCtx.startAbility(want).catch((err: Object) => {
+    uiAbilityCtx.startAbility(want).catch((err: Object): void => {
       orbitLogWarn('OrbitLink', 'Failed to open external URL', err);
+      if (onFailure !== undefined) {
+        onFailure();
+      }
     });
     return true;
   } catch (err) {
@@ -626,7 +637,8 @@ export function openExternalLinkSmart(
   context: common.Context | undefined,
   rawUrl: string,
   onOpenInAppBrowser?: (url: string) => void,
-  mode: OrbitExternalLinkMode = 'smart'
+  mode: OrbitExternalLinkMode = 'smart',
+  onFailure?: () => void
 ): boolean {
   const trimmed = rawUrl.trim();
   const classification = classifyExternalLink(trimmed);
@@ -640,11 +652,14 @@ export function openExternalLinkSmart(
       try {
         const uiAbilityCtx = context as common.UIAbilityContext;
         const opts: OpenLinkOptions = { appLinkingOnly: true };
-        uiAbilityCtx.openLink(trimmed, opts).catch((_err: Object) => {
+        uiAbilityCtx.openLink(trimmed, opts).catch((_err: Object): void => {
           if (onOpenInAppBrowser !== undefined) {
             onOpenInAppBrowser(trimmed);
           } else {
-            openExternalWebUrl(context, trimmed);
+            const started = openExternalWebUrl(context, trimmed, onFailure);
+            if (!started && onFailure !== undefined) {
+              onFailure();
+            }
           }
         });
         return true;
@@ -656,16 +671,16 @@ export function openExternalLinkSmart(
       onOpenInAppBrowser(trimmed);
       return true;
     }
-    return openExternalWebUrl(context, trimmed);
+    return openExternalWebUrl(context, trimmed, onFailure);
   }
   if (firstStep === 'in_app_browser') {
     if (onOpenInAppBrowser !== undefined) {
       onOpenInAppBrowser(trimmed);
       return true;
     }
-    return openExternalWebUrl(context, trimmed);
+    return openExternalWebUrl(context, trimmed, onFailure);
   }
-  return openExternalWebUrl(context, trimmed);
+  return openExternalWebUrl(context, trimmed, onFailure);
 }
 
 export async function registerHarmonyPushToken(): Promise<PushTokenOutcome> {

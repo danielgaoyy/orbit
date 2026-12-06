@@ -1221,6 +1221,7 @@ struct CachedAgentStage {
     aux_revision: u64,
     last_reset_revision: u64,
     history_floor_revision: u64,
+    tail_content_revision: u64,
     delta_history: VecDeque<(u64, usize)>,
     latest_seq: u64,
 }
@@ -1760,6 +1761,9 @@ struct HostMemoryState {
     timeline_loading_older: HashSet<String>,
     pending_timeline_before_requests: HashMap<Uuid, String>,
     pending_tail_catchups: HashSet<String>,
+    subscribed_timelines: HashSet<String>,
+    active_timeline_agent_id: Option<String>,
+    pending_gap_resubscribe: HashSet<String>,
     optimistic_by_req_id: HashMap<Uuid, String>,
     cancelled_optimistic_req_ids: HashSet<Uuid>,
     cancelled_optimistic_agents: HashSet<String>,
@@ -2191,6 +2195,9 @@ impl HostMemoryState {
             timeline_loading_older: HashSet::new(),
             pending_timeline_before_requests: HashMap::new(),
             pending_tail_catchups: HashSet::new(),
+            subscribed_timelines: HashSet::new(),
+            active_timeline_agent_id: None,
+            pending_gap_resubscribe: HashSet::new(),
             optimistic_by_req_id: HashMap::new(),
             cancelled_optimistic_req_ids: HashSet::new(),
             cancelled_optimistic_agents: HashSet::new(),
@@ -2667,7 +2674,10 @@ impl HostMemoryState {
                 && idx < self.stage_access_order.len()
             {
                 let candidate = self.stage_access_order[idx].clone();
-                if candidate == keep_agent_id || self.is_agent_active_for_cache(&candidate) {
+                if candidate == keep_agent_id
+                    || self.active_timeline_agent_id.as_deref() == Some(candidate.as_str())
+                    || self.is_agent_active_for_cache(&candidate)
+                {
                     idx += 1;
                     continue;
                 }
@@ -2683,6 +2693,7 @@ impl HostMemoryState {
                 .keys()
                 .filter(|id| {
                     id.as_str() != keep_agent_id
+                        && self.active_timeline_agent_id.as_deref() != Some(id.as_str())
                         && !id.starts_with("opt_")
                         && !self.stage_cache.contains_key(id.as_str())
                         && !self.is_agent_active_for_cache(id.as_str())
@@ -2718,6 +2729,12 @@ impl HostMemoryState {
             }
         }
         self.enforce_provider_subagent_timeline_bounds(None);
+    }
+
+    fn is_timeline_subscribed(&self, agent_id: &str) -> bool {
+        !agent_id.starts_with("opt_")
+            && (self.active_timeline_agent_id.as_deref() == Some(agent_id)
+                || self.subscribed_timelines.contains(agent_id))
     }
 
     fn outline_proves_older(&self, agent_id: &str, oldest_seq: u64) -> bool {
@@ -4038,6 +4055,30 @@ impl OrbitAppCore {
                 }
                 None => 1,
             };
+            let tail_turn_unchanged = prev_cached.as_deref().is_some_and(|prev| {
+                let (Some(&prev_start), Some(&next_start)) =
+                    (prev.turn_item_starts.last(), sliced.turn_item_starts.last())
+                else {
+                    return prev.turns.is_empty() && sliced.turns.is_empty();
+                };
+                let prev_slice = prev.items.get(prev_start..).unwrap_or(&[]);
+                let next_slice = items.get(next_start..).unwrap_or(&[]);
+                prev.turns.last().map(|t| t.key.as_str())
+                    == sliced.turns.last().map(|t| t.key.as_str())
+                    && prev_slice.len() == next_slice.len()
+                    && prev_slice
+                        .iter()
+                        .zip(next_slice.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+            });
+            let tail_content_revision = if tail_turn_unchanged {
+                prev_cached
+                    .as_deref()
+                    .map(|p| p.tail_content_revision)
+                    .unwrap_or(next_rev)
+            } else {
+                next_rev
+            };
             Arc::new(CachedAgentStage {
                 rendered_by_event,
                 event_reuse_keys,
@@ -4054,6 +4095,7 @@ impl OrbitAppCore {
                 aux_revision: next_aux_rev,
                 last_reset_revision: next_rev,
                 history_floor_revision: next_rev,
+                tail_content_revision,
                 delta_history: VecDeque::new(),
                 latest_seq,
             })
@@ -4062,7 +4104,8 @@ impl OrbitAppCore {
                 .as_ref()
                 .map(|c| (**c).clone())
                 .unwrap_or_else(|| unreachable!("checked is_some above"));
-            let mut replace_from_turn_idx = cached.turns.len();
+            let prev_turns_len = cached.turns.len();
+            let mut replace_from_turn_idx = prev_turns_len;
             if let Some(dirty_idx) = dirty_state.dirty_from_event_idx {
                 let clamped_idx = dirty_idx.min(cached.rendered_by_event.len());
                 let base_item_idx = if clamped_idx < cached.event_to_item_idx.len() {
@@ -4249,6 +4292,12 @@ impl OrbitAppCore {
             }
             cached.latest_seq = latest_seq;
             cached.stage_revision = cached.stage_revision.saturating_add(1);
+            if dirty_state.dirty_from_event_idx.is_some()
+                && (replace_from_turn_idx < cached.turns.len()
+                    || cached.turns.len() != prev_turns_len)
+            {
+                cached.tail_content_revision = cached.stage_revision;
+            }
             cached.delta_history.push_back((
                 cached.stage_revision,
                 replace_from_turn_idx.min(cached.turns.len()),
@@ -4871,9 +4920,16 @@ impl OrbitAppCore {
                         .is_some_and(|t| t.key == req.known_second_turn_key);
                 if !second_ok {
                     None
-                } else if idx == 0 && !full_reset {
-                    // Pure tail update while waiting for remote history page (0 head turns changed).
-                    Some((0, 0, 0))
+                } else if idx == 0 {
+                    if full_reset {
+                        // Zero turns were prepended while delta history was invalidated (e.g.
+                        // catchup backfill or >64 delta eviction): fall back to a full stage delta
+                        // so live progress updates in the tail/middle turns are never dropped.
+                        None
+                    } else {
+                        // Pure tail update while waiting for remote history page (0 head turns changed).
+                        Some((0, 0, 0))
+                    }
                 } else {
                     // `idx` new turns prepended + refresh boundary turn at `idx` in place.
                     Some((1, idx + 1, idx))
@@ -4944,9 +5000,11 @@ impl OrbitAppCore {
                     .last()
                     .is_some_and(|t| t.key == req.known_tail_turn_key);
                 let tail_seq_changed = req.known_latest_seq.is_none_or(|seq| c.latest_seq > seq);
+                let tail_content_changed = c.tail_content_revision > req.since_revision;
                 let tail_dirty = total > expected_shifted_len
                     || !last_key_matches
-                    || (active_turn_key.is_some() && tail_seq_changed);
+                    || tail_seq_changed
+                    || tail_content_changed;
                 if tail_dirty {
                     let tail_start = expected_shifted_len
                         .saturating_sub(1)
@@ -8316,14 +8374,7 @@ impl OrbitAppCore {
                         .retain(|req_id, _| queued_create_ids.contains(req_id));
                     h.rebinding_drop_slots
                         .retain(|_, req_id| queued_create_ids.contains(req_id));
-                    let resubs: Vec<(String, u64)> = h
-                        .timelines
-                        .iter()
-                        .filter(|(aid, _)| !aid.starts_with("opt_"))
-                        .map(|(aid, evs)| {
-                            (aid.clone(), self.safe_catchup_since_seq(aid, evs.max_seq))
-                        })
-                        .collect();
+                    let resubs = self.collect_timeline_resubscriptions(h);
                     for (aid, since_seq) in &resubs {
                         if *since_seq == 0 {
                             h.pending_tail_catchups.insert(aid.clone());
@@ -8429,19 +8480,39 @@ impl OrbitAppCore {
                                         agent_id: None,
                                     })
                                     .await;
-                                let (draft_sync_ok, lagged_subagent_parents) = loop_core
-                                    .hosts
-                                    .read()
-                                    .ok()
-                                    .and_then(|g| {
-                                        g.get(&owned_host_id).map(|h| {
-                                            (
-                                                h.composer_draft_sync_supported,
-                                                collect_running_provider_subagent_parents(h),
-                                            )
+                                let (draft_sync_ok, lagged_subagent_parents, lagged_resubs) =
+                                    loop_core
+                                        .hosts
+                                        .write()
+                                        .ok()
+                                        .and_then(|mut g| {
+                                            g.get_mut(&owned_host_id).map(|h| {
+                                                let resubs =
+                                                    loop_core.collect_timeline_resubscriptions(h);
+                                                for (aid, since_seq) in &resubs {
+                                                    h.caught_up_agents.remove(aid);
+                                                    if *since_seq == 0 {
+                                                        h.pending_tail_catchups.insert(aid.clone());
+                                                    }
+                                                }
+                                                (
+                                                    h.composer_draft_sync_supported,
+                                                    collect_running_provider_subagent_parents(h),
+                                                    resubs,
+                                                )
+                                            })
                                         })
-                                    })
-                                    .unwrap_or((false, Vec::new()));
+                                        .unwrap_or((false, Vec::new(), Vec::new()));
+                                for (agent_id, since_seq) in lagged_resubs {
+                                    let _ = loop_handle
+                                        .send_wire(WireMessage::SubscribeTimeline {
+                                            request_id: Uuid::new_v4(),
+                                            agent_id,
+                                            since_seq,
+                                            tail_limit: Some(300),
+                                        })
+                                        .await;
+                                }
                                 for parent_agent_id in lagged_subagent_parents {
                                     let _ = loop_handle
                                         .send_wire(WireMessage::ListProviderSubagents {
@@ -8789,6 +8860,9 @@ impl OrbitAppCore {
                     h.timeline_loading_older.clear();
                     h.pending_timeline_before_requests.clear();
                     h.pending_tail_catchups.clear();
+                    h.subscribed_timelines.clear();
+                    h.active_timeline_agent_id = None;
+                    h.pending_gap_resubscribe.clear();
                     h.stage_cache.clear();
                     h.stage_dirty.clear();
                     h.pending_git_diff_requests.clear();
@@ -9038,6 +9112,7 @@ impl OrbitAppCore {
         let mut git_statuses_to_redispatch: Vec<String> = Vec::new();
         let mut auto_subscribe_agent: Option<String> = None;
         let mut continue_catchup: Option<(String, u64)> = None;
+        let mut gap_watchdog_agents: Vec<String> = Vec::new();
         let mut continue_subagent_catchup: Option<(String, String, u64)> = None;
         let mut catchup_completed_cursor: Option<(String, u64)> = None;
         let mut live_event_cursor: Option<(String, u64)> = None;
@@ -9302,6 +9377,13 @@ impl OrbitAppCore {
                             }
                             if local_max_seq > a.latest_seq {
                                 a.latest_seq = local_max_seq;
+                            } else if a.latest_seq > local_max_seq
+                                && state.session.is_some()
+                                && state.is_timeline_subscribed(&ag_id)
+                                && !state.pending_tail_catchups.contains(&ag_id)
+                                && state.pending_gap_resubscribe.insert(ag_id.clone())
+                            {
+                                gap_watchdog_agents.push(ag_id.clone());
                             }
                             if state.stage_cache.contains_key(&ag_id) {
                                 state.mark_stage_meta_dirty(&ag_id);
@@ -9582,6 +9664,13 @@ impl OrbitAppCore {
                         }
                         if local_max_seq > agent.latest_seq {
                             agent.latest_seq = local_max_seq;
+                        } else if agent.latest_seq > local_max_seq
+                            && state.session.is_some()
+                            && state.is_timeline_subscribed(&ag_id)
+                            && !state.pending_tail_catchups.contains(&ag_id)
+                            && state.pending_gap_resubscribe.insert(ag_id.clone())
+                        {
+                            gap_watchdog_agents.push(ag_id.clone());
                         }
                         let router_role_changed = prev_summary
                             .map_or(agent.is_personal_router(), |prev| {
@@ -9651,6 +9740,11 @@ impl OrbitAppCore {
                     state.timeline_has_older.remove(&agent_id);
                     state.timeline_loading_older.remove(&agent_id);
                     state.pending_tail_catchups.remove(&agent_id);
+                    state.subscribed_timelines.remove(&agent_id);
+                    if state.active_timeline_agent_id.as_deref() == Some(agent_id.as_str()) {
+                        state.active_timeline_agent_id = None;
+                    }
+                    state.pending_gap_resubscribe.remove(&agent_id);
                     state.conditional_timers.retain(|t| t.agent_id != agent_id);
                     state.pending_permissions.retain(|p| p.agent_id != agent_id);
                     state.provider_subagents.remove(&agent_id);
@@ -10301,6 +10395,9 @@ impl OrbitAppCore {
                         }
                     }
                     let was_tail = state.pending_tail_catchups.remove(&agent_id);
+                    if !agent_id.starts_with("opt_") {
+                        state.subscribed_timelines.insert(agent_id.clone());
+                    }
                     if was_tail || has_older_history {
                         state
                             .timeline_has_older
@@ -14004,6 +14101,9 @@ impl OrbitAppCore {
                 },
             );
         }
+        for gap_agent_id in gap_watchdog_agents {
+            self.schedule_timeline_gap_watchdog(host_id.to_string(), gap_agent_id);
+        }
         if let Some((parent_agent_id, subagent_id, since_seq)) = continue_subagent_catchup {
             self.dispatch_wire_queued(
                 host_id,
@@ -15095,6 +15195,78 @@ impl OrbitAppCore {
         }
     }
 
+    fn collect_timeline_resubscriptions(&self, h: &HostMemoryState) -> Vec<(String, u64)> {
+        let mut agent_ids: HashSet<&str> = HashSet::new();
+        for aid in h.timelines.keys() {
+            if !aid.starts_with("opt_") {
+                agent_ids.insert(aid.as_str());
+            }
+        }
+        for aid in &h.subscribed_timelines {
+            if !aid.starts_with("opt_") {
+                agent_ids.insert(aid.as_str());
+            }
+        }
+        if let Some(ref active) = h.active_timeline_agent_id
+            && !active.starts_with("opt_")
+        {
+            agent_ids.insert(active.as_str());
+        }
+        agent_ids
+            .into_iter()
+            .map(|aid| {
+                let mem_max_seq = h.timelines.get(aid).map_or(0, |evs| evs.max_seq);
+                (
+                    aid.to_string(),
+                    self.safe_catchup_since_seq(aid, mem_max_seq),
+                )
+            })
+            .collect()
+    }
+
+    fn schedule_timeline_gap_watchdog(self: &Arc<Self>, host_id: String, agent_id: String) {
+        let core = Arc::clone(self);
+        let delay = if cfg!(test) {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(1500)
+        };
+        self.runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let catchup = core.hosts.write().ok().and_then(|mut guard| {
+                let h = guard.get_mut(&host_id)?;
+                h.pending_gap_resubscribe.remove(&agent_id);
+                let handle = h.session.clone()?;
+                if !h.is_timeline_subscribed(&agent_id)
+                    || h.pending_tail_catchups.contains(&agent_id)
+                {
+                    return None;
+                }
+                let remote_seq = h.agents.get(&agent_id).map_or(0, |a| a.latest_seq);
+                let local_seq = h.timelines.get(&agent_id).map_or(0, |evs| evs.max_seq);
+                if remote_seq <= local_seq {
+                    return None;
+                }
+                let since_seq = core.safe_catchup_since_seq(&agent_id, local_seq);
+                h.caught_up_agents.remove(&agent_id);
+                if since_seq == 0 {
+                    h.pending_tail_catchups.insert(agent_id.clone());
+                }
+                Some((handle, since_seq))
+            });
+            if let Some((handle, since_seq)) = catchup {
+                let _ = handle
+                    .send_wire(WireMessage::SubscribeTimeline {
+                        request_id: Uuid::new_v4(),
+                        agent_id,
+                        since_seq,
+                        tail_limit: Some(300),
+                    })
+                    .await;
+            }
+        });
+    }
+
     pub fn open_agent_timeline(self: &Arc<Self>, host_id: &str, agent_id: &str) {
         if agent_id.starts_with("opt_") {
             return;
@@ -15103,6 +15275,8 @@ impl OrbitAppCore {
         let mem_max_seq = if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
+            h.active_timeline_agent_id = Some(agent_id.to_string());
+            h.subscribed_timelines.insert(agent_id.to_string());
             h.caught_up_agents.remove(agent_id);
             h.timelines.get(agent_id).map_or(0, |list| list.max_seq)
         } else {
@@ -15428,6 +15602,7 @@ impl OrbitAppCore {
                             ag.updated_at = now;
                         }
                         if !owned_agent_id.starts_with("opt_") {
+                            h.subscribed_timelines.insert(owned_agent_id.clone());
                             h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
                         }
                         let list = h.timelines.entry(owned_agent_id.clone()).or_default();
@@ -15649,6 +15824,7 @@ impl OrbitAppCore {
                 ag.updated_at = now;
             }
             if !agent_id.starts_with("opt_") {
+                h.subscribed_timelines.insert(agent_id.to_string());
                 h.agent_req_by_req_id.insert(req_id, agent_id.to_string());
             }
             let list = h.timelines.entry(agent_id.to_string()).or_default();
@@ -17035,6 +17211,11 @@ impl OrbitAppCore {
                 h.timeline_has_older.remove(agent_id);
                 h.timeline_loading_older.remove(agent_id);
                 h.pending_tail_catchups.remove(agent_id);
+                h.subscribed_timelines.remove(agent_id);
+                if h.active_timeline_agent_id.as_deref() == Some(agent_id) {
+                    h.active_timeline_agent_id = None;
+                }
+                h.pending_gap_resubscribe.remove(agent_id);
                 h.stage_cache.remove(agent_id);
                 h.stage_dirty.remove(agent_id);
                 h.pending_permissions.retain(|p| p.agent_id != agent_id);
@@ -22962,14 +23143,7 @@ impl OrbitAppCore {
                 if let Some(ref handle) = h.session
                     && h.profile.state != HostConnectionState::Disconnected
                 {
-                    let resubs: Vec<(String, u64)> = h
-                        .timelines
-                        .iter()
-                        .filter(|(aid, _)| !aid.starts_with("opt_"))
-                        .map(|(aid, evs)| {
-                            (aid.clone(), self.safe_catchup_since_seq(aid, evs.max_seq))
-                        })
-                        .collect();
+                    let resubs = self.collect_timeline_resubscriptions(h);
                     for (aid, since_seq) in &resubs {
                         h.caught_up_agents.remove(aid);
                         if *since_seq == 0 {
@@ -23077,8 +23251,10 @@ impl OrbitAppCore {
     /// - Verifies connected non-local hosts with a `Ping` + 4s inbound liveness check so
     ///   half-open LAN/TUN sockets flip to E2EE Relay promptly.
     pub fn on_network_changed(self: &Arc<Self>) {
+        type ConnectedNetRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
+
         let mut reconnect_ids: Vec<String> = Vec::new();
-        let mut connected: Vec<(String, HostSessionHandle, u64, bool)> = Vec::new();
+        let mut connected: Vec<ConnectedNetRefresh> = Vec::new();
 
         if let Ok(mut guard) = self.hosts.write() {
             for (host_id, h) in guard.iter_mut() {
@@ -23087,7 +23263,20 @@ impl OrbitAppCore {
                 if let Some(ref handle) = h.session
                     && h.profile.state != HostConnectionState::Disconnected
                 {
-                    connected.push((host_id.clone(), handle.clone(), h.session_gen, h.is_local));
+                    let resubs = self.collect_timeline_resubscriptions(h);
+                    for (aid, since_seq) in &resubs {
+                        h.caught_up_agents.remove(aid);
+                        if *since_seq == 0 {
+                            h.pending_tail_catchups.insert(aid.clone());
+                        }
+                    }
+                    connected.push((
+                        host_id.clone(),
+                        handle.clone(),
+                        h.session_gen,
+                        h.is_local,
+                        resubs,
+                    ));
                 } else {
                     reconnect_ids.push(host_id.clone());
                 }
@@ -23098,7 +23287,7 @@ impl OrbitAppCore {
             self.connect_host_async_with_options(host_id, true);
         }
 
-        for (host_id, handle, conn_gen, is_local) in connected {
+        for (host_id, handle, conn_gen, is_local, resubs) in connected {
             let core = Arc::clone(self);
             self.runtime.spawn(async move {
                 let mut rx = handle.subscribe();
@@ -23111,6 +23300,25 @@ impl OrbitAppCore {
                 {
                     core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
                     return;
+                }
+                let _ = handle
+                    .send_wire(WireMessage::ListAgents {
+                        request_id: Uuid::new_v4(),
+                        workspace_id: None,
+                        include_archived: true,
+                        include_background: false,
+                        parent_agent_id: None,
+                    })
+                    .await;
+                for (agent_id, since_seq) in resubs {
+                    let _ = handle
+                        .send_wire(WireMessage::SubscribeTimeline {
+                            request_id: Uuid::new_v4(),
+                            agent_id,
+                            since_seq,
+                            tail_limit: Some(300),
+                        })
+                        .await;
                 }
                 if is_local {
                     return;
@@ -60577,5 +60785,665 @@ mod tests {
             .expect("update ui prefs");
         assert!(updated.collapsed_project_ids.is_empty());
         assert_eq!(updated.dismissed_goal_ids, vec!["goal_42".to_string()]);
+    }
+
+    #[test]
+    fn agent_stage_prepend_delta_falls_back_on_idx_zero_full_reset_instead_of_dropping_live_progress()
+     {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_stall".into(),
+                hostname: "stall-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_stall".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::Disconnected,
+            });
+            mem.agents.insert(
+                "ag_stall".into(),
+                AgentSummary {
+                    agent_id: "ag_stall".into(),
+                    workspace_id: "ws_stall".into(),
+                    cwd: "/tmp/stall".into(),
+                    title: "Stall Agent".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Running {
+                        turn_id: "t2".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    profile_id: None,
+                    background: false,
+                    auto_archive: false,
+                    attention: AttentionState::None,
+                    archived_at: None,
+                    last_activity_at: None,
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    labels: HashMap::new(),
+                    latest_seq: 10,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            guard.insert("h_stall".into(), mem);
+        }
+
+        core.handle_inbound_wire(
+            "h_stall",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_stall".into(),
+                has_more: false,
+                has_older_history: true,
+                outline_prompts: Vec::new(),
+                events: vec![
+                    TimelineEvent {
+                        seq: 5,
+                        epoch: 1,
+                        agent_id: "ag_stall".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u1".into(),
+                            text: "Earlier prompt".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 6,
+                        epoch: 1,
+                        agent_id: "ag_stall".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a1".into(),
+                            text: "Earlier reply".into(),
+                            streaming: false,
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 7,
+                        epoch: 1,
+                        agent_id: "ag_stall".into(),
+                        turn_id: Some("t2".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u2".into(),
+                            text: "Live prompt".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 8,
+                        epoch: 1,
+                        agent_id: "ag_stall".into(),
+                        turn_id: Some("t2".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a2".into(),
+                            text: "Chunk 0".into(),
+                            streaming: true,
+                        },
+                    },
+                ],
+            },
+        );
+        let d0 = core.agent_stage_delta_windowed("h_stall", "ag_stall", 0, None, Some(24), None);
+        assert_eq!(d0.total_turn_count, 2);
+        let first_key = d0.changed_turns[0].key.clone();
+        let second_key = d0.changed_turns[1].key.clone();
+        let tail_key = d0.changed_turns[1].key.clone();
+
+        // Trigger a `full_reset` with `idx == 0` (e.g. >64 live streaming deltas evicting
+        // `delta_history` while `a2` updates in-place on the SAME seq = 8 and then settles).
+        for step in 1..=70u32 {
+            core.handle_inbound_wire(
+                "h_stall",
+                WireMessage::TimelineLive {
+                    event: TimelineEvent {
+                        seq: 8,
+                        epoch: 1,
+                        agent_id: "ag_stall".into(),
+                        turn_id: Some("t2".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a2".into(),
+                            text: format!("Chunk {step}"),
+                            streaming: step < 70,
+                        },
+                    },
+                },
+            );
+            // Force stage cache rebuild so `delta_history` evicts past 64 entries.
+            let _ = core.agent_stage("h_stall", "ag_stall");
+        }
+        core.handle_inbound_wire(
+            "h_stall",
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 9,
+                    epoch: 1,
+                    agent_id: "ag_stall".into(),
+                    turn_id: Some("t2".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::StatusChanged {
+                        status: AgentStatus::Idle,
+                    },
+                },
+            },
+        );
+
+        // Previously this returned `fallback_full: false` with `tail_changed_turns: []`,
+        // silently swallowing every progress chunk until the user sent a new prompt!
+        let prepend = core.agent_stage_prepend_delta(&crate::contract::AgentStagePrependRequest {
+            host_id: "h_stall".into(),
+            agent_id: "ag_stall".into(),
+            since_revision: d0.revision,
+            since_aux_revision: Some(d0.aux_revision),
+            known_first_turn_key: first_key,
+            known_second_turn_key: second_key,
+            known_tail_turn_key: tail_key,
+            known_turn_count: 2,
+            known_latest_seq: Some(d0.latest_seq),
+            omit_session_diffs: false,
+        });
+        assert!(
+            prepend.fallback_full,
+            "idx == 0 with full_reset must trigger fallback_full instead of silently dropping live tail progress"
+        );
+    }
+
+    #[test]
+    fn agent_stage_prepend_delta_includes_tail_on_same_seq_streaming_update_and_turn_completion() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_pre_live".into(),
+                hostname: "pre-live".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_pre_live".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::Disconnected,
+            });
+            mem.agents.insert(
+                "ag_pl".into(),
+                AgentSummary {
+                    agent_id: "ag_pl".into(),
+                    workspace_id: "ws_pl".into(),
+                    cwd: "/tmp/pl".into(),
+                    title: "Prepend Live".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Running {
+                        turn_id: "t3".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    profile_id: None,
+                    background: false,
+                    auto_archive: false,
+                    attention: AttentionState::None,
+                    archived_at: None,
+                    last_activity_at: None,
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    labels: HashMap::new(),
+                    latest_seq: 20,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            guard.insert("h_pre_live".into(), mem);
+        }
+
+        core.handle_inbound_wire(
+            "h_pre_live",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_pl".into(),
+                has_more: false,
+                has_older_history: true,
+                outline_prompts: Vec::new(),
+                events: vec![
+                    TimelineEvent {
+                        seq: 11,
+                        epoch: 1,
+                        agent_id: "ag_pl".into(),
+                        turn_id: Some("t2".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u2".into(),
+                            text: "Turn 2".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 12,
+                        epoch: 1,
+                        agent_id: "ag_pl".into(),
+                        turn_id: Some("t2".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a2".into(),
+                            text: "Reply 2".into(),
+                            streaming: false,
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 13,
+                        epoch: 1,
+                        agent_id: "ag_pl".into(),
+                        turn_id: Some("t3".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u3".into(),
+                            text: "Turn 3".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 14,
+                        epoch: 1,
+                        agent_id: "ag_pl".into(),
+                        turn_id: Some("t3".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a3".into(),
+                            text: "Working...".into(),
+                            streaming: true,
+                        },
+                    },
+                ],
+            },
+        );
+        let d0 = core.agent_stage_delta_windowed("h_pre_live", "ag_pl", 0, None, Some(24), None);
+        assert_eq!(d0.total_turn_count, 2);
+
+        // Concurrent older history page + same-seq in-place finalization + Idle transition
+        // (`active_turn_key` becomes `None`, `latest_seq` stays 14!).
+        core.handle_inbound_wire(
+            "h_pre_live",
+            WireMessage::TimelineHistoryPage {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_pl".into(),
+                has_more_older: false,
+                events: vec![
+                    TimelineEvent {
+                        seq: 9,
+                        epoch: 1,
+                        agent_id: "ag_pl".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u1".into(),
+                            text: "Turn 1".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 10,
+                        epoch: 1,
+                        agent_id: "ag_pl".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a1".into(),
+                            text: "Reply 1".into(),
+                            streaming: false,
+                        },
+                    },
+                ],
+            },
+        );
+        core.handle_inbound_wire(
+            "h_pre_live",
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 14,
+                    epoch: 1,
+                    agent_id: "ag_pl".into(),
+                    turn_id: Some("t3".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "a3".into(),
+                        text: "Final settled answer".into(),
+                        streaming: false,
+                    },
+                },
+            },
+        );
+        if let Ok(mut guard) = core.hosts.write()
+            && let Some(h) = guard.get_mut("h_pre_live")
+            && let Some(ag) = h.agents.get_mut("ag_pl")
+        {
+            ag.status = AgentStatus::Idle;
+        }
+
+        let p = core.agent_stage_prepend_delta(&crate::contract::AgentStagePrependRequest {
+            host_id: "h_pre_live".into(),
+            agent_id: "ag_pl".into(),
+            since_revision: d0.revision,
+            since_aux_revision: Some(d0.aux_revision),
+            known_first_turn_key: d0.changed_turns[0].key.clone(),
+            known_second_turn_key: d0.changed_turns[1].key.clone(),
+            known_tail_turn_key: d0.changed_turns[1].key.clone(),
+            known_turn_count: 2,
+            known_latest_seq: Some(14),
+            omit_session_diffs: true,
+        });
+        assert!(!p.fallback_full);
+        assert_eq!(p.total_turn_count, 3);
+        assert_eq!(
+            p.tail_changed_turns.len(),
+            1,
+            "same-seq in-place update + settlement during prepend must still emit tail_changed_turns"
+        );
+        assert_eq!(
+            p.tail_changed_turns[0].footer_reply_text.as_deref(),
+            Some("Final settled answer")
+        );
+    }
+
+    #[test]
+    fn open_agent_timeline_with_empty_replica_preserves_resubscription_and_cleans_on_delete() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_sub".into(),
+                hostname: "sub-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_sub".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::Disconnected,
+            });
+            guard.insert("h_sub".into(), mem);
+        }
+
+        // Open an agent with NO local SQLite replica (`h.timelines` stays empty).
+        core.open_agent_timeline("h_sub", "ag_cold_mobile");
+
+        let resubs = {
+            let guard = core.hosts.read().expect("lock");
+            let h = guard.get("h_sub").expect("host");
+            assert!(
+                !h.timelines.contains_key("ag_cold_mobile"),
+                "precondition: cold replica must not fabricate empty timelines entry"
+            );
+            core.collect_timeline_resubscriptions(h)
+        };
+        assert_eq!(
+            resubs,
+            vec![("ag_cold_mobile".to_string(), 0)],
+            "reconnect / foreground / lag resubscribe must still include cold-opened agent"
+        );
+
+        core.delete_agent("h_sub", "ag_cold_mobile");
+        let after_delete = {
+            let guard = core.hosts.read().expect("lock");
+            let h = guard.get("h_sub").expect("host");
+            core.collect_timeline_resubscriptions(h)
+        };
+        assert!(after_delete.is_empty());
+    }
+
+    #[test]
+    fn timeline_gap_watchdog_resubscribes_when_agent_updated_advances_without_live_events() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let (session, mut out) = HostSessionHandle::new_test_channel();
+        let now = Utc::now();
+        let initial_agent = AgentSummary {
+            agent_id: "ag_gap".into(),
+            workspace_id: "ws_gap".into(),
+            cwd: "/tmp/gap".into(),
+            title: "Gap Agent".into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Running {
+                turn_id: "t1".into(),
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            attention: AttentionState::None,
+            archived_at: None,
+            last_activity_at: None,
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            labels: HashMap::new(),
+            latest_seq: 1,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_gap".into(),
+                hostname: "gap-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_gap".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.session = Some(session);
+            guard.insert("h_gap".into(), mem);
+        }
+        core.handle_inbound_wire(
+            "h_gap",
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![initial_agent.clone()],
+            },
+        );
+
+        core.open_agent_timeline("h_gap", "ag_gap");
+        // Drain initial SubscribeTimeline sent by open_agent_timeline.
+        core.runtime.block_on(async {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out.recv())
+                .await
+                .expect("initial sub timeout")
+                .expect("initial sub");
+            assert!(matches!(
+                msg,
+                crate::OutboundPayload::Wire(WireMessage::SubscribeTimeline { ref agent_id, .. })
+                    if agent_id == "ag_gap"
+            ));
+        });
+
+        // Initial catchup reaches seq 1 and advances the contiguous replica cursor to 1.
+        let initial_ev = TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_gap".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u1".into(),
+                text: "hello".into(),
+                badges: Vec::new(),
+            },
+        };
+        core.store
+            .upsert_replica_timeline_events_batch(std::slice::from_ref(&initial_ev))
+            .expect("persist seq 1");
+        core.handle_inbound_wire(
+            "h_gap",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_gap".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: Vec::new(),
+                events: vec![initial_ev],
+            },
+        );
+
+        // Server broadcasts AgentUpdated with latest_seq = 12, but TimelineLive never arrives.
+        let mut updated = initial_agent;
+        updated.latest_seq = 12;
+        core.handle_inbound_wire(
+            "h_gap",
+            WireMessage::AgentUpdated {
+                agent: updated.clone(),
+            },
+        );
+
+        // Self-healing watchdog must automatically send SubscribeTimeline catchup from seq 1.
+        core.runtime.block_on(async {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out.recv())
+                .await
+                .expect("gap watchdog must emit SubscribeTimeline")
+                .expect("wire");
+            assert!(
+                matches!(
+                    msg,
+                    crate::OutboundPayload::Wire(WireMessage::SubscribeTimeline {
+                        ref agent_id,
+                        since_seq: 1,
+                        ..
+                    }) if agent_id == "ag_gap"
+                ),
+                "unexpected outbound message: {msg:?}"
+            );
+        });
+
+        // Watchdog catchup arrives up to seq 12.
+        let resync_ev = TimelineEvent {
+            seq: 12,
+            epoch: 1,
+            agent_id: "ag_gap".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "a12".into(),
+                text: "resynced".into(),
+                streaming: true,
+            },
+        };
+        core.store
+            .upsert_replica_timeline_events_batch(std::slice::from_ref(&resync_ev))
+            .expect("persist seq 12");
+        core.handle_inbound_wire(
+            "h_gap",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_gap".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: Vec::new(),
+                events: vec![resync_ev],
+            },
+        );
+
+        // When TimelineLive delivers seq 13 promptly, watchdog must NOT emit a redundant resubscribe.
+        updated.latest_seq = 13;
+        core.handle_inbound_wire("h_gap", WireMessage::AgentUpdated { agent: updated });
+        core.handle_inbound_wire(
+            "h_gap",
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 13,
+                    epoch: 1,
+                    agent_id: "ag_gap".into(),
+                    turn_id: Some("t1".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "a13".into(),
+                        text: "caught up live".into(),
+                        streaming: false,
+                    },
+                },
+            },
+        );
+        core.runtime.block_on(async {
+            let unexpected = tokio::time::timeout(Duration::from_millis(120), out.recv()).await;
+            assert!(
+                unexpected.is_err(),
+                "watchdog should stay silent when TimelineLive closes the gap, got {unexpected:?}"
+            );
+        });
     }
 }

@@ -420,14 +420,143 @@ impl PendingCodexApprovalKind {
 }
 
 struct PendingCodexApproval {
-    rpc_id: u64,
+    rpc_id: Value,
     source_shim_seq: u64,
     kind: PendingCodexApprovalKind,
 }
 
 struct PendingCodexQuestion {
-    rpc_id: u64,
+    rpc_id: Value,
     question_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum PendingCodexFallbackSettlement {
+    Idle,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexNotificationOutcome {
+    Continue,
+    TurnCompleted,
+    ThreadClosed,
+}
+
+#[derive(Debug, Default)]
+struct CodexCollabSubagentTracker {
+    item_to_subagents: HashMap<String, Vec<String>>,
+    running_subagents: HashMap<String, ProviderSubagentDescriptor>,
+}
+
+impl CodexCollabSubagentTracker {
+    fn record_upsert(&mut self, item_id: &str, desc: &ProviderSubagentDescriptor) {
+        let entry = self
+            .item_to_subagents
+            .entry(item_id.to_string())
+            .or_default();
+        if !entry.iter().any(|id| id == &desc.subagent_id) {
+            entry.push(desc.subagent_id.clone());
+        }
+        if desc.status == ProviderSubagentStatus::Running {
+            self.running_subagents
+                .insert(desc.subagent_id.clone(), desc.clone());
+        } else {
+            self.running_subagents.remove(&desc.subagent_id);
+        }
+    }
+
+    async fn settle_orphaned_placeholders(
+        &mut self,
+        item_id: &str,
+        resolved_ids: &[String],
+        terminal: ProviderSubagentStatus,
+        evt_tx: &mpsc::Sender<DriverEvent>,
+    ) {
+        let Some(prev_ids) = self.item_to_subagents.remove(item_id) else {
+            return;
+        };
+        let now = Utc::now();
+        for prev_id in prev_ids {
+            if resolved_ids.iter().any(|id| id == &prev_id) {
+                continue;
+            }
+            if let Some(mut desc) = self.running_subagents.remove(&prev_id) {
+                desc.status = terminal;
+                desc.updated_at = now;
+                let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
+            }
+        }
+    }
+
+    async fn settle_all_running(
+        &mut self,
+        terminal: ProviderSubagentStatus,
+        evt_tx: &mpsc::Sender<DriverEvent>,
+    ) {
+        self.item_to_subagents.clear();
+        if self.running_subagents.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let drained: Vec<ProviderSubagentDescriptor> =
+            self.running_subagents.drain().map(|(_, v)| v).collect();
+        for mut desc in drained {
+            desc.status = terminal;
+            desc.updated_at = now;
+            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
+        }
+    }
+}
+
+fn codex_fallback_settlement_grace() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(80)
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(2)
+    }
+}
+
+fn codex_rpc_id_key(rpc_id: &Value) -> String {
+    if let Some(s) = rpc_id.as_str() {
+        s.to_string()
+    } else if let Some(u) = rpc_id.as_u64() {
+        u.to_string()
+    } else if let Some(i) = rpc_id.as_i64() {
+        i.to_string()
+    } else {
+        rpc_id.to_string()
+    }
+}
+
+fn codex_notification_matches_thread(params: &Value, expected_thread_id: &str) -> bool {
+    if expected_thread_id.is_empty() || expected_thread_id == "unknown" {
+        return true;
+    }
+    let Some(notif_tid) = params
+        .get("threadId")
+        .or_else(|| params.get("thread_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    notif_tid == expected_thread_id
+}
+
+fn map_codex_collab_agent_status(raw: &str) -> ProviderSubagentStatus {
+    match raw {
+        "pendingInit" | "running" => ProviderSubagentStatus::Running,
+        "completed" => ProviderSubagentStatus::Completed,
+        "errored" | "failed" => ProviderSubagentStatus::Failed,
+        "interrupted" | "shutdown" | "notFound" | "canceled" | "cancelled" => {
+            ProviderSubagentStatus::Canceled
+        }
+        _ => ProviderSubagentStatus::Completed,
+    }
 }
 
 /// Preserves an actively running foreground turn while cold-reattach replays unconfirmed frames
@@ -864,7 +993,9 @@ async fn run_codex_actor_with_readiness(
                 if !pending_gate_order.contains(&p.request_id) {
                     pending_gate_order.push_back(p.request_id.clone());
                 }
-            } else if let Ok(rpc_id) = serde_json::from_str::<u64>(&p.provider_rpc_id_json) {
+            } else if let Ok(rpc_id) = serde_json::from_str::<Value>(&p.provider_rpc_id_json)
+                && (rpc_id.is_number() || rpc_id.is_string())
+            {
                 pending_approvals.insert(
                     p.request_id.clone(),
                     PendingCodexApproval {
@@ -892,6 +1023,12 @@ async fn run_codex_actor_with_readiness(
         None
     };
     let mut pending_interrupt_on_turn_started = false;
+    let mut thread_observed_active_for_turn = is_reattached && client_turn_id.is_some();
+    let mut pending_fallback_settlement: Option<(
+        tokio::time::Instant,
+        PendingCodexFallbackSettlement,
+    )> = None;
+    let mut collab_subagents = CodexCollabSubagentTracker::default();
     let mut usage_tracker = CodexTurnUsageTracker::default();
     let mut seen_prompt_ids = crate::driver::PromptMessageIdDeduper::default();
     let mut uncertain_prompts = crate::driver::UncertainPromptTracker::default();
@@ -1193,6 +1330,157 @@ async fn run_codex_actor_with_readiness(
             false
         };
         tokio::select! {
+            _ = async {
+                if let Some((deadline, _)) = pending_fallback_settlement {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if pending_fallback_settlement.is_some()
+                && ready_replay_frames.is_empty()
+                && !reattach_router.is_replaying(last_seen_frame_seq) =>
+            {
+                if let Some((_, settlement)) = pending_fallback_settlement.take()
+                    && (client_turn_id.is_some() || native_turn_id.is_some())
+                {
+                    let has_open_gates = !pending_approvals.is_empty()
+                        || !pending_questions.is_empty()
+                        || pending_synthetic_plan_gate.is_some();
+                    match settlement {
+                        PendingCodexFallbackSettlement::Idle if has_open_gates => {}
+                        PendingCodexFallbackSettlement::Idle => {
+                            if let Some(ref tid) =
+                                client_turn_id.clone().or_else(|| native_turn_id.clone())
+                            {
+                                let settled_ids = std::mem::take(&mut active_turn_message_ids);
+                                emit_prompt_delivery(
+                                    &evt_tx,
+                                    tid,
+                                    &settled_ids,
+                                    AgentMessageDeliveryStatus::Settled,
+                                    None,
+                                )
+                                .await;
+                            }
+                            native_turn_id = None;
+                            client_turn_id = None;
+                            pending_turn_start_rpc_id = None;
+                            pending_interrupt_on_turn_started = false;
+                            thread_observed_active_for_turn = false;
+                            collab_subagents
+                                .settle_all_running(ProviderSubagentStatus::Completed, &evt_tx)
+                                .await;
+                            if !active_turn_is_historical_recovery
+                                && let Some(usage_evt) = usage_tracker.finalize_turn(&Value::Null)
+                            {
+                                let _ = evt_tx.send(usage_evt).await;
+                            }
+                            let _ = evt_tx
+                                .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                                .await;
+                            if pending_synthetic_plan_gate.is_none()
+                                && !reattach_router.has_pending_turns()
+                                && let Some(next_q) = pending_interrupt_replacement
+                                    .take()
+                                    .or_else(|| pending_human_steers.pop_front())
+                                    .or_else(|| queued_prompts.pop_front())
+                            {
+                                active_turn_message_ids = next_q.message_ids;
+                                if dispatch_codex_turn(
+                                    &cfg,
+                                    &thread_id,
+                                    &mode,
+                                    &mut had_plan_collaboration_mode,
+                                    &resolved_model,
+                                    current_effort,
+                                    current_fast_mode,
+                                    service_tier_explicitly_controlled,
+                                    &next_q.turn_id,
+                                    &next_q.prompt,
+                                    &mut next_id,
+                                    &mut rpc_registry,
+                                    &mut pending_turn_start_rpc_id,
+                                    &mut client_turn_id,
+                                    &mut msg_accum,
+                                    &mut thought_accum,
+                                    &shim,
+                                    &evt_tx,
+                                    next_q.message_id.clone(),
+                                    Some(next_q.message_id),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    let dropped = std::mem::take(&mut active_turn_message_ids);
+                                    emit_prompt_delivery(
+                                        &evt_tx,
+                                        &next_q.turn_id,
+                                        &dropped,
+                                        AgentMessageDeliveryStatus::Dropped,
+                                        None,
+                                    )
+                                    .await;
+                                    emit_dropped_queued_prompts(
+                                        &evt_tx,
+                                        None,
+                                        &mut pending_human_steers,
+                                    )
+                                    .await;
+                                    emit_dropped_queued_prompts(
+                                        &evt_tx,
+                                        pending_interrupt_replacement.take(),
+                                        &mut queued_prompts,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                emit_prompt_delivery(
+                                    &evt_tx,
+                                    &next_q.turn_id,
+                                    &active_turn_message_ids,
+                                    AgentMessageDeliveryStatus::Dispatched,
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
+                        PendingCodexFallbackSettlement::Error(err_msg) => {
+                            cancel_pending_codex_approvals_and_questions(
+                                &shim,
+                                &mut pending_approvals,
+                                &mut pending_questions,
+                                &mut pending_gate_order,
+                            )
+                            .await;
+                            if let Some(ref tid) =
+                                client_turn_id.clone().or_else(|| native_turn_id.clone())
+                            {
+                                let settled_ids = std::mem::take(&mut active_turn_message_ids);
+                                emit_prompt_delivery(
+                                    &evt_tx,
+                                    tid,
+                                    &settled_ids,
+                                    AgentMessageDeliveryStatus::Settled,
+                                    None,
+                                )
+                                .await;
+                            }
+                            native_turn_id = None;
+                            client_turn_id = None;
+                            pending_turn_start_rpc_id = None;
+                            pending_interrupt_on_turn_started = false;
+                            thread_observed_active_for_turn = false;
+                            collab_subagents
+                                .settle_all_running(ProviderSubagentStatus::Failed, &evt_tx)
+                                .await;
+                            let _ = evt_tx
+                                .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                    message: err_msg,
+                                    recoverable: true,
+                                }))
+                                .await;
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep(Duration::from_millis(250)), if client_turn_id.is_none()
                 && native_turn_id.is_none()
                 && ready_replay_frames.is_empty()
@@ -1890,6 +2178,8 @@ async fn run_codex_actor_with_readiness(
                         let mut attempted_rpc_id: Option<u64> = None;
                         let mut attempted_plan_collab = had_plan_collaboration_mode;
                         pending_interrupt_on_turn_started = false;
+                        thread_observed_active_for_turn = false;
+                        pending_fallback_settlement = None;
                         active_turn_message_ids = message_ids;
                         if let Err(err) = dispatch_codex_turn_inner(
                             &cfg,
@@ -2719,6 +3009,9 @@ async fn run_codex_actor_with_readiness(
                         }
                     }
                     ready_replay_frames.clear();
+                    collab_subagents
+                        .settle_all_running(ProviderSubagentStatus::Failed, &evt_tx)
+                        .await;
                     emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
                     emit_dropped_queued_prompts(
                         &evt_tx,
@@ -2986,13 +3279,18 @@ async fn run_codex_actor_with_readiness(
                             }
                         }
                         let Ok(val) = serde_json::from_str::<Value>(&line) else { continue; };
-                        let rpc_id = val.get("id").and_then(|v| v.as_u64());
+                        let raw_rpc_id = val
+                            .get("id")
+                            .filter(|v| v.is_number() || v.is_string())
+                            .cloned();
+                        let rpc_id = raw_rpc_id.as_ref().and_then(Value::as_u64);
                         let method = val.get("method").and_then(|v| v.as_str());
 
-                        if let (Some(id), Some(m)) = (rpc_id, method) {
+                        if let (Some(id_val), Some(m)) = (raw_rpc_id, method) {
                             // Server -> Client interactive RPC request
+                            pending_fallback_settlement = None;
                             handle_codex_server_request(
-                                id,
+                                &id_val,
                                 m,
                                 &val["params"],
                                 &mode,
@@ -3008,9 +3306,38 @@ async fn run_codex_actor_with_readiness(
                             )
                             .await;
                         } else if rpc_id.is_none()
+                            && val.get("id").is_none_or(Value::is_null)
                             && let Some(m) = method
                         {
-                            if m == "turn/completed" {
+                            if m == "serverRequest/resolved"
+                                && codex_notification_matches_thread(&val["params"], &thread_id)
+                                && let Some(req_rpc_id) = val["params"]
+                                    .get("requestId")
+                                    .or_else(|| val["params"].get("request_id"))
+                                    .filter(|v| v.is_number() || v.is_string())
+                            {
+                                let before_a = pending_approvals.len();
+                                let before_q = pending_questions.len();
+                                pending_approvals.retain(|_, app| &app.rpc_id != req_rpc_id);
+                                pending_questions.retain(|_, pq| &pq.rpc_id != req_rpc_id);
+                                if pending_approvals.len() != before_a
+                                    || pending_questions.len() != before_q
+                                {
+                                    emit_codex_post_gate_status(
+                                        &pending_approvals,
+                                        &pending_questions,
+                                        &pending_synthetic_plan_gate,
+                                        &mut pending_gate_order,
+                                        &client_turn_id,
+                                        &evt_tx,
+                                    )
+                                    .await;
+                                }
+                                continue;
+                            }
+                            if m == "turn/completed"
+                                && codex_notification_matches_thread(&val["params"], &thread_id)
+                            {
                                 if !active_turn_is_historical_recovery {
                                     cancel_pending_codex_approvals_and_questions(
                                         &shim,
@@ -3034,14 +3361,22 @@ async fn run_codex_actor_with_readiness(
                                     .await;
                                 }
                             }
-                            let turn_completed = handle_codex_notification(
+                            let has_open_gates = !pending_approvals.is_empty()
+                                || !pending_questions.is_empty()
+                                || pending_synthetic_plan_gate.is_some();
+                            let notif_outcome = handle_codex_notification(
                                 &cfg.agent_id,
+                                &thread_id,
                                 m,
                                 &val["params"],
                                 &mode,
                                 active_turn_is_historical_recovery,
+                                has_open_gates,
                                 &mut native_turn_id,
                                 &mut client_turn_id,
+                                &mut thread_observed_active_for_turn,
+                                &mut pending_fallback_settlement,
+                                &mut collab_subagents,
                                 &mut msg_accum,
                                 &mut thought_accum,
                                 &mut tool_detail_cache,
@@ -3053,6 +3388,7 @@ async fn run_codex_actor_with_readiness(
                             )
                             .await;
                             if m == "turn/started"
+                                && codex_notification_matches_thread(&val["params"], &thread_id)
                                 && pending_interrupt_on_turn_started
                                 && let Some(ref nat_tid) = native_turn_id
                             {
@@ -3070,7 +3406,54 @@ async fn run_codex_actor_with_readiness(
                                 )
                                 .await;
                             }
-                            if turn_completed {
+                            if notif_outcome == CodexNotificationOutcome::ThreadClosed {
+                                if !active_turn_is_historical_recovery {
+                                    cancel_pending_codex_approvals_and_questions(
+                                        &shim,
+                                        &mut pending_approvals,
+                                        &mut pending_questions,
+                                        &mut pending_gate_order,
+                                    )
+                                    .await;
+                                }
+                                if let Some(ref tid) =
+                                    client_turn_id.clone().or_else(|| native_turn_id.clone())
+                                {
+                                    let settled_ids = std::mem::take(&mut active_turn_message_ids);
+                                    emit_prompt_delivery(
+                                        &evt_tx,
+                                        tid,
+                                        &settled_ids,
+                                        AgentMessageDeliveryStatus::Settled,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                                native_turn_id = None;
+                                client_turn_id = None;
+                                pending_turn_start_rpc_id = None;
+                                pending_interrupt_on_turn_started = false;
+                                thread_observed_active_for_turn = false;
+                                pending_fallback_settlement = None;
+                                emit_dropped_queued_prompts(
+                                    &evt_tx,
+                                    None,
+                                    &mut pending_human_steers,
+                                )
+                                .await;
+                                emit_dropped_queued_prompts(
+                                    &evt_tx,
+                                    pending_interrupt_replacement.take(),
+                                    &mut queued_prompts,
+                                )
+                                .await;
+                                let _ = evt_tx
+                                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                        message: "Codex thread closed unexpectedly".into(),
+                                        recoverable: true,
+                                    }))
+                                    .await;
+                            } else if notif_outcome == CodexNotificationOutcome::TurnCompleted {
                                 let was_historical_recovery =
                                     std::mem::take(&mut active_turn_is_historical_recovery);
                                 let replay_still_pending = reattach_router.has_pending_turns()
@@ -3079,6 +3462,8 @@ async fn run_codex_actor_with_readiness(
                                             .is_some_and(|s| s < reattach_router.reattach_latest_seq()));
                                 pending_interrupt_on_turn_started = false;
                                 pending_turn_start_rpc_id = None;
+                                thread_observed_active_for_turn = false;
+                                pending_fallback_settlement = None;
                                 active_turn_message_ids.clear();
                                 if pending_synthetic_plan_gate.is_none()
                                     && let Some(already) =
@@ -3256,6 +3641,8 @@ async fn run_codex_actor_with_readiness(
                                     let failed_tid = client_turn_id.take();
                                     native_turn_id = None;
                                     pending_interrupt_on_turn_started = false;
+                                    thread_observed_active_for_turn = false;
+                                    pending_fallback_settlement = None;
                                     msg_accum.clear();
                                     thought_accum.clear();
                                     let dropped_ids = std::mem::take(&mut active_turn_message_ids);
@@ -3355,6 +3742,8 @@ async fn run_codex_actor_with_readiness(
                                     val.pointer("/result/turn/id").and_then(|v| v.as_str())
                             {
                                 native_turn_id = Some(tid.to_string());
+                                thread_observed_active_for_turn = true;
+                                pending_fallback_settlement = None;
                                 if pending_interrupt_on_turn_started {
                                     pending_interrupt_on_turn_started = false;
                                     let _ = send_codex_control_rpc(
@@ -3374,6 +3763,12 @@ async fn run_codex_actor_with_readiness(
                         }
                     }
                     ShimFrame::Exited { code } => {
+                        let sub_term = if code.is_some_and(|c| c != 0) {
+                            ProviderSubagentStatus::Failed
+                        } else {
+                            ProviderSubagentStatus::Completed
+                        };
+                        collab_subagents.settle_all_running(sub_term, &evt_tx).await;
                         emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
                             .await;
                         emit_dropped_queued_prompts(
@@ -3994,12 +4389,20 @@ async fn emit_codex_post_gate_status(
 #[allow(clippy::too_many_arguments)]
 async fn handle_codex_notification(
     parent_agent_id: &str,
+    expected_thread_id: &str,
     method: &str,
     params: &Value,
     mode: &SessionMode,
     is_historical_recovery: bool,
+    has_open_gates: bool,
     native_turn_id: &mut Option<String>,
     client_turn_id: &mut Option<String>,
+    thread_observed_active_for_turn: &mut bool,
+    pending_fallback_settlement: &mut Option<(
+        tokio::time::Instant,
+        PendingCodexFallbackSettlement,
+    )>,
+    collab_subagents: &mut CodexCollabSubagentTracker,
     msg_accum: &mut HashMap<String, String>,
     thought_accum: &mut HashMap<String, String>,
     tool_detail_cache: &mut HashMap<String, ToolCallDetail>,
@@ -4008,10 +4411,15 @@ async fn handle_codex_notification(
     pending_gate_order: &mut VecDeque<String>,
     usage_tracker: &mut CodexTurnUsageTracker,
     evt_tx: &mpsc::Sender<DriverEvent>,
-) -> bool {
+) -> CodexNotificationOutcome {
+    if !codex_notification_matches_thread(params, expected_thread_id) {
+        return CodexNotificationOutcome::Continue;
+    }
     match method {
         "turn/started" => {
             *pending_proposed_plan = None;
+            *thread_observed_active_for_turn = true;
+            *pending_fallback_settlement = None;
             if let Some(tid) = params.pointer("/turn/id").and_then(|v| v.as_str()) {
                 *native_turn_id = Some(tid.to_string());
                 if client_turn_id.is_none() {
@@ -4019,7 +4427,79 @@ async fn handle_codex_notification(
                 }
             }
         }
+        "thread/status/changed" => {
+            let status_type = params
+                .pointer("/status/type")
+                .and_then(Value::as_str)
+                .or_else(|| params.get("status").and_then(Value::as_str))
+                .unwrap_or("");
+            let turn_active = client_turn_id.is_some() || native_turn_id.is_some();
+            match status_type {
+                "active" if turn_active => {
+                    *thread_observed_active_for_turn = true;
+                    *pending_fallback_settlement = None;
+                }
+                "idle"
+                    if !is_historical_recovery
+                        && turn_active
+                        && *thread_observed_active_for_turn
+                        && !has_open_gates
+                        && !matches!(
+                            pending_fallback_settlement,
+                            Some((_, PendingCodexFallbackSettlement::Error(_)))
+                        ) =>
+                {
+                    *pending_fallback_settlement = Some((
+                        tokio::time::Instant::now() + codex_fallback_settlement_grace(),
+                        PendingCodexFallbackSettlement::Idle,
+                    ));
+                }
+                "systemError" | "notLoaded" if !is_historical_recovery && turn_active => {
+                    *pending_fallback_settlement = Some((
+                        tokio::time::Instant::now() + codex_fallback_settlement_grace(),
+                        PendingCodexFallbackSettlement::Error(format!(
+                            "Codex thread entered `{status_type}` state before turn completed"
+                        )),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        "error" => {
+            let will_retry = params
+                .get("willRetry")
+                .or_else(|| params.get("will_retry"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let err_msg = params
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| params.get("message").and_then(Value::as_str))
+                .unwrap_or("Codex turn failed")
+                .to_string();
+            if !will_retry
+                && !is_historical_recovery
+                && (client_turn_id.is_some() || native_turn_id.is_some())
+            {
+                *pending_fallback_settlement = Some((
+                    tokio::time::Instant::now() + codex_fallback_settlement_grace(),
+                    PendingCodexFallbackSettlement::Error(err_msg),
+                ));
+            }
+        }
+        "thread/closed" => {
+            if !is_historical_recovery && (client_turn_id.is_some() || native_turn_id.is_some()) {
+                collab_subagents
+                    .settle_all_running(ProviderSubagentStatus::Failed, evt_tx)
+                    .await;
+                return CodexNotificationOutcome::ThreadClosed;
+            }
+        }
         "item/agentMessage/delta" => {
+            if client_turn_id.is_some() || native_turn_id.is_some() {
+                *thread_observed_active_for_turn = true;
+                *pending_fallback_settlement = None;
+            }
             let turn_scope = native_turn_id
                 .as_deref()
                 .or(client_turn_id.as_deref())
@@ -4044,6 +4524,10 @@ async fn handle_codex_notification(
             }
         }
         "item/reasoning/summaryTextDelta" => {
+            if client_turn_id.is_some() || native_turn_id.is_some() {
+                *thread_observed_active_for_turn = true;
+                *pending_fallback_settlement = None;
+            }
             let turn_scope = native_turn_id
                 .as_deref()
                 .or(client_turn_id.as_deref())
@@ -4067,9 +4551,13 @@ async fn handle_codex_notification(
             }
         }
         "item/started" | "item/completed" => {
+            if client_turn_id.is_some() || native_turn_id.is_some() {
+                *thread_observed_active_for_turn = true;
+                *pending_fallback_settlement = None;
+            }
             let is_done = method == "item/completed";
             let Some(item) = params.get("item") else {
-                return false;
+                return CodexNotificationOutcome::Continue;
             };
             let turn_scope = native_turn_id
                 .as_deref()
@@ -4226,73 +4714,169 @@ async fn handle_codex_notification(
                         .await;
                 }
                 "collabAgentToolCall" | "CollabAgentToolCall" => {
-                    let sub_id = item
-                        .get("receiverThreadId")
-                        .or_else(|| item.get("threadId"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&item_id)
-                        .to_string();
+                    let mut receiver_ids: Vec<String> = item
+                        .get("receiverThreadIds")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if receiver_ids.is_empty()
+                        && let Some(single) = item
+                            .get("receiverThreadId")
+                            .or_else(|| item.get("threadId"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        receiver_ids.push(single.to_string());
+                    }
                     let title = item
                         .get("prompt")
                         .or_else(|| item.get("tool"))
                         .and_then(|v| v.as_str())
                         .map(|s| truncate_str(s, 72))
                         .unwrap_or_else(|| "Codex Subagent".to_string());
-                    let st =
-                        map_codex_item_status(item.get("status").and_then(|v| v.as_str()), is_done);
-                    let pstatus = match st {
-                        ToolCallStatus::Running => ProviderSubagentStatus::Running,
-                        ToolCallStatus::Completed => ProviderSubagentStatus::Completed,
-                        ToolCallStatus::Failed | ToolCallStatus::Denied => {
-                            ProviderSubagentStatus::Failed
+                    let raw_item_status = item.get("status").and_then(|v| v.as_str());
+                    let st = map_codex_item_status(raw_item_status, is_done);
+                    let default_pstatus = if raw_item_status == Some("interrupted") {
+                        ProviderSubagentStatus::Canceled
+                    } else {
+                        match st {
+                            ToolCallStatus::Running => ProviderSubagentStatus::Running,
+                            ToolCallStatus::Completed => ProviderSubagentStatus::Completed,
+                            ToolCallStatus::Failed | ToolCallStatus::Denied => {
+                                ProviderSubagentStatus::Failed
+                            }
                         }
                     };
+                    let model_opt = item
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
                     let now = Utc::now();
-                    let _ = evt_tx
-                        .send(DriverEvent::ProviderSubagentUpsert(
-                            ProviderSubagentDescriptor {
+                    let agents_states = item
+                        .get("agentsStates")
+                        .and_then(Value::as_object)
+                        .filter(|m| !m.is_empty());
+
+                    let mut resolved_ids: Vec<String> = Vec::new();
+                    if let Some(states_map) = agents_states {
+                        for (tid, state_val) in states_map {
+                            if tid.trim().is_empty() {
+                                continue;
+                            }
+                            resolved_ids.push(tid.clone());
+                            let pstatus = state_val
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .map(map_codex_collab_agent_status)
+                                .unwrap_or(default_pstatus);
+                            let desc = ProviderSubagentDescriptor {
+                                subagent_id: tid.clone(),
+                                parent_agent_id: parent_agent_id.to_string(),
+                                parent_subagent_id: None,
+                                title: title.clone(),
+                                subtitle: Some("Codex".into()),
+                                model: model_opt.clone(),
+                                status: pstatus,
+                                created_at: now,
+                                updated_at: now,
+                            };
+                            collab_subagents.record_upsert(&item_id, &desc);
+                            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
+                            if let Some(msg) = state_val
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                let _ = evt_tx
+                                    .send(DriverEvent::ProviderSubagentTimeline {
+                                        subagent_id: tid.clone(),
+                                        payload: TimelinePayload::AssistantMessage {
+                                            item_id: format!("codex_sub_{item_id}_{tid}"),
+                                            text: msg.to_string(),
+                                            streaming: false,
+                                        },
+                                        dedupe_key: None,
+                                    })
+                                    .await;
+                            }
+                        }
+                    } else {
+                        let target_ids = if receiver_ids.is_empty() {
+                            vec![item_id.clone()]
+                        } else {
+                            receiver_ids.clone()
+                        };
+                        for sub_id in &target_ids {
+                            resolved_ids.push(sub_id.clone());
+                            let desc = ProviderSubagentDescriptor {
                                 subagent_id: sub_id.clone(),
                                 parent_agent_id: parent_agent_id.to_string(),
                                 parent_subagent_id: None,
                                 title: title.clone(),
                                 subtitle: Some("Codex".into()),
-                                model: item
-                                    .get("model")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToOwned::to_owned),
-                                status: pstatus,
+                                model: model_opt.clone(),
+                                status: default_pstatus,
                                 created_at: now,
                                 updated_at: now,
-                            },
-                        ))
-                        .await;
-                    if is_done
-                        && let Some(out) = item.get("result").and_then(|v| v.as_str())
-                        && !out.trim().is_empty()
-                    {
-                        let _ = evt_tx
-                            .send(DriverEvent::ProviderSubagentTimeline {
-                                subagent_id: sub_id,
-                                payload: TimelinePayload::AssistantMessage {
-                                    item_id: format!("codex_sub_{item_id}"),
-                                    text: out.to_string(),
-                                    streaming: false,
-                                },
-                                dedupe_key: None,
-                            })
+                            };
+                            collab_subagents.record_upsert(&item_id, &desc);
+                            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
+                            if is_done
+                                && let Some(out) = item.get("result").and_then(|v| v.as_str())
+                                && !out.trim().is_empty()
+                            {
+                                let _ = evt_tx
+                                    .send(DriverEvent::ProviderSubagentTimeline {
+                                        subagent_id: sub_id.clone(),
+                                        payload: TimelinePayload::AssistantMessage {
+                                            item_id: format!("codex_sub_{item_id}"),
+                                            text: out.to_string(),
+                                            streaming: false,
+                                        },
+                                        dedupe_key: None,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+
+                    if is_done {
+                        let orphan_terminal = if default_pstatus == ProviderSubagentStatus::Running
+                        {
+                            ProviderSubagentStatus::Completed
+                        } else {
+                            default_pstatus
+                        };
+                        collab_subagents
+                            .settle_orphaned_placeholders(
+                                &item_id,
+                                &resolved_ids,
+                                orphan_terminal,
+                                evt_tx,
+                            )
                             .await;
                     }
+
+                    let primary_child_id = receiver_ids
+                        .first()
+                        .cloned()
+                        .or_else(|| resolved_ids.first().filter(|id| *id != &item_id).cloned());
                     let _ = evt_tx
                         .send(DriverEvent::ToolCall {
                             call_id: item_id,
                             status: st,
                             detail: ToolCallDetail::Subagent {
-                                child_agent_id: item
-                                    .get("receiverThreadId")
-                                    .and_then(|v| v.as_str())
-                                    .map(ToOwned::to_owned),
+                                child_agent_id: primary_child_id,
                                 role: "Codex Subagent".into(),
                                 prompt_preview: title,
                             },
@@ -4349,6 +4933,8 @@ async fn handle_codex_notification(
                 .unwrap_or_default();
             *native_turn_id = None;
             *client_turn_id = None;
+            *thread_observed_active_for_turn = false;
+            *pending_fallback_settlement = None;
             let proposed_plan = pending_proposed_plan.take();
             let usage_evt = usage_tracker.finalize_turn(params);
             if !is_historical_recovery && let Some(usage_evt) = usage_evt {
@@ -4358,6 +4944,14 @@ async fn handle_codex_notification(
                 .pointer("/turn/status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("completed");
+            let subagent_terminal = match status_str {
+                "failed" => ProviderSubagentStatus::Failed,
+                "interrupted" => ProviderSubagentStatus::Canceled,
+                _ => ProviderSubagentStatus::Completed,
+            };
+            collab_subagents
+                .settle_all_running(subagent_terminal, evt_tx)
+                .await;
             if status_str == "failed" {
                 let err_msg = params
                     .pointer("/turn/error/message")
@@ -4426,16 +5020,16 @@ async fn handle_codex_notification(
                     .send(DriverEvent::StatusChanged(AgentStatus::Idle))
                     .await;
             }
-            return true;
+            return CodexNotificationOutcome::TurnCompleted;
         }
         _ => {}
     }
-    false
+    CodexNotificationOutcome::Continue
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_codex_server_request(
-    rpc_id: u64,
+    rpc_id: &Value,
     method: &str,
     params: &Value,
     mode: &SessionMode,
@@ -4450,6 +5044,7 @@ async fn handle_codex_server_request(
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) {
     let rpc_id_json = rpc_id.to_string();
+    let rpc_id_key = codex_rpc_id_key(rpc_id);
     if matches!(
         method,
         "item/commandExecution/requestApproval"
@@ -4475,7 +5070,7 @@ async fn handle_codex_server_request(
                     .await;
                 return;
             }
-            let req_id = format!("cperm_{rpc_id}");
+            let req_id = format!("cperm_{rpc_id_key}");
             let cmd = format_codex_cmd(&params["command"]);
             let cwd = params
                 .get("cwd")
@@ -4484,7 +5079,7 @@ async fn handle_codex_server_request(
             pending_approvals.insert(
                 req_id.clone(),
                 PendingCodexApproval {
-                    rpc_id,
+                    rpc_id: rpc_id.clone(),
                     source_shim_seq: frame_seq.unwrap_or(0),
                     kind: PendingCodexApprovalKind::Standard,
                 },
@@ -4495,7 +5090,7 @@ async fn handle_codex_server_request(
             let _ = evt_tx
                 .send(DriverEvent::PermissionRouteRegistered {
                     request_id: req_id.clone(),
-                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_rpc_id_json: rpc_id_json.clone(),
                     provider_routing_json: "{}".to_string(),
                 })
                 .await;
@@ -4531,7 +5126,7 @@ async fn handle_codex_server_request(
                     .await;
                 return;
             }
-            let req_id = format!("cfile_{rpc_id}");
+            let req_id = format!("cfile_{rpc_id_key}");
             let item_id = params.get("itemId").and_then(|v| v.as_str()).unwrap_or("");
             let cached_detail = tool_detail_cache.get(item_id).cloned();
             let allow_always_eligible = cached_detail
@@ -4549,7 +5144,7 @@ async fn handle_codex_server_request(
             pending_approvals.insert(
                 req_id.clone(),
                 PendingCodexApproval {
-                    rpc_id,
+                    rpc_id: rpc_id.clone(),
                     source_shim_seq: frame_seq.unwrap_or(0),
                     kind: PendingCodexApprovalKind::Standard,
                 },
@@ -4560,7 +5155,7 @@ async fn handle_codex_server_request(
             let _ = evt_tx
                 .send(DriverEvent::PermissionRouteRegistered {
                     request_id: req_id.clone(),
-                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_rpc_id_json: rpc_id_json.clone(),
                     provider_routing_json: "{}".to_string(),
                 })
                 .await;
@@ -4583,7 +5178,7 @@ async fn handle_codex_server_request(
                 .await;
         }
         "item/plan/requestApproval" | "plan/requestApproval" => {
-            let req_id = format!("cplan_rpc_{rpc_id}");
+            let req_id = format!("cplan_rpc_{rpc_id_key}");
             let plan_markdown = params
                 .get("plan")
                 .or_else(|| params.get("text"))
@@ -4614,7 +5209,7 @@ async fn handle_codex_server_request(
             pending_approvals.insert(
                 req_id.clone(),
                 PendingCodexApproval {
-                    rpc_id,
+                    rpc_id: rpc_id.clone(),
                     source_shim_seq: frame_seq.unwrap_or(0),
                     kind: PendingCodexApprovalKind::Standard,
                 },
@@ -4625,7 +5220,7 @@ async fn handle_codex_server_request(
             let _ = evt_tx
                 .send(DriverEvent::PermissionRouteRegistered {
                     request_id: req_id.clone(),
-                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_rpc_id_json: rpc_id_json.clone(),
                     provider_routing_json: "{}".to_string(),
                 })
                 .await;
@@ -4670,7 +5265,7 @@ async fn handle_codex_server_request(
                     .await;
                 return;
             }
-            let req_id = format!("cgrant_{rpc_id}");
+            let req_id = format!("cgrant_{rpc_id_key}");
             let reason = params
                 .get("reason")
                 .and_then(Value::as_str)
@@ -4685,7 +5280,7 @@ async fn handle_codex_server_request(
             pending_approvals.insert(
                 req_id.clone(),
                 PendingCodexApproval {
-                    rpc_id,
+                    rpc_id: rpc_id.clone(),
                     source_shim_seq: frame_seq.unwrap_or(0),
                     kind: PendingCodexApprovalKind::PermissionsGrant {
                         permissions: requested_perms.clone(),
@@ -4698,7 +5293,7 @@ async fn handle_codex_server_request(
             let _ = evt_tx
                 .send(DriverEvent::PermissionRouteRegistered {
                     request_id: req_id.clone(),
-                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_rpc_id_json: rpc_id_json.clone(),
                     provider_routing_json: routing_json,
                 })
                 .await;
@@ -4732,7 +5327,7 @@ async fn handle_codex_server_request(
                     .await;
                 return;
             }
-            let req_id = format!("cexec_{rpc_id}");
+            let req_id = format!("cexec_{rpc_id_key}");
             let cmd = format_codex_cmd(&params["command"]);
             let cwd = params
                 .get("cwd")
@@ -4741,7 +5336,7 @@ async fn handle_codex_server_request(
             pending_approvals.insert(
                 req_id.clone(),
                 PendingCodexApproval {
-                    rpc_id,
+                    rpc_id: rpc_id.clone(),
                     source_shim_seq: frame_seq.unwrap_or(0),
                     kind: PendingCodexApprovalKind::LegacyReview,
                 },
@@ -4752,7 +5347,7 @@ async fn handle_codex_server_request(
             let _ = evt_tx
                 .send(DriverEvent::PermissionRouteRegistered {
                     request_id: req_id.clone(),
-                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_rpc_id_json: rpc_id_json.clone(),
                     provider_routing_json: json!({ "kind": "legacy_review" }).to_string(),
                 })
                 .await;
@@ -4788,7 +5383,7 @@ async fn handle_codex_server_request(
                     .await;
                 return;
             }
-            let req_id = format!("cpatch_{rpc_id}");
+            let req_id = format!("cpatch_{rpc_id_key}");
             let path = params
                 .get("fileChanges")
                 .and_then(Value::as_object)
@@ -4798,7 +5393,7 @@ async fn handle_codex_server_request(
             pending_approvals.insert(
                 req_id.clone(),
                 PendingCodexApproval {
-                    rpc_id,
+                    rpc_id: rpc_id.clone(),
                     source_shim_seq: frame_seq.unwrap_or(0),
                     kind: PendingCodexApprovalKind::LegacyReview,
                 },
@@ -4809,7 +5404,7 @@ async fn handle_codex_server_request(
             let _ = evt_tx
                 .send(DriverEvent::PermissionRouteRegistered {
                     request_id: req_id.clone(),
-                    provider_rpc_id_json: rpc_id.to_string(),
+                    provider_rpc_id_json: rpc_id_json.clone(),
                     provider_routing_json: json!({ "kind": "legacy_review" }).to_string(),
                 })
                 .await;
@@ -4884,11 +5479,11 @@ async fn handle_codex_server_request(
                         .unwrap_or(false),
                 });
             }
-            let req_id = format!("cq_{rpc_id}");
+            let req_id = format!("cq_{rpc_id_key}");
             pending_questions.insert(
                 req_id.clone(),
                 PendingCodexQuestion {
-                    rpc_id,
+                    rpc_id: rpc_id.clone(),
                     question_ids: q_ids,
                 },
             );
@@ -4906,6 +5501,28 @@ async fn handle_codex_server_request(
                     request_id: req_id,
                     questions: items,
                 })
+                .await;
+        }
+        "mcpServer/elicitation/request" => {
+            let _ = shim
+                .write_stdin_line(
+                    json!({
+                        "id": rpc_id,
+                        "result": { "action": "decline", "content": null }
+                    })
+                    .to_string(),
+                )
+                .await;
+        }
+        "item/tool/call" => {
+            let _ = shim
+                .write_stdin_line(
+                    json!({
+                        "id": rpc_id,
+                        "result": { "contentItems": [], "success": false }
+                    })
+                    .to_string(),
+                )
                 .await;
         }
         _ => {
@@ -5037,7 +5654,7 @@ fn format_codex_cmd(v: &Value) -> String {
 fn map_codex_item_status(raw: Option<&str>, is_completed_notif: bool) -> ToolCallStatus {
     match raw {
         Some("completed") => ToolCallStatus::Completed,
-        Some("failed") => ToolCallStatus::Failed,
+        Some("failed" | "interrupted") => ToolCallStatus::Failed,
         Some("declined") => ToolCallStatus::Denied,
         _ if is_completed_notif => ToolCallStatus::Completed,
         _ => ToolCallStatus::Running,
@@ -9244,5 +9861,672 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn send_mock_codex_stdout(wh: &mut orbit_shim::ShimWriteHalf, seq: &mut u64, v: Value) {
+        let frame = ShimFrame::StdoutLine {
+            seq: Some(*seq),
+            line: v.to_string(),
+        };
+        *seq += 1;
+        let mut enc = serde_json::to_string(&frame).expect("enc");
+        enc.push('\n');
+        let _ = wh.write_all(enc.as_bytes()).await;
+        let _ = wh.flush().await;
+    }
+
+    async fn send_mock_codex_attach_ack(wh: &mut orbit_shim::ShimWriteHalf) {
+        let mut ack = serde_json::to_string(&ShimFrame::AttachAck {
+            latest_seq: 0,
+            earliest_buffered_seq: 0,
+            dispatched_prompts: Vec::new(),
+            prompt_tracking: false,
+            tracking_truncated: false,
+            evicted_through_seq: None,
+            write_stdin_ack_supported: false,
+            write_idempotency_supported: false,
+            shim_instance_id: None,
+            exit_ledger_path: None,
+            dispatched_control_ids: Vec::new(),
+            control_tracking: false,
+        })
+        .expect("ack");
+        ack.push('\n');
+        let _ = wh.write_all(ack.as_bytes()).await;
+        let _ = wh.flush().await;
+    }
+
+    #[tokio::test]
+    async fn codex_settles_stuck_turn_on_thread_status_idle_error_and_closed_without_turn_completed()
+     {
+        use orbit_shim::ShimListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "orbit_codex_fallback_settle_{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path)
+            .await
+            .expect("bind mock shim");
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+            send_mock_codex_attach_ack(&mut wh).await;
+
+            let mut turn_num = 0u32;
+            while let Ok(Some(raw)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin { line, .. }) =
+                    serde_json::from_str::<ShimFrame>(&raw)
+                else {
+                    continue;
+                };
+                let Ok(rpc) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+                let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({ "id": id, "result": { "capabilities": {} } }),
+                        )
+                        .await;
+                    }
+                    "thread/start" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": id,
+                                "result": { "thread": { "id": "thr_stuck_1" }, "model": "gpt-5.4" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "turn/start" => {
+                        turn_num += 1;
+                        let nat_id = format!("nat_fb_{turn_num}");
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({ "id": id, "result": { "turn": { "id": nat_id } } }),
+                        )
+                        .await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "method": "turn/started",
+                                "params": { "threadId": "thr_stuck_1", "turn": { "id": nat_id } }
+                            }),
+                        )
+                        .await;
+                        match turn_num {
+                            1 => {
+                                // An unrelated child thread going idle must NOT settle the parent!
+                                send_mock_codex_stdout(
+                                    &mut wh,
+                                    &mut seq,
+                                    json!({
+                                        "method": "thread/status/changed",
+                                        "params": {
+                                            "threadId": "thr_other_child",
+                                            "status": { "type": "idle" }
+                                        }
+                                    }),
+                                )
+                                .await;
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                // Main thread transitions to idle WITHOUT `turn/completed`.
+                                send_mock_codex_stdout(
+                                    &mut wh,
+                                    &mut seq,
+                                    json!({
+                                        "method": "thread/status/changed",
+                                        "params": {
+                                            "threadId": "thr_stuck_1",
+                                            "status": { "type": "idle" }
+                                        }
+                                    }),
+                                )
+                                .await;
+                            }
+                            2 => {
+                                // Non-retriable `error` notification WITHOUT `turn/completed`.
+                                send_mock_codex_stdout(
+                                    &mut wh,
+                                    &mut seq,
+                                    json!({
+                                        "method": "error",
+                                        "params": {
+                                            "threadId": "thr_stuck_1",
+                                            "turnId": nat_id,
+                                            "willRetry": false,
+                                            "error": { "message": "upstream fatal failure" }
+                                        }
+                                    }),
+                                )
+                                .await;
+                            }
+                            _ => {
+                                // Unexpected `thread/closed` mid-turn.
+                                send_mock_codex_stdout(
+                                    &mut wh,
+                                    &mut seq,
+                                    json!({
+                                        "method": "thread/closed",
+                                        "params": { "threadId": "thr_stuck_1" }
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect mock");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut cfg = sample_cfg(false);
+        cfg.shim_socket = sock_path.clone();
+
+        let actor = tokio::spawn(run_codex_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot timeout")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        // Turn 1: child idle ignored; main thread idle settles cleanly without `turn/completed`.
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fb_1".into(),
+                prompt: "turn 1".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send 1");
+        let started_t1 = tokio::time::Instant::now();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("t1 timeout")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+        assert!(
+            started_t1.elapsed() >= Duration::from_millis(120),
+            "child thread idle must not settle parent turn before main thread goes idle"
+        );
+
+        // Turn 2: non-retriable `error` settles to Error without `turn/completed`.
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fb_2".into(),
+                prompt: "turn 2".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send 2");
+        let err_msg = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("t2 timeout")
+                .expect("ev");
+            if let DriverEvent::StatusChanged(AgentStatus::Error { message, .. }) = ev {
+                break message;
+            }
+        };
+        assert!(err_msg.contains("upstream fatal failure"));
+
+        // Turn 3: `thread/closed` settles immediately to Error.
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fb_3".into(),
+                prompt: "turn 3".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send 3");
+        let closed_msg = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("t3 timeout")
+                .expect("ev");
+            if let DriverEvent::StatusChanged(AgentStatus::Error { message, .. }) = ev {
+                break message;
+            }
+        };
+        assert!(closed_msg.contains("closed"));
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn codex_collab_v2_subagents_settle_orphaned_placeholders_and_settle_on_turn_completed() {
+        use orbit_shim::ShimListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "orbit_codex_collab_v2_{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path)
+            .await
+            .expect("bind mock shim");
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+            send_mock_codex_attach_ack(&mut wh).await;
+
+            while let Ok(Some(raw)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin { line, .. }) =
+                    serde_json::from_str::<ShimFrame>(&raw)
+                else {
+                    continue;
+                };
+                let Ok(rpc) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+                let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({ "id": id, "result": { "capabilities": {} } }),
+                        )
+                        .await;
+                    }
+                    "thread/start" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": id,
+                                "result": { "thread": { "id": "thr_collab_1" }, "model": "gpt-5.4" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "turn/start" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({ "id": id, "result": { "turn": { "id": "nat_col_1" } } }),
+                        )
+                        .await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "method": "item/started",
+                                "params": {
+                                    "threadId": "thr_collab_1",
+                                    "item": {
+                                        "id": "call_c1",
+                                        "type": "collabAgentToolCall",
+                                        "tool": "spawnAgent",
+                                        "status": "inProgress",
+                                        "senderThreadId": "thr_collab_1",
+                                        "receiverThreadIds": [],
+                                        "agentsStates": {},
+                                        "prompt": "Audit dataset"
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": "thr_collab_1",
+                                    "item": {
+                                        "id": "call_c1",
+                                        "type": "collabAgentToolCall",
+                                        "tool": "spawnAgent",
+                                        "status": "completed",
+                                        "senderThreadId": "thr_collab_1",
+                                        "receiverThreadIds": ["thr_sub_1"],
+                                        "agentsStates": {
+                                            "thr_sub_1": {
+                                                "status": "running",
+                                                "message": "Harvesting records"
+                                            }
+                                        },
+                                        "prompt": "Audit dataset"
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": "thr_collab_1",
+                                    "turn": { "id": "nat_col_1", "status": "completed" }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect mock");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut cfg = sample_cfg(false);
+        cfg.shim_socket = sock_path.clone();
+
+        let actor = tokio::spawn(run_codex_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot timeout")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_col_1".into(),
+                prompt: "spawn sub".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send");
+
+        let mut latest_status_by_sub: HashMap<String, ProviderSubagentStatus> = HashMap::new();
+        let mut saw_sub_timeline = false;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("turn timeout")
+                .expect("ev");
+            match ev {
+                DriverEvent::ProviderSubagentUpsert(desc) => {
+                    latest_status_by_sub.insert(desc.subagent_id, desc.status);
+                }
+                DriverEvent::ProviderSubagentTimeline { subagent_id, .. }
+                    if subagent_id == "thr_sub_1" =>
+                {
+                    saw_sub_timeline = true;
+                }
+                DriverEvent::StatusChanged(AgentStatus::Idle) => break,
+                _ => {}
+            }
+        }
+
+        assert!(saw_sub_timeline, "must forward v2 agentsStates message");
+        assert_eq!(
+            latest_status_by_sub.get("call_c1"),
+            Some(&ProviderSubagentStatus::Completed),
+            "placeholder call_c1 emitted on item/started must be settled when real receiverThreadIds arrive"
+        );
+        assert_eq!(
+            latest_status_by_sub.get("thr_sub_1"),
+            Some(&ProviderSubagentStatus::Completed),
+            "running Codex collab subagent must settle on turn/completed so parent never stays stuck Working..."
+        );
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn codex_string_rpc_id_server_requests_and_server_request_resolved_never_hang() {
+        use orbit_shim::ShimListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "orbit_codex_str_rpc_{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path)
+            .await
+            .expect("bind mock shim");
+        let replies: Arc<AsyncMutex<Vec<Value>>> = Arc::new(AsyncMutex::new(Vec::new()));
+        let replies_bg = Arc::clone(&replies);
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+            send_mock_codex_attach_ack(&mut wh).await;
+
+            let mut seen_replies = 0usize;
+            while let Ok(Some(raw)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin { line, .. }) =
+                    serde_json::from_str::<ShimFrame>(&raw)
+                else {
+                    continue;
+                };
+                let Ok(rpc) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if rpc.get("method").is_none() && rpc.get("result").is_some() {
+                    replies_bg.lock().await.push(rpc);
+                    seen_replies += 1;
+                    if seen_replies >= 2 {
+                        // Send a string-ID approval request, then resolve it via `serverRequest/resolved`.
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": "req_str_3",
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": ["echo", "hi"], "cwd": "/tmp" }
+                            }),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "method": "serverRequest/resolved",
+                                "params": { "threadId": "thr_str_1", "requestId": "req_str_3" }
+                            }),
+                        )
+                        .await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "method": "turn/completed",
+                                "params": { "threadId": "thr_str_1", "turn": { "id": "nat_str_1", "status": "completed" } }
+                            }),
+                        )
+                        .await;
+                        break;
+                    }
+                    continue;
+                }
+                let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+                let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({ "id": id, "result": { "capabilities": {} } }),
+                        )
+                        .await;
+                    }
+                    "thread/start" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": id,
+                                "result": { "thread": { "id": "thr_str_1" }, "model": "gpt-5.4" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "turn/start" => {
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({ "id": id, "result": { "turn": { "id": "nat_str_1" } } }),
+                        )
+                        .await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": "req_str_1",
+                                "method": "mcpServer/elicitation/request",
+                                "params": { "serverName": "test", "message": "enter token" }
+                            }),
+                        )
+                        .await;
+                        send_mock_codex_stdout(
+                            &mut wh,
+                            &mut seq,
+                            json!({
+                                "id": "req_str_2",
+                                "method": "item/tool/call",
+                                "params": { "tool": "unknown_dynamic_tool", "arguments": {} }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect mock");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut cfg = sample_cfg(false);
+        cfg.shim_socket = sock_path.clone();
+
+        let actor = tokio::spawn(run_codex_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot timeout")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_str_1".into(),
+                prompt: "test string ids".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send");
+
+        let mut saw_awaiting_perm = false;
+        let mut saw_resumed_running = false;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("turn timeout")
+                .expect("ev");
+            match ev {
+                DriverEvent::StatusChanged(AgentStatus::AwaitingPermission {
+                    request_id, ..
+                }) if request_id == "cperm_req_str_3" => {
+                    saw_awaiting_perm = true;
+                }
+                DriverEvent::StatusChanged(AgentStatus::Running { .. }) if saw_awaiting_perm => {
+                    saw_resumed_running = true;
+                }
+                DriverEvent::StatusChanged(AgentStatus::Idle) => break,
+                _ => {}
+            }
+        }
+
+        assert!(saw_awaiting_perm, "string RPC ID approval must open gate");
+        assert!(
+            saw_resumed_running,
+            "serverRequest/resolved must clear AwaitingPermission back to Running"
+        );
+        let rep = replies.lock().await;
+        assert_eq!(rep.len(), 2);
+        assert_eq!(rep[0]["id"], json!("req_str_1"));
+        assert_eq!(
+            rep[0]["result"],
+            json!({ "action": "decline", "content": null })
+        );
+        assert_eq!(rep[1]["id"], json!("req_str_2"));
+        assert_eq!(
+            rep[1]["result"],
+            json!({ "contentItems": [], "success": false })
+        );
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

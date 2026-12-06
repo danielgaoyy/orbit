@@ -116,7 +116,7 @@ enum OrbitSettingsSearchCatalog {
             groupEn: "Preferences",
             groupZh: "偏好设置",
             groupJa: "環境設定",
-            keywords: "general preferences language locale send behavior worktree collapse about version 通用 偏好 语言 默认发送 工作区 折叠 关于 版本 一般 言語 送信 バージョン",
+            keywords: "general preferences language locale send behavior worktree step display collapse expand active thinking tool about version 通用 偏好 语言 默认发送 工作区 步骤展示 折叠 展开 仅展开当前 思考 工具 关于 版本 一般 言語 送信 ステップの表示 折りたたみ 展開 実行中のみ 思考 ツール バージョン",
             systemImage: "slider.horizontal.3"
         ),
         OrbitSettingsSearchEntry(
@@ -163,6 +163,21 @@ enum OrbitSettingsSearchCatalog {
             groupJa: "環境設定",
             keywords: "language locale i18n english chinese japanese zh-hans ja 语言 简体中文 日语 言語 日本語",
             systemImage: "globe"
+        ),
+        OrbitSettingsSearchEntry(
+            id: "pref_step_display",
+            group: .preferences,
+            destinationKind: "general",
+            focusKey: "step_display",
+            requiresHost: false,
+            titleEn: "Step display",
+            titleZh: "步骤展示方式",
+            titleJa: "ステップの表示",
+            groupEn: "Preferences",
+            groupZh: "偏好设置",
+            groupJa: "環境設定",
+            keywords: "step display thinking tool collapse expand active only always collapsed always expanded 步骤展示方式 步骤 思考 工具 始终折叠 仅展开当前 始终展开 ステップの表示 思考 ツール 常に折りたたむ 実行中のみ 常に展開",
+            systemImage: "list.bullet.indent"
         ),
         OrbitSettingsSearchEntry(
             id: "pref_appearance",
@@ -1696,27 +1711,40 @@ struct OrbitSettingsGeneralPage: View {
                 .listRowBackground(palette.elevated)
                 .listRowSeparatorTint(palette.hairline)
 
-                Toggle(isOn: Binding(
-                    get: { store.coalesceExploration },
-                    set: { nextVal in
-                        OrbitHaptics.trigger(.selection)
-                        store.setCoalesceExploration(nextVal)
-                    }
-                )) {
+                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(OrbitL10n.tr("Collapse Thinking & Tool Steps"))
+                        Text(OrbitL10n.tr("Step display"))
                             .font(OrbitTypography.subhead(.regular))
                             .foregroundStyle(palette.fgPrimary)
-                        Text(OrbitL10n.tr("Keep completed exploration folded behind compact summaries"))
+                        Text(OrbitL10n.tr("Control how thinking and tool step groups expand during runs. Earlier folded steps and item details always stay collapsed."))
                             .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgMuted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    Picker(
+                        OrbitL10n.tr("Step display"),
+                        selection: Binding(
+                            get: { store.stepDisplayMode },
+                            set: { nextMode in
+                                guard nextMode != store.stepDisplayMode else { return }
+                                OrbitHaptics.trigger(.selection)
+                                store.setStepDisplayMode(nextMode.ffiValue)
+                            }
+                        )
+                    ) {
+                        ForEach(OrbitStepDisplayMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
                 }
-                .tint(palette.direct)
                 .padding(.vertical, 10)
                 .frame(minHeight: 52)
                 .listRowInsets(rowInsets)
-                .listRowBackground(palette.elevated)
+                .listRowBackground(
+                    OrbitSettingsListFocusBackground(key: "step_display", activeFocusKey: focusKey)
+                )
                 .listRowSeparatorTint(palette.hairline)
             } header: {
                 sectionHeader(OrbitL10n.tr("Workspace & Reading"))

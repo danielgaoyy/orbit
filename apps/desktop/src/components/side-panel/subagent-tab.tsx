@@ -15,6 +15,10 @@ import {
   type PromptImagePreviewTarget,
 } from "@/components/stage/stream-stage";
 import { SidePanelTurnList } from "@/components/stage/side-turn-list";
+import {
+  DelegatedDirectiveCard,
+  buildDelegatedPromptDirectiveItem,
+} from "@/components/stage/subagents-track";
 import { useDelegationDispatches } from "@/components/stage/use-delegation-dispatches";
 import {
   createStableHostArtifactsSelector,
@@ -138,6 +142,7 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
   const isManaged = Boolean(hostId && tab.childAgentId);
   const parentHostId = tab.parentHostId ?? hostId;
   const providerId = isManaged ? null : tab.providerSubagentId;
+  const stepDisplayMode = useOrbitSelector((s) => s.stepDisplayMode);
   const coalesceExploration = useOrbitSelector((s) => s.coalesceExploration);
   const remoteHostName = useOrbitSelector((s) => {
     if (!hostId || !parentHostId || hostId === parentHostId) return null;
@@ -847,6 +852,7 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
                 hasLiveBackgroundTasks={runningBackgroundTasks.length > 0}
                 isNetworkOffline={isNetworkOffline}
                 autoFoldCompleted={coalesceExploration}
+                stepDisplayMode={stepDisplayMode}
                 hostArtifacts={stableHostArtifacts}
                 scrollRef={viewportRef}
                 stickToBottomRef={stickToBottomRef}
@@ -857,6 +863,12 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
                 sessionSubagentMatcher={subagentNameMatcher}
                 onOpenSubagent={handleOpenNestedSubagent}
                 parentMessageLabel="Sent to parent"
+                isProviderSubagent={!isManaged}
+                delegatedPromptSource={
+                  !isManaged && parentAgentId
+                    ? { agentId: parentAgentId, hostId: parentHostId ?? hostId ?? undefined }
+                    : null
+                }
                 thinkingTimings={thinkingTimingsRef.current}
                 thinkingTimingsVersion={thinkingTick}
                 getThinkingDurationMs={getThinkingDurationMs}
@@ -878,7 +890,18 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
               {t("common.syncing")}
             </div>
           ) : emptyPrompt.trim() ? (
-            <p className="selectable-text text-ink-secondary font-(family-name:--orbit-font-content) text-(length:--orbit-read-compact) leading-(--orbit-read-compact-leading) whitespace-pre-wrap break-words">{emptyPrompt}</p>
+            <DelegatedDirectiveCard
+              hostId={effectiveHostId}
+              agentId={effectiveAgentId}
+              holdViewport={holdViewport}
+              item={buildDelegatedPromptDirectiveItem({
+                messageId: `sub_prompt_${providerId ?? tab.id}`,
+                text: emptyPrompt,
+                source: parentAgentId
+                  ? { agentId: parentAgentId, hostId: parentHostId ?? hostId ?? undefined }
+                  : null,
+              })}
+            />
           ) : (
             <div className="text-muted-foreground flex flex-col items-center justify-center gap-2.5 py-20 text-center text-[13px]">
               {status === "running" && <OrbitSpinner size={16} className="text-foreground/65" />}

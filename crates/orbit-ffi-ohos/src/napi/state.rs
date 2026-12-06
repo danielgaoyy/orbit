@@ -127,4 +127,29 @@ impl OrbitHarmonyCore {
             Ok(facade.load_older_agent_timeline(&host_id, &agent_id, limit_events))
         })
     }
+
+    #[napi]
+    pub fn open_agent_timeline_async(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> AsyncTask<MobileRpcTask<bool>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.open_agent_timeline(&host_id, &agent_id);
+            Ok(true)
+        })
+    }
+
+    #[napi]
+    pub fn prewarm_agent_timeline_async(
+        &self,
+        host_id: String,
+        agent_id: String,
+        fetch_remote: bool,
+        warm_stage_cache: bool,
+    ) -> AsyncTask<MobileRpcTask<bool>> {
+        run_mobile_job(&self.facade, move |facade| {
+            Ok(facade.prewarm_agent_timeline(&host_id, &agent_id, fetch_remote, warm_stage_cache))
+        })
+    }
 }

@@ -945,6 +945,12 @@ public enum OrbitL10n {
         return NSLocalizedString(key, tableName: nil, bundle: bundle, value: key, comment: "")
     }
 
+    /// Looks up a disambiguated localization key while providing a human-readable fallback string.
+    public static func tr(_ key: String, defaultValue: String) -> String {
+        let bundle = cacheState.resolved().bundle
+        return NSLocalizedString(key, tableName: nil, bundle: bundle, value: defaultValue, comment: "")
+    }
+
     public static func fmt(_ key: String, _ args: CVarArg...) -> String {
         let resolved = cacheState.resolved()
         let format = NSLocalizedString(key, tableName: nil, bundle: resolved.bundle, value: key, comment: "")

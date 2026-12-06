@@ -139,6 +139,7 @@ import uniffi.orbit_ffi_uniffi.FfiProviderQuota
 import uniffi.orbit_ffi_uniffi.FfiPushPreferences
 import uniffi.orbit_ffi_uniffi.FfiReasoningEffort
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
+import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiUsageInsightsSnapshot
 import uniffi.orbit_ffi_uniffi.GuardianPolicyConfig
 import uniffi.orbit_ffi_uniffi.GuardianRiskLevel
@@ -400,7 +401,10 @@ internal fun SettingsGeneralSubpage(
 @Composable
 internal fun SettingsAppearanceSubpage(
     appearanceMode: OrbitAppearanceMode,
+    stepDisplayMode: FfiStepDisplayMode,
+    focusKey: String,
     onSelectAppearance: (OrbitAppearanceMode) -> Unit,
+    onSelectStepDisplayMode: (FfiStepDisplayMode) -> Unit,
     onBack: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
@@ -412,6 +416,26 @@ internal fun SettingsAppearanceSubpage(
             OrbitAppearanceMode.SYSTEM to R.string.w2_settings_appearance_system,
             OrbitAppearanceMode.LIGHT to R.string.w2_settings_appearance_light,
             OrbitAppearanceMode.DARK to R.string.w2_settings_appearance_dark,
+        )
+    }
+
+    val stepDisplayOptions = remember {
+        listOf(
+            Triple(
+                FfiStepDisplayMode.ALWAYS_COLLAPSED,
+                R.string.w2_settings_step_display_always_collapsed,
+                R.string.w2_settings_step_display_always_collapsed_desc,
+            ),
+            Triple(
+                FfiStepDisplayMode.EXPAND_ACTIVE,
+                R.string.w2_settings_step_display_expand_active,
+                R.string.w2_settings_step_display_expand_active_desc,
+            ),
+            Triple(
+                FfiStepDisplayMode.ALWAYS_EXPANDED,
+                R.string.w2_settings_step_display_always_expanded,
+                R.string.w2_settings_step_display_always_expanded_desc,
+            ),
         )
     }
 
@@ -438,56 +462,92 @@ internal fun SettingsAppearanceSubpage(
                     .widthIn(max = 740.dp)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.sm),
-                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.lg),
             ) {
-                OrbitGroupedSectionHeader(
-                    title = stringResource(R.string.w2_settings_appearance_theme_section),
-                    modifier = Modifier.semantics { heading() },
-                )
-                OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md)) {
-                        SingleChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            modes.forEachIndexed { index, (mode, labelRes) ->
-                                val selected = appearanceMode == mode
-                                SegmentedButton(
-                                    selected = selected,
+                // 1. Theme
+                Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+                    OrbitGroupedSectionHeader(
+                        title = stringResource(R.string.w2_settings_appearance_theme_section),
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    OrbitGroupedInsetCard(contentPadding = PaddingValues(OrbitSpacing.lg)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md)) {
+                            SingleChoiceSegmentedButtonRow(
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                modes.forEachIndexed { index, (mode, labelRes) ->
+                                    val selected = appearanceMode == mode
+                                    SegmentedButton(
+                                        selected = selected,
+                                        onClick = {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            onSelectAppearance(mode)
+                                        },
+                                        shape = SegmentedButtonDefaults.itemShape(
+                                            index = index,
+                                            count = modes.size,
+                                        ),
+                                        colors = SegmentedButtonDefaults.colors(
+                                            activeContainerColor = colors.primary,
+                                            activeContentColor = colors.onPrimary,
+                                            inactiveContainerColor = colors.subtleFill,
+                                            inactiveContentColor = colors.fgSecondary,
+                                            activeBorderColor = colors.hairline,
+                                            inactiveBorderColor = colors.hairline,
+                                        ),
+                                        icon = {},
+                                    ) {
+                                        Text(
+                                            text = stringResource(labelRes),
+                                            style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = stringResource(R.string.w2_settings_appearance_hint),
+                                style = typography.meta,
+                                color = colors.fgTertiary,
+                            )
+                        }
+                    }
+                }
+
+                // 2. Step display (tri-state radio card matching General settings — zero clipping in EN/zh-CN/JA)
+                Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+                    OrbitGroupedSectionHeader(
+                        title = stringResource(R.string.w2_settings_appearance_step_display_section),
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    OrbitSettingsHighlightCard(highlighted = focusKey == "step_display") {
+                        OrbitGroupedInsetCard(modifier = Modifier.selectableGroup()) {
+                            stepDisplayOptions.forEachIndexed { idx, (mode, titleRes, descRes) ->
+                                OrbitSettingsChoiceRow(
+                                    title = stringResource(titleRes),
+                                    subtitle = stringResource(descRes),
+                                    subtitleMaxLines = 3,
+                                    selected = stepDisplayMode == mode,
                                     onClick = {
                                         haptics.perform(OrbitHapticTier.SELECTION)
-                                        onSelectAppearance(mode)
+                                        onSelectStepDisplayMode(mode)
                                     },
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = index,
-                                        count = modes.size,
-                                    ),
-                                    colors = SegmentedButtonDefaults.colors(
-                                        activeContainerColor = colors.primary,
-                                        activeContentColor = colors.onPrimary,
-                                        inactiveContainerColor = colors.subtleFill,
-                                        inactiveContentColor = colors.fgSecondary,
-                                        activeBorderColor = colors.hairline,
-                                        inactiveBorderColor = colors.hairline,
-                                    ),
-                                    icon = {},
-                                ) {
-                                    Text(
-                                        text = stringResource(labelRes),
-                                        style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                )
+                                if (idx < stepDisplayOptions.lastIndex) {
+                                    OrbitSettingsCardDivider()
                                 }
                             }
                         }
-
-                        Text(
-                            text = stringResource(R.string.w2_settings_appearance_hint),
-                            style = typography.meta,
-                            color = colors.fgTertiary,
-                        )
                     }
+                    Text(
+                        text = stringResource(R.string.w2_settings_appearance_step_display_desc),
+                        style = typography.meta,
+                        color = colors.fgTertiary,
+                        modifier = Modifier.padding(horizontal = OrbitSpacing.xs),
+                    )
                 }
             }
         }

@@ -1,4 +1,4 @@
-import { TurnFoldHintDto } from '../../model/OrbitTypes';
+import { StepDisplayMode, TurnFoldHintDto } from '../../model/OrbitTypes';
 import {
   OrbitLiveSegmentModel,
   OrbitStageTurnModel,
@@ -13,6 +13,7 @@ import {
 export { STAGE_STALL_THRESHOLD_MS };
 export const STAGE_LONG_STEP_LIST_THRESHOLD: number = 12;
 export const STAGE_RECENT_VISIBLE_STEP_COUNT: number = 8;
+export const STEP_GROUP_AUTO_COLLAPSE_DELAY_MS: number = 300;
 
 export type AgentVisibilityKind = 'hidden' | 'direct_prompt_bubble' | 'inline_card';
 
@@ -192,6 +193,54 @@ export function isAgentMessageVisible(rawVisibility: string): boolean {
   return resolveAgentVisibility(rawVisibility) !== 'hidden';
 }
 
+export const DIRECTIVE_COLLAPSE_CHAR_THRESHOLD: number = 240;
+export const DIRECTIVE_COLLAPSE_LINE_THRESHOLD: number = 4;
+
+/**
+ * Canonical 4-client threshold: collapse delegated directives over 240 chars or 4 lines.
+ */
+export function isDelegatedDirectiveLong(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return (
+    trimmed.length > DIRECTIVE_COLLAPSE_CHAR_THRESHOLD ||
+    trimmed.split('\n').length > DIRECTIVE_COLLAPSE_LINE_THRESHOLD
+  );
+}
+
+/**
+ * Scheme A1 cross-client rule distinguishing delegated task directives (left-aligned recessed card)
+ * from human-authored prompts (right-aligned elevated bubble):
+ * - All prompts inside provider-native subagents are parent-delegated directives.
+ * - Legacy managed child opening prompts (`turnIndex === 0`, no attachment badges) without
+ *   `initial_prompt_source` also render as delegated directives.
+ * - Subsequent (`turnIndex > 0` or badge-bearing) prompts in managed subagents remain human bubbles.
+ */
+export function shouldRenderUserPromptAsDelegatedDirective(
+  isProviderSubagent: boolean,
+  turnIndex: number,
+  hasParentAgent: boolean,
+  badgeCount: number
+): boolean {
+  if (isProviderSubagent) {
+    return true;
+  }
+  return turnIndex === 0 && hasParentAgent && badgeCount === 0;
+}
+
+/**
+ * "Silent when normal" delivery status filter: hide routine `dispatched` / `settled` states and
+ * surface only non-normal `queued`, `dropped`, or `failed` indicators.
+ */
+export function visibleAgentMessageDeliveryStatus(rawStatus: string): string {
+  if (rawStatus === 'queued' || rawStatus === 'dropped' || rawStatus === 'failed') {
+    return rawStatus;
+  }
+  return '';
+}
+
 export function formatElapsedDurationSec(totalSec: number): string {
   const safe = Math.max(0, Math.floor(totalSec));
   if (safe < 60) {
@@ -208,13 +257,20 @@ export function formatElapsedDurationSec(totalSec: number): string {
 }
 
 /**
- * Desktop-parity step-group disclosure rule (`apps/desktop/src/components/stage/stage-step-group.tsx`):
- * Groups default to collapsed (both live and settled) unless `autoOpenForError` is true;
- * explicit user toggle (`userExpandState`: 1 = expanded, -1 = collapsed) always wins.
+ * Cross-client tri-state outer step-group disclosure rule:
+ * - Explicit user toggle (`userExpandState`: 1 = expanded, -1 = collapsed) ALWAYS wins.
+ * - `always_expanded`: outer step groups default to expanded (inner earlier-step fold & tool details stay closed).
+ * - Trailing unrecovered failures (`autoOpenForError`) remain expanded when settled.
+ * - `expand_active` (default): only the latest actively running trailing outer group expands automatically,
+ *   holding briefly (`STEP_GROUP_AUTO_COLLAPSE_DELAY_MS = 300ms`) on `active -> settled` transitions.
+ * - `always_collapsed`: collapsed unless `autoOpenForError` is true.
  */
 export function resolveStepGroupEffectiveExpanded(
   userExpandState: number,
-  autoOpenForError: boolean
+  autoOpenForError: boolean,
+  stepDisplayMode: StepDisplayMode = 'always_collapsed',
+  isAutoExpandCandidate: boolean = false,
+  holdingAutoCollapse: boolean = false
 ): boolean {
   if (userExpandState > 0) {
     return true;
@@ -222,7 +278,16 @@ export function resolveStepGroupEffectiveExpanded(
   if (userExpandState < 0) {
     return false;
   }
-  return autoOpenForError;
+  if (stepDisplayMode === 'always_expanded') {
+    return true;
+  }
+  if (autoOpenForError) {
+    return true;
+  }
+  if (stepDisplayMode === 'expand_active') {
+    return isAutoExpandCandidate || holdingAutoCollapse;
+  }
+  return false;
 }
 
 export function isThoughtOnlyStepGroup(items: OrbitTimelineItemModel[]): boolean {

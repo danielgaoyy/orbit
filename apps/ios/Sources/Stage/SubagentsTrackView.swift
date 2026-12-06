@@ -400,6 +400,55 @@ struct SubagentInspectorSheet: View {
         store.detail(forHostId: target.resolvedParentHostId)?.agents.first(where: { $0.agentId == target.parentAgentId })
     }
 
+    private var isProviderSubagent: Bool {
+        target.childAgentId == nil && target.providerSubagentId != nil
+    }
+
+    private var effectiveParentAgentId: String? {
+        if let childId = target.childAgentId {
+            if let child = managedChild {
+                let raw = child.parentAgentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return raw.isEmpty ? nil : raw
+            }
+            let fallback = target.parentAgentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !fallback.isEmpty else { return nil }
+            if fallback == childId.trimmingCharacters(in: .whitespacesAndNewlines),
+               target.resolvedParentHostId == target.hostId {
+                return nil
+            }
+            return fallback
+        }
+        let raw = target.parentAgentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }
+
+    private var effectiveParentHostId: String? {
+        if let raw = managedChild?.parentHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        let fallback = target.resolvedParentHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? nil : fallback
+    }
+
+    private var resolvedParentDisplayTitle: String? {
+        StageTurnActions.resolveDirectiveSourceTitle(
+            store: store,
+            hostId: effectiveParentHostId,
+            agentId: effectiveParentAgentId,
+            explicitTitle: nil
+        )
+    }
+
+    private var delegatedPromptContext: StageDelegatedPromptContext {
+        StageDelegatedPromptContext(
+            isProviderSubagent: isProviderSubagent,
+            parentHostId: effectiveParentHostId,
+            parentAgentId: effectiveParentAgentId,
+            parentTitle: resolvedParentDisplayTitle
+        )
+    }
+
     private var providerDescriptor: FfiProviderSubagentDescriptor? {
         guard let subId = target.providerSubagentId else { return nil }
         return store.detail(forHostId: target.resolvedParentHostId)?
@@ -965,14 +1014,35 @@ struct SubagentInspectorSheet: View {
                     Text(OrbitL10n.tr("Loading conversation…"))
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
-                } else if !providerEmptyPrompt.isEmpty {
+                } else if !OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(providerEmptyPrompt).isEmpty {
+                    let cleanFallbackPrompt = OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(providerEmptyPrompt)
+                    let emptyPromptNavTarget = StageTurnActions.resolveNavigableSourceTarget(
+                        store: store,
+                        sourceHostId: effectiveParentHostId,
+                        sourceAgentId: effectiveParentAgentId,
+                        selectedHostId: effectiveHostId,
+                        currentAgentId: effectiveAgentId
+                    )
                     ScrollView(.vertical, showsIndicators: true) {
-                        Text(providerEmptyPrompt)
-                            .orbitBodyStyle(.regular)
-                            .foregroundStyle(palette.fgSecondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(OrbitSpacing.lg)
+                        DelegatedDirectiveCardView(
+                            sourceTitle: resolvedParentDisplayTitle,
+                            text: cleanFallbackPrompt,
+                            rawText: providerEmptyPrompt,
+                            hostId: effectiveHostId,
+                            workspaceCwd: effectiveCwd,
+                            onOpenSource: emptyPromptNavTarget.map { nav in
+                                {
+                                    store.hapticLight()
+                                    dismiss()
+                                    store.selectAgent(hostId: nav.hostId, agentId: nav.agentId)
+                                }
+                            },
+                            onCopy: {
+                                store.copyPromptText(cleanFallbackPrompt)
+                            }
+                        )
+                        .padding(.horizontal, OrbitSpacing.lg)
+                        .padding(.vertical, OrbitSpacing.md)
                     }
                 } else if isForegroundRunning {
                     OrbitSpinnerRingView(color: palette.primary, size: 20)
@@ -1013,6 +1083,7 @@ struct SubagentInspectorSheet: View {
                 isHostOnline: isHostOnline,
                 allowInterrupt: target.childAgentId != nil && !isManagedArchived,
                 bottomInset: OrbitSpacing.lg,
+                delegatedPromptContext: delegatedPromptContext,
                 onQuoteIntoSteer: (target.childAgentId != nil && !isManagedArchived) ? { excerpt in
                     pendingQuoteToInsert = excerpt
                 } : nil,

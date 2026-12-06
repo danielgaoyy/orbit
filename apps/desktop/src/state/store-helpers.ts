@@ -169,6 +169,7 @@ export function buildPersistedPrefsPayload(snap: OrbitUiState): PersistedPrefs {
     notifyQuietHoursEnabled: snap.notifyQuietHoursEnabled,
     notifyQuietStartHour: snap.notifyQuietStartHour,
     notifyQuietEndHour: snap.notifyQuietEndHour,
+    stepDisplayMode: snap.stepDisplayMode,
     coalesceExploration: snap.coalesceExploration,
     worktreeBranchPrefix: snap.worktreeBranchPrefix,
     preferredEditor: snap.preferredEditor,
@@ -839,7 +840,21 @@ export function createDefaultInitialState(
       typeof initialPrefs.notifyQuietEndHour === "number"
         ? Math.min(23, Math.max(0, Math.round(initialPrefs.notifyQuietEndHour)))
         : preferenceDefaults.notifyQuietEndHour,
-    coalesceExploration: initialPrefs.coalesceExploration ?? preferenceDefaults.coalesceExploration,
+    stepDisplayMode:
+      initialPrefs.stepDisplayMode === "always_collapsed" ||
+      initialPrefs.stepDisplayMode === "expand_active" ||
+      initialPrefs.stepDisplayMode === "always_expanded"
+        ? initialPrefs.stepDisplayMode
+        : initialPrefs.coalesceExploration === false
+          ? "always_expanded"
+          : preferenceDefaults.stepDisplayMode,
+    coalesceExploration:
+      initialPrefs.stepDisplayMode === "always_expanded"
+        ? false
+        : initialPrefs.stepDisplayMode === "always_collapsed" ||
+            initialPrefs.stepDisplayMode === "expand_active"
+          ? true
+          : (initialPrefs.coalesceExploration ?? preferenceDefaults.coalesceExploration),
     worktreeBranchPrefix: initialPrefs.worktreeBranchPrefix ?? preferenceDefaults.worktreeBranchPrefix,
     preferredEditor: initialPrefs.preferredEditor ?? preferenceDefaults.preferredEditor,
     voiceInputDeviceId:

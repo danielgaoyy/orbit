@@ -3598,6 +3598,33 @@ export interface FleetSidebarView {
   pinned_conversations: SidebarConversationView[];
 }
 
+export type StepDisplayMode = "always_collapsed" | "expand_active" | "always_expanded";
+
+export function normalizeStepDisplayMode(raw: unknown): StepDisplayMode | null {
+  if (typeof raw !== "string") return null;
+  switch (raw.trim().toLowerCase()) {
+    case "always_collapsed":
+    case "alwayscollapsed":
+    case "collapsed":
+      return "always_collapsed";
+    case "expand_active":
+    case "expandactive":
+    case "active":
+    case "auto":
+      return "expand_active";
+    case "always_expanded":
+    case "alwaysexpanded":
+    case "expanded":
+      return "always_expanded";
+    default:
+      return null;
+  }
+}
+
+export function stepDisplayModeCoalesces(mode: StepDisplayMode): boolean {
+  return mode !== "always_expanded";
+}
+
 export interface ClientUiPreferencesView {
   revision: number;
   updated_at_ms: number;
@@ -3608,6 +3635,7 @@ export interface ClientUiPreferencesView {
   hidden_project_keys: string[];
   thread_manual_order: Record<string, string[]>;
   active_turn_send_behavior: "queue" | "steer";
+  step_display_mode?: StepDisplayMode;
   coalesce_exploration: boolean;
   default_session_mode: SessionMode;
   default_provider?: ProviderKind | null;
@@ -3640,6 +3668,7 @@ export interface ClientUiPreferencesPatch {
   hidden_project_keys?: Record<string, boolean>;
   thread_manual_order?: Record<string, string[]>;
   active_turn_send_behavior?: "queue" | "steer";
+  step_display_mode?: StepDisplayMode;
   coalesce_exploration?: boolean;
   default_session_mode?: string;
   default_provider?: string;

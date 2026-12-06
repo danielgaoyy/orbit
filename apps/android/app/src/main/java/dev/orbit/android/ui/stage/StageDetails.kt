@@ -81,7 +81,6 @@ import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import dev.orbit.android.ui.theme.rememberReducedMotion
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
-import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
@@ -263,19 +262,20 @@ internal fun AgentMessageBody(
     onInterruptDeliver: (() -> Unit)? = null,
     onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
     currentHostId: String? = null,
+    currentAgentId: String? = null,
+    onCopyPrompt: ((String) -> Unit)? = null,
 ) {
     if (message.visibility == FfiAgentMessageVisibility.HIDDEN) return
 
     val resolvedSourceTitle = (message.displaySourceTitle ?: message.sourceTitle)?.takeIf { it.isNotBlank() }
-    // Delegated incoming direct message -> right-aligned "From <source>" bubble (`H-12`)
-    if (message.visibility == FfiAgentMessageVisibility.DIRECT_PROMPT_BUBBLE ||
-        (message.kind == FfiAgentMessageKind.DIRECT_MESSAGE && resolvedSourceTitle != null)
-    ) {
+    // Delegated incoming direct message -> right-aligned user prompt bubble with outside top-right provenance (`Scheme B`)
+    if (isAgentMessageDelegatedBubble(message)) {
         DelegatedPromptBubbleRow(
             message = message,
             onOpenSourceAgent = onOpenSourceAgent,
             currentHostId = currentHostId,
-            onInterruptDeliver = onInterruptDeliver,
+            currentAgentId = currentAgentId,
+            onCopyPrompt = onCopyPrompt,
         )
         return
     }
@@ -311,12 +311,12 @@ internal fun AgentMessageBody(
             blocks = if (useRawBlocks) message.blocks else emptyList(),
             fallbackText = displayText,
         )
-        message.deliveryStatus?.let { status ->
+        visibleAgentMessageDeliveryStatus(message.deliveryStatus)?.let { status ->
             val label = when (status) {
                 FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued
-                FfiAgentMessageDeliveryStatus.DISPATCHED -> R.string.stage_delivery_dispatched
-                FfiAgentMessageDeliveryStatus.SETTLED -> R.string.stage_delivery_settled
                 FfiAgentMessageDeliveryStatus.DROPPED -> R.string.stage_delivery_dropped
+                FfiAgentMessageDeliveryStatus.DISPATCHED,
+                FfiAgentMessageDeliveryStatus.SETTLED -> return@let
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -328,7 +328,7 @@ internal fun AgentMessageBody(
                         .border(0.5.dp, colors.hairline, RoundedCornerShape(6.dp))
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                     style = typography.meta,
-                    color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.fgSecondary,
+                    color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.warning,
                 )
                 if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
                     TextButton(

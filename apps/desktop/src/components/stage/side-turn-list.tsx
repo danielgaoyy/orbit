@@ -22,6 +22,7 @@ import {
   setCachedTurnHeight,
   turnHasSubagentReferences,
 } from "./stage-helpers";
+import type { PromptSourceMeta } from "./stage-prompt-controls";
 import { TurnStageSection } from "./stage-turn-card";
 
 const NOOP_REWIND = () => {};
@@ -39,6 +40,7 @@ export interface SidePanelTurnListProps {
   hasLiveBackgroundTasks: boolean;
   isNetworkOffline: boolean;
   autoFoldCompleted: boolean;
+  stepDisplayMode?: "always_collapsed" | "expand_active" | "always_expanded";
   hostArtifacts: readonly ArtifactSummary[];
   scrollRef: RefObject<HTMLDivElement | null>;
   stickToBottomRef: RefObject<boolean>;
@@ -49,6 +51,8 @@ export interface SidePanelTurnListProps {
   sessionSubagentMatcher: SubagentNameMatcher | null;
   onOpenSubagent: (subagent: ResolvedSubagentItem) => void;
   parentMessageLabel?: string | null;
+  isProviderSubagent?: boolean;
+  delegatedPromptSource?: PromptSourceMeta | null;
   thinkingTimings?: Record<string, TurnTimingRecord>;
   thinkingTimingsVersion?: number;
   getThinkingDurationMs?: ThinkingDurationLookupFn;
@@ -73,6 +77,7 @@ export const SidePanelTurnList = memo(function SidePanelTurnList({
   hasLiveBackgroundTasks,
   isNetworkOffline,
   autoFoldCompleted,
+  stepDisplayMode,
   hostArtifacts,
   scrollRef,
   stickToBottomRef,
@@ -83,6 +88,8 @@ export const SidePanelTurnList = memo(function SidePanelTurnList({
   sessionSubagentMatcher,
   onOpenSubagent,
   parentMessageLabel,
+  isProviderSubagent = false,
+  delegatedPromptSource = null,
   thinkingTimings,
   thinkingTimingsVersion = 0,
   getThinkingDurationMs = NOOP_THINKING_DURATION,
@@ -327,6 +334,7 @@ export const SidePanelTurnList = memo(function SidePanelTurnList({
               hasLiveBackgroundTasks={isTurnActive && hasLiveBackgroundTasks}
               isNetworkOffline={isNetworkOffline}
               autoFoldCompleted={autoFoldCompleted}
+              stepDisplayMode={stepDisplayMode}
               hostId={hostId}
               cwd={cwd}
               agentId={agentId}
@@ -340,6 +348,8 @@ export const SidePanelTurnList = memo(function SidePanelTurnList({
               sessionSubagentMatcher={needsSubagents ? sessionSubagentMatcher : proseMatcherForTurn(turn)}
               onOpenSubagent={onOpenSubagent}
               parentMessageLabel={parentMessageLabel}
+              isProviderSubagent={isProviderSubagent}
+              delegatedPromptSource={delegatedPromptSource}
             />
           </div>
         );

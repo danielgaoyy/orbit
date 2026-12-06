@@ -398,6 +398,35 @@ public enum OrbitSidebarProjectSort: String, CaseIterable, Identifiable, Equatab
     }
 }
 
+extension OrbitStepDisplayMode {
+    public var label: String {
+        switch self {
+        case .alwaysCollapsed:
+            return OrbitL10n.tr("stepDisplay.alwaysCollapsed", defaultValue: "Collapsed")
+        case .expandActive:
+            return OrbitL10n.tr("Active only")
+        case .alwaysExpanded:
+            return OrbitL10n.tr("stepDisplay.alwaysExpanded", defaultValue: "Expanded")
+        }
+    }
+
+    public var ffiValue: FfiStepDisplayMode {
+        switch self {
+        case .alwaysCollapsed: return .alwaysCollapsed
+        case .expandActive: return .expandActive
+        case .alwaysExpanded: return .alwaysExpanded
+        }
+    }
+
+    public static func fromFfi(_ ffi: FfiStepDisplayMode) -> OrbitStepDisplayMode {
+        switch ffi {
+        case .alwaysCollapsed: return .alwaysCollapsed
+        case .expandActive: return .expandActive
+        case .alwaysExpanded: return .alwaysExpanded
+        }
+    }
+}
+
 public enum OrbitSidebarThreadFilter: String, CaseIterable, Identifiable, Equatable {
     case all
     case activeUnread
@@ -829,8 +858,26 @@ public final class OrbitIosStore: ObservableObject {
     @Published public var hostUpgradeStates: [String: HostDaemonUpgradeState] = [:]
     @Published public var dismissedVersionMismatchHosts: Set<String> = []
     @Published public private(set) var isNetworkOffline: Bool = false
+    @Published public var stepDisplayMode: OrbitStepDisplayMode = .defaultMode {
+        didSet {
+            guard oldValue != stepDisplayMode else { return }
+            let nextCoalesce = stepDisplayMode.coalescesExploration
+            if coalesceExploration != nextCoalesce {
+                coalesceExploration = nextCoalesce
+            } else {
+                refreshStageProjection()
+            }
+        }
+    }
     @Published public var coalesceExploration: Bool = true {
-        didSet { if oldValue != coalesceExploration { refreshStageProjection() } }
+        didSet {
+            guard oldValue != coalesceExploration else { return }
+            if coalesceExploration != stepDisplayMode.coalescesExploration {
+                stepDisplayMode = OrbitStepDisplayMode.fromLegacyCoalesceExploration(coalesceExploration)
+            } else {
+                refreshStageProjection()
+            }
+        }
     }
     @Published public var defaultPermissionModeRaw: String = "accept_edits"
     private var defaultPermissionModeUpdatedAtMs: Int64 = 0
@@ -1186,6 +1233,7 @@ public final class OrbitIosStore: ObservableObject {
     private static let migratedThreadPrefsDefaultsKey = "orbit.ios.migratedThreadPrefsV1"
     private static let draftUseWorktreeDefaultsKey = "orbit.ios.draftUseWorktree"
     private static let archivedSubagentsDefaultsKey = "orbit.ios.archivedSubagentKeys"
+    private static let stepDisplayModeDefaultsKey = "orbit.ios.stepDisplayMode"
     private static let coalesceExplorationDefaultsKey = "orbit.ios.coalesceExploration"
     private static let defaultPermissionModeDefaultsKey = "orbit.ios.defaultPermissionMode"
     private static let defaultPermissionModeUpdatedAtMsDefaultsKey = "orbit.ios.defaultPermissionModeUpdatedAtMs"
@@ -1218,9 +1266,16 @@ public final class OrbitIosStore: ObservableObject {
         if let savedArchived = UserDefaults.standard.stringArray(forKey: Self.archivedSubagentsDefaultsKey) {
             self.archivedSubagentKeys = Set(savedArchived)
         }
-        if UserDefaults.standard.object(forKey: Self.coalesceExplorationDefaultsKey) != nil {
-            self.coalesceExploration = UserDefaults.standard.bool(forKey: Self.coalesceExplorationDefaultsKey)
-        }
+        let savedStepDisplayRaw = UserDefaults.standard.string(forKey: Self.stepDisplayModeDefaultsKey)
+        let savedLegacyCoalesce: Bool? = UserDefaults.standard.object(forKey: Self.coalesceExplorationDefaultsKey) != nil
+            ? UserDefaults.standard.bool(forKey: Self.coalesceExplorationDefaultsKey)
+            : nil
+        let initialStepDisplayMode = OrbitStepDisplayMode.fromStorage(
+            rawMode: savedStepDisplayRaw,
+            legacyCoalesceExploration: savedLegacyCoalesce
+        )
+        self.stepDisplayMode = initialStepDisplayMode
+        self.coalesceExploration = initialStepDisplayMode.coalescesExploration
         var savedPermUpdatedAtMs = (UserDefaults.standard.object(forKey: Self.defaultPermissionModeUpdatedAtMsDefaultsKey) as? NSNumber)?.int64Value ?? 0
         if let savedPerm = UserDefaults.standard.string(forKey: Self.defaultPermissionModeDefaultsKey), !savedPerm.isEmpty {
             self.defaultPermissionModeRaw = savedPerm
@@ -1271,9 +1326,12 @@ public final class OrbitIosStore: ObservableObject {
             .flatMap(OrbitSidebarProjectSort.init(rawValue:))?.ffiValue
         let seedFilter: FfiSidebarThreadFilter? = defaults.string(forKey: Self.sidebarThreadFilterDefaultsKey)
             .flatMap(OrbitSidebarThreadFilter.init(rawValue:))?.ffiValue
-        let seedCoalesce: Bool? = defaults.object(forKey: Self.coalesceExplorationDefaultsKey) != nil
-            ? defaults.bool(forKey: Self.coalesceExplorationDefaultsKey)
-            : nil
+        let stepDisplaySeed = OrbitStepDisplayMode.initialSeedPreference(
+            rawMode: savedStepDisplayRaw,
+            legacyCoalesceExploration: savedLegacyCoalesce
+        )
+        let seedStepDisplayMode: FfiStepDisplayMode? = stepDisplaySeed.stepDisplayMode?.ffiValue
+        let seedCoalesce: Bool? = stepDisplaySeed.legacyCoalesceExploration
         let seedWorktree: Bool? = defaults.object(forKey: Self.draftUseWorktreeDefaultsKey) != nil
             ? defaults.bool(forKey: Self.draftUseWorktreeDefaultsKey)
             : nil
@@ -1288,13 +1346,15 @@ public final class OrbitIosStore: ObservableObject {
             ? Self.wireLocaleFromIosCode(defaults.string(forKey: Self.preferredLanguageDefaultsKey) ?? "")
             : nil
         let legacyUiPrefsSeed: FfiClientUiPreferencesPatch? = (
-            seedSort != nil || seedFilter != nil || seedCoalesce != nil || seedWorktree != nil
-                || seedPermRaw != nil || seedSendBehavior != nil || seedTheme != nil || seedLocale != nil
+            seedSort != nil || seedFilter != nil || seedStepDisplayMode != nil || seedCoalesce != nil
+                || seedWorktree != nil || seedPermRaw != nil || seedSendBehavior != nil
+                || seedTheme != nil || seedLocale != nil
         )
             ? FfiClientUiPreferencesPatch(
                 sidebarSortMode: seedSort,
                 sidebarFilterMode: seedFilter,
                 activeTurnSendBehavior: seedSendBehavior,
+                stepDisplayMode: seedStepDisplayMode,
                 coalesceExploration: seedCoalesce,
                 defaultSessionMode: seedPermRaw,
                 defaultUseWorktree: seedWorktree,
@@ -3853,7 +3913,7 @@ public final class OrbitIosStore: ObservableObject {
             isLatestTurnActive: running,
             agentStatusLabel: running ? card?.statusLabel : nil,
             hasLiveBackgroundTasks: running && !(agentStage?.insights.backgroundTasks.isEmpty ?? true),
-            coalesceExploration: coalesceExploration,
+            stepDisplayMode: stepDisplayMode,
             isPersonalAgentSession: selectedAgentId != nil && card?.isPersonalRouter == true
         )
     }
@@ -7137,11 +7197,25 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
-    public func setCoalesceExploration(_ enabled: Bool) {
-        coalesceExploration = enabled
-        UserDefaults.standard.set(enabled, forKey: Self.coalesceExplorationDefaultsKey)
-        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(coalesceExploration: enabled))
+    public func setStepDisplayMode(_ mode: FfiStepDisplayMode) {
+        let resolved = OrbitStepDisplayMode.fromFfi(mode)
+        stepDisplayMode = resolved
+        if coalesceExploration != resolved.coalescesExploration {
+            coalesceExploration = resolved.coalescesExploration
+        }
+        UserDefaults.standard.set(resolved.rawValue, forKey: Self.stepDisplayModeDefaultsKey)
+        UserDefaults.standard.set(resolved.coalescesExploration, forKey: Self.coalesceExplorationDefaultsKey)
+        refreshStageProjection()
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(stepDisplayMode: mode))
         hapticLight()
+    }
+
+    public func setStepDisplayMode(_ mode: OrbitStepDisplayMode) {
+        setStepDisplayMode(mode.ffiValue)
+    }
+
+    public func setCoalesceExploration(_ enabled: Bool) {
+        setStepDisplayMode(OrbitStepDisplayMode.fromLegacyCoalesceExploration(enabled).ffiValue)
     }
 
     public func setDefaultPermissionMode(_ mode: FfiSessionMode) {
@@ -9053,9 +9127,19 @@ public final class OrbitIosStore: ObservableObject {
             sidebarChanged = true
         }
 
-        if coalesceExploration != prefs.coalesceExploration {
-            coalesceExploration = prefs.coalesceExploration
-            UserDefaults.standard.set(prefs.coalesceExploration, forKey: Self.coalesceExplorationDefaultsKey)
+        let nextStepDisplayMode = OrbitStepDisplayMode.fromFfi(prefs.stepDisplayMode)
+        if stepDisplayMode != nextStepDisplayMode {
+            stepDisplayMode = nextStepDisplayMode
+        }
+        if coalesceExploration != nextStepDisplayMode.coalescesExploration {
+            coalesceExploration = nextStepDisplayMode.coalescesExploration
+        }
+        if UserDefaults.standard.string(forKey: Self.stepDisplayModeDefaultsKey) != nextStepDisplayMode.rawValue {
+            UserDefaults.standard.set(nextStepDisplayMode.rawValue, forKey: Self.stepDisplayModeDefaultsKey)
+        }
+        if UserDefaults.standard.object(forKey: Self.coalesceExplorationDefaultsKey) == nil
+            || UserDefaults.standard.bool(forKey: Self.coalesceExplorationDefaultsKey) != nextStepDisplayMode.coalescesExploration {
+            UserDefaults.standard.set(nextStepDisplayMode.coalescesExploration, forKey: Self.coalesceExplorationDefaultsKey)
         }
         if draftUseWorktree != prefs.defaultUseWorktree {
             draftUseWorktree = prefs.defaultUseWorktree

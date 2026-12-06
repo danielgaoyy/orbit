@@ -212,3 +212,18 @@ sideQuestion.promoteAction
 sideQuestion.promoteToEdit
 sideQuestion.thinkingLabel
 sideQuestion.stoppedLabel
+
+# Step display mode (tri-state Appearance preference)
+settings.stepDisplay
+settings.stepDisplayDesc
+settings.stepDisplayCollapsed
+settings.stepDisplayCollapsedDesc
+settings.stepDisplayActive
+settings.stepDisplayActiveDesc
+settings.stepDisplayExpanded
+settings.stepDisplayExpandedDesc
+
+# Delegated directive card (Scheme A1 cross-client parity)
+stage.delegatedDirective
+stage.showFullDirective
+stage.hideFullDirective

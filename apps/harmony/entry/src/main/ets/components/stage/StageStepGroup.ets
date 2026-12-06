@@ -1,5 +1,10 @@
 import { UIContext, UIUtils } from '@kit.ArkUI';
-import { TurnFoldHintDto, resolveScopedCwd, stripWorkspacePrefix } from '../../model/OrbitTypes';
+import {
+  StepDisplayMode,
+  TurnFoldHintDto,
+  resolveScopedCwd,
+  stripWorkspacePrefix
+} from '../../model/OrbitTypes';
 import { resolveEffectiveOrbitLanguage } from '../../model/OrbitDeviceBridge';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
@@ -17,6 +22,7 @@ import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls
 import { RichMarkdownView } from './RichMarkdownView';
 import { StageAgentMessageCard } from './StageAgentMessageCard';
 import {
+  STEP_GROUP_AUTO_COLLAPSE_DELAY_MS,
   StepFoldSliceResult,
   countTrailingUnrecoveredFailures,
   formatElapsedDurationSec,
@@ -29,6 +35,8 @@ import {
   STAGE_ALERT_ICON_SPEC,
   StageToolRow,
   StageToolStepGlyph,
+  TRACE_CHILD_ROW_MIN_HEIGHT_VP,
+  TRACE_HEADER_ROW_MIN_HEIGHT_VP,
   TRACE_ICON_SLOT_VP,
   ToolStepIconSpec,
   resolveToolStepIconSpec
@@ -196,11 +204,14 @@ export struct StageStepGroup {
   @Param items: OrbitTimelineItemModel[] = [];
   @Param foldHint: TurnFoldHintDto | null = null;
   @Param earlierStepsRevealed: boolean = false;
+  @Param groupKey: string = '';
   @Param disclosureMode: string = 'activity'; // 'worked' | 'activity'
+  @Param stepDisplayMode: StepDisplayMode = 'expand_active';
   @Param userExpandState: number = 0; // 0 = auto, 1 = user expanded, -1 = user collapsed
   @Param autoOpenForError: boolean = false;
   @Param showSummaryHeader: boolean = true;
   @Param isActive: boolean = false;
+  @Param isTrailingLatest: boolean = false;
   @Param workSummaryLabel: string = '';
   @Param workSummaryLiveLabel: string = '';
   @Param workSummaryIncludesFailure: boolean = false;
@@ -220,11 +231,17 @@ export struct StageStepGroup {
   @Param onHideEarlier: () => void = NOOP_HIDE_EARLIER;
 
   @Local private shimmerOpacity: number = 1.0;
+  @Local private holdingAutoCollapse: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
   private isHeaderAttached: boolean = false;
+  private isAlive: boolean = false;
   private shimmerRunning: boolean = false;
   private reuseShimmerTimerId: number = -1;
+  private autoCollapseTimerId: number = -1;
+  private lastAutoExpandGroupKey: string = '';
+  private lastAutoExpandMode: StepDisplayMode = 'expand_active';
+  private lastAutoExpandCandidate: boolean = false;
 
   private clearReuseShimmerTimer(): void {
     if (this.reuseShimmerTimerId !== -1) {
@@ -233,7 +250,41 @@ export struct StageStepGroup {
     }
   }
 
+  private clearAutoCollapseTimer(clearHold: boolean = true): void {
+    if (this.autoCollapseTimerId !== -1) {
+      clearTimeout(this.autoCollapseTimerId);
+      this.autoCollapseTimerId = -1;
+    }
+    if (clearHold && this.holdingAutoCollapse) {
+      this.holdingAutoCollapse = false;
+    }
+  }
+
+  private computeAutoExpandCandidate(): boolean {
+    return (
+      this.stepDisplayMode === 'expand_active' &&
+      this.disclosureMode !== 'worked' &&
+      this.isActive &&
+      this.isTrailingLatest &&
+      this.items.length > 0
+    );
+  }
+
+  private resetAutoCollapseTracking(): void {
+    this.clearAutoCollapseTimer(true);
+    this.lastAutoExpandGroupKey = this.groupKey;
+    this.lastAutoExpandMode = this.stepDisplayMode;
+    this.lastAutoExpandCandidate = this.computeAutoExpandCandidate();
+  }
+
+  aboutToAppear(): void {
+    this.isAlive = true;
+    this.resetAutoCollapseTracking();
+  }
+
   aboutToReuse(): void {
+    this.isAlive = true;
+    this.resetAutoCollapseTracking();
     this.clearReuseShimmerTimer();
     this.isHeaderAttached = this.showSummaryHeader && this.items.length > 0;
     if (!this.isHeaderAttached || !this.isActive || this.shellStore.reducedMotion) {
@@ -251,15 +302,59 @@ export struct StageStepGroup {
   }
 
   aboutToRecycle(): void {
+    this.isAlive = false;
+    this.clearAutoCollapseTimer(true);
     this.clearReuseShimmerTimer();
     this.isHeaderAttached = false;
     this.stopShimmerAnimation(false);
   }
 
   aboutToDisappear(): void {
+    this.isAlive = false;
+    this.clearAutoCollapseTimer(true);
     this.clearReuseShimmerTimer();
     this.isHeaderAttached = false;
     this.stopShimmerAnimation(false);
+  }
+
+  @Monitor('groupKey', 'stepDisplayMode', 'disclosureMode', 'isActive', 'isTrailingLatest', 'userExpandState', 'autoOpenForError')
+  onAutoCollapseInputsChanged(_mon: IMonitor): void {
+    const nextCandidate = this.computeAutoExpandCandidate();
+    const sameGroup = this.lastAutoExpandGroupKey === this.groupKey;
+    const stayedExpandActive =
+      this.lastAutoExpandMode === 'expand_active' && this.stepDisplayMode === 'expand_active';
+    const shouldEnterCooldown =
+      sameGroup &&
+      stayedExpandActive &&
+      this.lastAutoExpandCandidate &&
+      !nextCandidate &&
+      this.userExpandState === 0 &&
+      !this.autoOpenForError;
+
+    this.lastAutoExpandGroupKey = this.groupKey;
+    this.lastAutoExpandMode = this.stepDisplayMode;
+    this.lastAutoExpandCandidate = nextCandidate;
+
+    if (shouldEnterCooldown) {
+      this.clearAutoCollapseTimer(false);
+      this.holdingAutoCollapse = true;
+      const expectedKey = this.groupKey;
+      this.autoCollapseTimerId = setTimeout((): void => {
+        this.autoCollapseTimerId = -1;
+        if (!this.isAlive || this.groupKey !== expectedKey) {
+          return;
+        }
+        this.holdingAutoCollapse = false;
+      }, STEP_GROUP_AUTO_COLLAPSE_DELAY_MS);
+    } else if (
+      !sameGroup ||
+      !stayedExpandActive ||
+      nextCandidate ||
+      this.userExpandState !== 0 ||
+      this.autoOpenForError
+    ) {
+      this.clearAutoCollapseTimer(true);
+    }
   }
 
   @Monitor('isActive', 'shellStore.reducedMotion')
@@ -351,7 +446,19 @@ export struct StageStepGroup {
     if (!this.showSummaryHeader) {
       return true;
     }
-    return resolveStepGroupEffectiveExpanded(this.userExpandState, this.autoOpenForError);
+    const candidate =
+      this.stepDisplayMode === 'expand_active' &&
+      this.disclosureMode !== 'worked' &&
+      this.isActive &&
+      this.isTrailingLatest &&
+      this.items.length > 0;
+    return resolveStepGroupEffectiveExpanded(
+      this.userExpandState,
+      this.autoOpenForError,
+      this.stepDisplayMode,
+      candidate,
+      this.holdingAutoCollapse
+    );
   }
 
   @Computed
@@ -637,6 +744,7 @@ export struct StageStepGroup {
       )
       .fontFeature('"tnum" 1')
       .maxLines(1)
+      .wordBreak(WordBreak.BREAK_ALL)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .flexShrink(1)
       .opacity(this.isActive && !this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
@@ -684,8 +792,8 @@ export struct StageStepGroup {
                 this.renderSummaryHeaderContent()
               }
               .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+              .constraintSize({ minHeight: TRACE_HEADER_ROW_MIN_HEIGHT_VP })
+              .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
               .borderRadius(OrbitTokens.RADIUS_SM)
               .attributeModifier(this.summaryHeaderRowModifier)
               .hoverEffect(HoverEffect.Highlight)
@@ -705,8 +813,8 @@ export struct StageStepGroup {
                 this.renderSummaryHeaderContent()
               }
               .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+              .constraintSize({ minHeight: TRACE_HEADER_ROW_MIN_HEIGHT_VP })
+              .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
               .borderRadius(OrbitTokens.RADIUS_SM)
               .backgroundColor(Color.Transparent)
               .hoverEffect(HoverEffect.None)
@@ -731,13 +839,14 @@ export struct StageStepGroup {
           // on the same container (causes right-edge overflow clipping on child code boxes & icons).
           // Indent via outer `.padding({ left: 7 })` so the 1vp hairline rail centers under the 16vp icon slot.
           Column() {
-            Column({ space: OrbitTokens.SPACE_MICRO }) {
+            Column({ space: 0 }) {
               if (this.isSingleThoughtGroup && this.singleInlineThoughtText.length > 0) {
                 Text(this.singleInlineThoughtText)
                   .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                   .lineHeight(OrbitTokens.LINE_HEIGHT_META)
                   .wordBreak(WordBreak.BREAK_WORD)
                   .copyOption(CopyOptions.LocalDevice)
+                  .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
                   .width('100%')
               } else {
                 if (this.foldSlice.hiddenCount > 0 && !this.earlierStepsRevealed) {
@@ -763,8 +872,8 @@ export struct StageStepGroup {
                       .flexShrink(1)
                   }
                   .width('100%')
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                  .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+                  .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
                   .borderRadius(OrbitTokens.RADIUS_SM)
                   .attributeModifier(STEP_ROW_PRESS_BG_MOD)
                   .hoverEffect(HoverEffect.Highlight)
@@ -799,8 +908,8 @@ export struct StageStepGroup {
                       .flexShrink(1)
                   }
                   .width('100%')
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                  .constraintSize({ minHeight: TRACE_CHILD_ROW_MIN_HEIGHT_VP })
+                  .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
                   .borderRadius(OrbitTokens.RADIUS_SM)
                   .attributeModifier(STEP_ROW_PRESS_BG_MOD)
                   .hoverEffect(HoverEffect.Highlight)
@@ -840,23 +949,33 @@ export struct StageStepGroup {
                       })
                     } else if (item.itemType === 'assistant_message') {
                       if (item.blocks.length > 0 || item.rawText.trim().length > 0) {
-                        RichMarkdownView({
-                          modelBlocks: item.blocks,
-                          fallbackText: item.rawText,
-                          turnIndex: this.turnIndex,
-                          hostId: this.hostId,
-                          cwd: this.cwd,
-                          isStreaming: this.isActive && item.streaming
-                        })
+                        Column() {
+                          RichMarkdownView({
+                            modelBlocks: item.blocks,
+                            fallbackText: item.rawText,
+                            turnIndex: this.turnIndex,
+                            hostId: this.hostId,
+                            cwd: this.cwd,
+                            isStreaming: this.isActive && item.streaming
+                          })
+                        }
+                        .width('100%')
+                        .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                        .alignItems(HorizontalAlign.Start)
                       }
                     } else if (item.itemType === 'agent_message') {
-                      StageAgentMessageCard({
-                        item: item,
-                        turnIndex: this.turnIndex,
-                        hostId: this.hostId,
-                        agentId: this.agentId,
-                        cwd: this.cwd
-                      })
+                      Column() {
+                        StageAgentMessageCard({
+                          item: item,
+                          turnIndex: this.turnIndex,
+                          hostId: this.hostId,
+                          agentId: this.agentId,
+                          cwd: this.cwd
+                        })
+                      }
+                      .width('100%')
+                      .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                      .alignItems(HorizontalAlign.Start)
                     }
                   },
                   (item: OrbitTimelineItemModel): string => item.itemKey
@@ -866,7 +985,7 @@ export struct StageStepGroup {
             .width('100%')
             .padding(
               this.showSummaryHeader
-                ? { left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS }
+                ? { left: OrbitTokens.SPACE_MD, top: 0, bottom: 0 }
                 : { left: 0 }
             )
             .border(

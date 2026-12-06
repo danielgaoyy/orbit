@@ -28,7 +28,83 @@ import {
 } from "@/components/ui/trace";
 import { useI18n } from "@/lib/i18n";
 import { sharedDisclosureStateStore } from "@/lib/disclosure-state";
-import type { TimelineItemView, TurnFoldHintView, WorkSummaryResultView } from "@/lib/orbit-ipc";
+import type {
+  StepDisplayMode,
+  TimelineItemView,
+  TurnFoldHintView,
+  WorkSummaryResultView,
+} from "@/lib/orbit-ipc";
+
+export const STEP_GROUP_AUTO_COLLAPSE_DELAY_MS = 300;
+
+export function resolveEffectiveStepDisplayMode(
+  stepDisplayMode: StepDisplayMode | undefined,
+  defaultCollapsed: boolean,
+): StepDisplayMode {
+  return stepDisplayMode ?? (defaultCollapsed ? "always_collapsed" : "always_expanded");
+}
+
+export function resolveStepGroupTargetExpanded(args: {
+  stepDisplayMode?: StepDisplayMode;
+  defaultCollapsed: boolean;
+  userExpanded: boolean | null;
+  autoOpenForError: boolean;
+  isAutoExpandCandidate: boolean;
+  holdingAutoCollapse: boolean;
+}): boolean {
+  if (args.userExpanded !== null) {
+    return args.userExpanded;
+  }
+  const mode = resolveEffectiveStepDisplayMode(args.stepDisplayMode, args.defaultCollapsed);
+  if (mode === "always_expanded") {
+    return true;
+  }
+  if (args.autoOpenForError) {
+    return true;
+  }
+  if (mode === "expand_active") {
+    return args.isAutoExpandCandidate || args.holdingAutoCollapse;
+  }
+  return false;
+}
+
+export interface StepAutoCollapseHoldState {
+  readonly scopeKey: string;
+  readonly mode: StepDisplayMode;
+  readonly wasCandidate: boolean;
+  readonly holding: boolean;
+}
+
+export function advanceStepAutoCollapseHoldState(
+  prev: StepAutoCollapseHoldState,
+  nextScopeKey: string,
+  nextMode: StepDisplayMode,
+  nextCandidate: boolean,
+  userExpanded: boolean | null,
+  autoOpenForError: boolean,
+): StepAutoCollapseHoldState {
+  if (
+    prev.scopeKey === nextScopeKey &&
+    prev.mode === nextMode &&
+    prev.wasCandidate === nextCandidate
+  ) {
+    return prev;
+  }
+  const enteredCooldown =
+    prev.scopeKey === nextScopeKey &&
+    prev.mode === "expand_active" &&
+    nextMode === "expand_active" &&
+    prev.wasCandidate &&
+    !nextCandidate &&
+    userExpanded === null &&
+    !autoOpenForError;
+  return {
+    scopeKey: nextScopeKey,
+    mode: nextMode,
+    wasCandidate: nextCandidate,
+    holding: enteredCooldown,
+  };
+}
 import {
   type ResolvedSubagentItem,
   extractSubagentMessageCall,
@@ -669,6 +745,7 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   summaryCounts,
   labelIncludesFailure,
   defaultCollapsed,
+  stepDisplayMode,
   autoOpenForError,
   liveStartedAtMs,
   hostId,
@@ -695,6 +772,7 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
   summaryCounts: WorkSummaryResultView["counts"];
   labelIncludesFailure: boolean;
   defaultCollapsed: boolean;
+  stepDisplayMode?: StepDisplayMode;
   autoOpenForError: boolean;
   liveStartedAtMs: number | null;
   settledDurationMs?: number | null;
@@ -747,8 +825,58 @@ export const TurnActivityDisclosure = memo(function TurnActivityDisclosure({
     setUserExpanded((prev) => (prev === saved ? prev : saved));
   }, [canPersist, agentId, turnIndex, workOrdinal, turnAnchorSeq]);
 
-  const defaultOpen = !defaultCollapsed || autoOpenForError;
-  const isExpanded = userExpanded !== null ? userExpanded : defaultOpen;
+  const effectiveMode = resolveEffectiveStepDisplayMode(stepDisplayMode, defaultCollapsed);
+  const isAutoExpandCandidate =
+    effectiveMode === "expand_active" && isWorkActive && isTrailingLatest && items.length > 0;
+  const disclosureScopeKey = `${agentId}::${turnIndex ?? ""}::${workOrdinal ?? ""}::${turnAnchorSeq ?? ""}`;
+
+  const [holdState, setHoldState] = useState<StepAutoCollapseHoldState>(() => ({
+    scopeKey: disclosureScopeKey,
+    mode: effectiveMode,
+    wasCandidate: isAutoExpandCandidate,
+    holding: false,
+  }));
+  const nextHoldState = advanceStepAutoCollapseHoldState(
+    holdState,
+    disclosureScopeKey,
+    effectiveMode,
+    isAutoExpandCandidate,
+    userExpanded,
+    autoOpenForError,
+  );
+  if (nextHoldState !== holdState) {
+    setHoldState(nextHoldState);
+  }
+  const holdingAutoCollapse =
+    nextHoldState.holding &&
+    effectiveMode === "expand_active" &&
+    !isAutoExpandCandidate &&
+    userExpanded === null &&
+    !autoOpenForError;
+
+  useEffect(() => {
+    if (!holdingAutoCollapse) return;
+    const timerId = window.setTimeout(() => {
+      holdViewport(
+        foldBtnRef.current,
+        () => {
+          setHoldState((prev) => (prev.holding ? { ...prev, holding: false } : prev));
+        },
+        "top",
+        { intent: "collapse", followBottom: isTrailingLatest },
+      );
+    }, STEP_GROUP_AUTO_COLLAPSE_DELAY_MS);
+    return () => window.clearTimeout(timerId);
+  }, [holdingAutoCollapse, holdViewport, isTrailingLatest]);
+
+  const isExpanded = resolveStepGroupTargetExpanded({
+    stepDisplayMode: effectiveMode,
+    defaultCollapsed,
+    userExpanded,
+    autoOpenForError,
+    isAutoExpandCandidate,
+    holdingAutoCollapse,
+  });
   const [hasOpened, setHasOpened] = useState(isExpanded);
   if (isExpanded && !hasOpened) {
     setHasOpened(true);

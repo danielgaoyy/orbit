@@ -1262,6 +1262,9 @@ export struct OrbitSheetHeader {
   @Param subtitle: ResourceStr = '';
   @Param subtitleMono: boolean = false;
   @Param showClose: boolean = true;
+  @Param showLeadingContent: boolean = true;
+  @Param showTrailingActions: boolean = true;
+  @BuilderParam leadingContent?: () => void;
   @BuilderParam trailingActions?: () => void;
   @Event onClose: () => void = () => {};
 
@@ -1272,6 +1275,13 @@ export struct OrbitSheetHeader {
   build() {
     Column({ space: 0 }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
+        if (this.leadingContent !== undefined && this.showLeadingContent) {
+          Row() {
+            this.leadingContent()
+          }
+          .flexShrink(0)
+          .alignItems(VerticalAlign.Center)
+        }
         Column({ space: OrbitTokens.SPACE_MICRO }) {
           Text(this.title)
             .attributeModifier(orbitTextSheetTitle(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
@@ -1292,7 +1302,7 @@ export struct OrbitSheetHeader {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        if (this.trailingActions !== undefined) {
+        if (this.trailingActions !== undefined && this.showTrailingActions) {
           Row({ space: OrbitTokens.SPACE_SM }) {
             this.trailingActions()
           }

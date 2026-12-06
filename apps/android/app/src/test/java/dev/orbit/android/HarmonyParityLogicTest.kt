@@ -1,7 +1,11 @@
 package dev.orbit.android
 
 import dev.orbit.android.store.OrbitUiState
+import dev.orbit.android.store.parseStepDisplayModeStorage
+import dev.orbit.android.store.resolveCoalesceExplorationToggle
 import dev.orbit.android.store.resolveScopedHostCwd
+import dev.orbit.android.store.toCoalesceExploration
+import dev.orbit.android.store.toStorageSlug
 import dev.orbit.android.ui.composer.COMPOSER_LONG_PRESS_DURATION_MS
 import dev.orbit.android.ui.composer.modelSupportsFastMode
 import dev.orbit.android.ui.sheets.SettingsDestination
@@ -14,19 +18,27 @@ import dev.orbit.android.ui.shell.OrbitHeaderSubtitleKind
 import dev.orbit.android.ui.shell.OrbitHeaderTitleAction
 import dev.orbit.android.ui.shell.OrbitHeaderTitleKind
 import dev.orbit.android.ui.shell.resolveOrbitHeaderDisplayModel
+import dev.orbit.android.ui.stage.STEP_GROUP_AUTO_COLLAPSE_DELAY_MS
 import dev.orbit.android.ui.stage.StageDisplayRow
 import dev.orbit.android.ui.stage.StageLinkTargetKind
+import dev.orbit.android.ui.stage.cleanDelegatedDirectiveText
 import dev.orbit.android.ui.stage.computeOlderPrefetchThresholdRows
+import dev.orbit.android.ui.stage.computeStepGroupAutoCollapseHold
 import dev.orbit.android.ui.stage.hasProviderSubagentTurnContent
+import dev.orbit.android.ui.stage.isAgentMessageDelegatedBubble
 import dev.orbit.android.ui.stage.isHiddenWakeupLabel
 import dev.orbit.android.ui.stage.isProjectedProviderSubagentPromptOnly
+import dev.orbit.android.ui.stage.isStepGroupAutoExpandCandidate
 import dev.orbit.android.ui.stage.parseStageLinkTarget
 import dev.orbit.android.ui.stage.projectTurnsToStageRows
 import dev.orbit.android.ui.stage.resolveManagedChildSubagents
 import dev.orbit.android.ui.stage.resolveSessionSubagents
 import dev.orbit.android.ui.stage.resolveStageFileLinkPath
 import dev.orbit.android.ui.stage.resolveStepFoldSlice
+import dev.orbit.android.ui.stage.resolveStepGroupEffectiveExpanded
 import dev.orbit.android.ui.stage.sanitizedProviderFallbackPrompt
+import dev.orbit.android.ui.stage.shouldRenderUserPromptAsDelegatedDirective
+import dev.orbit.android.ui.stage.visibleAgentMessageDeliveryStatus
 import dev.orbit.android.ui.theme.OrbitSubagentAvatarRoster
 import dev.orbit.android.ui.theme.assignOrbitSubagentAvatars
 import dev.orbit.android.ui.theme.orbitSubagentAvatarForSeed
@@ -37,6 +49,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
+import uniffi.orbit_ffi_uniffi.FfiPermissionCheckpointRef
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiHostCard
 import uniffi.orbit_ffi_uniffi.FfiHostDetail
@@ -47,10 +63,12 @@ import uniffi.orbit_ffi_uniffi.FfiProviderSubagentDescriptor
 import uniffi.orbit_ffi_uniffi.FfiProviderSubagentStatus
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiStageTurn
+import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.FfiTurnLiveSegment
 import uniffi.orbit_ffi_uniffi.FfiTurnWorkCounts
+import uniffi.orbit_ffi_uniffi.FfiWorkSummaryResult
 
 class HarmonyParityLogicTest {
 
@@ -347,8 +365,17 @@ class HarmonyParityLogicTest {
             activeTurnKey = null,
             isAgentBusy = false,
         )
-        assertTrue(rows.any { it is StageDisplayRow.Prompt })
+        val promptRow = rows.filterIsInstance<StageDisplayRow.Prompt>().single()
+        assertEquals(0u, promptRow.turnIndex)
         assertTrue(rows.any { it is StageDisplayRow.MarkdownBlock })
+
+        val paginatedTurn = populatedTurn.copy(key = "turn-2", turnIndex = 2u, anchorSeq = 20uL)
+        val paginatedPromptRow = projectTurnsToStageRows(
+            turns = listOf(paginatedTurn),
+            activeTurnKey = null,
+            isAgentBusy = false,
+        ).filterIsInstance<StageDisplayRow.Prompt>().single()
+        assertEquals(2u, paginatedPromptRow.turnIndex)
     }
 
     @Test
@@ -648,5 +675,630 @@ class HarmonyParityLogicTest {
         assertEquals(OrbitHeaderTitleKind.PERSONAL_AGENT, pa.titleKind)
         assertEquals(OrbitHeaderSubtitleKind.HOSTS_COUNT, pa.subtitleKind)
         assertTrue(pa.showsOverviewButton)
+    }
+
+    @Test
+    fun stepDisplayModeResolutionDebounceAndStorageHelpersMatchCrossPlatformContract() {
+        assertEquals(300L, STEP_GROUP_AUTO_COLLAPSE_DELAY_MS)
+
+        // Default OrbitUiState values stay in sync
+        val defaultState = OrbitUiState()
+        assertEquals(FfiStepDisplayMode.EXPAND_ACTIVE, defaultState.stepDisplayMode)
+        assertTrue(defaultState.coalesceExploration)
+
+        // Storage parsing + legacy coalesce_exploration fallback
+        assertEquals(FfiStepDisplayMode.EXPAND_ACTIVE, parseStepDisplayModeStorage(null, null))
+        assertEquals(FfiStepDisplayMode.EXPAND_ACTIVE, parseStepDisplayModeStorage(null, true))
+        assertEquals(FfiStepDisplayMode.ALWAYS_EXPANDED, parseStepDisplayModeStorage(null, false))
+        assertEquals(FfiStepDisplayMode.ALWAYS_COLLAPSED, parseStepDisplayModeStorage("always_collapsed", false))
+        assertEquals(FfiStepDisplayMode.EXPAND_ACTIVE, parseStepDisplayModeStorage(" EXPAND_ACTIVE ", false))
+        assertEquals(FfiStepDisplayMode.ALWAYS_EXPANDED, parseStepDisplayModeStorage("always_expanded", true))
+        assertEquals("always_collapsed", FfiStepDisplayMode.ALWAYS_COLLAPSED.toStorageSlug())
+        assertEquals("expand_active", FfiStepDisplayMode.EXPAND_ACTIVE.toStorageSlug())
+        assertEquals("always_expanded", FfiStepDisplayMode.ALWAYS_EXPANDED.toStorageSlug())
+
+        // Derived coalesceExploration invariant & legacy setter delegation
+        assertTrue(FfiStepDisplayMode.ALWAYS_COLLAPSED.toCoalesceExploration())
+        assertTrue(FfiStepDisplayMode.EXPAND_ACTIVE.toCoalesceExploration())
+        assertFalse(FfiStepDisplayMode.ALWAYS_EXPANDED.toCoalesceExploration())
+        assertEquals(
+            FfiStepDisplayMode.ALWAYS_EXPANDED,
+            resolveCoalesceExplorationToggle(FfiStepDisplayMode.EXPAND_ACTIVE, enabled = false),
+        )
+        assertEquals(
+            FfiStepDisplayMode.ALWAYS_EXPANDED,
+            resolveCoalesceExplorationToggle(FfiStepDisplayMode.ALWAYS_COLLAPSED, enabled = false),
+        )
+        assertEquals(
+            FfiStepDisplayMode.EXPAND_ACTIVE,
+            resolveCoalesceExplorationToggle(FfiStepDisplayMode.ALWAYS_EXPANDED, enabled = true),
+        )
+        assertEquals(
+            FfiStepDisplayMode.ALWAYS_COLLAPSED,
+            resolveCoalesceExplorationToggle(FfiStepDisplayMode.ALWAYS_COLLAPSED, enabled = true),
+        )
+        assertEquals(
+            FfiStepDisplayMode.EXPAND_ACTIVE,
+            resolveCoalesceExplorationToggle(FfiStepDisplayMode.EXPAND_ACTIVE, enabled = true),
+        )
+
+        // isStepGroupAutoExpandCandidate requires EXPAND_ACTIVE + active + trailing latest
+        assertTrue(isStepGroupAutoExpandCandidate(FfiStepDisplayMode.EXPAND_ACTIVE, isActive = true, isTrailingLatest = true))
+        assertFalse(isStepGroupAutoExpandCandidate(FfiStepDisplayMode.EXPAND_ACTIVE, isActive = false, isTrailingLatest = true))
+        assertFalse(isStepGroupAutoExpandCandidate(FfiStepDisplayMode.EXPAND_ACTIVE, isActive = true, isTrailingLatest = false))
+        assertFalse(isStepGroupAutoExpandCandidate(FfiStepDisplayMode.ALWAYS_COLLAPSED, isActive = true, isTrailingLatest = true))
+        assertFalse(isStepGroupAutoExpandCandidate(FfiStepDisplayMode.ALWAYS_EXPANDED, isActive = true, isTrailingLatest = true))
+
+        // resolveStepGroupEffectiveExpanded across all 3 modes + manual overrides + errors + debounce hold
+        for (mode in FfiStepDisplayMode.entries) {
+            assertTrue(
+                resolveStepGroupEffectiveExpanded(
+                    userExpandState = 1,
+                    autoOpenForError = false,
+                    stepDisplayMode = mode,
+                    isAutoExpandCandidate = false,
+                    holdingAutoCollapse = false,
+                ),
+            )
+            assertFalse(
+                resolveStepGroupEffectiveExpanded(
+                    userExpandState = -1,
+                    autoOpenForError = true,
+                    stepDisplayMode = mode,
+                    isAutoExpandCandidate = true,
+                    holdingAutoCollapse = true,
+                ),
+            )
+        }
+        // ALWAYS_COLLAPSED
+        assertFalse(
+            resolveStepGroupEffectiveExpanded(
+                userExpandState = 0,
+                autoOpenForError = false,
+                stepDisplayMode = FfiStepDisplayMode.ALWAYS_COLLAPSED,
+                isAutoExpandCandidate = true,
+                holdingAutoCollapse = true,
+            ),
+        )
+        assertTrue(
+            resolveStepGroupEffectiveExpanded(
+                userExpandState = 0,
+                autoOpenForError = true,
+                stepDisplayMode = FfiStepDisplayMode.ALWAYS_COLLAPSED,
+            ),
+        )
+        // EXPAND_ACTIVE
+        assertFalse(
+            resolveStepGroupEffectiveExpanded(
+                userExpandState = 0,
+                autoOpenForError = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                isAutoExpandCandidate = false,
+                holdingAutoCollapse = false,
+            ),
+        )
+        assertTrue(
+            resolveStepGroupEffectiveExpanded(
+                userExpandState = 0,
+                autoOpenForError = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                isAutoExpandCandidate = true,
+                holdingAutoCollapse = false,
+            ),
+        )
+        assertTrue(
+            resolveStepGroupEffectiveExpanded(
+                userExpandState = 0,
+                autoOpenForError = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                isAutoExpandCandidate = false,
+                holdingAutoCollapse = true,
+            ),
+        )
+        assertTrue(
+            resolveStepGroupEffectiveExpanded(
+                userExpandState = 0,
+                autoOpenForError = true,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                isAutoExpandCandidate = false,
+                holdingAutoCollapse = false,
+            ),
+        )
+        // ALWAYS_EXPANDED
+        assertTrue(
+            resolveStepGroupEffectiveExpanded(
+                userExpandState = 0,
+                autoOpenForError = false,
+                stepDisplayMode = FfiStepDisplayMode.ALWAYS_EXPANDED,
+                isAutoExpandCandidate = false,
+                holdingAutoCollapse = false,
+            ),
+        )
+
+        // 300ms hold transition guard: zero flash on initial mount, synchronous hold on true -> false, instant clear on override/mode change
+        assertFalse(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = false,
+                prevMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                wasHolding = false,
+                isAutoExpandCandidate = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                userExpandState = 0,
+                autoOpenForError = false,
+            ),
+        )
+        assertTrue(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = true,
+                prevMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                wasHolding = false,
+                isAutoExpandCandidate = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                userExpandState = 0,
+                autoOpenForError = false,
+            ),
+        )
+        assertTrue(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = false,
+                prevMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                wasHolding = true,
+                isAutoExpandCandidate = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                userExpandState = 0,
+                autoOpenForError = false,
+            ),
+        )
+        // Re-activating within 300ms cancels hold immediately
+        assertFalse(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = false,
+                prevMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                wasHolding = true,
+                isAutoExpandCandidate = true,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                userExpandState = 0,
+                autoOpenForError = false,
+            ),
+        )
+        // Manual collapse or error clears hold immediately
+        assertFalse(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = true,
+                prevMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                wasHolding = true,
+                isAutoExpandCandidate = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                userExpandState = -1,
+                autoOpenForError = false,
+            ),
+        )
+        assertFalse(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = true,
+                prevMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                wasHolding = true,
+                isAutoExpandCandidate = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                userExpandState = 0,
+                autoOpenForError = true,
+            ),
+        )
+        // Switching mode in Settings clears or skips hold immediately (no 300ms delay)
+        assertFalse(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = true,
+                prevMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                wasHolding = true,
+                isAutoExpandCandidate = false,
+                stepDisplayMode = FfiStepDisplayMode.ALWAYS_COLLAPSED,
+                userExpandState = 0,
+                autoOpenForError = false,
+            ),
+        )
+        assertFalse(
+            computeStepGroupAutoCollapseHold(
+                prevCandidate = true,
+                prevMode = FfiStepDisplayMode.ALWAYS_EXPANDED,
+                wasHolding = false,
+                isAutoExpandCandidate = false,
+                stepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+                userExpandState = 0,
+                autoOpenForError = false,
+            ),
+        )
+
+        // Trilingual Settings search finds Step display under Appearance with focusKey = "step_display"
+        for (query in listOf("step display", "步骤展示方式", "ステップの表示")) {
+            val hits = searchOrbitSettings(query)
+            assertTrue(
+                "Expected step_display hit for query '$query'",
+                hits.any {
+                    it.entry.destination == SettingsDestination.APPEARANCE &&
+                        it.entry.focusKey == "step_display"
+                },
+            )
+        }
+    }
+
+    @Test
+    fun projectTurnsSetsIsTrailingLatestOnlyForLastUnfollowedStepGroupInLatestTurn() {
+        val counts = FfiTurnWorkCounts(
+            editedFileCount = 0u,
+            createdFileCount = 0u,
+            commandCount = 0u,
+            readFileCount = 0u,
+            searchCount = 0u,
+            subagentCount = 0u,
+            mcpServerCount = 0u,
+            otherToolCount = 0u,
+            thoughtCount = 2u,
+            narrationCount = 0u,
+            actionSteps = 0u,
+            totalSteps = 2u,
+            failedCount = 0u,
+            deniedCount = 0u,
+            unrecoveredFailureCount = 0u,
+            additions = 0u,
+            deletions = 0u,
+        )
+        val summary = FfiWorkSummaryResult(
+            counts = counts,
+            label = "2 steps",
+            liveLabel = "Working",
+            liveDetail = null,
+            labelIncludesFailure = false,
+        )
+        fun twoThoughts(prefix: String, baseSeq: ULong): List<FfiTimelineItem> = listOf(
+            FfiTimelineItem.AssistantThinking(
+                seq = baseSeq,
+                itemId = "$prefix-1",
+                text = "a",
+                headline = "Think 1",
+                timestampMs = null,
+            ),
+            FfiTimelineItem.AssistantThinking(
+                seq = baseSeq + 1uL,
+                itemId = "$prefix-2",
+                text = "b",
+                headline = "Think 2",
+                timestampMs = null,
+            ),
+        )
+        fun makeGroup(
+            key: String,
+            seq: ULong,
+            hasFollowingContent: Boolean = false,
+            hasRunningStep: Boolean = false,
+        ) = FfiTurnLiveSegment.StepGroup(
+            key = key,
+            firstSeq = seq,
+            items = twoThoughts(key, seq),
+            summary = summary,
+            thoughtDurationMs = null,
+            workDurationMs = null,
+            startedAtMs = null,
+            latestActivityMs = null,
+            hasFollowingContent = hasFollowingContent,
+            hasRunningStep = hasRunningStep,
+            workOrdinal = 1u,
+            foldHint = null,
+        )
+        fun makeTurn(
+            key: String,
+            turnIndex: UInt,
+            anchorSeq: ULong,
+            segments: List<FfiTurnLiveSegment>,
+            hasActiveItem: Boolean = false,
+        ) = FfiStageTurn(
+            key = key,
+            turnIndex = turnIndex,
+            anchorSeq = anchorSeq,
+            userPrompt = null,
+            agentMessage = null,
+            isCompactionCommand = false,
+            foldedSteps = emptyList(),
+            workCounts = counts,
+            workSummaryLabel = "2 steps",
+            workSummaryLiveLabel = "Working",
+            workSummaryLiveDetail = null,
+            workSummaryIncludesFailure = false,
+            thoughtDurationMs = null,
+            workDurationMs = null,
+            turnDurationMs = null,
+            terminalReply = null,
+            lastAssistantReply = null,
+            notices = emptyList(),
+            compactions = emptyList(),
+            liveSegments = segments,
+            turnDiffs = emptyList(),
+            hasError = false,
+            hasUnrecoveredError = false,
+            hasActiveItem = hasActiveItem,
+            startedAtMs = null,
+            completedAtMs = null,
+            latestActivityMs = null,
+            latestVisibleProgressMs = null,
+            hasVisibleBody = true,
+        )
+
+        // 1. Single active trailing step group in the latest turn -> isTrailingLatest = true
+        val olderTurn = makeTurn("turn-0", 0u, 1uL, listOf(makeGroup("old", 1uL)))
+        val trailingActiveTurn = makeTurn(
+            key = "turn-1",
+            turnIndex = 1u,
+            anchorSeq = 10uL,
+            segments = listOf(makeGroup("cur", 10uL, hasFollowingContent = false, hasRunningStep = true)),
+            hasActiveItem = true,
+        )
+        val trailingGroups = projectTurnsToStageRows(
+            turns = listOf(olderTurn, trailingActiveTurn),
+            activeTurnKey = "turn-1",
+            isAgentBusy = true,
+        ).filterIsInstance<StageDisplayRow.StepGroup>()
+        assertEquals(2, trailingGroups.size)
+        assertFalse(trailingGroups[0].isTrailingLatest)
+        assertFalse(trailingGroups[0].isActive)
+        assertTrue(trailingGroups[1].isTrailingLatest)
+        assertTrue(trailingGroups[1].isActive)
+
+        // 2. Followed by assistant prose -> isTrailingLatest = false
+        val reply = FfiTimelineItem.AssistantMessage(
+            seq = 15uL,
+            itemId = "reply-1",
+            text = "Here is the answer.",
+            streaming = true,
+            blocks = emptyList(),
+            timestampMs = null,
+        )
+        val withProseTurn = makeTurn(
+            key = "turn-1",
+            turnIndex = 1u,
+            anchorSeq = 10uL,
+            segments = listOf(
+                makeGroup("cur", 10uL, hasFollowingContent = false, hasRunningStep = false),
+                FfiTurnLiveSegment.AssistantMessage(key = "msg-1", item = reply),
+            ),
+            hasActiveItem = true,
+        )
+        val proseGroups = projectTurnsToStageRows(
+            turns = listOf(withProseTurn),
+            activeTurnKey = "turn-1",
+            isAgentBusy = true,
+        ).filterIsInstance<StageDisplayRow.StepGroup>()
+        assertEquals(1, proseGroups.size)
+        assertFalse(proseGroups[0].isTrailingLatest)
+
+        // 3. Followed by a second step group -> first is false, second is true
+        val twoGroupsTurn = makeTurn(
+            key = "turn-1",
+            turnIndex = 1u,
+            anchorSeq = 10uL,
+            segments = listOf(
+                makeGroup("g1", 10uL, hasFollowingContent = false, hasRunningStep = false),
+                makeGroup("g2", 20uL, hasFollowingContent = false, hasRunningStep = true),
+            ),
+            hasActiveItem = true,
+        )
+        val twoGroups = projectTurnsToStageRows(
+            turns = listOf(twoGroupsTurn),
+            activeTurnKey = "turn-1",
+            isAgentBusy = true,
+        ).filterIsInstance<StageDisplayRow.StepGroup>()
+        assertEquals(2, twoGroups.size)
+        assertFalse(twoGroups[0].isTrailingLatest)
+        assertFalse(twoGroups[0].isActive)
+        assertTrue(twoGroups[1].isTrailingLatest)
+        assertTrue(twoGroups[1].isActive)
+
+        // 4. Followed by a Notice or flagged hasFollowingContent = true -> isTrailingLatest = false
+        val notice = FfiTimelineItem.Notice(
+            seq = 25uL,
+            level = "info",
+            message = "Paused",
+            retry = null,
+            timestampMs = null,
+        )
+        val withNoticeTurn = makeTurn(
+            key = "turn-1",
+            turnIndex = 1u,
+            anchorSeq = 10uL,
+            segments = listOf(
+                makeGroup("g1", 10uL, hasFollowingContent = false, hasRunningStep = false),
+                FfiTurnLiveSegment.Notice(key = "n-1", item = notice),
+            ),
+            hasActiveItem = true,
+        )
+        val noticeGroups = projectTurnsToStageRows(
+            turns = listOf(withNoticeTurn),
+            activeTurnKey = "turn-1",
+            isAgentBusy = true,
+        ).filterIsInstance<StageDisplayRow.StepGroup>()
+        assertEquals(1, noticeGroups.size)
+        assertFalse(noticeGroups[0].isTrailingLatest)
+
+        val flaggedFollowingTurn = makeTurn(
+            key = "turn-1",
+            turnIndex = 1u,
+            anchorSeq = 10uL,
+            segments = listOf(makeGroup("g1", 10uL, hasFollowingContent = true, hasRunningStep = true)),
+            hasActiveItem = true,
+        )
+        val flaggedGroups = projectTurnsToStageRows(
+            turns = listOf(flaggedFollowingTurn),
+            activeTurnKey = "turn-1",
+            isAgentBusy = true,
+        ).filterIsInstance<StageDisplayRow.StepGroup>()
+        assertEquals(1, flaggedGroups.size)
+        assertFalse(flaggedGroups[0].isTrailingLatest)
+        assertFalse(flaggedGroups[0].isActive)
+    }
+
+    @Test
+    fun cleanDelegatedDirectiveTextUnwrapsOrbitSystemAndHidesNoise() {
+        assertEquals("", cleanDelegatedDirectiveText(""))
+        assertEquals("", cleanDelegatedDirectiveText("   \n\n  "))
+
+        val wrapped = """
+            <orbit-system version="1" kind="agent-message" source-agent-id="ag_router">
+            Investigate &lt;Trace&gt; icon &amp; alignment.
+            </orbit-system>
+        """.trimIndent()
+        assertEquals("Investigate <Trace> icon & alignment.", cleanDelegatedDirectiveText(wrapped))
+
+        val withFleetDelta = """
+            <orbit-system version="1" kind="agent-message" source-agent-id="ag_router">
+            &lt;orbit-fleet-delta rev=&quot;3&quot;&gt;
+            - worker1
+            &lt;/orbit-fleet-delta&gt;
+
+            Ship Scheme B.
+            </orbit-system>
+        """.trimIndent()
+        assertEquals("Ship Scheme B.", cleanDelegatedDirectiveText(withFleetDelta))
+
+        val pureFleetNoise = """
+            <orbit-system version="1" kind="agent-message">
+            &lt;orbit-fleet-state rev=&quot;1&quot;&gt;ok&lt;/orbit-fleet-state&gt;
+            </orbit-system>
+        """.trimIndent()
+        assertEquals("", cleanDelegatedDirectiveText(pureFleetNoise))
+
+        val notificationNoise = """
+            <orbit-system version="1" kind="agent-notification" event="finished">
+            Agent finished.
+            </orbit-system>
+        """.trimIndent()
+        assertEquals("", cleanDelegatedDirectiveText(notificationNoise))
+
+        val heartbeatNoise = """
+            <orbit-system version="1" kind="heartbeat">
+            Check timers.
+            </orbit-system>
+        """.trimIndent()
+        assertEquals("", cleanDelegatedDirectiveText(heartbeatNoise))
+
+        // Regular prose mentioning `<orbit-system>` inline must remain intact.
+        val prose = "Keep stripping `<orbit-system>` wrapper tags when unwrapping."
+        assertEquals(prose, cleanDelegatedDirectiveText(prose))
+    }
+
+    @Test
+    fun shouldRenderUserPromptAsDelegatedDirectiveFollowsSchemeB() {
+        // Provider-native subagent: every turn renders with top-right provenance
+        assertTrue(
+            shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent = true,
+                turnIndex = 0u,
+                hasBadges = false,
+                parentAgentId = "parent-1",
+            )
+        )
+        assertTrue(
+            shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent = true,
+                turnIndex = 3u,
+                hasBadges = true,
+                parentAgentId = null,
+            )
+        )
+        // Managed child subagent: only opening legacy turn 0 with no badges
+        assertTrue(
+            shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent = false,
+                turnIndex = 0u,
+                hasBadges = false,
+                parentAgentId = "parent-1",
+            )
+        )
+        assertFalse(
+            shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent = false,
+                turnIndex = 0u,
+                hasBadges = true,
+                parentAgentId = "parent-1",
+            )
+        )
+        assertFalse(
+            shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent = false,
+                turnIndex = 1u,
+                hasBadges = false,
+                parentAgentId = "parent-1",
+            )
+        )
+        assertFalse(
+            shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent = false,
+                turnIndex = 0u,
+                hasBadges = false,
+                parentAgentId = "   ",
+            )
+        )
+        // Root session: always stays plain UserPromptBubble without provenance
+        assertFalse(
+            shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent = false,
+                turnIndex = 0u,
+                hasBadges = false,
+                parentAgentId = null,
+            )
+        )
+    }
+
+    @Test
+    fun isAgentMessageDelegatedBubbleKeepsPermissionCardsInline() {
+        val base = FfiTimelineItem.AgentMessage(
+            seq = 1uL,
+            messageId = "am-1",
+            kind = FfiAgentMessageKind.DIRECT_MESSAGE,
+            sourceAgentId = "parent-1",
+            sourceHostId = "host-1",
+            sourceTitle = "Personal Agent",
+            event = null,
+            displaySourceAgentId = "parent-1",
+            displaySourceHostId = "host-1",
+            displaySourceTitle = "Personal Agent",
+            displayEvent = null,
+            text = "Please inspect.",
+            permissionContext = null,
+            deliveryStatus = FfiAgentMessageDeliveryStatus.DISPATCHED,
+            deliveryTurnId = null,
+            blockingTurnId = null,
+            queuedAtMs = null,
+            dispatchedAtMs = null,
+            settledAtMs = null,
+            visibility = FfiAgentMessageVisibility.DIRECT_PROMPT_BUBBLE,
+            cleanText = "Please inspect.",
+            blocks = emptyList(),
+            timestampMs = null,
+        )
+        assertTrue(isAgentMessageDelegatedBubble(base))
+        val inlineApproval = base.copy(
+            visibility = FfiAgentMessageVisibility.INLINE_CARD,
+            permissionContext = FfiPermissionCheckpointRef(
+                childAgentId = "child-1",
+                childHostId = "host-1",
+                permissionRequestId = "req-1",
+                title = "Run tests",
+                allowedDecisions = listOf("allow", "deny"),
+            ),
+        )
+        assertFalse(isAgentMessageDelegatedBubble(inlineApproval))
+    }
+
+    @Test
+    fun visibleAgentMessageDeliveryStatusHidesRoutineStates() {
+        assertNull(visibleAgentMessageDeliveryStatus(null))
+        assertNull(visibleAgentMessageDeliveryStatus(FfiAgentMessageDeliveryStatus.DISPATCHED))
+        assertNull(visibleAgentMessageDeliveryStatus(FfiAgentMessageDeliveryStatus.SETTLED))
+        assertEquals(
+            FfiAgentMessageDeliveryStatus.QUEUED,
+            visibleAgentMessageDeliveryStatus(FfiAgentMessageDeliveryStatus.QUEUED),
+        )
+        assertEquals(
+            FfiAgentMessageDeliveryStatus.DROPPED,
+            visibleAgentMessageDeliveryStatus(FfiAgentMessageDeliveryStatus.DROPPED),
+        )
     }
 }

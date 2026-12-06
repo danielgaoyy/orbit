@@ -364,6 +364,22 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn prewarm_provider_subagent_timeline(
+        &self,
+        host_id: String,
+        parent_agent_id: String,
+        subagent_id: String,
+        only_if_empty: bool,
+    ) -> bool {
+        self.facade.prewarm_provider_subagent_timeline(
+            host_id,
+            parent_agent_id,
+            subagent_id,
+            only_if_empty,
+        )
+    }
+
+    #[napi]
     pub fn project_order_json(&self) -> Result<String> {
         self.facade.project_order_json().map_err(Error::from_reason)
     }

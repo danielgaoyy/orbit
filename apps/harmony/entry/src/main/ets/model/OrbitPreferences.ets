@@ -8,13 +8,18 @@ import {
   OrbitSidePanelStorage
 } from './stores/OrbitSidePanelStore';
 import { OrbitShellWidthStorage } from './stores/OrbitShellStore';
-import { PushPreferencesDto } from './OrbitTypes';
+import {
+  PushPreferencesDto,
+  StepDisplayMode,
+  normalizeStepDisplayMode
+} from './OrbitTypes';
 import { orbitNormalizeThemeMode } from './OrbitWindowTheme';
 
 const PREFS_NAME: string = 'orbit_harmony_prefs';
 const KEY_THEME_MODE: string = 'orbit.harmony.v2.theme_mode';
 const KEY_APP_LANGUAGE: string = 'orbit.harmony.v2.app_language';
 const KEY_ACTIVE_TURN_SEND_BEHAVIOR: string = 'orbit.harmony.v2.active_turn_send_behavior';
+const KEY_STEP_DISPLAY_MODE: string = 'orbit.harmony.v2.step_display_mode';
 const KEY_PINNED_THREADS: string = 'orbit.harmony.v2.pinned_threads_json';
 const KEY_MIGRATED_THREAD_PREFS_V1: string = 'orbit.harmony.v2.migrated_thread_prefs';
 const KEY_DRAFT_PREFS: string = 'orbit.harmony.v2.draft_prefs';
@@ -506,6 +511,31 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
   public setActiveTurnSendBehavior(behavior: string): void {
     const normalized = behavior === 'steer' ? 'steer' : 'queue';
     this.writePrefsOnlyStringSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, normalized, 'active turn send behavior');
+  }
+
+  public getSavedStepDisplayMode(): StepDisplayMode | null {
+    if (this.prefs === null) {
+      return null;
+    }
+    try {
+      const raw = this.prefs.getSync(KEY_STEP_DISPLAY_MODE, '');
+      if (typeof raw === 'string' && raw.length > 0) {
+        return normalizeStepDisplayMode(raw);
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return null;
+  }
+
+  public getStepDisplayMode(): StepDisplayMode {
+    const saved = this.getSavedStepDisplayMode();
+    return saved !== null ? saved : 'expand_active';
+  }
+
+  public setStepDisplayMode(mode: StepDisplayMode): void {
+    const normalized = normalizeStepDisplayMode(mode) ?? 'expand_active';
+    this.writePrefsOnlyStringSync(KEY_STEP_DISPLAY_MODE, normalized, 'step display mode');
   }
 
   public getDefaultPermissionMode(): string {

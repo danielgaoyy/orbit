@@ -1,5 +1,12 @@
-import { resolveScopedCwd } from '../../model/OrbitTypes';
-import { mapAgentCardToListStatus } from '../../model/OrbitAgentDisplayModel';
+import {
+  resolveScopedCwd,
+  resolveSubagentActualHostId
+} from '../../model/OrbitTypes';
+import {
+  mapAgentCardToListStatus,
+  mapManagedSubagentCardStatus,
+  resolveAgentListStatusResource
+} from '../../model/OrbitAgentDisplayModel';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
@@ -10,6 +17,7 @@ import {
   orbitTextBody
 } from '../../theme/OrbitTokens';
 import { OrbitSheetHeader, OrbitSpinner } from '../common/OrbitCommonControls';
+import { OrbitSubagentAvatar } from '../common/OrbitSubagentAvatar';
 import { StageScopedRowsList } from '../stage/StageRowViews';
 
 /**
@@ -124,8 +132,64 @@ export struct SubagentTimelineSheet {
   }
 
   @Computed
+  get resolvedSubagentStatus(): string {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return 'idle';
+    }
+    const hostId = this.fleetStore.selectedHostId.trim();
+    const agentId = this.store.inspectedSubagentId.trim();
+    const card = (hostId.length > 0 && agentId.length > 0)
+      ? (this.store.findAgentCardOnHost(hostId, agentId) ?? this.boundSession?.agent ?? null)
+      : null;
+    return card !== null ? mapManagedSubagentCardStatus(card, true) : 'idle';
+  }
+
+  @Computed
+  get resolvedAvatarCharacterId(): string {
+    const _rev = this.store.stageStore.activeAuxRevision + this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return '';
+    }
+    const hostId = this.fleetStore.selectedHostId.trim();
+    const agentId = this.store.inspectedSubagentId.trim();
+    const activeSession = this.store.stageStore.activeSession;
+    const activeSubs = activeSession?.insights?.subagents;
+    if (agentId.length === 0 || activeSession === null || activeSubs === undefined) {
+      return '';
+    }
+    const activeHostId = activeSession.hostId.trim();
+    for (let i = 0; i < activeSubs.length; i += 1) {
+      const sub = activeSubs[i];
+      if (
+        sub.child_agent_id !== null &&
+        sub.child_agent_id.trim() === agentId &&
+        (hostId.length === 0 || resolveSubagentActualHostId(sub, activeHostId) === hostId)
+      ) {
+        return (sub.avatar_slug ?? '').trim();
+      }
+    }
+    return '';
+  }
+
+  @Computed
   get isTimelineLoading(): boolean {
     return this.isSubagentGenerating || (this.boundSession !== null && this.boundSession.revision === 0);
+  }
+
+  @Builder
+  private renderLeadingAvatar() {
+    OrbitSubagentAvatar({
+      characterId: this.resolvedAvatarCharacterId,
+      seedKey: this.store.inspectedSubagentId.trim().length > 0
+        ? this.store.inspectedSubagentId.trim()
+        : (this.store.inspectedSubagentTitle.trim().length > 0 ? this.store.inspectedSubagentTitle.trim() : 'subagent'),
+      status: this.resolvedSubagentStatus,
+      avatarSize: 28,
+      showStatusBadge: true,
+      cutoutColor: ORBIT_COLOR.canvas
+    })
+      .accessibilityDescription(resolveAgentListStatusResource(this.resolvedSubagentStatus))
   }
 
   build() {
@@ -135,6 +199,9 @@ export struct SubagentTimelineSheet {
           ? this.store.inspectedSubagentTitle
           : $r('app.string.subagent_default_role'),
         subtitle: this.store.inspectedSubagentId,
+        leadingContent: (): void => {
+          this.renderLeadingAvatar();
+        },
         onClose: (): void => {
           this.store.showSubagentSheet = false;
         }

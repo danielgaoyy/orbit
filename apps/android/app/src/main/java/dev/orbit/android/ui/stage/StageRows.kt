@@ -16,6 +16,7 @@ import uniffi.orbit_ffi_uniffi.FfiDiagramKind
 import uniffi.orbit_ffi_uniffi.FfiProviderSubagentStatus
 import uniffi.orbit_ffi_uniffi.FfiRichBlock
 import uniffi.orbit_ffi_uniffi.FfiStageTurn
+import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.FfiTurnFileDiffSummary
@@ -29,6 +30,7 @@ const val ORBIT_STAGE_PREFETCH_FALLBACK_ROWS: Int = 8
 
 const val STAGE_LONG_STEP_LIST_THRESHOLD: Int = 12
 const val STAGE_RECENT_VISIBLE_STEP_COUNT: Int = 8
+const val STEP_GROUP_AUTO_COLLAPSE_DELAY_MS: Long = 300L
 
 /**
  * Computes the ~1-screen older-history prefetch threshold in flattened stage rows from the
@@ -97,6 +99,7 @@ sealed interface StageDisplayRow {
         val prompt: FfiTimelineItem.UserPrompt,
         val anchorSeq: ULong,
         val showRewindAction: Boolean,
+        val turnIndex: UInt = 0u,
     ) : StageDisplayRow {
         override val contentType: StageRowContentType = StageRowContentType.PROMPT
     }
@@ -110,6 +113,7 @@ sealed interface StageDisplayRow {
         val items: List<FfiTimelineItem>,
         val foldHint: FfiTurnFoldHint?,
         val isActive: Boolean,
+        val isTrailingLatest: Boolean = false,
         val autoOpenForError: Boolean,
         val unrecoveredFailureCount: Int,
         val workSummaryLabel: String,
@@ -358,18 +362,73 @@ fun shouldAutoExpandToolStep(
 }
 
 /**
- * Desktop & HarmonyOS step-group disclosure rule (`StageFoldLogic.ets`):
- * Groups default to collapsed unless `autoOpenForError` is true; explicit user toggle
- * (`userExpandState`: `1` = expanded, `-1` = collapsed, `0` = untouched) always wins
- * and never auto-expands old folded steps on streaming updates.
+ * Returns whether an outer step group is eligible for automatic expansion under
+ * [FfiStepDisplayMode.EXPAND_ACTIVE]: only the latest trailing active step group.
+ */
+fun isStepGroupAutoExpandCandidate(
+    stepDisplayMode: FfiStepDisplayMode,
+    isActive: Boolean,
+    isTrailingLatest: Boolean,
+): Boolean = stepDisplayMode == FfiStepDisplayMode.EXPAND_ACTIVE && isActive && isTrailingLatest
+
+/**
+ * Computes whether an outer step group should hold its expanded state across the 300ms
+ * auto-collapse debounce window.
+ *
+ * - Initial mount of a historical/settled group (`prevCandidate == false`, `wasHolding == false`)
+ *   returns `false` immediately (`0ms`, zero flash).
+ * - Transitions `prevCandidate: true -> false` while staying in [FfiStepDisplayMode.EXPAND_ACTIVE]
+ *   with untouched `userExpandState == 0` and `!autoOpenForError` return `true` synchronously
+ *   during composition (zero 1-frame flicker).
+ * - Explicit user toggles (`userExpandState != 0`), `autoOpenForError`, re-entering active state,
+ *   or changing [stepDisplayMode] in Settings immediately clear the hold (`false`, no 300ms delay).
+ */
+fun computeStepGroupAutoCollapseHold(
+    prevCandidate: Boolean,
+    prevMode: FfiStepDisplayMode,
+    wasHolding: Boolean,
+    isAutoExpandCandidate: Boolean,
+    stepDisplayMode: FfiStepDisplayMode,
+    userExpandState: Int,
+    autoOpenForError: Boolean,
+): Boolean {
+    if (userExpandState != 0 ||
+        autoOpenForError ||
+        stepDisplayMode != FfiStepDisplayMode.EXPAND_ACTIVE ||
+        isAutoExpandCandidate
+    ) {
+        return false
+    }
+    if (prevMode != FfiStepDisplayMode.EXPAND_ACTIVE) {
+        return false
+    }
+    return prevCandidate || wasHolding
+}
+
+/**
+ * Cross-platform tri-state step-group outer disclosure rule:
+ * - Explicit user toggle (`userExpandState`: `1` = expanded, `-1` = collapsed, `0` = untouched)
+ *   always wins.
+ * - `ALWAYS_EXPANDED` opens the outer step group across all turns (inner details & earlier folded
+ *   steps remain collapsed unless expanded manually or via settled trailing failure).
+ * - `autoOpenForError` always opens settled groups with trailing unrecovered failures.
+ * - `EXPAND_ACTIVE` opens only the latest trailing active step group (plus its 300ms collapse
+ *   hold window once settled or followed by prose/another segment).
+ * - `ALWAYS_COLLAPSED` keeps step groups collapsed unless a step failed.
  */
 fun resolveStepGroupEffectiveExpanded(
     userExpandState: Int,
     autoOpenForError: Boolean,
+    stepDisplayMode: FfiStepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+    isAutoExpandCandidate: Boolean = false,
+    holdingAutoCollapse: Boolean = false,
 ): Boolean = when {
     userExpandState > 0 -> true
     userExpandState < 0 -> false
-    else -> autoOpenForError
+    stepDisplayMode == FfiStepDisplayMode.ALWAYS_EXPANDED -> true
+    autoOpenForError -> true
+    stepDisplayMode == FfiStepDisplayMode.EXPAND_ACTIVE -> isAutoExpandCandidate || holdingAutoCollapse
+    else -> false
 }
 
 fun isThoughtOnlyStepGroup(items: List<FfiTimelineItem>): Boolean =
@@ -495,10 +554,11 @@ fun resolveTurnForkUpToSeq(turn: FfiStageTurn): ULong? {
     return maxSeq.takeIf { it > 0uL }
 }
 
-private fun isAgentMessageDelegatedBubble(msg: FfiTimelineItem.AgentMessage): Boolean =
+internal fun isAgentMessageDelegatedBubble(msg: FfiTimelineItem.AgentMessage): Boolean =
     msg.visibility == FfiAgentMessageVisibility.DIRECT_PROMPT_BUBBLE ||
         (msg.visibility != FfiAgentMessageVisibility.HIDDEN &&
             msg.kind == FfiAgentMessageKind.DIRECT_MESSAGE &&
+            msg.permissionContext == null &&
             !(msg.displaySourceTitle ?: msg.sourceTitle).isNullOrBlank())
 
 fun hasVisibleTurnBody(turn: FfiStageTurn): Boolean {
@@ -856,6 +916,7 @@ private fun appendStepOrThinkingRow(
     disclosureMode: StepDisclosureMode,
     foldHint: FfiTurnFoldHint?,
     isActive: Boolean,
+    isTrailingLatest: Boolean,
     autoOpenForError: Boolean,
     unrecoveredFailureCount: Int,
     workSummaryLabel: String,
@@ -895,6 +956,7 @@ private fun appendStepOrThinkingRow(
             items = items,
             foldHint = foldHint,
             isActive = isActive,
+            isTrailingLatest = isTrailingLatest,
             autoOpenForError = autoOpenForError,
             unrecoveredFailureCount = unrecoveredFailureCount,
             workSummaryLabel = workSummaryLabel,
@@ -956,6 +1018,7 @@ private fun appendSingleTurnRows(
                 prompt = userPrompt,
                 anchorSeq = if (userPrompt.seq > 0uL) userPrompt.seq else turn.anchorSeq,
                 showRewindAction = !isAgentBusy && (userPrompt.seq > 0uL || turn.anchorSeq > 0uL),
+                turnIndex = turn.turnIndex,
             ),
             isPrompt = true,
         )
@@ -995,6 +1058,7 @@ private fun appendSingleTurnRows(
                 disclosureMode = StepDisclosureMode.WORKED,
                 foldHint = turn.foldHint,
                 isActive = false,
+                isTrailingLatest = false,
                 autoOpenForError = turn.hasUnrecoveredError && failCount > 0,
                 unrecoveredFailureCount = failCount,
                 workSummaryLabel = turn.workSummaryLabel,
@@ -1028,6 +1092,9 @@ private fun appendSingleTurnRows(
                 when (seg) {
                     is FfiTurnLiveSegment.StepGroup -> {
                         val active = isSegmentGroupActive(visibleSegs, seg, segIdx, isTurnActive)
+                        val trailingLatest = isLastTurn &&
+                            segIdx == visibleSegs.lastIndex &&
+                            !seg.hasFollowingContent
                         val failCount = if (seg.summary.counts.unrecoveredFailureCount > 0u) {
                             seg.summary.counts.unrecoveredFailureCount.toInt()
                         } else {
@@ -1040,6 +1107,7 @@ private fun appendSingleTurnRows(
                             disclosureMode = StepDisclosureMode.ACTIVITY,
                             foldHint = seg.foldHint ?: if (segIdx == visibleSegs.lastIndex) turn.foldHint else null,
                             isActive = active,
+                            isTrailingLatest = trailingLatest,
                             autoOpenForError = !active && !seg.hasFollowingContent && failCount > 0,
                             unrecoveredFailureCount = failCount,
                             workSummaryLabel = seg.summary.label.ifBlank { turn.workSummaryLabel },
@@ -1150,6 +1218,11 @@ private fun appendSingleTurnRows(
         // Legacy fallback body when displaySegments & liveSegments are absent
         if (turn.foldedSteps.isNotEmpty()) {
             val failCount = countTrailingUnrecoveredFailures(turn.foldedSteps)
+            val hasFollowingLegacyContent = turn.compactions.isNotEmpty() ||
+                ((turn.terminalReply as? FfiTimelineItem.AssistantMessage)?.let {
+                    it.text.isNotBlank() || it.blocks.isNotEmpty()
+                } == true) ||
+                turn.notices.any { it is FfiTimelineItem.Notice }
             val beforeSteps = out.size
             appendStepOrThinkingRow(
                 out = out,
@@ -1161,6 +1234,7 @@ private fun appendSingleTurnRows(
                 },
                 foldHint = turn.foldHint,
                 isActive = false,
+                isTrailingLatest = isLastTurn && !hasFollowingLegacyContent,
                 autoOpenForError = turn.hasUnrecoveredError && failCount > 0,
                 unrecoveredFailureCount = failCount,
                 workSummaryLabel = turn.workSummaryLabel,
@@ -1398,6 +1472,31 @@ data class ResolvedSessionSubagent(
     val avatarSlug: String?,
     val isAwaitingPermission: Boolean,
 )
+
+/**
+ * Resolves a parent agent card and its owning host across `preferredHostId`,
+ * `ui.hostDetailsByHostId`, and `ui.hostDetail` (cross-host safe).
+ */
+internal fun resolveParentAgentCard(
+    ui: OrbitUiState,
+    parentHostId: String?,
+    parentAgentId: String?,
+): Pair<String?, FfiAgentCard?> {
+    val cleanAgentId = parentAgentId?.trim()?.takeIf { it.isNotEmpty() } ?: return null to null
+    val preferredHostId = parentHostId?.trim()?.takeIf { it.isNotEmpty() }
+    if (preferredHostId != null) {
+        val preferred = ui.detailForHost(preferredHostId)?.agents
+            ?.firstOrNull { it.agentId == cleanAgentId }
+        if (preferred != null) return preferredHostId to preferred
+    }
+    for ((hId, detail) in ui.hostDetailsByHostId) {
+        val found = detail.agents.firstOrNull { it.agentId == cleanAgentId }
+        if (found != null) return hId to found
+    }
+    val selectedMatch = ui.hostDetail?.agents?.firstOrNull { it.agentId == cleanAgentId }
+    if (selectedMatch != null) return (ui.selectedHostId ?: preferredHostId) to selectedMatch
+    return preferredHostId to null
+}
 
 /**
  * Collects all non-archived managed child subagents for `(parentHostId, parentAgentId)` across

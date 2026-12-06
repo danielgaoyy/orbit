@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { LengthMetrics, UIContext } from '@kit.ArkUI';
+import { LengthMetrics, MeasureOptions, UIContext } from '@kit.ArkUI';
 import {
   HighlightedLineDto,
   HighlightedTokenDto,
@@ -32,7 +32,6 @@ import {
   handleOrbitHorizontalWillScroll
 } from '../shell/DrawerGestureLogic';
 import { DiagramBlockView } from './DiagramBlockView';
-import { buildTableLightboxHtml } from './OrbitLightboxHtml';
 import {
   InlineDefaultColorKind,
   buildOrGetCodeStyledString,
@@ -47,9 +46,41 @@ const UNKEYED_CODE_CACHE_MAX_CHARS: number = 65536;
 const CODE_COLLAPSE_THRESHOLD_LINES: number = 30;
 const CODE_COLLAPSED_VISIBLE_LINES: number = 24;
 const MAX_DISPLAY_CODE_LINE_CHARS: number = 4096;
-const TABLE_MIN_COL_WIDTH_VP: number = 60;
-const TABLE_MAX_COL_WIDTH_VP: number = 264;
+const TABLE_CELL_HPAD_VP: number = 10;
+const TABLE_CELL_CHROME_VP: number = TABLE_CELL_HPAD_VP * 2 + 4;
+const TABLE_MIN_COL_WIDTH_VP: number = 44;
+const TABLE_SCROLL_MAX_COL_WIDTH_VP: number = 220;
+const TABLE_SHORT_COL_THRESHOLD_VP: number = 104;
+const TABLE_MAX_MEASURE_CHARS: number = 240;
+const TABLE_MAX_SCALED_MEASURE_VP: number = 1200;
 const TABLE_FALLBACK_VIEWPORT_WIDTH_VP: number = 390;
+const TABLE_METRICS_FALLBACK_CACHE_CAP: number = 128;
+const tableMetricsFallbackCache: Map<string, number[]> = new Map<string, number[]>();
+
+export interface TableColumnMetrics {
+  minVp: number;
+  prefVp: number;
+  maxVp: number;
+}
+
+interface TableCellCandidate {
+  text: string;
+  units: number;
+  capsuleCount: number;
+  predominantlyMono: boolean;
+  hasBold: boolean;
+}
+
+interface TableRowScore {
+  score: number;
+  rowIndex: number;
+}
+
+interface TableRemainderEntry {
+  colIndex: number;
+  frac: number;
+  tieWeight: number;
+}
 let latestStageHostContext: common.Context | undefined = undefined;
 
 function recordStageHostContext(uiContext: UIContext): void {
@@ -124,7 +155,42 @@ function resolveHeadingFontWeight(level: number): FontWeight {
   return FontWeight.Normal;
 }
 
-function estimateDisplayUnits(text: string): number {
+function isNarrowAsciiCode(code: number): boolean {
+  return (
+    code === 0x20 || // ' '
+    code === 0x21 || // '!'
+    code === 0x27 || // '\''
+    code === 0x28 || // '('
+    code === 0x29 || // ')'
+    code === 0x2C || // ','
+    code === 0x2E || // '.'
+    code === 0x2F || // '/'
+    code === 0x31 || // '1'
+    code === 0x3A || // ':'
+    code === 0x3B || // ';'
+    code === 0x49 || // 'I'
+    code === 0x5B || // '['
+    code === 0x5D || // ']'
+    code === 0x60 || // '`'
+    code === 0x69 || // 'i'
+    code === 0x6C || // 'l'
+    code === 0x7C    // '|'
+  );
+}
+
+function isWideAsciiCode(code: number): boolean {
+  return (
+    code === 0x25 || // '%'
+    code === 0x26 || // '&'
+    code === 0x40 || // '@'
+    code === 0x4D || // 'M'
+    code === 0x57 || // 'W'
+    code === 0x6D || // 'm'
+    code === 0x77    // 'w'
+  );
+}
+
+function estimateSingleLineDisplayUnits(text: string): number {
   let units: number = 0;
   for (let i = 0; i < text.length; i++) {
     const code: number = text.charCodeAt(i);
@@ -141,18 +207,537 @@ function estimateDisplayUnits(text: string): number {
     if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
       const next: number = text.charCodeAt(i + 1);
       if (next >= 0xDC00 && next <= 0xDFFF) {
-        units += 1.8;
+        units += 1.85;
         i += 1;
         continue;
       }
     }
     if ((code >= 0x2600 && code <= 0x27BF) || code >= 0x2E80) {
-      units += 1.7;
+      units += 1.68;
+    } else if (isNarrowAsciiCode(code)) {
+      units += 0.55;
+    } else if (isWideAsciiCode(code)) {
+      units += 1.15;
     } else {
-      units += 1.0;
+      units += 0.9;
     }
   }
   return units;
+}
+
+function longestLineOf(text: string): string {
+  if (text.indexOf('\n') < 0 && text.indexOf('\r') < 0) {
+    return text;
+  }
+  const lines: string[] = text.split(/\r\n|\r|\n/);
+  let bestLine: string = '';
+  let bestUnits: number = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const lineUnits: number = estimateSingleLineDisplayUnits(lines[i]);
+    if (lineUnits > bestUnits) {
+      bestUnits = lineUnits;
+      bestLine = lines[i];
+    }
+  }
+  return bestLine;
+}
+
+function estimateDisplayUnits(text: string): number {
+  if (text.length === 0) {
+    return 0;
+  }
+  return estimateSingleLineDisplayUnits(longestLineOf(text));
+}
+
+function buildBodyCellCandidate(rawText: string, spans: InlineSpanDto[]): TableCellCandidate {
+  if (spans.length === 0) {
+    const line: string = longestLineOf(rawText).trim();
+    return {
+      text: line,
+      units: estimateSingleLineDisplayUnits(line),
+      capsuleCount: 0,
+      predominantlyMono: false,
+      hasBold: false
+    };
+  }
+  let capsuleCount: number = 0;
+  let monoChars: number = 0;
+  let totalChars: number = 0;
+  let hasBold: boolean = false;
+  let hasMath: boolean = false;
+  for (let i = 0; i < spans.length; i++) {
+    const sp: InlineSpanDto = spans[i];
+    const isMath: boolean = isInlineMathDto(sp);
+    if (isMath) {
+      hasMath = true;
+      capsuleCount += 1;
+      const pieceLen: number = sp.math_complex === true
+        ? resolveInlineMathCapsulePiece().length
+        : resolveInlineMathDtoDisplayText(sp).length;
+      monoChars += pieceLen;
+      totalChars += pieceLen;
+    } else {
+      const len: number = sp.text.length;
+      totalChars += len;
+      if (sp.inline_code) {
+        capsuleCount += 1;
+        monoChars += len;
+      }
+    }
+    if (sp.bold) {
+      hasBold = true;
+    }
+  }
+  let displayText: string = rawText;
+  if (hasMath || rawText.length === 0) {
+    let joined: string = '';
+    for (let i = 0; i < spans.length; i++) {
+      const sp: InlineSpanDto = spans[i];
+      if (isInlineMathDto(sp)) {
+        joined += sp.math_complex === true
+          ? resolveInlineMathCapsulePiece()
+          : resolveInlineMathDtoDisplayText(sp);
+      } else {
+        joined += sp.text;
+      }
+    }
+    displayText = joined;
+  }
+  const line: string = longestLineOf(displayText).trim();
+  return {
+    text: line,
+    units: estimateSingleLineDisplayUnits(line),
+    capsuleCount: capsuleCount,
+    predominantlyMono: totalChars > 0 && monoChars * 2 >= totalChars,
+    hasBold: hasBold
+  };
+}
+
+function scoreBodyCellForRanking(rawText: string, spans: InlineSpanDto[]): number {
+  if (spans.length === 0) {
+    const trimmed: string = rawText.trim();
+    return trimmed.length === 0 ? 0 : estimateDisplayUnits(trimmed);
+  }
+  const cand: TableCellCandidate = buildBodyCellCandidate(rawText, spans);
+  if (cand.text.length === 0) {
+    return 0;
+  }
+  const monoFactor: number = cand.predominantlyMono ? 1.08 : 1.0;
+  return cand.units * monoFactor + cand.capsuleCount * 0.5;
+}
+
+function buildHeaderCellCandidate(rawText: string, spans: OrbitInlineSpanModel[]): TableCellCandidate {
+  if (spans.length === 0) {
+    const line: string = longestLineOf(rawText).trim();
+    return {
+      text: line,
+      units: estimateSingleLineDisplayUnits(line),
+      capsuleCount: 0,
+      predominantlyMono: false,
+      hasBold: true
+    };
+  }
+  let capsuleCount: number = 0;
+  let monoChars: number = 0;
+  let totalChars: number = 0;
+  let hasMath: boolean = false;
+  for (let i = 0; i < spans.length; i++) {
+    const sp: OrbitInlineSpanModel = spans[i];
+    if (isInlineMathModel(sp)) {
+      hasMath = true;
+      capsuleCount += 1;
+      const pieceLen: number = sp.mathComplex
+        ? resolveInlineMathModelCapsuleText(sp).length
+        : resolveInlineMathModelDisplayText(sp).length;
+      monoChars += pieceLen;
+      totalChars += pieceLen;
+    } else {
+      const len: number = sp.text.length;
+      totalChars += len;
+      if (sp.inlineCode) {
+        capsuleCount += 1;
+        monoChars += len;
+      }
+    }
+  }
+  let displayText: string = rawText;
+  if (hasMath || rawText.length === 0) {
+    let joined: string = '';
+    for (let i = 0; i < spans.length; i++) {
+      const sp: OrbitInlineSpanModel = spans[i];
+      if (isInlineMathModel(sp)) {
+        joined += sp.mathComplex
+          ? resolveInlineMathModelCapsuleText(sp)
+          : resolveInlineMathModelDisplayText(sp);
+      } else {
+        joined += sp.text;
+      }
+    }
+    displayText = joined;
+  }
+  const line: string = longestLineOf(displayText).trim();
+  return {
+    text: line,
+    units: estimateSingleLineDisplayUnits(line),
+    capsuleCount: capsuleCount,
+    predominantlyMono: totalChars > 0 && monoChars * 2 >= totalChars,
+    hasBold: true
+  };
+}
+
+function measureTableCellContentVp(
+  uiCtx: UIContext | null,
+  cand: TableCellCandidate,
+  clampedScale: number,
+  isHeader: boolean
+): number {
+  const text: string = cand.text;
+  if (text.length === 0) {
+    return 0;
+  }
+  const capsuleCushionVp: number = cand.capsuleCount * 4.0 * clampedScale;
+  const weight: FontWeight = (isHeader || cand.hasBold)
+    ? FontWeight.Bold
+    : (cand.predominantlyMono ? FontWeight.Medium : FontWeight.Normal);
+  if (uiCtx !== null) {
+    try {
+      const truncated: boolean = text.length > TABLE_MAX_MEASURE_CHARS;
+      const sample: string = truncated ? text.slice(0, TABLE_MAX_MEASURE_CHARS) : text;
+      const opts: MeasureOptions = {
+        textContent: sample,
+        fontSize: `${OrbitTokens.FONT_META * clampedScale}vp`,
+        fontWeight: weight,
+        maxLines: 1
+      };
+      if (cand.predominantlyMono) {
+        opts.fontFamily = OrbitTokens.FAMILY_MONO;
+      }
+      const measuredW: Length | undefined = uiCtx.getMeasureUtils().measureTextSize(opts).width;
+      if (typeof measuredW === 'number' && Number.isFinite(measuredW) && measuredW >= 0) {
+        let widthVp: number = uiCtx.px2vp(measuredW);
+        if (Number.isFinite(widthVp) && widthVp >= 0) {
+          if (truncated) {
+            widthVp = Math.min(
+              TABLE_MAX_SCALED_MEASURE_VP,
+              widthVp * (text.length / TABLE_MAX_MEASURE_CHARS)
+            );
+          }
+          const monoMixFactor: number = (!cand.predominantlyMono && cand.capsuleCount > 0) ? 1.04 : 1.0;
+          return Math.ceil(widthVp * monoMixFactor + capsuleCushionVp);
+        }
+      }
+    } catch (_err) {
+      // Fall through to character-unit fallback when UIContext is detached.
+    }
+  }
+  const monoFactor: number = cand.predominantlyMono ? 1.08 : 1.0;
+  const weightFactor: number = isHeader ? 1.06 : (cand.hasBold ? 1.04 : 1.0);
+  const estVp: number = cand.units * 7.2 * clampedScale * monoFactor * weightFactor + capsuleCushionVp;
+  return Math.ceil(Math.min(TABLE_MAX_SCALED_MEASURE_VP, estVp));
+}
+
+function distributeIntegerRemainder(
+  intWidths: number[],
+  floatWidths: number[],
+  tieWeights: number[],
+  indices: number[],
+  targetSum: number
+): void {
+  let currentSum: number = 0;
+  for (let i = 0; i < intWidths.length; i++) {
+    currentSum += intWidths[i];
+  }
+  let leftover: number = targetSum - currentSum;
+  if (leftover <= 0 || indices.length === 0) {
+    return;
+  }
+  const entries: TableRemainderEntry[] = [];
+  for (let i = 0; i < indices.length; i++) {
+    const col: number = indices[i];
+    entries.push({
+      colIndex: col,
+      frac: floatWidths[col] - intWidths[col],
+      tieWeight: tieWeights[col]
+    });
+  }
+  entries.sort((a: TableRemainderEntry, b: TableRemainderEntry): number => {
+    const fracDiff: number = b.frac - a.frac;
+    if (Math.abs(fracDiff) > 1e-6) {
+      return fracDiff;
+    }
+    const weightDiff: number = b.tieWeight - a.tieWeight;
+    if (Math.abs(weightDiff) > 1e-6) {
+      return weightDiff;
+    }
+    return b.colIndex - a.colIndex;
+  });
+  let cursor: number = 0;
+  while (leftover > 0) {
+    intWidths[entries[cursor].colIndex] += 1;
+    leftover -= 1;
+    cursor = (cursor + 1) % entries.length;
+  }
+}
+
+function expandWidthsToViewport(
+  baseWidths: number[],
+  viewport: number,
+  shortThresholdVp: number
+): number[] {
+  const n: number = baseWidths.length;
+  const result: number[] = [];
+  let sumBase: number = 0;
+  for (let c = 0; c < n; c++) {
+    const w: number = Math.max(1, Math.ceil(baseWidths[c]));
+    result.push(w);
+    sumBase += w;
+  }
+  let extra: number = viewport - sumBase;
+  if (extra <= 0 || n === 0) {
+    return result;
+  }
+  const compactIndices: number[] = [];
+  const flexIndices: number[] = [];
+  for (let c = 0; c < n; c++) {
+    if (result[c] > shortThresholdVp) {
+      flexIndices.push(c);
+    } else {
+      compactIndices.push(c);
+    }
+  }
+  let targetIndices: number[] = flexIndices;
+  if (compactIndices.length > 0 && flexIndices.length > 0) {
+    const compactShareEach: number = Math.min(
+      16,
+      Math.floor((extra * 0.15) / compactIndices.length)
+    );
+    if (compactShareEach > 0) {
+      for (let i = 0; i < compactIndices.length; i++) {
+        result[compactIndices[i]] += compactShareEach;
+      }
+      extra -= compactShareEach * compactIndices.length;
+    }
+  } else {
+    targetIndices = [];
+    for (let c = 0; c < n; c++) {
+      targetIndices.push(c);
+    }
+  }
+  if (extra <= 0 || targetIndices.length === 0) {
+    return result;
+  }
+  let weightSum: number = 0;
+  for (let i = 0; i < targetIndices.length; i++) {
+    weightSum += result[targetIndices[i]];
+  }
+  const floatWidths: number[] = [];
+  const tieWeights: number[] = [];
+  for (let c = 0; c < n; c++) {
+    floatWidths.push(result[c]);
+    tieWeights.push(result[c]);
+  }
+  for (let i = 0; i < targetIndices.length; i++) {
+    const col: number = targetIndices[i];
+    const share: number = weightSum > 0
+      ? (extra * result[col]) / weightSum
+      : extra / targetIndices.length;
+    const exact: number = result[col] + share;
+    floatWidths[col] = exact;
+    result[col] = Math.floor(exact);
+  }
+  distributeIntegerRemainder(result, floatWidths, tieWeights, targetIndices, viewport);
+  return result;
+}
+
+function waterFillWidths(
+  floatWidths: number[],
+  targets: number[],
+  remaining: number,
+  exponent: number
+): number {
+  const n: number = floatWidths.length;
+  let rem: number = remaining;
+  for (let round = 0; round < n && rem > 1e-4; round++) {
+    let sumW: number = 0;
+    const weights: number[] = [];
+    for (let c = 0; c < n; c++) {
+      const need: number = targets[c] - floatWidths[c];
+      if (need > 1e-4) {
+        const w: number = Math.pow(need, exponent);
+        weights.push(w);
+        sumW += w;
+      } else {
+        weights.push(0);
+      }
+    }
+    if (sumW <= 1e-6) {
+      break;
+    }
+    let consumed: number = 0;
+    let cappedAny: boolean = false;
+    for (let c = 0; c < n; c++) {
+      if (weights[c] <= 0) {
+        continue;
+      }
+      const need: number = targets[c] - floatWidths[c];
+      const alloc: number = (rem * weights[c]) / sumW;
+      if (alloc >= need) {
+        floatWidths[c] = targets[c];
+        consumed += need;
+        cappedAny = true;
+      } else {
+        floatWidths[c] += alloc;
+        consumed += alloc;
+      }
+    }
+    rem -= consumed;
+    if (!cappedAny) {
+      break;
+    }
+  }
+  return rem;
+}
+
+/**
+ * Browser-like two-stage adaptive column sizing (`table-layout: auto`):
+ * 1. Narrow tables (`sum(maxVp) <= viewport`) fill 100% width while shielding short columns from bloat.
+ * 2. Medium tables (all fittable 2-col, 3-col up to 1.45x, 4+-col up to 1.18x) fit the viewport cleanly
+ *    via concave water-filling (`need^0.72`) with zero horizontal scrolling.
+ * 3. Genuinely wide tables scroll horizontally with a viewport-relative column cap so ~1.75+ columns
+ *    remain visible simultaneously.
+ */
+export function resolveAdaptiveTableColumnWidths(
+  metrics: TableColumnMetrics[],
+  viewportWidthVp: number,
+  fontScale: number = 1.0
+): number[] {
+  const n: number = metrics.length;
+  if (n === 0) {
+    return [];
+  }
+  const safeViewport: number = Number.isFinite(viewportWidthVp) && viewportWidthVp > 0
+    ? viewportWidthVp
+    : TABLE_FALLBACK_VIEWPORT_WIDTH_VP;
+  const viewport: number = Math.max(240, Math.floor(safeViewport));
+  if (n === 1) {
+    return [viewport];
+  }
+
+  const safeScale: number = Number.isFinite(fontScale) ? fontScale : 1.0;
+  const clampedScale: number = Math.max(1.0, Math.min(2.0, safeScale));
+  const capScale: number = 1.0 + (clampedScale - 1.0) * 0.5;
+  const shortThresholdVp: number = TABLE_SHORT_COL_THRESHOLD_VP * capScale;
+
+  const mins: number[] = [];
+  const prefs: number[] = [];
+  const maxs: number[] = [];
+  let sumMin: number = 0;
+  let sumPref: number = 0;
+  let sumMax: number = 0;
+  for (let c = 0; c < n; c++) {
+    const m: TableColumnMetrics = metrics[c];
+    const rawMin: number = Number.isFinite(m.minVp) ? m.minVp : TABLE_MIN_COL_WIDTH_VP;
+    const rawMax: number = Number.isFinite(m.maxVp) ? m.maxVp : rawMin;
+    const rawPref: number = Number.isFinite(m.prefVp) ? m.prefVp : rawMax;
+    const minV: number = Math.max(1, Math.ceil(rawMin));
+    const maxV: number = Math.max(minV, Math.ceil(rawMax));
+    const prefV: number = Math.min(maxV, Math.max(minV, Math.ceil(rawPref)));
+    mins.push(minV);
+    prefs.push(prefV);
+    maxs.push(maxV);
+    sumMin += minV;
+    sumPref += prefV;
+    sumMax += maxV;
+  }
+
+  // Case 1: entire table fits naturally without wrapping any cell.
+  if (sumMax <= viewport) {
+    return expandWidthsToViewport(maxs, viewport, shortThresholdVp);
+  }
+
+  // Case 2: fit to viewport without horizontal scroll via concave water-filling.
+  const canFitViewport: boolean =
+    sumMin <= viewport && (
+      n === 2 ||
+      (n === 3 && sumPref <= viewport * 1.45) ||
+      (n >= 4 && sumPref <= viewport * 1.18)
+    );
+  if (canFitViewport) {
+    const floatWidths: number[] = [];
+    const allIndices: number[] = [];
+    for (let c = 0; c < n; c++) {
+      floatWidths.push(mins[c]);
+      allIndices.push(c);
+    }
+    let remaining: number = viewport - sumMin;
+    remaining = waterFillWidths(floatWidths, prefs, remaining, 0.72);
+    if (remaining > 1e-4) {
+      remaining = waterFillWidths(floatWidths, maxs, remaining, 0.72);
+    }
+    const intWidths: number[] = [];
+    for (let c = 0; c < n; c++) {
+      intWidths.push(Math.max(mins[c], Math.floor(floatWidths[c])));
+    }
+    distributeIntegerRemainder(intWidths, floatWidths, maxs, allIndices, viewport);
+    return intWidths;
+  }
+
+  // Case 3: horizontal scroll for genuinely wide tables with viewport-relative cap.
+  const ratio: number = n === 3 ? 0.58 : 0.56;
+  const scrollCapVp: number = Math.min(
+    Math.round(TABLE_SCROLL_MAX_COL_WIDTH_VP * capScale),
+    Math.floor(viewport * ratio)
+  );
+  const scrollWidths: number[] = [];
+  let sumScroll: number = 0;
+  for (let c = 0; c < n; c++) {
+    const colCap: number = Math.max(mins[c], scrollCapVp);
+    const w: number = Math.round(Math.min(Math.max(mins[c], prefs[c]), colCap));
+    scrollWidths.push(w);
+    sumScroll += w;
+  }
+  if (sumScroll < viewport) {
+    return expandWidthsToViewport(scrollWidths, viewport, shortThresholdVp);
+  }
+  return scrollWidths;
+}
+
+function packTableColumnMetrics(metrics: TableColumnMetrics[]): number[] {
+  const flat: number[] = [];
+  for (let i = 0; i < metrics.length; i++) {
+    flat.push(metrics[i].minVp);
+    flat.push(metrics[i].prefVp);
+    flat.push(metrics[i].maxVp);
+  }
+  return flat;
+}
+
+function unpackTableColumnMetrics(flat: number[], colCount: number): TableColumnMetrics[] | null {
+  if (flat.length !== colCount * 3) {
+    return null;
+  }
+  const out: TableColumnMetrics[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const base: number = i * 3;
+    out.push({
+      minVp: flat[base],
+      prefVp: flat[base + 1],
+      maxVp: flat[base + 2]
+    });
+  }
+  return out;
+}
+
+function writeFallbackTableMetricsCache(key: string, flat: number[]): void {
+  if (tableMetricsFallbackCache.has(key)) {
+    tableMetricsFallbackCache.delete(key);
+  } else if (tableMetricsFallbackCache.size >= TABLE_METRICS_FALLBACK_CACHE_CAP) {
+    const oldest = tableMetricsFallbackCache.keys().next();
+    if (!oldest.done) {
+      tableMetricsFallbackCache.delete(oldest.value);
+    }
+  }
+  tableMetricsFallbackCache.set(key, flat);
 }
 
 function computeInitialTableViewportWidthVp(windowWidthVp: number): number {
@@ -303,53 +888,6 @@ export function extractRichHeaderSpans(cells: InlineSpanDto[][]): OrbitInlineSpa
     out.push(cellModels);
   }
   return out;
-}
-
-function escapeMarkdownTableCell(raw: string): string {
-  return stripSyntheticInlinePadding(raw)
-    .replace(/\r\n|\r|\n/g, ' ')
-    .replace(/\|/g, '\\|')
-    .trim();
-}
-
-function buildMarkdownTableCopyText(
-  headers: string[],
-  headerSpans: OrbitInlineSpanModel[][],
-  rows: OrbitTableRowModel[],
-  alignments: string[],
-  colCount: number
-): string {
-  if (colCount <= 0) {
-    return '';
-  }
-  const lines: string[] = [];
-  const headerCells: string[] = [];
-  const sepCells: string[] = [];
-  for (let c = 0; c < colCount; c++) {
-    const rawHeader: string = c < headers.length && headers[c].length > 0
-      ? headers[c]
-      : (c < headerSpans.length ? joinInlineSpanModelTexts(headerSpans[c]) : '');
-    headerCells.push(escapeMarkdownTableCell(rawHeader));
-    const align: string = c < alignments.length ? alignments[c] : 'left';
-    if (align === 'center') {
-      sepCells.push(':---:');
-    } else if (align === 'right') {
-      sepCells.push('---:');
-    } else {
-      sepCells.push('---');
-    }
-  }
-  lines.push(`| ${headerCells.join(' | ')} |`);
-  lines.push(`| ${sepCells.join(' | ')} |`);
-  for (let r = 0; r < rows.length; r++) {
-    const rowCells: string[] = [];
-    const srcCells = rows[r].cells;
-    for (let c = 0; c < colCount; c++) {
-      rowCells.push(c < srcCells.length ? escapeMarkdownTableCell(srcCells[c]) : '');
-    }
-    lines.push(`| ${rowCells.join(' | ')} |`);
-  }
-  return lines.join('\n');
 }
 
 interface OrbitCodePreparedHighlightedLines {
@@ -1116,8 +1654,8 @@ struct MarkdownTableRowView {
           }
           .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 88)
           .padding({
-            left: OrbitTokens.SPACE_MD,
-            right: OrbitTokens.SPACE_MD,
+            left: TABLE_CELL_HPAD_VP,
+            right: TABLE_CELL_HPAD_VP,
             top: OrbitTokens.SPACE_SM,
             bottom: OrbitTokens.SPACE_SM
           })
@@ -1143,6 +1681,7 @@ struct MarkdownTableRowView {
 @ComponentV2
 export struct MarkdownTableBox {
   @Param blockId: string = '';
+  @Param blockModel: OrbitRichBlockModel | null = null;
   @Param headers: string[] = [];
   @Param headerSpans: OrbitInlineSpanModel[][] = [];
   @Param rows: string[][] = [];
@@ -1259,173 +1798,198 @@ export struct MarkdownTableBox {
     return cIdx < this.headerSpans.length && headerCellHasRichFormatting(this.headerSpans[cIdx]);
   }
 
-  @Computed
-  get colWidths(): number[] {
-    const widths: number[] = [];
-    const rows = this.effectiveRowModels;
-    const headerLen: number = Math.max(this.headers.length, this.headerSpans.length);
-    const effectiveScale: number = 1.0 + (this.fontScaleFactor - 1.0) * 0.65;
-    const unitVp: number = 7.8 * effectiveScale;
-    const maxColVp: number = Math.round(TABLE_MAX_COL_WIDTH_VP * effectiveScale);
-    let totalNatural = 0;
-    for (let c = 0; c < this.colCount; c++) {
-      let maxUnits = c < headerLen ? estimateDisplayUnits(this.headerPlainTextAt(c)) : 4;
+  private tryGetMeasureUIContext(): UIContext | null {
+    try {
+      return this.getUIContext();
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  private computeColumnMetrics(
+    uiCtx: UIContext | null,
+    rows: OrbitTableRowModel[],
+    colCount: number,
+    headerLen: number,
+    clampedScale: number
+  ): TableColumnMetrics[] {
+    const capScale: number = 1.0 + (clampedScale - 1.0) * 0.5;
+    const floorVp: number = Math.round(TABLE_MIN_COL_WIDTH_VP * Math.min(clampedScale, 1.35));
+    const shortHeaderLimitVp: number = 92 * capScale;
+    const maxHeaderMinVp: number = Math.round(132 * capScale);
+    const wrapHeaderFloorVp: number = Math.round(76 * capScale);
+    const compactBodyLimitVp: number = 68 * capScale;
+    const metrics: TableColumnMetrics[] = [];
+
+    for (let c = 0; c < colCount; c++) {
+      let headerVp: number = 0;
+      if (c < headerLen) {
+        const headerCand: TableCellCandidate = buildHeaderCellCandidate(
+          this.headerPlainTextAt(c),
+          this.headerSpansAt(c)
+        );
+        const headerTextVp: number = measureTableCellContentVp(uiCtx, headerCand, clampedScale, true);
+        if (headerTextVp > 0) {
+          headerVp = headerTextVp + TABLE_CELL_CHROME_VP;
+        }
+      }
+
+      const scores: TableRowScore[] = [];
       for (let r = 0; r < rows.length; r++) {
-        if (c < rows[r].cells.length) {
-          const cellUnits = estimateDisplayUnits(rows[r].cells[c]);
-          if (cellUnits > maxUnits) {
-            maxUnits = cellUnits;
+        const row: OrbitTableRowModel = rows[r];
+        const rawCell: string = c < row.cells.length ? row.cells[c] : '';
+        const cellSpans: InlineSpanDto[] = c < row.cellSpans.length ? row.cellSpans[c] : EMPTY_INLINE_SPANS;
+        if (rawCell.length === 0 && cellSpans.length === 0) {
+          continue;
+        }
+        const s: number = scoreBodyCellForRanking(rawCell, cellSpans);
+        if (s > 0) {
+          scores.push({ score: s, rowIndex: r });
+        }
+      }
+
+      let bodyP85Vp: number = 0;
+      let bodyMaxVp: number = 0;
+      if (scores.length > 0) {
+        scores.sort((a: TableRowScore, b: TableRowScore): number => a.score - b.score);
+        const maxRowIdx: number = scores[scores.length - 1].rowIndex;
+        const maxRow: OrbitTableRowModel = rows[maxRowIdx];
+        const maxCand: TableCellCandidate = buildBodyCellCandidate(
+          c < maxRow.cells.length ? maxRow.cells[c] : '',
+          c < maxRow.cellSpans.length ? maxRow.cellSpans[c] : EMPTY_INLINE_SPANS
+        );
+        const maxTextVp: number = measureTableCellContentVp(uiCtx, maxCand, clampedScale, false);
+        if (maxTextVp > 0) {
+          bodyMaxVp = maxTextVp + TABLE_CELL_CHROME_VP;
+        }
+
+        const p85Pos: number = Math.floor((scores.length - 1) * 0.85);
+        const p85RowIdx: number = scores[p85Pos].rowIndex;
+        if (p85RowIdx === maxRowIdx) {
+          bodyP85Vp = bodyMaxVp;
+        } else {
+          const p85Row: OrbitTableRowModel = rows[p85RowIdx];
+          const p85Cand: TableCellCandidate = buildBodyCellCandidate(
+            c < p85Row.cells.length ? p85Row.cells[c] : '',
+            c < p85Row.cellSpans.length ? p85Row.cellSpans[c] : EMPTY_INLINE_SPANS
+          );
+          const p85TextVp: number = measureTableCellContentVp(uiCtx, p85Cand, clampedScale, false);
+          if (p85TextVp > 0) {
+            bodyP85Vp = Math.min(bodyMaxVp > 0 ? bodyMaxVp : p85TextVp + TABLE_CELL_CHROME_VP, p85TextVp + TABLE_CELL_CHROME_VP);
           }
         }
       }
-      const rawVp = Math.ceil((maxUnits * unitVp + 28) / 4) * 4;
-      const clamped = Math.min(maxColVp, Math.max(TABLE_MIN_COL_WIDTH_VP, rawVp));
-      widths.push(clamped);
-      totalNatural += clamped;
-    }
-    const targetVp = Math.floor(this.viewportWidthVp);
-    if (widths.length > 0 && targetVp > totalNatural && totalNatural > 0) {
-      let assigned = 0;
-      for (let c = 0; c < widths.length; c++) {
-        if (c === widths.length - 1) {
-          widths[c] = Math.max(widths[c], targetVp - assigned);
+
+      const maxVp: number = Math.max(floorVp, headerVp, bodyMaxVp);
+      let headerMinVp: number = floorVp;
+      if (headerVp > 0) {
+        if (headerVp <= shortHeaderLimitVp) {
+          headerMinVp = headerVp;
         } else {
-          const expanded = Math.floor((widths[c] * targetVp) / totalNatural);
-          widths[c] = expanded;
-          assigned += expanded;
+          headerMinVp = Math.min(
+            maxHeaderMinVp,
+            Math.max(wrapHeaderFloorVp, Math.ceil(headerVp * 0.56))
+          );
         }
       }
+      const compactBodyMinVp: number =
+        (bodyP85Vp > 0 && bodyP85Vp <= compactBodyLimitVp) ? bodyP85Vp : floorVp;
+      const minVp: number = Math.min(maxVp, Math.max(floorVp, headerMinVp, compactBodyMinVp));
+
+      let rawPrefVp: number = maxVp;
+      if (scores.length > 2 && bodyP85Vp > 0 && maxVp > bodyP85Vp * 1.35) {
+        rawPrefVp = Math.min(maxVp, Math.max(headerVp * 0.65, bodyP85Vp * 1.2));
+      }
+      const prefVp: number = Math.min(maxVp, Math.max(minVp, Math.ceil(rawPrefVp)));
+      metrics.push({ minVp: minVp, prefVp: prefVp, maxVp: maxVp });
     }
-    return widths;
+    return metrics;
+  }
+
+  private resolveOrCacheColumnMetrics(
+    rows: OrbitTableRowModel[],
+    colCount: number,
+    headerLen: number,
+    clampedScale: number
+  ): TableColumnMetrics[] {
+    const uiCtx: UIContext | null = this.tryGetMeasureUIContext();
+    const scaleBucket: number = Math.round(clampedScale * 20);
+    const hasMeasure: number = uiCtx !== null ? 1 : 0;
+    const baseKey: string = `${this.contentVersion}|${scaleBucket}|${hasMeasure}|${colCount}|${headerLen}|${rows.length}`;
+    const model: OrbitRichBlockModel | null = this.blockModel;
+
+    if (model !== null) {
+      if (model.cachedTableColWidthsKey === baseKey) {
+        const cached: TableColumnMetrics[] | null = unpackTableColumnMetrics(
+          model.cachedTableNaturalWidths,
+          colCount
+        );
+        if (cached !== null) {
+          return cached;
+        }
+      }
+      const computed: TableColumnMetrics[] = this.computeColumnMetrics(
+        uiCtx,
+        rows,
+        colCount,
+        headerLen,
+        clampedScale
+      );
+      // Plain non-@Trace fields on OrbitRichBlockModel (cleared in patchFromDto on table mutation).
+      model.cachedTableColWidthsKey = baseKey;
+      model.cachedTableNaturalWidths = packTableColumnMetrics(computed);
+      return computed;
+    }
+
+    if (this.blockId.length > 0) {
+      const firstH: string = headerLen > 0 ? this.headerPlainTextAt(0) : '';
+      const firstCell: string = (rows.length > 0 && rows[0].cells.length > 0) ? rows[0].cells[0] : '';
+      const fallbackKey: string = `${this.blockId}|${baseKey}|${firstH.length}|${firstCell.length}`;
+      const hit: number[] | undefined = tableMetricsFallbackCache.get(fallbackKey);
+      if (hit !== undefined) {
+        const cached: TableColumnMetrics[] | null = unpackTableColumnMetrics(hit, colCount);
+        if (cached !== null) {
+          return cached;
+        }
+      }
+      const computed: TableColumnMetrics[] = this.computeColumnMetrics(
+        uiCtx,
+        rows,
+        colCount,
+        headerLen,
+        clampedScale
+      );
+      writeFallbackTableMetricsCache(fallbackKey, packTableColumnMetrics(computed));
+      return computed;
+    }
+
+    return this.computeColumnMetrics(uiCtx, rows, colCount, headerLen, clampedScale);
   }
 
   @Computed
-  get markdownTableText(): string {
-    return buildMarkdownTableCopyText(
-      this.headers,
-      this.headerSpans,
-      this.effectiveRowModels,
-      this.alignments,
-      this.colCount
+  get colWidths(): number[] {
+    const colCount: number = this.colCount;
+    if (colCount <= 0) {
+      return [];
+    }
+    const rows: OrbitTableRowModel[] = this.effectiveRowModels;
+    const headerLen: number = Math.max(this.headers.length, this.headerSpans.length);
+    const clampedScale: number = Math.max(1.0, Math.min(2.0, this.fontScaleFactor));
+    const metrics: TableColumnMetrics[] = this.resolveOrCacheColumnMetrics(
+      rows,
+      colCount,
+      headerLen,
+      clampedScale
     );
+    return resolveAdaptiveTableColumnWidths(metrics, this.viewportWidthVp, clampedScale);
   }
 
   private colAlignAt(cIdx: number): string {
     return cIdx < this.alignments.length ? this.alignments[cIdx] : 'left';
   }
 
-  private resolveTableLightboxTitle(): string {
-    const res = $r('app.string.stage_table_fullscreen');
-    const resolved = this.store.resolveResourceText(res, '');
-    if (resolved.length > 0) {
-      return resolved;
-    }
-    try {
-      const ctx = this.getUIContext().getHostContext();
-      if (ctx !== undefined) {
-        const text = ctx.resourceManager.getStringSync(res.id);
-        if (typeof text === 'string' && text.trim().length > 0) {
-          return text.trim();
-        }
-      }
-    } catch (_err) {
-      // Fall back cleanly when host context is unavailable.
-    }
-    return '';
-  }
-
-  private openTableLightbox(): void {
-    const headerTexts: string[] = [];
-    for (let c = 0; c < this.colCount; c++) {
-      headerTexts.push(this.headerPlainTextAt(c));
-    }
-    const bodyRows: string[][] = [];
-    const models = this.effectiveRowModels;
-    for (let r = 0; r < models.length; r++) {
-      bodyRows.push(models[r].cells);
-    }
-    const html: string = buildTableLightboxHtml(
-      headerTexts,
-      bodyRows,
-      this.alignments,
-      this.store.palette.isDark,
-      this.store.safeBottomVp
-    );
-    const title: string = this.resolveTableLightboxTitle();
-    this.store.shellStore.openModal({
-      kind: 'diagram_viewer',
-      title: title,
-      diagramKind: '',
-      diagramLanguage: 'markdown',
-      diagramSource: this.markdownTableText,
-      diagramSvg: '',
-      lightboxContentKind: 'table',
-      lightboxHtml: html
-    });
-    this.store.triggerHapticPreset('selection');
-  }
-
   build() {
     Column() {
-      if (this.colCount > 0) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          Text($r('app.string.stage_table_dimensions', this.effectiveRowModels.length, this.colCount))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-            .fontFeature('"tnum" 1')
-            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .flexShrink(1)
-
-          Blank()
-
-          OrbitCopyIconButton({
-            content: this.markdownTableText,
-            accessibilityLabel: $r('app.string.action_copy'),
-            buttonSize: OrbitTokens.CONTROL_PILL_MD,
-            iconSize: 14,
-            minHitSize: OrbitTokens.HIT_COMPACT
-          })
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
-              .fontSize(14)
-              .minFontScale(1)
-              .maxFontScale(1)
-              .fontColor([ORBIT_COLOR.iconSecondary])
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .responseRegion({
-            x: -4,
-            y: -4,
-            width: OrbitTokens.HIT_COMPACT,
-            height: OrbitTokens.HIT_COMPACT
-          })
-          .accessibilityText($r('app.string.action_expand'))
-          .onClick((): void => {
-            this.openTableLightbox();
-          })
-        }
-        .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
-        .padding({
-          left: OrbitTokens.SPACE_MD,
-          right: OrbitTokens.SPACE_XS,
-          top: OrbitTokens.SPACE_MICRO,
-          bottom: OrbitTokens.SPACE_MICRO
-        })
-        .backgroundColor(ORBIT_COLOR.code)
-        .alignItems(VerticalAlign.Center)
-        .border({
-          width: { bottom: OrbitTokens.HAIRLINE },
-          color: ORBIT_COLOR.hairline
-        })
-      }
-
       // Place horizontal Scroll directly inside the bordered Column (never inside an auto-height
       // Stack alongside a `height('100%')` sibling, which expands the ListItem to viewport height
       // and leaves large vertical whitespace above & below the table). Use native `fadingEdge`
@@ -1563,8 +2127,8 @@ export struct MarkdownTableBox {
                   }
                   .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 88)
                   .padding({
-                    left: OrbitTokens.SPACE_MD,
-                    right: OrbitTokens.SPACE_MD,
+                    left: TABLE_CELL_HPAD_VP,
+                    right: TABLE_CELL_HPAD_VP,
                     top: OrbitTokens.SPACE_SM,
                     bottom: OrbitTokens.SPACE_SM
                   })
@@ -2602,6 +3166,7 @@ export struct RichMarkdownView {
             } else if (blk.kind === 'table') {
               MarkdownTableBox({
                 blockId: blk.blockKey,
+                blockModel: blk,
                 headers: blk.tableHeaderTexts,
                 headerSpans: extractRichHeaderSpans(blk.tableHeaderSpans),
                 rows: blk.tableRowTexts,

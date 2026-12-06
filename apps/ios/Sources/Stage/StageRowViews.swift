@@ -297,6 +297,7 @@ enum StageDisplayRowSpacing: Equatable {
 
 enum StageDisplayRowKind: Equatable {
     case prompt(
+        turnIndex: UInt32,
         seq: UInt64,
         text: String,
         displayText: String,
@@ -318,7 +319,9 @@ enum StageDisplayRowKind: Equatable {
         fallbackLiveDetail: String?,
         startedAtMs: Int64?,
         latestActivityMs: Int64?,
-        shouldFold: Bool,
+        stepDisplayMode: OrbitStepDisplayMode,
+        keepOpenForTrailingFailure: Bool,
+        isAutoExpandCandidate: Bool,
         isLiveActive: Bool,
         showInlineDiffStat: Bool,
         isFirstStepBearingTurn: Bool,
@@ -390,10 +393,11 @@ enum StageDisplayRowKind: Equatable {
     static func == (lhs: StageDisplayRowKind, rhs: StageDisplayRowKind) -> Bool {
         switch (lhs, rhs) {
         case let (
-            .prompt(lSeq, lText, lDisplay, lSlash, lBadges, lInferred, lBlocks, lTs),
-            .prompt(rSeq, rText, rDisplay, rSlash, rBadges, rInferred, rBlocks, rTs)
+            .prompt(lTurnIdx, lSeq, lText, lDisplay, lSlash, lBadges, lInferred, lBlocks, lTs),
+            .prompt(rTurnIdx, rSeq, rText, rDisplay, rSlash, rBadges, rInferred, rBlocks, rTs)
         ):
-            return lSeq == rSeq
+            return lTurnIdx == rTurnIdx
+                && lSeq == rSeq
                 && lTs == rTs
                 && lSlash == rSlash
                 && lDisplay == rDisplay
@@ -403,12 +407,14 @@ enum StageDisplayRowKind: Equatable {
                 && lBlocks == rBlocks
 
         case let (
-            .stepGroup(lId, lItems, lSummary, lLabel, lDur, lIncDur, lFail, lFbLabel, lFbDetail, lStart, lLatest, lFold, lLive, lDiff, lFirstStep, lFirstTurn, lHint),
-            .stepGroup(rId, rItems, rSummary, rLabel, rDur, rIncDur, rFail, rFbLabel, rFbDetail, rStart, rLatest, rFold, rLive, rDiff, rFirstStep, rFirstTurn, rHint)
+            .stepGroup(lId, lItems, lSummary, lLabel, lDur, lIncDur, lFail, lFbLabel, lFbDetail, lStart, lLatest, lMode, lKeepOpen, lAutoCand, lLive, lDiff, lFirstStep, lFirstTurn, lHint),
+            .stepGroup(rId, rItems, rSummary, rLabel, rDur, rIncDur, rFail, rFbLabel, rFbDetail, rStart, rLatest, rMode, rKeepOpen, rAutoCand, rLive, rDiff, rFirstStep, rFirstTurn, rHint)
         ):
             return lId == rId
                 && lLive == rLive
-                && lFold == rFold
+                && lMode == rMode
+                && lKeepOpen == rKeepOpen
+                && lAutoCand == rAutoCand
                 && lIncDur == rIncDur
                 && lFail == rFail
                 && lDur == rDur
@@ -522,7 +528,7 @@ enum OrbitStageRowBuilder {
         isLatestTurnActive: Bool,
         agentStatusLabel: String?,
         hasLiveBackgroundTasks: Bool,
-        coalesceExploration: Bool,
+        stepDisplayMode: OrbitStepDisplayMode,
         isPersonalAgentSession: Bool
     ) -> [StageDisplayRow] {
         var rows: [StageDisplayRow] = []
@@ -612,6 +618,7 @@ enum OrbitStageRowBuilder {
                     turn: turn,
                     spacing: nextTurnSpacing(.sectionGap),
                     kind: .prompt(
+                        turnIndex: turn.turnIndex,
                         seq: promptSeq,
                         text: text,
                         displayText: displayText,
@@ -629,7 +636,11 @@ enum OrbitStageRowBuilder {
             if let agentMsg = turn.agentMessage,
                case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, displaySourceAgentId, displaySourceHostId, displaySourceTitle, _, text, permissionContext, _, _, _, _, _, _, visibility, cleanText, _, _) = agentMsg {
                 let isPersonalReport = isPersonalAgentSession && permissionContext == nil && kind != .heartbeat
-                if visibility != .hidden || isPersonalReport {
+                let isEmptyDirectDirective = !isPersonalReport
+                    && visibility == .directPromptBubble
+                    && permissionContext == nil
+                    && OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(cleanText ?? text).isEmpty
+                if (visibility != .hidden && !isEmptyDirectDirective) || isPersonalReport {
                     let itemKey = stableItemKey(agentMsg)
                     appendTurnRow(
                         baseId: isPersonalReport ? "pareport-hdr::\(itemKey)" : "agmsg::\(itemKey)",
@@ -671,8 +682,7 @@ enum OrbitStageRowBuilder {
             let workedFinalReply: FfiTimelineItem? = workedFoldableFromSegments
                 ? OrbitStageFoldLogic.resolveWorkedFinalReply(for: turn, rawSegments: rawSegments)
                 : turn.terminalReply
-            let canFoldPreReplyWork = coalesceExploration
-                && workedFinalReply != nil
+            let canFoldPreReplyWork = workedFinalReply != nil
                 && !combinedWorkedSteps.isEmpty
                 && (rawSegments.isEmpty || workedFoldableFromSegments)
 
@@ -706,7 +716,7 @@ enum OrbitStageRowBuilder {
                     liveDetail: turn.workSummaryLiveDetail,
                     labelIncludesFailure: turn.workSummaryIncludesFailure
                 )
-                let shouldFoldGroup = !(turn.hasUnrecoveredError && unrecovered > 0)
+                let keepOpenForTrailingFailure = turn.hasUnrecoveredError && unrecovered > 0
                 appendTurnRow(
                     baseId: groupId,
                     turn: turn,
@@ -723,7 +733,9 @@ enum OrbitStageRowBuilder {
                         fallbackLiveDetail: turn.workSummaryLiveDetail,
                         startedAtMs: turn.startedAtMs,
                         latestActivityMs: nil,
-                        shouldFold: shouldFoldGroup,
+                        stepDisplayMode: stepDisplayMode,
+                        keepOpenForTrailingFailure: keepOpenForTrailingFailure,
+                        isAutoExpandCandidate: false,
                         isLiveActive: false,
                         showInlineDiffStat: false,
                         isFirstStepBearingTurn: isFirstStepBearingTurn,
@@ -769,108 +781,65 @@ enum OrbitStageRowBuilder {
                             isLastVisibleSegment: isLastVisible,
                             unrecoveredFailureCount: unrecovered
                         )
-                        let keepOpenForTrailingFailure = !hasFollowingContent && unrecovered > 0
-                        let shouldFold = coalesceExploration && !isSegLiveActive && !keepOpenForTrailingFailure
-
-                        if !shouldFold && !isSegLiveActive && items.count <= 4 {
-                            // Flatten small unfolded settled steps into independent virtualized rows
-                            // (`thinking` / `tool` / etc.) for crisp cell recycling.
-                            for (itemIdx, stepItem) in items.enumerated() {
-                                let stepKey = stableItemKey(stepItem)
-                                switch stepItem {
-                                case .assistantThinking:
-                                    appendTurnRow(
-                                        baseId: "think-row::\(stepKey)",
-                                        turn: turn,
-                                        spacing: nextTurnSpacing(itemIdx == 0 ? .sectionGap : .compactGap),
-                                        kind: .thinking(item: stepItem, isActivelyThinking: false)
-                                    )
-                                case .toolCall:
-                                    appendTurnRow(
-                                        baseId: "tool-row::\(stepKey)",
-                                        turn: turn,
-                                        spacing: nextTurnSpacing(itemIdx == 0 ? .sectionGap : .compactGap),
-                                        kind: .tool(
-                                            item: stepItem,
-                                            autoExpandOnAppear: false,
-                                            autoExpandError: unrecovered > 0
-                                        )
-                                    )
-                                default:
-                                    // Keep heterogeneous step group together if it contains non-thinking/tool items
-                                    let grpId = "grp::\(stepKey)"
-                                    appendTurnRow(
-                                        baseId: grpId,
-                                        turn: turn,
-                                        spacing: nextTurnSpacing(.compactGap),
-                                        kind: .stepGroup(
-                                            groupId: grpId,
-                                            items: [stepItem],
-                                            summary: summary,
-                                            settledLabel: summary.label,
-                                            settledDurationMs: nil,
-                                            labelIncludesDuration: false,
-                                            unrecoveredFailureCount: unrecovered,
-                                            fallbackLiveLabel: turn.workSummaryLiveLabel,
-                                            fallbackLiveDetail: turn.workSummaryLiveDetail,
-                                            startedAtMs: segStartedAtMs ?? turn.startedAtMs,
-                                            latestActivityMs: segLatestActivityMs,
-                                            shouldFold: false,
-                                            isLiveActive: false,
-                                            showInlineDiffStat: isTurnActive,
-                                            isFirstStepBearingTurn: isFirstStepBearingTurn,
-                                            isFirstTurn: isFirstTurn,
-                                            foldHint: effectiveFoldHint
-                                        )
-                                    )
-                                }
-                            }
-                        } else {
-                            let firstItemKey = items.first.map(stableItemKey) ?? "\(turnStableAnchor)-sg\(segIdx)"
-                            let groupId = "grp::\(firstItemKey)"
-                            let isThoughtOnly = OrbitStageFoldLogic.isThoughtOnlyGroup(
-                                items,
-                                actionSteps: summary.counts.actionSteps
+                        let keepOpenForTrailingFailure = !isSegLiveActive && !hasFollowingContent && unrecovered > 0
+                        let isAutoExpandCandidate = OrbitStepGroupExpansionLogic.isAutoExpandCandidate(
+                            stepDisplayMode: stepDisplayMode,
+                            isLiveActive: isSegLiveActive,
+                            hasFollowingContent: hasFollowingContent,
+                            isLastVisibleSegment: isLastVisible,
+                            isLastTurn: isLastTurn,
+                            itemCount: items.count
+                        )
+                        // Always keep the outer step-group disclosure container across all three modes
+                        // (`always_collapsed` / `expand_active` / `always_expanded`) so outer-only auto-expand,
+                        // 300ms settle debounce, inner earlier-step folding, and manual collapse stay intact
+                        // with a stable `grp::` row ID.
+                        let firstItemKey = items.first.map(stableItemKey) ?? "\(turnStableAnchor)-sg\(segIdx)"
+                        let groupId = "grp::\(firstItemKey)"
+                        let isThoughtOnly = OrbitStageFoldLogic.isThoughtOnlyGroup(
+                            items,
+                            actionSteps: summary.counts.actionSteps
+                        )
+                        let combinedDurationMs: Int64? = {
+                            if isThoughtOnly { return nil }
+                            let sum = max(0, workDurationMs ?? 0) + max(0, thoughtDurationMs ?? 0)
+                            if sum > 0 { return sum }
+                            return effectiveWorkMs
+                        }()
+                        let settled = OrbitStageFoldLogic.settledSummary(
+                            rawSummaryLabel: summary.label,
+                            itemCount: items.count,
+                            isThoughtOnly: isThoughtOnly,
+                            thoughtDurationMs: thoughtDurationMs,
+                            effectiveWorkDurationMs: combinedDurationMs,
+                            isWorkedOnlyFoldable: effectiveFoldHint?.isWorkedOnlyFoldable ?? false
+                        )
+                        appendTurnRow(
+                            baseId: groupId,
+                            turn: turn,
+                            spacing: nextTurnSpacing(.sectionGap),
+                            kind: .stepGroup(
+                                groupId: groupId,
+                                items: items,
+                                summary: summary,
+                                settledLabel: settled.label,
+                                settledDurationMs: settled.includesDuration ? nil : combinedDurationMs,
+                                labelIncludesDuration: settled.includesDuration,
+                                unrecoveredFailureCount: unrecovered,
+                                fallbackLiveLabel: turn.workSummaryLiveLabel,
+                                fallbackLiveDetail: turn.workSummaryLiveDetail,
+                                startedAtMs: segStartedAtMs ?? turn.startedAtMs,
+                                latestActivityMs: segLatestActivityMs,
+                                stepDisplayMode: stepDisplayMode,
+                                keepOpenForTrailingFailure: keepOpenForTrailingFailure,
+                                isAutoExpandCandidate: isAutoExpandCandidate,
+                                isLiveActive: isSegLiveActive,
+                                showInlineDiffStat: isTurnActive,
+                                isFirstStepBearingTurn: isFirstStepBearingTurn,
+                                isFirstTurn: isFirstTurn,
+                                foldHint: effectiveFoldHint
                             )
-                            let combinedDurationMs: Int64? = {
-                                if isThoughtOnly { return nil }
-                                let sum = max(0, workDurationMs ?? 0) + max(0, thoughtDurationMs ?? 0)
-                                if sum > 0 { return sum }
-                                return effectiveWorkMs
-                            }()
-                            let settled = OrbitStageFoldLogic.settledSummary(
-                                rawSummaryLabel: summary.label,
-                                itemCount: items.count,
-                                isThoughtOnly: isThoughtOnly,
-                                thoughtDurationMs: thoughtDurationMs,
-                                effectiveWorkDurationMs: combinedDurationMs,
-                                isWorkedOnlyFoldable: effectiveFoldHint?.isWorkedOnlyFoldable ?? false
-                            )
-                            appendTurnRow(
-                                baseId: groupId,
-                                turn: turn,
-                                spacing: nextTurnSpacing(.sectionGap),
-                                kind: .stepGroup(
-                                    groupId: groupId,
-                                    items: items,
-                                    summary: summary,
-                                    settledLabel: settled.label,
-                                    settledDurationMs: settled.includesDuration ? nil : combinedDurationMs,
-                                    labelIncludesDuration: settled.includesDuration,
-                                    unrecoveredFailureCount: unrecovered,
-                                    fallbackLiveLabel: turn.workSummaryLiveLabel,
-                                    fallbackLiveDetail: turn.workSummaryLiveDetail,
-                                    startedAtMs: segStartedAtMs ?? turn.startedAtMs,
-                                    latestActivityMs: segLatestActivityMs,
-                                    shouldFold: shouldFold,
-                                    isLiveActive: isSegLiveActive,
-                                    showInlineDiffStat: isTurnActive,
-                                    isFirstStepBearingTurn: isFirstStepBearingTurn,
-                                    isFirstTurn: isFirstTurn,
-                                    foldHint: effectiveFoldHint
-                                )
-                            )
-                        }
+                        )
 
                     case let .assistantMessage(_, item):
                         appendAssistantMessageRows(
@@ -903,12 +872,17 @@ enum OrbitStageRowBuilder {
                                     )
                                 )
                             } else if visibility != .hidden {
-                                appendTurnRow(
-                                    baseId: "agmsg::\(itemKey)",
-                                    turn: turn,
-                                    spacing: nextTurnSpacing(.sectionGap),
-                                    kind: .agentMessage(item: item, isPersonalAgentReport: false)
-                                )
+                                let isEmptyDirectDirective = visibility == .directPromptBubble
+                                    && permissionContext == nil
+                                    && OrbitSubagentDisplayLogic.sanitizeDelegatedDirectiveText(cleanText ?? text).isEmpty
+                                if !isEmptyDirectDirective {
+                                    appendTurnRow(
+                                        baseId: "agmsg::\(itemKey)",
+                                        turn: turn,
+                                        spacing: nextTurnSpacing(.sectionGap),
+                                        kind: .agentMessage(item: item, isPersonalAgentReport: false)
+                                    )
+                                }
                             }
                         }
 
@@ -1388,14 +1362,13 @@ final class StageRowExpansionStore: ObservableObject {
 
 @MainActor
 private final class StageGroupExpansion: ObservableObject {
-    @Published var isExpanded = false
-    @Published var isLiveCollapsed = true
+    @Published var userExpanded: Bool? = nil
     private var didApplyDefault = false
 
     func expandByDefaultIfNeeded(_ shouldExpand: Bool) {
         guard shouldExpand, !didApplyDefault else { return }
         didApplyDefault = true
-        if !isExpanded { isExpanded = true }
+        if userExpanded == nil { userExpanded = true }
     }
 }
 
@@ -1437,6 +1410,7 @@ struct StageDisplayRowView: View, Equatable {
     let expandFirstTurnByDefault: Bool
     let isPermissionLive: Bool
     let hostName: String?
+    var delegatedPromptContext: StageDelegatedPromptContext = .none
     let actions: StageTurnActions
     let expansionStore: StageRowExpansionStore
     let onRequestRewind: (UInt64, String) -> Void
@@ -1449,6 +1423,7 @@ struct StageDisplayRowView: View, Equatable {
             return lhs.activeCwd == rhs.activeCwd
                 && lhs.selectedHostId == rhs.selectedHostId
                 && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
+                && lhs.delegatedPromptContext == rhs.delegatedPromptContext
                 && lhs.actions.allowRewind == rhs.actions.allowRewind
         case .stepGroup:
             return lhs.activeCwd == rhs.activeCwd
@@ -1491,37 +1466,64 @@ struct StageDisplayRowView: View, Equatable {
     @ViewBuilder
     private var rowContent: some View {
         switch row.kind {
-        case let .prompt(seq, text, displayText, slashDirective, badges, inferredBadges, blocks, timestampMs):
+        case let .prompt(turnIndex, seq, text, displayText, slashDirective, badges, inferredBadges, blocks, timestampMs):
             let resolvedCopyText = OrbitAgentLogic.resolvedUserPromptText(
                 displayText: displayText,
                 slashDirective: slashDirective,
                 rawText: text
             )
-            UserPromptBubbleView(
-                text: text,
-                badges: badges,
-                displayText: displayText,
-                slashDirective: slashDirective,
-                inferredBadges: inferredBadges,
-                blocks: blocks,
-                timestampMs: timestampMs,
-                hostId: selectedHostId,
-                cwd: activeCwd,
-                isBusy: isActiveAgentTurnBusy,
-                onCopy: {
-                    actions.copyPromptText(resolvedCopyText)
-                },
-                onRewind: (actions.allowRewind && !isActiveAgentTurnBusy) ? {
-                    onRequestRewind(seq, resolvedCopyText)
-                } : nil,
-                onOpenFileLink: { path, line, endLine in
-                    actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
-                },
-                onOpenImageGallery: onOpenImageGallery,
-                imageReader: { hostId, cwd, path in
-                    await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
-                }
-            )
+            if OrbitSubagentDisplayLogic.shouldRenderUserPromptAsDelegatedDirective(
+                isProviderSubagent: delegatedPromptContext.isProviderSubagent,
+                turnIndex: Int(turnIndex),
+                parentAgentId: delegatedPromptContext.parentAgentId,
+                badgeCount: badges.count
+            ) {
+                let cleanDisplay = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasSlash = !(slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let bubbleText = cleanDisplay.isEmpty ? (hasSlash ? "" : resolvedCopyText) : cleanDisplay
+                DelegatedDirectiveCardView(
+                    selectedHostId: selectedHostId,
+                    actions: actions,
+                    sourceHostId: delegatedPromptContext.parentHostId,
+                    sourceAgentId: delegatedPromptContext.parentAgentId,
+                    sourceTitle: delegatedPromptContext.parentTitle,
+                    text: bubbleText,
+                    rawText: text,
+                    copyText: resolvedCopyText,
+                    slashDirective: slashDirective,
+                    badges: badges,
+                    inferredBadges: inferredBadges,
+                    blocks: hasSlash ? [] : blocks,
+                    timestampMs: timestampMs,
+                    onOpenImageGallery: onOpenImageGallery
+                )
+            } else {
+                UserPromptBubbleView(
+                    text: text,
+                    badges: badges,
+                    displayText: displayText,
+                    slashDirective: slashDirective,
+                    inferredBadges: inferredBadges,
+                    blocks: blocks,
+                    timestampMs: timestampMs,
+                    hostId: selectedHostId,
+                    cwd: activeCwd,
+                    isBusy: isActiveAgentTurnBusy,
+                    onCopy: {
+                        actions.copyPromptText(resolvedCopyText)
+                    },
+                    onRewind: (actions.allowRewind && !isActiveAgentTurnBusy) ? {
+                        onRequestRewind(seq, resolvedCopyText)
+                    } : nil,
+                    onOpenFileLink: { path, line, endLine in
+                        actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
+                    },
+                    onOpenImageGallery: onOpenImageGallery,
+                    imageReader: { hostId, cwd, path in
+                        await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                    }
+                )
+            }
 
         case let .stepGroup(
             groupId,
@@ -1535,7 +1537,9 @@ struct StageDisplayRowView: View, Equatable {
             fallbackLiveDetail,
             startedAtMs,
             latestActivityMs,
-            shouldFold,
+            stepDisplayMode,
+            keepOpenForTrailingFailure,
+            isAutoExpandCandidate,
             isLiveActive,
             showInlineDiffStat,
             isFirstStepBearingTurn,
@@ -1564,7 +1568,9 @@ struct StageDisplayRowView: View, Equatable {
                 startedAtMs: startedAtMs,
                 latestActivityMs: latestActivityMs,
                 isHostOnline: isHostOnline,
-                shouldFold: shouldFold,
+                stepDisplayMode: stepDisplayMode,
+                keepOpenForTrailingFailure: keepOpenForTrailingFailure,
+                isAutoExpandCandidate: isAutoExpandCandidate,
                 isLiveActive: isLiveActive,
                 showInlineDiffStat: showInlineDiffStat,
                 foldHint: foldHint
@@ -1640,6 +1646,19 @@ struct StageDisplayRowView: View, Equatable {
                         text: resolvedBody,
                         hostName: hostName,
                         actions: actions
+                    )
+                } else if visibility == .directPromptBubble && permissionContext == nil {
+                    DelegatedDirectiveCardView(
+                        selectedHostId: selectedHostId,
+                        actions: actions,
+                        sourceHostId: resolvedSourceHostId,
+                        sourceAgentId: resolvedSourceAgentId,
+                        sourceTitle: resolvedSourceTitle,
+                        text: resolvedBody,
+                        rawText: text,
+                        blocks: blocks,
+                        timestampMs: timestampMs,
+                        deliveryStatus: deliveryStatus
                     )
                 } else if visibility != .hidden {
                     AgentMessageCardView(
@@ -1753,7 +1772,9 @@ private struct StageRowStepGroupHostView: View {
     let startedAtMs: Int64?
     let latestActivityMs: Int64?
     let isHostOnline: Bool
-    let shouldFold: Bool
+    let stepDisplayMode: OrbitStepDisplayMode
+    let keepOpenForTrailingFailure: Bool
+    let isAutoExpandCandidate: Bool
     let isLiveActive: Bool
     let showInlineDiffStat: Bool
     let foldHint: FfiTurnFoldHint?
@@ -1784,12 +1805,13 @@ private struct StageRowStepGroupHostView: View {
             startedAtMs: startedAtMs,
             latestActivityMs: latestActivityMs,
             isHostOnline: isHostOnline,
-            shouldFold: shouldFold,
+            stepDisplayMode: stepDisplayMode,
+            keepOpenForTrailingFailure: keepOpenForTrailingFailure,
+            isAutoExpandCandidate: isAutoExpandCandidate,
             isLiveActive: isLiveActive,
             showInlineDiffStat: showInlineDiffStat,
             foldHint: foldHint,
-            isManualExpanded: $expansion.isExpanded,
-            isLiveCollapsedOverride: $expansion.isLiveCollapsed
+            userExpanded: $expansion.userExpanded
         )
         .equatable()
         .onAppear { expansion.expandByDefaultIfNeeded(shouldDefaultExpand) }
@@ -2154,6 +2176,7 @@ struct StageScopedConversationView: View {
     let isHostOnline: Bool
     let allowInterrupt: Bool
     let bottomInset: CGFloat
+    var delegatedPromptContext: StageDelegatedPromptContext = .none
     var onQuoteIntoSteer: ((String) -> Void)? = nil
     var onNavigateAgent: ((String, String) -> Void)? = nil
 
@@ -2178,7 +2201,7 @@ struct StageScopedConversationView: View {
     private let bottomAnchorId = "scoped_stage_bottom_anchor"
 
     private var projectionKey: String {
-        "\(scopeKey)|\(contentRevisionToken)|\(isLatestTurnActive)|\(agentStatusLabel ?? "")|\(hasLiveBackgroundTasks)|\(store.coalesceExploration)|\(turns.count)"
+        "\(scopeKey)|\(contentRevisionToken)|\(isLatestTurnActive)|\(agentStatusLabel ?? "")|\(hasLiveBackgroundTasks)|\(store.stepDisplayMode.rawValue)|\(turns.count)"
     }
 
     private var permissionsKey: [String] {
@@ -2199,7 +2222,7 @@ struct StageScopedConversationView: View {
             isLatestTurnActive: isLatestTurnActive,
             agentStatusLabel: agentStatusLabel,
             hasLiveBackgroundTasks: hasLiveBackgroundTasks,
-            coalesceExploration: store.coalesceExploration,
+            stepDisplayMode: store.stepDisplayMode,
             isPersonalAgentSession: false
         )
     }
@@ -2352,6 +2375,7 @@ struct StageScopedConversationView: View {
                                 hostName: row.isPersonalAgentReport && hostNames.count > 1
                                     ? hostNames[row.reportSourceHostId ?? hostId]
                                     : nil,
+                                delegatedPromptContext: delegatedPromptContext,
                                 actions: actions,
                                 expansionStore: expansionStore,
                                 onRequestRewind: { _, _ in },

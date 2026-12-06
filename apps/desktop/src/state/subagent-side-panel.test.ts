@@ -435,6 +435,7 @@ it("mounts actionable DecisionDock in SubagentTab and PeerSplitTab and recovers 
     selectedAgentId: "parent-1",
     selectedWorkspaceCwd: "/repo",
     sidePanelOpen: true,
+    stepDisplayMode: "always_expanded",
     coalesceExploration: false,
     archivedSubagents: {},
     fleet: { hosts: [{ host_id: "local", display_name: "Local", connection_state: "online_direct" }] },

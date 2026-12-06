@@ -43,7 +43,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -200,7 +199,7 @@ private fun computeTailTurnSignature(
                 "${tailRow.item.previewBody?.length ?: 0}:${tailRow.item.diffFiles.size}"
         is StageDisplayRow.StepGroup ->
             "sg:${tailRow.items.size}:${tailRow.workSummaryLiveLabel.length}:" +
-                "${tailRow.unrecoveredFailureCount}:${tailRow.isActive}"
+                "${tailRow.unrecoveredFailureCount}:${tailRow.isActive}:${tailRow.isTrailingLatest}"
         is StageDisplayRow.Thinking -> "th:${tailRow.item.text.length}:${tailRow.isActive}"
         is StageDisplayRow.AgentMessage ->
             "am:${tailRow.message.text.length}:${tailRow.message.cleanText?.length ?: 0}:" +
@@ -317,6 +316,7 @@ internal fun SubagentInspectorSheet(
 
     val managedChildId = target.childAgentId?.trim()?.takeIf { it.isNotEmpty() }
     val providerSubagentId = target.providerSubagentId?.trim()?.takeIf { it.isNotEmpty() }
+    val isProviderSubagent = managedChildId == null && providerSubagentId != null
 
     val targetHostDetail = ui.detailForHost(target.effectiveHostId)
     val parentHostDetail = ui.detailForHost(target.resolvedParentHostId)
@@ -337,6 +337,37 @@ internal fun SubagentInspectorSheet(
     val parentAgentCard: FfiAgentCard? = remember(parentHostDetail, target.parentAgentId) {
         parentHostDetail?.agents?.firstOrNull { it.agentId == target.parentAgentId }
     }
+    val directiveParentAgentId = when {
+        isProviderSubagent -> target.parentAgentId.trim().takeIf { it.isNotEmpty() }
+        managedChild != null -> managedChild.parentAgentId?.trim()?.takeIf { it.isNotEmpty() }
+        else -> target.parentAgentId.trim().takeIf { it.isNotEmpty() }
+    }
+    val preferredDirectiveParentHostId = when {
+        isProviderSubagent -> target.resolvedParentHostId.takeIf { it.isNotEmpty() }
+        managedChild != null -> managedChild.parentHostId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: target.resolvedParentHostId.takeIf { it.isNotEmpty() }
+        else -> target.resolvedParentHostId.takeIf { it.isNotEmpty() }
+    }
+    val (directiveParentHostId, resolvedDirectiveParentCard) = remember(
+        directiveParentAgentId,
+        preferredDirectiveParentHostId,
+        parentAgentCard,
+        isParentCurrentlySelected,
+        ui.activeAgent,
+        ui.hostDetail,
+        ui.hostDetailsByHostId,
+    ) {
+        val (hostMatch, cardMatch) = resolveParentAgentCard(
+            ui = ui,
+            parentHostId = preferredDirectiveParentHostId,
+            parentAgentId = directiveParentAgentId,
+        )
+        val fallbackCard = cardMatch
+            ?: parentAgentCard?.takeIf { it.agentId == directiveParentAgentId }
+            ?: ui.activeAgent?.takeIf { isParentCurrentlySelected && it.agentId == directiveParentAgentId }
+        hostMatch to fallbackCard
+    }
+    val directiveParentTitle = resolvedDirectiveParentCard?.title?.trim()?.takeIf { it.isNotEmpty() }
     val providerDescriptor: FfiProviderSubagentDescriptor? = remember(
         parentHostDetail,
         target.parentAgentId,
@@ -1242,17 +1273,24 @@ internal fun SubagentInspectorSheet(
                                     .fillMaxSize()
                                     .then(dismissKeyboardOnCanvasTap)
                                     .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.lg),
+                                    .padding(
+                                        start = OrbitSpacing.lg,
+                                        end = OrbitSpacing.lg,
+                                        top = OrbitSpacing.md + OrbitSpacing.sm,
+                                        bottom = OrbitSpacing.lg,
+                                    ),
                                 contentAlignment = Alignment.TopStart,
                             ) {
-                                SelectionContainer {
-                                    Text(
-                                        text = providerEmptyPrompt,
-                                        style = typography.body,
-                                        color = colors.fgSecondary,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
+                                DelegatedDirectiveCard(
+                                    stableKey = "provider_empty_prompt:${target.scopeKey}",
+                                    bodyText = providerEmptyPrompt,
+                                    sourceTitle = directiveParentTitle,
+                                    sourceAgentId = directiveParentAgentId,
+                                    sourceHostId = directiveParentHostId,
+                                    currentAgentId = target.effectiveAgentId,
+                                    onOpenSourceAgent = onOpenSourceAgent,
+                                    onCopyPrompt = onCopyPrompt,
+                                )
                             }
                         } else {
                             Column(
@@ -1335,6 +1373,11 @@ internal fun SubagentInspectorSheet(
                                         activeCwd = effectiveCwd,
                                         store = store,
                                         allowRewind = false,
+                                        stepDisplayMode = ui.stepDisplayMode,
+                                        isProviderSubagent = isProviderSubagent,
+                                        parentHostId = directiveParentHostId,
+                                        parentAgentId = directiveParentAgentId,
+                                        parentAgentTitle = directiveParentTitle,
                                         onOpenImageGallery = onOpenImageGallery,
                                         onOpenFileBadge = stageLinkHandler,
                                         onCopyPrompt = onCopyPrompt,

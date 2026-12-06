@@ -82,6 +82,14 @@
     <string name="w2_settings_appearance_light">Light</string>
     <string name="w2_settings_appearance_dark">Dark</string>
     <string name="w2_settings_appearance_hint">Follows your device theme automatically when set to System.</string>
+    <string name="w2_settings_appearance_step_display_section">Step display</string>
+    <string name="w2_settings_appearance_step_display_desc">Control how thinking and tool step groups expand during runs. Earlier folded steps and item details always stay collapsed.</string>
+    <string name="w2_settings_step_display_always_collapsed">Collapsed</string>
+    <string name="w2_settings_step_display_always_collapsed_desc">Keep all step groups collapsed unless a step fails.</string>
+    <string name="w2_settings_step_display_expand_active">Active only</string>
+    <string name="w2_settings_step_display_expand_active_desc">Expand only the latest active step group, then collapse once settled or reply text starts.</string>
+    <string name="w2_settings_step_display_always_expanded">Expanded</string>
+    <string name="w2_settings_step_display_always_expanded_desc">Keep outer step groups expanded for all turns.</string>
 
     <string name="w2_settings_notif_system_disabled">System notifications are disabled</string>
     <string name="w2_settings_notif_system_enable_cta">Enable</string>

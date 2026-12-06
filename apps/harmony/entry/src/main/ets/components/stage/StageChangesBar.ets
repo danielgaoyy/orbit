@@ -166,12 +166,12 @@ export struct StageChangesBar {
               this.renderHeaderContent()
             }
             .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
             .padding({
               left: OrbitTokens.SPACE_MD,
               right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_SM,
-              bottom: OrbitTokens.SPACE_SM
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
             })
             .attributeModifier(CHANGES_HEADER_PRESS_MOD)
             .hoverEffect(HoverEffect.Highlight)
@@ -188,12 +188,12 @@ export struct StageChangesBar {
               this.renderHeaderContent()
             }
             .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
             .padding({
               left: OrbitTokens.SPACE_MD,
               right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_SM,
-              bottom: OrbitTokens.SPACE_SM
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
             })
             .attributeModifier(CHANGES_HEADER_PRESS_MOD)
             .hoverEffect(HoverEffect.Highlight)
@@ -249,12 +249,12 @@ export struct StageChangesBar {
                     }
                   }
                   .width('100%')
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
                   .padding({
                     left: OrbitTokens.SPACE_MD,
                     right: OrbitTokens.SPACE_MD,
-                    top: OrbitTokens.SPACE_SM,
-                    bottom: OrbitTokens.SPACE_SM
+                    top: OrbitTokens.SPACE_XS,
+                    bottom: OrbitTokens.SPACE_XS
                   })
                   .attributeModifier(CHANGES_FILE_PRESS_MOD)
                   .hoverEffect(HoverEffect.Highlight)

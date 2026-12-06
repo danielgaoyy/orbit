@@ -454,15 +454,46 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
 
+    setStepDisplayMode(mode: "always_collapsed" | "expand_active" | "always_expanded"): void {
+      const coalesces = mode !== "always_expanded";
+      setState(
+        (s) => ({
+          ...s,
+          stepDisplayMode: mode,
+          coalesceExploration: coalesces,
+        }),
+        true,
+      );
+      void pushUiPrefPatch({
+        step_display_mode: mode,
+        coalesce_exploration: coalesces,
+      });
+    },
+
     setWorktreePrefs(patch: {
       worktreeBranchPrefix?: string;
       coalesceExploration?: boolean;
+      stepDisplayMode?: "always_collapsed" | "expand_active" | "always_expanded";
     }): void {
+      let resolvedMode: "always_collapsed" | "expand_active" | "always_expanded" | undefined =
+        patch.stepDisplayMode;
+      let resolvedCoalesce: boolean | undefined = patch.coalesceExploration;
+      if (resolvedMode !== undefined) {
+        resolvedCoalesce = resolvedMode !== "always_expanded";
+      } else if (resolvedCoalesce !== undefined) {
+        const curMode = getState().stepDisplayMode;
+        resolvedMode = !resolvedCoalesce
+          ? "always_expanded"
+          : curMode === "always_expanded"
+            ? "expand_active"
+            : curMode;
+      }
       setState(
         (s) => ({
           ...s,
           worktreeBranchPrefix: patch.worktreeBranchPrefix ?? s.worktreeBranchPrefix,
-          coalesceExploration: patch.coalesceExploration ?? s.coalesceExploration,
+          stepDisplayMode: resolvedMode ?? s.stepDisplayMode,
+          coalesceExploration: resolvedCoalesce ?? s.coalesceExploration,
         }),
         true,
       );
@@ -470,9 +501,8 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         ...(patch.worktreeBranchPrefix !== undefined
           ? { worktree_branch_prefix: patch.worktreeBranchPrefix }
           : {}),
-        ...(patch.coalesceExploration !== undefined
-          ? { coalesce_exploration: patch.coalesceExploration }
-          : {}),
+        ...(resolvedMode !== undefined ? { step_display_mode: resolvedMode } : {}),
+        ...(resolvedCoalesce !== undefined ? { coalesce_exploration: resolvedCoalesce } : {}),
       });
     },
 
@@ -657,7 +687,21 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
               notifyQuietHoursEnabled: ui.notify_quiet_hours_enabled,
               notifyQuietStartHour: ui.notify_quiet_start_hour,
               notifyQuietEndHour: ui.notify_quiet_end_hour,
-              coalesceExploration: ui.coalesce_exploration,
+              stepDisplayMode:
+                ui.step_display_mode === "always_collapsed" ||
+                ui.step_display_mode === "expand_active" ||
+                ui.step_display_mode === "always_expanded"
+                  ? ui.step_display_mode
+                  : ui.coalesce_exploration === false
+                    ? "always_expanded"
+                    : "expand_active",
+              coalesceExploration:
+                ui.step_display_mode === "always_expanded"
+                  ? false
+                  : ui.step_display_mode === "always_collapsed" ||
+                      ui.step_display_mode === "expand_active"
+                    ? true
+                    : ui.coalesce_exploration,
               worktreeBranchPrefix: ui.worktree_branch_prefix,
               draftUseWorktree: ui.default_use_worktree,
               draftMode:
@@ -777,10 +821,27 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
                 typeof prefs.notifyQuietEndHour === "number"
                   ? Math.min(23, Math.max(0, Math.round(prefs.notifyQuietEndHour)))
                   : s.notifyQuietEndHour,
+              stepDisplayMode:
+                prefs.stepDisplayMode === "always_collapsed" ||
+                prefs.stepDisplayMode === "expand_active" ||
+                prefs.stepDisplayMode === "always_expanded"
+                  ? prefs.stepDisplayMode
+                  : typeof prefs.coalesceExploration === "boolean"
+                    ? prefs.coalesceExploration
+                      ? s.stepDisplayMode === "always_expanded"
+                        ? "expand_active"
+                        : s.stepDisplayMode
+                      : "always_expanded"
+                    : s.stepDisplayMode,
               coalesceExploration:
-                typeof prefs.coalesceExploration === "boolean"
-                  ? prefs.coalesceExploration
-                  : s.coalesceExploration,
+                prefs.stepDisplayMode === "always_expanded"
+                  ? false
+                  : prefs.stepDisplayMode === "always_collapsed" ||
+                      prefs.stepDisplayMode === "expand_active"
+                    ? true
+                    : typeof prefs.coalesceExploration === "boolean"
+                      ? prefs.coalesceExploration
+                      : s.coalesceExploration,
               worktreeBranchPrefix:
                 typeof prefs.worktreeBranchPrefix === "string"
                   ? prefs.worktreeBranchPrefix
@@ -1086,6 +1147,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
           notify_quiet_hours_enabled: cur.notifyQuietHoursEnabled,
           notify_quiet_start_hour: cur.notifyQuietStartHour,
           notify_quiet_end_hour: cur.notifyQuietEndHour,
+          step_display_mode: cur.stepDisplayMode,
           coalesce_exploration: cur.coalesceExploration,
           worktree_branch_prefix: cur.worktreeBranchPrefix,
           default_use_worktree: cur.draftUseWorktree,

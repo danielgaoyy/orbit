@@ -82,6 +82,14 @@
     <string name="w2_settings_appearance_light">浅色</string>
     <string name="w2_settings_appearance_dark">深色</string>
     <string name="w2_settings_appearance_hint">选择“跟随系统”时将自动匹配设备深浅模式。</string>
+    <string name="w2_settings_appearance_step_display_section">步骤展示方式</string>
+    <string name="w2_settings_appearance_step_display_desc">控制思考与工具步骤组外层的展开方式。更早的历史步骤与单步详情默认保持折叠。</string>
+    <string name="w2_settings_step_display_always_collapsed">始终折叠</string>
+    <string name="w2_settings_step_display_always_collapsed_desc">所有步骤组默认折叠，仅在出现未恢复错误时展开。</string>
+    <string name="w2_settings_step_display_expand_active">仅展开当前</string>
+    <string name="w2_settings_step_display_expand_active_desc">运行中自动展开最新步骤组外层，完成或开始输出正文后自动收起。</string>
+    <string name="w2_settings_step_display_always_expanded">始终展开</string>
+    <string name="w2_settings_step_display_always_expanded_desc">所有回合默认展开外层步骤组。</string>
 
     <string name="w2_settings_notif_system_disabled">系统通知权限已关闭</string>
     <string name="w2_settings_notif_system_enable_cta">去开启</string>

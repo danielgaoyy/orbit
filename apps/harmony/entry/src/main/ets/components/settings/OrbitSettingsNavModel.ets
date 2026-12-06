@@ -251,6 +251,20 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     keywords: 'appearance theme mode system light dark color scheme 外观（跟随系统 / 浅色 / 深色） 主题 深色 浅色 跟随系统 外観（システム / ライト / ダーク） テーマ ダーク ライト'
   },
   {
+    id: 'pref_step_display',
+    group: 'preferences',
+    destination: 'appearance',
+    focusKey: 'step_display',
+    requiresHost: false,
+    titleEn: 'Step Display',
+    titleZh: '步骤展示方式',
+    titleJa: 'ステップの表示',
+    groupEn: 'Preferences',
+    groupZh: '偏好设置',
+    groupJa: '環境設定',
+    keywords: 'step display collapse expand active thinking tool steps coalesce exploration 步骤展示 折叠步骤 展开折叠步骤 仅展开当前 始终折叠 始终展开 思考 工具 ステップ 折りたたみ 展開 実行中'
+  },
+  {
     id: 'pref_notifications',
     group: 'preferences',
     destination: 'notifications',

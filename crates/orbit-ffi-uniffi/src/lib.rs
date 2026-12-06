@@ -4520,6 +4520,33 @@ impl From<FfiActiveTurnSendBehavior> for orbit_protocol::ActiveTurnSendBehavior 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiStepDisplayMode {
+    AlwaysCollapsed,
+    ExpandActive,
+    AlwaysExpanded,
+}
+
+impl From<orbit_protocol::StepDisplayMode> for FfiStepDisplayMode {
+    fn from(v: orbit_protocol::StepDisplayMode) -> Self {
+        match v {
+            orbit_protocol::StepDisplayMode::AlwaysCollapsed => Self::AlwaysCollapsed,
+            orbit_protocol::StepDisplayMode::ExpandActive => Self::ExpandActive,
+            orbit_protocol::StepDisplayMode::AlwaysExpanded => Self::AlwaysExpanded,
+        }
+    }
+}
+
+impl From<FfiStepDisplayMode> for orbit_protocol::StepDisplayMode {
+    fn from(v: FfiStepDisplayMode) -> Self {
+        match v {
+            FfiStepDisplayMode::AlwaysCollapsed => Self::AlwaysCollapsed,
+            FfiStepDisplayMode::ExpandActive => Self::ExpandActive,
+            FfiStepDisplayMode::AlwaysExpanded => Self::AlwaysExpanded,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiClientUiPreferences {
     pub revision: u64,
@@ -4531,6 +4558,7 @@ pub struct FfiClientUiPreferences {
     pub hidden_project_keys: Vec<String>,
     pub thread_manual_order: HashMap<String, Vec<String>>,
     pub active_turn_send_behavior: FfiActiveTurnSendBehavior,
+    pub step_display_mode: FfiStepDisplayMode,
     pub coalesce_exploration: bool,
     pub default_session_mode: String,
     pub default_provider: Option<String>,
@@ -4577,6 +4605,7 @@ impl From<orbit_protocol::ClientUiPreferencesView> for FfiClientUiPreferences {
             hidden_project_keys: v.hidden_project_keys,
             thread_manual_order: v.thread_manual_order.into_iter().collect(),
             active_turn_send_behavior: v.active_turn_send_behavior.into(),
+            step_display_mode: v.step_display_mode.into(),
             coalesce_exploration: v.coalesce_exploration,
             default_session_mode: v.default_session_mode,
             default_provider: v.default_provider,
@@ -4618,6 +4647,8 @@ pub struct FfiClientUiPreferencesPatch {
     pub thread_manual_order: Option<HashMap<String, Vec<String>>>,
     #[uniffi(default = None)]
     pub active_turn_send_behavior: Option<FfiActiveTurnSendBehavior>,
+    #[uniffi(default = None)]
+    pub step_display_mode: Option<FfiStepDisplayMode>,
     #[uniffi(default = None)]
     pub coalesce_exploration: Option<bool>,
     #[uniffi(default = None)]
@@ -4661,6 +4692,7 @@ impl From<FfiClientUiPreferencesPatch> for orbit_protocol::ClientUiPreferencesPa
             hidden_project_keys: v.hidden_project_keys.map(|m| m.into_iter().collect()),
             thread_manual_order: v.thread_manual_order.map(|m| m.into_iter().collect()),
             active_turn_send_behavior: v.active_turn_send_behavior.map(Into::into),
+            step_display_mode: v.step_display_mode.map(Into::into),
             coalesce_exploration: v.coalesce_exploration,
             default_session_mode: v.default_session_mode,
             default_provider: v.default_provider,

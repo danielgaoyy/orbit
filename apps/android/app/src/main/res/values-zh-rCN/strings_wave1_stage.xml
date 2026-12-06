@@ -14,6 +14,7 @@
     <string name="stage_w1_rewind_done_files">已撤回并恢复 %1$d 个文件</string>
 
     <string name="stage_w1_from_source">来自 %1$s</string>
+    <string name="stage_delegated_directive">委派指令</string>
     <string name="stage_w1_show_more">展开全部</string>
     <string name="stage_w1_show_less">收起</string>
     <string name="stage_w1_copied_prompt">已复制提示词</string>

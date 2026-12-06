@@ -3,6 +3,7 @@ package dev.orbit.android.store
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.SystemClock
 import android.util.LruCache
@@ -121,6 +122,7 @@ import uniffi.orbit_ffi_uniffi.FfiSidebarThreadFilter
 import uniffi.orbit_ffi_uniffi.FfiSlashCommand
 import uniffi.orbit_ffi_uniffi.FfiSlashDirective
 import uniffi.orbit_ffi_uniffi.FfiSpawnWorkspacePeerRequest
+import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiTerminalScreen
 import uniffi.orbit_ffi_uniffi.FfiThreadPrefSeed
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
@@ -521,6 +523,7 @@ data class OrbitUiState(
     val sidebarThreadFilter: OrbitSidebarThreadFilter = OrbitSidebarThreadFilter.ALL,
     val collapsedProjectIds: Set<String> = emptySet(),
     val collapsedWorkspaceIds: Set<String> = emptySet(),
+    val stepDisplayMode: FfiStepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
     val coalesceExploration: Boolean = true,
     val activeTurnSendBehavior: String = "queue",
     val dismissedGoalIds: List<String> = emptyList(),
@@ -999,6 +1002,51 @@ fun FfiAgentCard.isSessionInFlight(): Boolean =
         hasArmedTimers ||
         hasPendingAsyncWork
 
+internal fun parseStepDisplayModeStorage(
+    raw: String?,
+    legacyCoalesceExploration: Boolean? = null,
+): FfiStepDisplayMode = when (raw?.trim()?.lowercase(java.util.Locale.ROOT)) {
+    "always_collapsed" -> FfiStepDisplayMode.ALWAYS_COLLAPSED
+    "expand_active" -> FfiStepDisplayMode.EXPAND_ACTIVE
+    "always_expanded" -> FfiStepDisplayMode.ALWAYS_EXPANDED
+    else -> if (legacyCoalesceExploration == false) {
+        FfiStepDisplayMode.ALWAYS_EXPANDED
+    } else {
+        FfiStepDisplayMode.EXPAND_ACTIVE
+    }
+}
+
+internal fun FfiStepDisplayMode.toStorageSlug(): String = when (this) {
+    FfiStepDisplayMode.ALWAYS_COLLAPSED -> "always_collapsed"
+    FfiStepDisplayMode.EXPAND_ACTIVE -> "expand_active"
+    FfiStepDisplayMode.ALWAYS_EXPANDED -> "always_expanded"
+}
+
+internal fun FfiStepDisplayMode.toCoalesceExploration(): Boolean =
+    this != FfiStepDisplayMode.ALWAYS_EXPANDED
+
+internal fun resolveCoalesceExplorationToggle(
+    current: FfiStepDisplayMode,
+    enabled: Boolean,
+): FfiStepDisplayMode = when {
+    !enabled -> FfiStepDisplayMode.ALWAYS_EXPANDED
+    current == FfiStepDisplayMode.ALWAYS_EXPANDED -> FfiStepDisplayMode.EXPAND_ACTIVE
+    else -> current
+}
+
+private fun loadSavedStepDisplayMode(prefs: SharedPreferences): FfiStepDisplayMode {
+    val raw = prefs.getString(KEY_STEP_DISPLAY_MODE_PREF, null)
+    val legacyCoalesce = if (prefs.contains(KEY_LEGACY_COALESCE_EXPLORATION_PREF)) {
+        prefs.getBoolean(KEY_LEGACY_COALESCE_EXPLORATION_PREF, true)
+    } else {
+        null
+    }
+    return parseStepDisplayModeStorage(raw = raw, legacyCoalesceExploration = legacyCoalesce)
+}
+
+private const val KEY_STEP_DISPLAY_MODE_PREF = "step_display_mode"
+private const val KEY_LEGACY_COALESCE_EXPLORATION_PREF = "coalesce_exploration"
+
 class OrbitAndroidStore(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val runningAgentKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -1020,11 +1068,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     @Volatile
     private var pendingSelectLatestSession: Boolean = false
 
+    private val initialStepDisplayMode: FfiStepDisplayMode = loadSavedStepDisplayMode(prefs)
+
     private val _state = MutableStateFlow(
         OrbitUiState(
             appearanceMode = OrbitAppearanceMode.fromStorage(prefs.getString(KEY_APPEARANCE, null)),
             isPermanentDrawerCollapsed = prefs.getBoolean(KEY_DRAWER_COLLAPSED, false),
             draftUseWorktree = prefs.getBoolean(KEY_DRAFT_USE_WORKTREE, false),
+            stepDisplayMode = initialStepDisplayMode,
+            coalesceExploration = initialStepDisplayMode.toCoalesceExploration(),
             activeCwd = prefs.getString(KEY_LAST_CWD, "~") ?: "~",
             composer = ComposerDraftState(
                 mode = loadSavedDefaultPermissionMode(application),
@@ -1473,9 +1525,20 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         updateUiPreferencesPatch(FfiClientUiPreferencesPatch(activeTurnSendBehavior = ffiBehavior))
     }
 
+    fun setStepDisplayMode(mode: FfiStepDisplayMode) {
+        prefs.edit().putString(KEY_STEP_DISPLAY_MODE_PREF, mode.toStorageSlug()).apply()
+        _state.update {
+            it.copy(
+                stepDisplayMode = mode,
+                coalesceExploration = mode.toCoalesceExploration(),
+            )
+        }
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(stepDisplayMode = mode))
+    }
+
     fun setCoalesceExploration(enabled: Boolean) {
-        _state.update { it.copy(coalesceExploration = enabled) }
-        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(coalesceExploration = enabled))
+        val next = resolveCoalesceExplorationToggle(_state.value.stepDisplayMode, enabled)
+        setStepDisplayMode(next)
     }
 
     fun dismissGoalInShelf(goalId: String) {
@@ -1581,7 +1644,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         } else {
             null
         }
-        if (seedTheme != null || seedWorktree != null || seedMode != null || seedSendBehavior != null) {
+        val seedStepDisplayMode = if (
+            prefs.contains(KEY_STEP_DISPLAY_MODE_PREF) ||
+            prefs.contains(KEY_LEGACY_COALESCE_EXPLORATION_PREF)
+        ) {
+            loadSavedStepDisplayMode(prefs)
+        } else {
+            null
+        }
+        if (seedTheme != null || seedWorktree != null || seedMode != null || seedSendBehavior != null || seedStepDisplayMode != null) {
             runCatching {
                 instance.seedUiPreferences(
                     FfiClientUiPreferencesPatch(
@@ -1589,6 +1660,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         defaultUseWorktree = seedWorktree,
                         defaultSessionMode = seedMode,
                         activeTurnSendBehavior = seedSendBehavior,
+                        stepDisplayMode = seedStepDisplayMode,
                     ),
                 )
             }
@@ -1632,9 +1704,12 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             else -> null
         }
 
+        val nextStepDisplayMode = uiPrefs.stepDisplayMode
+
         prefs.edit()
             .putString(KEY_APPEARANCE, nextTheme.name)
             .putBoolean(KEY_DRAFT_USE_WORKTREE, uiPrefs.defaultUseWorktree)
+            .putString(KEY_STEP_DISPLAY_MODE_PREF, nextStepDisplayMode.toStorageSlug())
             .apply()
         saveSendBehaviorSlug(app, nextSendSlug)
         if (nextDefaultMode != null) {
@@ -1667,7 +1742,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 sidebarThreadFilter = nextFilter,
                 collapsedProjectIds = nextCollapsedProjects,
                 collapsedWorkspaceIds = nextCollapsedWorkspaces,
-                coalesceExploration = uiPrefs.coalesceExploration,
+                stepDisplayMode = nextStepDisplayMode,
+                coalesceExploration = nextStepDisplayMode.toCoalesceExploration(),
                 activeTurnSendBehavior = nextSendSlug,
                 dismissedGoalIds = mergedDismissed,
                 composer = nextComposer,

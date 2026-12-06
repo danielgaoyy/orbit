@@ -169,6 +169,7 @@ import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiGoalStatus
 import uniffi.orbit_ffi_uniffi.FfiHighlightedCode
 import uniffi.orbit_ffi_uniffi.FfiHighlightedLine
+import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceFile
 import kotlin.math.abs
@@ -352,6 +353,21 @@ fun StreamStageScreen(
     // Background lineage / timers / goals for Foreground Suppression (`H-20`)
     val currentHostId = ui.selectedHostId.orEmpty()
     val currentAgentId = ui.selectedAgentId.orEmpty()
+    val activeParentAgentId = ui.activeAgent?.parentAgentId?.trim()?.takeIf { it.isNotEmpty() }
+    val (activeParentHostId, activeParentCard) = remember(
+        activeParentAgentId,
+        ui.activeAgent?.parentHostId,
+        currentHostId,
+        ui.hostDetail,
+        ui.hostDetailsByHostId,
+    ) {
+        resolveParentAgentCard(
+            ui = ui,
+            parentHostId = ui.activeAgent?.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: currentHostId,
+            parentAgentId = activeParentAgentId,
+        )
+    }
+    val activeParentTitle = activeParentCard?.title?.trim()?.takeIf { it.isNotEmpty() }
     val childSubagents = remember(ui.hostDetail, ui.hostDetailsByHostId, currentAgentId, currentHostId) {
         resolveManagedChildSubagents(ui, currentHostId, currentAgentId)
     }
@@ -1165,6 +1181,11 @@ fun StreamStageScreen(
                                         activeCwd = ui.activeCwd,
                                         store = store,
                                         allowRewind = true,
+                                        stepDisplayMode = ui.stepDisplayMode,
+                                        isProviderSubagent = false,
+                                        parentHostId = activeParentHostId,
+                                        parentAgentId = activeParentAgentId,
+                                        parentAgentTitle = activeParentTitle,
                                         onOpenImageGallery = { items, idx ->
                                             if (currentHostId.isNotBlank()) {
                                                 galleryRequest = PromptGalleryRequest(
@@ -1573,6 +1594,11 @@ internal fun StageDisplayRowItem(
     activeCwd: String,
     store: OrbitAndroidStore,
     allowRewind: Boolean,
+    stepDisplayMode: FfiStepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
+    isProviderSubagent: Boolean = false,
+    parentHostId: String? = null,
+    parentAgentId: String? = null,
+    parentAgentTitle: String? = null,
     onOpenImageGallery: (List<PromptGalleryItem>, Int) -> Unit,
     onOpenFileBadge: (String) -> Unit,
     onCopyPrompt: (String) -> Unit,
@@ -1585,21 +1611,44 @@ internal fun StageDisplayRowItem(
 ) {
     when (row) {
         is StageDisplayRow.Prompt -> {
-            StagePromptBubbleRow(
-                prompt = row.prompt,
-                anchorSeq = row.anchorSeq,
-                hostId = hostId,
-                activeCwd = activeCwd,
-                store = store,
-                showRewindAction = allowRewind &&
-                    row.showRewindAction &&
-                    hostId.isNotBlank() &&
-                    agentId.isNotBlank(),
-                onOpenImageGallery = onOpenImageGallery,
-                onOpenFileBadge = onOpenFileBadge,
-                onCopyPrompt = onCopyPrompt,
-                onRequestRewind = onRequestRewind,
-            )
+            if (shouldRenderUserPromptAsDelegatedDirective(
+                    isProviderSubagent = isProviderSubagent,
+                    turnIndex = row.turnIndex,
+                    hasBadges = row.prompt.badges.isNotEmpty(),
+                    parentAgentId = parentAgentId,
+                )
+            ) {
+                DelegatedUserPromptRow(
+                    prompt = row.prompt,
+                    hostId = hostId,
+                    activeCwd = activeCwd,
+                    store = store,
+                    sourceTitle = parentAgentTitle,
+                    sourceAgentId = parentAgentId,
+                    sourceHostId = parentHostId ?: hostId.takeIf { it.isNotBlank() },
+                    currentAgentId = agentId,
+                    onOpenImageGallery = onOpenImageGallery,
+                    onOpenFileBadge = onOpenFileBadge,
+                    onCopyPrompt = onCopyPrompt,
+                    onOpenSourceAgent = onOpenSourceAgent,
+                )
+            } else {
+                StagePromptBubbleRow(
+                    prompt = row.prompt,
+                    anchorSeq = row.anchorSeq,
+                    hostId = hostId,
+                    activeCwd = activeCwd,
+                    store = store,
+                    showRewindAction = allowRewind &&
+                        row.showRewindAction &&
+                        hostId.isNotBlank() &&
+                        agentId.isNotBlank(),
+                    onOpenImageGallery = onOpenImageGallery,
+                    onOpenFileBadge = onOpenFileBadge,
+                    onCopyPrompt = onCopyPrompt,
+                    onRequestRewind = onRequestRewind,
+                )
+            }
         }
 
         is StageDisplayRow.AgentMessage -> {
@@ -1608,6 +1657,8 @@ internal fun StageDisplayRowItem(
                 onInterruptDeliver = onInterruptDeliver,
                 onOpenSourceAgent = onOpenSourceAgent,
                 currentHostId = hostId,
+                currentAgentId = agentId,
+                onCopyPrompt = onCopyPrompt,
             )
         }
 
@@ -1622,8 +1673,10 @@ internal fun StageDisplayRowItem(
                 describeStep = { store.describeStep(it, activeCwd) },
                 onOpenDiffFile = onOpenDiffFile,
                 onQuoteDiffLine = onQuoteDiffLine,
+                stepDisplayMode = stepDisplayMode,
                 onInterruptDeliver = onInterruptDeliver,
                 currentHostId = hostId,
+                currentAgentId = agentId,
                 onOpenSourceAgent = onOpenSourceAgent,
             )
         }

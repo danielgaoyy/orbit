@@ -26,6 +26,7 @@
   "revision": 1,
   "sidebar_filter_mode": "all",
   "sidebar_sort_mode": "recent",
+  "step_display_mode": "expand_active",
   "theme_mode": "system",
   "thread_manual_order": {},
   "updated_at_ms": 1,

@@ -514,6 +514,31 @@ export class OrbitCoreBridge
     });
   }
 
+  public async openAgentTimelineAsync(hostId: string, agentId: string): Promise<boolean> {
+    const metric = 'ffi.openAgentTimelineAsync';
+    OrbitPerfProbe.begin(metric);
+    try {
+      return await this.core.openAgentTimelineAsync(hostId, agentId);
+    } finally {
+      OrbitPerfProbe.end(metric, 0);
+    }
+  }
+
+  public async prewarmAgentTimelineAsync(
+    hostId: string,
+    agentId: string,
+    fetchRemote: boolean,
+    warmStageCache: boolean
+  ): Promise<boolean> {
+    const metric = 'ffi.prewarmAgentTimelineAsync';
+    OrbitPerfProbe.begin(metric);
+    try {
+      return await this.core.prewarmAgentTimelineAsync(hostId, agentId, fetchRemote, warmStageCache);
+    } finally {
+      OrbitPerfProbe.end(metric, 0);
+    }
+  }
+
   public loadOlderAgentTimeline(hostId: string, agentId: string, limitEvents: number): boolean {
     return this.traceBoolSync('loadOlderAgentTimeline', (): boolean => {
       return this.core.loadOlderAgentTimeline(hostId, agentId, limitEvents);
@@ -1316,6 +1341,17 @@ export class OrbitCoreBridge
   public openProviderSubagentTimeline(hostId: string, parentAgentId: string, subagentId: string): void {
     this.traceVoidSync('openProviderSubagentTimeline', 0, (): void => {
       this.core.openProviderSubagentTimeline(hostId, parentAgentId, subagentId);
+    });
+  }
+
+  public prewarmProviderSubagentTimeline(
+    hostId: string,
+    parentAgentId: string,
+    subagentId: string,
+    onlyIfEmpty: boolean
+  ): boolean {
+    return this.traceBoolSync('prewarmProviderSubagentTimeline', (): boolean => {
+      return this.core.prewarmProviderSubagentTimeline(hostId, parentAgentId, subagentId, onlyIfEmpty);
     });
   }
 

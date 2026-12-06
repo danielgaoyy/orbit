@@ -12,15 +12,15 @@
 //!   4. Full customization: Host policy > Explicit/Project pin (`StrictPin` vs `SoftPin`) >
 //!      Project rule > User rule > Built-in 10-role defaults.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orbit_protocol::{
-    EffectiveTaskRouteView, PinStrictness, ProjectRoutePin, ProviderKind, ProviderModelCatalog,
-    ProviderQuotaSnapshot, QaVerificationMode, ReasoningEffort, SessionMode, TaskRole,
-    TaskRoleRule, TaskRouteDecision, TaskRouteReason, TaskRouteTarget, TaskRoutingPolicy,
-    TaskRoutingPreset,
+    CURRENT_TASK_ROUTING_POLICY_VERSION, EffectiveTaskRouteView, PinStrictness, ProjectRoutePin,
+    ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot,
+    QaVerificationMode, ReasoningEffort, SessionMode, TaskRole, TaskRoleRule, TaskRouteDecision,
+    TaskRouteReason, TaskRouteTarget, TaskRoutingPolicy, TaskRoutingPreset,
 };
 use orbit_providers::{ProviderAuthStatus, ProviderReadinessInfo};
 use serde::{Deserialize, Serialize};
@@ -124,8 +124,10 @@ impl TaskRouterManager {
 }
 
 fn normalize_policy(mut policy: TaskRoutingPolicy) -> TaskRoutingPolicy {
-    if policy.version == 0 {
-        policy.version = 1;
+    let needs_v2_defaults_migration = policy.version < CURRENT_TASK_ROUTING_POLICY_VERSION
+        && policy.preset != TaskRoutingPreset::Custom;
+    if policy.version < CURRENT_TASK_ROUTING_POLICY_VERSION {
+        policy.version = CURRENT_TASK_ROUTING_POLICY_VERSION;
     }
     if !(0.0..=1.0).contains(&policy.qa_self_recall_floor) {
         policy.qa_self_recall_floor = 0.60;
@@ -139,15 +141,46 @@ fn normalize_policy(mut policy: TaskRoutingPolicy) -> TaskRoutingPolicy {
     if policy.qa_budget.max_verdict_tokens == 0 {
         policy.qa_budget.max_verdict_tokens = 2000;
     }
-    let mut existing: HashSet<String> = policy.role_rules.iter().map(|r| r.role.slug()).collect();
-    for canonical in TaskRole::canonical_all() {
-        if !existing.contains(&canonical.slug()) {
-            existing.insert(canonical.slug());
-            policy
-                .role_rules
-                .push(TaskRoleRule::default_for(canonical.clone()));
+
+    if needs_v2_defaults_migration {
+        let prior_enabled: HashMap<String, bool> = policy
+            .role_rules
+            .iter()
+            .filter(|r| r.role.canonical_slug().is_some())
+            .map(|r| (r.role.slug(), r.enabled))
+            .collect();
+        let preserved_custom: Vec<TaskRoleRule> = policy
+            .role_rules
+            .into_iter()
+            .filter(|r| r.role.canonical_slug().is_none())
+            .collect();
+        let mut rebuilt: Vec<TaskRoleRule> = TaskRole::canonical_all()
+            .iter()
+            .cloned()
+            .map(|canonical| {
+                let slug = canonical.slug();
+                let mut rule = TaskRoleRule::default_for(canonical);
+                if let Some(&enabled) = prior_enabled.get(&slug) {
+                    rule.enabled = enabled;
+                }
+                rule
+            })
+            .collect();
+        rebuilt.extend(preserved_custom);
+        policy.role_rules = rebuilt;
+    } else {
+        let mut existing: HashSet<String> =
+            policy.role_rules.iter().map(|r| r.role.slug()).collect();
+        for canonical in TaskRole::canonical_all() {
+            if !existing.contains(&canonical.slug()) {
+                existing.insert(canonical.slug());
+                policy
+                    .role_rules
+                    .push(TaskRoleRule::default_for(canonical.clone()));
+            }
         }
     }
+
     for rule in &mut policy.role_rules {
         rule.fan_out = rule.fan_out.clamp(1, 3);
     }
@@ -359,12 +392,22 @@ pub fn classify_task_intent(prompt: &str) -> (TaskRole, f32) {
                 "divergent",
                 "explore alternative",
                 "explore options",
+                "breakthrough",
+                "hard problem",
+                "deeply stuck",
                 "发散探索",
                 "前沿探索",
                 "头脑风暴",
                 "脑暴",
                 "多方案博弈",
                 "发散",
+                "超难",
+                "疑难突破",
+                "场景突破",
+                "攻坚",
+                "硬骨头",
+                "卡壳突破",
+                "突破瓶颈",
             ],
             medium: &[
                 "brainstorming",
@@ -372,9 +415,16 @@ pub fn classify_task_intent(prompt: &str) -> (TaskRole, f32) {
                 "tradeoff",
                 "trade-off",
                 "unconventional",
+                "break through",
+                "stuck on",
+                "novel approach",
                 "多路径",
                 "开放式探讨",
                 "尝试不同方向",
+                "突破",
+                "棘手",
+                "卡住了",
+                "另辟蹊径",
             ],
         },
         RoleKeywords {
@@ -640,6 +690,31 @@ fn collect_ready_candidates(
     out
 }
 
+fn is_orchestrator_model(spec: &ProviderModelSpec) -> bool {
+    spec.id.to_ascii_lowercase().contains("orchestrator")
+        || spec.label.to_ascii_lowercase().contains("orchestrator")
+}
+
+fn find_matching_catalog_model<F>(
+    models: &[ProviderModelSpec],
+    patterns: &[&str],
+    predicate: F,
+) -> Option<String>
+where
+    F: Fn(&ProviderModelSpec) -> bool,
+{
+    for pat in patterns {
+        if let Some(found) = models.iter().find(|m| {
+            predicate(m)
+                && (m.id.to_ascii_lowercase().contains(pat)
+                    || m.label.to_ascii_lowercase().contains(pat))
+        }) {
+            return Some(found.id.clone());
+        }
+    }
+    None
+}
+
 /// Select an intra-provider model tier when a provider exposes multiple catalog models;
 /// returns `None` (100% transparent passthrough) if the provider exposes <= 1 models.
 pub fn pick_intra_provider_model(
@@ -647,42 +722,148 @@ pub fn pick_intra_provider_model(
     provider: ProviderKind,
     catalogs: &[ProviderModelCatalog],
 ) -> Option<String> {
+    pick_intra_provider_model_for_preset(
+        role,
+        provider,
+        catalogs,
+        TaskRoutingPreset::AutoZeroConfig,
+    )
+}
+
+/// Provider-scoped and preset-aware intra-provider model tier selector.
+///
+/// Prevents cross-family catalog hijacking (e.g. selecting `claude-sonnet-*` or
+/// `gemini-pro-orchestrator-*` on `Antigravity` when native `gemini-4-neon` is available)
+/// and tunes model tiering for `QualityFirst` vs `CostSaver`.
+pub fn pick_intra_provider_model_for_preset(
+    role: &TaskRole,
+    provider: ProviderKind,
+    catalogs: &[ProviderModelCatalog],
+    preset: TaskRoutingPreset,
+) -> Option<String> {
     let catalog = catalogs.iter().find(|c| c.provider == provider)?;
     if catalog.models.len() <= 1 {
         return None;
     }
 
-    let wanted_patterns: &[&str] = match role {
-        TaskRole::Architecture | TaskRole::Debug | TaskRole::Frontier => &[
-            "opus", "gpt-6", "gpt-5", "o3", "astra", "neon", "pro", "high", "max",
-        ],
-        TaskRole::Quick | TaskRole::Writing => &[
-            "haiku", "mini", "flash", "lite", "nano", "luna", "hydrogen", "fast",
-        ],
-        TaskRole::UiDesign => &["gemini", "sonnet", "pro", "opus"],
-        TaskRole::Coding
-        | TaskRole::QaVerify
-        | TaskRole::Research
-        | TaskRole::Proofread
-        | TaskRole::Custom(_) => &["sonnet", "codex", "pro", "gpt"],
+    let picked = match provider {
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => {
+            let patterns: &[&str] = match (preset, role) {
+                (_, TaskRole::Quick) => &[
+                    "hydrogen", "flash", "lite", "mini", "carbon", "argon", "neon", "gemini",
+                ],
+                (
+                    TaskRoutingPreset::CostSaver,
+                    TaskRole::Coding
+                    | TaskRole::UiDesign
+                    | TaskRole::Writing
+                    | TaskRole::Proofread
+                    | TaskRole::Custom(_),
+                ) => &[
+                    "carbon", "argon", "hydrogen", "flash", "neon", "pro", "gemini",
+                ],
+                _ => &[
+                    "neon",
+                    "gemini-4-pro",
+                    "gemini-3.1-pro",
+                    "gemini-3-pro",
+                    "gemini-2.5-pro",
+                    "pro",
+                    "carbon",
+                    "argon",
+                    "gemini",
+                ],
+            };
+            find_matching_catalog_model(&catalog.models, patterns, |m| {
+                !is_orchestrator_model(m)
+                    && provider_model_family(provider, Some(&m.id)) == "google"
+            })
+            .or_else(|| {
+                find_matching_catalog_model(&catalog.models, patterns, |m| {
+                    !is_orchestrator_model(m)
+                })
+            })
+        }
+        ProviderKind::ClaudeCode => {
+            let patterns: &[&str] = match (preset, role) {
+                (_, TaskRole::Quick) => &["haiku", "sonnet", "opus"],
+                (
+                    TaskRoutingPreset::CostSaver,
+                    TaskRole::Architecture | TaskRole::Frontier | TaskRole::Debug,
+                ) => &["sonnet", "opus", "haiku"],
+                (TaskRoutingPreset::CostSaver, _) => &["haiku", "sonnet", "opus"],
+                (TaskRoutingPreset::QualityFirst, _) => &["opus", "fable", "sonnet"],
+                (_, TaskRole::Architecture | TaskRole::Frontier | TaskRole::Debug) => {
+                    &["opus", "fable", "sonnet"]
+                }
+                _ => &["sonnet", "opus"],
+            };
+            find_matching_catalog_model(&catalog.models, patterns, |_| true)
+        }
+        ProviderKind::Codex => {
+            let patterns: &[&str] = match (preset, role) {
+                (_, TaskRole::Quick) => &["luna", "mini", "nano", "sol", "gpt"],
+                (
+                    TaskRoutingPreset::CostSaver,
+                    TaskRole::Debug
+                    | TaskRole::QaVerify
+                    | TaskRole::Architecture
+                    | TaskRole::Frontier,
+                ) => &["sol", "astra", "codex", "gpt-6", "gpt-5", "gpt"],
+                (TaskRoutingPreset::CostSaver, _) => &["luna", "sol", "mini", "gpt"],
+                _ => &["astra", "o3", "gpt-6", "gpt-5", "codex", "sol", "gpt"],
+            };
+            find_matching_catalog_model(&catalog.models, patterns, |_| true)
+        }
+        _ => {
+            let patterns: &[&str] = match (preset, role) {
+                (_, TaskRole::Quick) => &[
+                    "hydrogen", "flash", "haiku", "luna", "mini", "lite", "nano", "fast",
+                ],
+                (TaskRoutingPreset::CostSaver, TaskRole::Architecture) => {
+                    &["sonnet", "carbon", "opus", "neon", "gemini", "pro", "gpt"]
+                }
+                (TaskRoutingPreset::CostSaver, _) => &[
+                    "carbon", "sonnet", "sol", "flash", "haiku", "luna", "mini", "gemini", "gpt",
+                ],
+                (_, TaskRole::Architecture) => {
+                    &["opus", "neon", "gemini", "sonnet", "pro", "astra", "gpt"]
+                }
+                (
+                    _,
+                    TaskRole::Frontier
+                    | TaskRole::Research
+                    | TaskRole::Writing
+                    | TaskRole::UiDesign,
+                ) => &["neon", "gemini", "opus", "sonnet", "pro", "astra", "gpt"],
+                _ => &[
+                    "astra", "codex", "gpt-6", "gpt-5", "gpt", "sonnet", "neon", "gemini", "opus",
+                ],
+            };
+            find_matching_catalog_model(&catalog.models, patterns, |m| !is_orchestrator_model(m))
+                .or_else(|| find_matching_catalog_model(&catalog.models, patterns, |_| true))
+        }
     };
 
-    for pat in wanted_patterns {
-        if let Some(found) = catalog.models.iter().find(|m| {
-            m.id.to_ascii_lowercase().contains(pat) || m.label.to_ascii_lowercase().contains(pat)
-        }) {
-            return Some(found.id.clone());
-        }
-    }
-
-    catalog
-        .configured_default_model
-        .clone()
+    picked
+        .or_else(|| {
+            catalog
+                .configured_default_model
+                .clone()
+                .filter(|id| !id.to_ascii_lowercase().contains("orchestrator"))
+        })
         .or_else(|| {
             catalog
                 .models
                 .iter()
-                .find(|m| m.is_default)
+                .find(|m| m.is_default && !is_orchestrator_model(m))
+                .map(|m| m.id.clone())
+        })
+        .or_else(|| {
+            catalog
+                .models
+                .iter()
+                .find(|m| !is_orchestrator_model(m))
                 .map(|m| m.id.clone())
         })
         .or_else(|| catalog.models.first().map(|m| m.id.clone()))
@@ -712,7 +893,9 @@ fn apply_preset_override(
 ) -> ReasoningEffort {
     match preset {
         TaskRoutingPreset::CostSaver => match role {
-            TaskRole::Architecture | TaskRole::Debug => ReasoningEffort::Medium,
+            TaskRole::Architecture | TaskRole::Debug | TaskRole::Frontier => {
+                ReasoningEffort::Medium
+            }
             _ => ReasoningEffort::Low,
         },
         TaskRoutingPreset::QualityFirst => match role {
@@ -805,10 +988,9 @@ pub fn resolve_task_route_with_policy(
 
     // 1. Explicit caller provider override always wins.
     if let Some(provider) = input.explicit_provider {
-        let model = input
-            .explicit_model
-            .map(ToOwned::to_owned)
-            .or_else(|| pick_intra_provider_model(&role, provider, input.catalogs));
+        let model = input.explicit_model.map(ToOwned::to_owned).or_else(|| {
+            pick_intra_provider_model_for_preset(&role, provider, input.catalogs, policy.preset)
+        });
         let slot_id = ready_candidates
             .iter()
             .find(|c| c.provider == provider)
@@ -850,10 +1032,14 @@ pub fn resolve_task_route_with_policy(
     // 2. Project pin check (`StrictPin` vs `SoftPin`).
     if let Some(pin) = find_matching_project_pin(&policy.project_pins, input.workspace_cwd, &role) {
         if let Some(cand) = ready_candidates.iter().find(|c| c.provider == pin.provider) {
-            let model = pin
-                .model
-                .clone()
-                .or_else(|| pick_intra_provider_model(&role, pin.provider, input.catalogs));
+            let model = pin.model.clone().or_else(|| {
+                pick_intra_provider_model_for_preset(
+                    &role,
+                    pin.provider,
+                    input.catalogs,
+                    policy.preset,
+                )
+            });
             let slot_id = pin
                 .account_slot_id
                 .clone()
@@ -967,9 +1153,18 @@ pub fn resolve_task_route_with_policy(
     let distinct_families: HashSet<&'static str> =
         ready_candidates.iter().map(|c| c.family).collect();
 
-    // Ordered candidates: rule preference first, then remaining ready candidates.
+    // Ordered candidates: rule preference first (falling back to built-in role defaults when
+    // empty, e.g. after returning a role to Auto in custom mode), then remaining ready candidates.
+    let default_preferred_providers;
+    let effective_preferred_providers: &[ProviderKind] = if rule.preferred_providers.is_empty() {
+        default_preferred_providers = TaskRoleRule::default_for(role.clone()).preferred_providers;
+        &default_preferred_providers
+    } else {
+        &rule.preferred_providers
+    };
+
     let mut ordered: Vec<&ReadyProviderCandidate> = Vec::new();
-    for pref in &rule.preferred_providers {
+    for pref in effective_preferred_providers {
         if let Some(c) = ready_candidates.iter().find(|cand| cand.provider == *pref)
             && !ordered
                 .iter()
@@ -993,42 +1188,67 @@ pub fn resolve_task_route_with_policy(
     });
     ordered.extend(extra);
 
-    // Enforce distinct-family selection on QA / Proofread when another family is ready.
-    let selected = if rule.prefer_distinct_family
+    let resolve_candidate_model_and_family = |cand: &ReadyProviderCandidate,
+                                              allow_preferred_model: bool|
+     -> (Option<String>, &'static str) {
+        let model = if allow_preferred_model && !rule.preferred_models.is_empty() {
+            rule.preferred_models.first().cloned()
+        } else {
+            pick_intra_provider_model_for_preset(
+                &role,
+                cand.provider,
+                input.catalogs,
+                policy.preset,
+            )
+        };
+        let family = provider_model_family(cand.provider, model.as_deref());
+        (model, family)
+    };
+
+    // Enforce distinct-family selection on QA / Proofread when another resolved model family is ready.
+    let (selected, selected_model, selected_family) = if rule.prefer_distinct_family
         && let Some(pf) = parent_family
-        && let Some(distinct) = ordered.iter().copied().find(|c| c.family != pf)
-    {
-        distinct
+        && let Some((cand, model, family)) = ordered.iter().copied().find_map(|c| {
+            let (model, family) = resolve_candidate_model_and_family(c, true);
+            (family != pf).then_some((c, model, family))
+        }) {
+        (cand, model, family)
     } else {
-        ordered[0]
+        let cand = ordered[0];
+        let (model, family) = resolve_candidate_model_and_family(cand, true);
+        (cand, model, family)
     };
 
-    let selected_model = if !rule.preferred_models.is_empty() {
-        rule.preferred_models.first().cloned()
-    } else {
-        pick_intra_provider_model(&role, selected.provider, input.catalogs)
-    };
-    let selected_family = provider_model_family(selected.provider, selected_model.as_deref());
-
-    // Build fan-out targets (`frontier` defaults to 2 distinct families when available).
+    // Build fan-out targets (`frontier` defaults to 2 distinct resolved model families when available).
     let mut fan_out_targets = Vec::new();
     let target_fan = rule.fan_out.clamp(1, 3) as usize;
-    if target_fan > 1 && distinct_families.len() >= 2 {
+    if target_fan > 1 && ordered.len() >= 2 {
         let mut used_families = HashSet::new();
+        used_families.insert(selected_family);
+        fan_out_targets.push(TaskRouteTarget {
+            provider: selected.provider,
+            model: selected_model.clone(),
+            effort: resolved_effort,
+            mode: resolved_mode.clone(),
+            account_slot_id: selected.best_slot_id.clone(),
+            model_family: selected_family.to_string(),
+        });
         for cand in &ordered {
             if fan_out_targets.len() >= target_fan {
                 break;
             }
-            if used_families.insert(cand.family) {
-                let model = pick_intra_provider_model(&role, cand.provider, input.catalogs);
+            if cand.provider == selected.provider {
+                continue;
+            }
+            let (model, actual_family) = resolve_candidate_model_and_family(cand, false);
+            if used_families.insert(actual_family) {
                 fan_out_targets.push(TaskRouteTarget {
                     provider: cand.provider,
-                    model: model.clone(),
+                    model,
                     effort: resolved_effort,
                     mode: resolved_mode.clone(),
                     account_slot_id: cand.best_slot_id.clone(),
-                    model_family: provider_model_family(cand.provider, model.as_deref())
-                        .to_string(),
+                    model_family: actual_family.to_string(),
                 });
             }
         }
@@ -1645,6 +1865,514 @@ mod tests {
             mgr2.get_policy().await.preset,
             TaskRoutingPreset::QualityFirst
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_defaults_route_gemini_neon_opus_and_gpt_by_strength_without_catalog_hijack() {
+        let policy = TaskRoutingPolicy::default_for_10_roles();
+        let ready = vec![
+            make_ready(ProviderKind::ClaudeCode, true),
+            make_ready(ProviderKind::Codex, true),
+            make_ready(ProviderKind::Antigravity, true),
+            make_ready(ProviderKind::Pi, true),
+        ];
+        let catalogs = vec![
+            make_catalog(
+                ProviderKind::ClaudeCode,
+                &[
+                    "claude-opus-5-5",
+                    "claude-fable-5-1",
+                    "claude-sonnet-4-6",
+                    "claude-haiku-4-5",
+                ],
+            ),
+            make_catalog(
+                ProviderKind::Codex,
+                &[
+                    "gpt-6.2-sol",
+                    "gpt-6.2-astra",
+                    "gpt-6.1-terra",
+                    "gpt-6-luna",
+                ],
+            ),
+            make_catalog(
+                ProviderKind::Antigravity,
+                &[
+                    "gemini-pro-orchestrator-neon",
+                    "gemini-4-neon",
+                    "gemini-4-carbon",
+                    "gemini-4-hydrogen",
+                    "claude-opus-5-5",
+                    "claude-sonnet-5-5",
+                ],
+            ),
+            make_catalog(
+                ProviderKind::Pi,
+                &["default", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
+            ),
+        ];
+
+        let resolve = |role: TaskRole,
+                       parent: Option<ProviderKind>,
+                       parent_model: Option<&str>,
+                       quotas: &[ProviderQuotaSnapshot]| {
+            resolve_task_route_with_policy(
+                &policy,
+                &RoutingResolutionInput {
+                    prompt: "",
+                    explicit_role: Some(role),
+                    workspace_cwd: None,
+                    explicit_provider: None,
+                    explicit_model: None,
+                    explicit_effort: None,
+                    explicit_mode: None,
+                    parent_provider: parent,
+                    parent_model,
+                    parent_slot_id: None,
+                    readiness: &ready,
+                    catalogs: &catalogs,
+                    quotas,
+                    account_slots: &[],
+                },
+            )
+        };
+
+        // Architecture: Opus first; if ClaudeCode is exhausted, fall back to Gemini Neon (NOT Codex).
+        let arch = resolve(TaskRole::Architecture, Some(ProviderKind::Codex), None, &[]);
+        assert_eq!(arch.resolved_provider, Some(ProviderKind::ClaudeCode));
+        assert_eq!(arch.resolved_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(arch.resolved_effort, Some(ReasoningEffort::High));
+
+        let exhausted_claude = vec![ProviderQuotaSnapshot {
+            provider: ProviderKind::ClaudeCode,
+            account_slot_id: None,
+            account_label: None,
+            windows: vec![QuotaWindow {
+                label: "5h".into(),
+                used_percent: 100.0,
+                resets_at: None,
+                unknown: false,
+            }],
+            credits_remaining: None,
+            error: None,
+            updated_at: Utc::now(),
+        }];
+        let arch_fallback = resolve(
+            TaskRole::Architecture,
+            Some(ProviderKind::ClaudeCode),
+            None,
+            &exhausted_claude,
+        );
+        assert_eq!(
+            arch_fallback.resolved_provider,
+            Some(ProviderKind::Antigravity)
+        );
+        assert_eq!(
+            arch_fallback.resolved_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        // Frontier: Gemini Neon leads + 2x fan-out pairs Google (gemini-4-neon) + Anthropic (claude-opus-5-5).
+        let frontier = resolve(TaskRole::Frontier, Some(ProviderKind::Codex), None, &[]);
+        assert_eq!(frontier.resolved_provider, Some(ProviderKind::Antigravity));
+        assert_eq!(frontier.resolved_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(frontier.resolved_effort, Some(ReasoningEffort::High));
+        assert_eq!(frontier.fan_out_targets.len(), 2);
+        assert_eq!(
+            frontier.fan_out_targets[0].provider,
+            ProviderKind::Antigravity
+        );
+        assert_eq!(
+            frontier.fan_out_targets[0].model.as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(frontier.fan_out_targets[0].model_family, "google");
+        assert_eq!(
+            frontier.fan_out_targets[1].provider,
+            ProviderKind::ClaudeCode
+        );
+        assert_eq!(
+            frontier.fan_out_targets[1].model.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(frontier.fan_out_targets[1].model_family, "anthropic");
+
+        // Research, Writing, UI Design: all resolve to native gemini-4-neon (never claude-sonnet/haiku/orchestrator).
+        let research = resolve(
+            TaskRole::Research,
+            Some(ProviderKind::ClaudeCode),
+            None,
+            &[],
+        );
+        assert_eq!(research.resolved_provider, Some(ProviderKind::Antigravity));
+        assert_eq!(research.resolved_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(research.resolved_effort, Some(ReasoningEffort::High));
+
+        let writing = resolve(TaskRole::Writing, Some(ProviderKind::ClaudeCode), None, &[]);
+        assert_eq!(writing.resolved_provider, Some(ProviderKind::Antigravity));
+        assert_eq!(writing.resolved_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(writing.resolved_effort, Some(ReasoningEffort::Medium));
+
+        let ui = resolve(
+            TaskRole::UiDesign,
+            Some(ProviderKind::ClaudeCode),
+            None,
+            &[],
+        );
+        assert_eq!(ui.resolved_provider, Some(ProviderKind::Antigravity));
+        assert_eq!(ui.resolved_model.as_deref(), Some("gemini-4-neon"));
+
+        // Coding & Debug: rigorous GPT-6.2 Astra on Codex; Debug falls back to Gemini Neon before Claude.
+        let coding = resolve(TaskRole::Coding, Some(ProviderKind::ClaudeCode), None, &[]);
+        assert_eq!(coding.resolved_provider, Some(ProviderKind::Codex));
+        assert_eq!(coding.resolved_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(coding.resolved_effort, Some(ReasoningEffort::Medium));
+
+        let debug = resolve(TaskRole::Debug, Some(ProviderKind::ClaudeCode), None, &[]);
+        assert_eq!(debug.resolved_provider, Some(ProviderKind::Codex));
+        assert_eq!(debug.resolved_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(debug.resolved_effort, Some(ReasoningEffort::High));
+
+        // QA Verify: rigorous GPT when Claude/Gemini implemented; switches to Gemini Neon when Codex implemented.
+        let qa_after_claude = resolve(
+            TaskRole::QaVerify,
+            Some(ProviderKind::ClaudeCode),
+            Some("claude-opus-5-5"),
+            &[],
+        );
+        assert_eq!(qa_after_claude.resolved_provider, Some(ProviderKind::Codex));
+        assert_eq!(
+            qa_after_claude.resolved_model.as_deref(),
+            Some("gpt-6.2-astra")
+        );
+        assert_eq!(
+            qa_after_claude.verification_mode,
+            Some(QaVerificationMode::DistinctFamily)
+        );
+
+        let qa_after_codex = resolve(
+            TaskRole::QaVerify,
+            Some(ProviderKind::Codex),
+            Some("gpt-6.2-astra"),
+            &[],
+        );
+        assert_eq!(
+            qa_after_codex.resolved_provider,
+            Some(ProviderKind::Antigravity)
+        );
+        assert_eq!(
+            qa_after_codex.resolved_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            qa_after_codex.verification_mode,
+            Some(QaVerificationMode::DistinctFamily)
+        );
+
+        // Proofread: rigorous GPT when Gemini Neon authored the doc; switches to Gemini Neon when Codex authored it.
+        let proofread_after_neon = resolve(
+            TaskRole::Proofread,
+            Some(ProviderKind::Antigravity),
+            Some("gemini-4-neon"),
+            &[],
+        );
+        assert_eq!(
+            proofread_after_neon.resolved_provider,
+            Some(ProviderKind::Codex)
+        );
+        assert_eq!(
+            proofread_after_neon.resolved_model.as_deref(),
+            Some("gpt-6.2-astra")
+        );
+
+        let proofread_after_codex = resolve(
+            TaskRole::Proofread,
+            Some(ProviderKind::Codex),
+            Some("gpt-6.2-astra"),
+            &[],
+        );
+        assert_eq!(
+            proofread_after_codex.resolved_provider,
+            Some(ProviderKind::Antigravity)
+        );
+        assert_eq!(
+            proofread_after_codex.resolved_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        // Quick: cheap fast tier (`claude-haiku-4-5`, falling back to `gemini-4-hydrogen`).
+        let quick = resolve(TaskRole::Quick, Some(ProviderKind::Codex), None, &[]);
+        assert_eq!(quick.resolved_provider, Some(ProviderKind::ClaudeCode));
+        assert_eq!(quick.resolved_model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(quick.resolved_effort, Some(ReasoningEffort::Low));
+
+        let quick_fallback = resolve(
+            TaskRole::Quick,
+            Some(ProviderKind::Codex),
+            None,
+            &exhausted_claude,
+        );
+        assert_eq!(
+            quick_fallback.resolved_provider,
+            Some(ProviderKind::Antigravity)
+        );
+        assert_eq!(
+            quick_fallback.resolved_model.as_deref(),
+            Some("gemini-4-hydrogen")
+        );
+    }
+
+    #[test]
+    fn empty_preferred_providers_falls_back_to_role_defaults_and_presets_tune_model_tiers() {
+        let ready = vec![
+            make_ready(ProviderKind::ClaudeCode, true),
+            make_ready(ProviderKind::Codex, true),
+            make_ready(ProviderKind::Antigravity, true),
+        ];
+        let catalogs = vec![
+            make_catalog(
+                ProviderKind::ClaudeCode,
+                &["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5"],
+            ),
+            make_catalog(
+                ProviderKind::Codex,
+                &["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"],
+            ),
+            make_catalog(
+                ProviderKind::Antigravity,
+                &["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"],
+            ),
+        ];
+
+        // Custom rule returned to `__auto__` (`preferred_providers: []`) uses built-in role order,
+        // not raw readiness index 0 (`ClaudeCode`).
+        let mut auto_cleared = TaskRoutingPolicy::default_for_10_roles();
+        auto_cleared.preset = TaskRoutingPreset::Custom;
+        if let Some(w) = auto_cleared
+            .role_rules
+            .iter_mut()
+            .find(|r| r.role == TaskRole::Writing)
+        {
+            w.preferred_providers.clear();
+        }
+        let writing_auto = resolve_task_route_with_policy(
+            &auto_cleared,
+            &RoutingResolutionInput {
+                prompt: "",
+                explicit_role: Some(TaskRole::Writing),
+                workspace_cwd: None,
+                explicit_provider: None,
+                explicit_model: None,
+                explicit_effort: None,
+                explicit_mode: None,
+                parent_provider: Some(ProviderKind::ClaudeCode),
+                parent_model: None,
+                parent_slot_id: None,
+                readiness: &ready,
+                catalogs: &catalogs,
+                quotas: &[],
+                account_slots: &[],
+            },
+        );
+        assert_eq!(
+            writing_auto.resolved_provider,
+            Some(ProviderKind::Antigravity)
+        );
+        assert_eq!(
+            writing_auto.resolved_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        // CostSaver downgrades non-heavy model tiers (e.g. Writing -> gemini-4-carbon, Debug -> gpt-6.2-sol).
+        let mut cost_saver = TaskRoutingPolicy::default_for_10_roles();
+        cost_saver.preset = TaskRoutingPreset::CostSaver;
+        let cheap_writing = resolve_task_route_with_policy(
+            &cost_saver,
+            &RoutingResolutionInput {
+                prompt: "",
+                explicit_role: Some(TaskRole::Writing),
+                workspace_cwd: None,
+                explicit_provider: None,
+                explicit_model: None,
+                explicit_effort: None,
+                explicit_mode: None,
+                parent_provider: None,
+                parent_model: None,
+                parent_slot_id: None,
+                readiness: &ready,
+                catalogs: &catalogs,
+                quotas: &[],
+                account_slots: &[],
+            },
+        );
+        assert_eq!(
+            cheap_writing.resolved_model.as_deref(),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(cheap_writing.resolved_effort, Some(ReasoningEffort::Low));
+
+        let cheap_debug = resolve_task_route_with_policy(
+            &cost_saver,
+            &RoutingResolutionInput {
+                prompt: "",
+                explicit_role: Some(TaskRole::Debug),
+                workspace_cwd: None,
+                explicit_provider: None,
+                explicit_model: None,
+                explicit_effort: None,
+                explicit_mode: None,
+                parent_provider: None,
+                parent_model: None,
+                parent_slot_id: None,
+                readiness: &ready,
+                catalogs: &catalogs,
+                quotas: &[],
+                account_slots: &[],
+            },
+        );
+        assert_eq!(cheap_debug.resolved_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(cheap_debug.resolved_effort, Some(ReasoningEffort::Medium));
+    }
+
+    #[test]
+    fn frontier_classifier_catches_hard_breakthrough_prompts_bilingually() {
+        for prompt in [
+            "这个超难场景一直卡壳突破不了，帮我想一个另辟蹊径的攻坚方案",
+            "We are deeply stuck on a hard problem and need a novel approach for a breakthrough",
+        ] {
+            let (role, conf) = classify_task_intent(prompt);
+            assert_eq!(
+                role,
+                TaskRole::Frontier,
+                "prompt `{prompt}` should route to frontier"
+            );
+            assert!(conf >= 0.70);
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_policy_migrates_non_custom_defaults_and_preserves_custom_overrides() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_task_routing_v1_mig_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Legacy v1 QualityFirst policy (non-custom) with old Writing->ClaudeCode, a disabled
+        // canonical rule, a custom role, and a project pin -> canonical rules upgrade to v2 while
+        // preserving preset, disabled toggle, custom role, and project pin.
+        let v1_non_custom = serde_json::json!({
+            "policy": {
+                "version": 1,
+                "enabled": true,
+                "preset": "quality_first",
+                "role_rules": [
+                    {
+                        "role": "writing",
+                        "enabled": false,
+                        "preferred_providers": ["claude_code", "antigravity", "codex"],
+                        "preferred_models": [],
+                        "effort": "low",
+                        "mode": "accept_edits",
+                        "prefer_distinct_family": false,
+                        "fan_out": 1,
+                        "fallback_to_parent": true
+                    },
+                    {
+                        "role": "perf_audit",
+                        "enabled": true,
+                        "preferred_providers": ["codex"],
+                        "preferred_models": [],
+                        "effort": "high",
+                        "mode": "plan",
+                        "prefer_distinct_family": false,
+                        "fan_out": 1,
+                        "fallback_to_parent": true
+                    }
+                ],
+                "project_pins": [
+                    {
+                        "workspace_cwd": "/w/pinned",
+                        "role": "coding",
+                        "provider": "claude_code",
+                        "strictness": "soft_pin"
+                    }
+                ]
+            }
+        });
+        std::fs::write(
+            dir.join(TASK_ROUTING_CONFIG_FILE),
+            serde_json::to_string_pretty(&v1_non_custom).expect("json"),
+        )
+        .expect("write v1");
+
+        let mgr = TaskRouterManager::open(&dir);
+        let migrated = mgr.get_policy().await;
+        assert_eq!(migrated.version, CURRENT_TASK_ROUTING_POLICY_VERSION);
+        assert_eq!(migrated.preset, TaskRoutingPreset::QualityFirst);
+        assert_eq!(migrated.project_pins.len(), 1);
+        let writing = migrated
+            .role_rules
+            .iter()
+            .find(|r| r.role == TaskRole::Writing)
+            .expect("writing rule");
+        assert_eq!(writing.preferred_providers[0], ProviderKind::Antigravity);
+        assert_eq!(writing.effort, Some(ReasoningEffort::Medium));
+        assert!(
+            !writing.enabled,
+            "disabled toggle must survive v1->v2 migration"
+        );
+        assert!(
+            migrated
+                .role_rules
+                .iter()
+                .any(|r| r.role == TaskRole::Custom("perf_audit".into())),
+            "custom role must survive v1->v2 migration"
+        );
+
+        // 2. Legacy v1 Custom policy -> user's explicit canonical provider override is preserved!
+        let v1_custom = serde_json::json!({
+            "policy": {
+                "version": 1,
+                "enabled": true,
+                "preset": "custom",
+                "role_rules": [
+                    {
+                        "role": "writing",
+                        "enabled": true,
+                        "preferred_providers": ["codex"],
+                        "preferred_models": [],
+                        "effort": "low",
+                        "mode": "accept_edits",
+                        "prefer_distinct_family": false,
+                        "fan_out": 1,
+                        "fallback_to_parent": true
+                    }
+                ],
+                "project_pins": []
+            }
+        });
+        std::fs::write(
+            dir.join(TASK_ROUTING_CONFIG_FILE),
+            serde_json::to_string_pretty(&v1_custom).expect("json"),
+        )
+        .expect("write v1 custom");
+
+        let mgr_custom = TaskRouterManager::open(&dir);
+        let preserved = mgr_custom.get_policy().await;
+        assert_eq!(preserved.version, CURRENT_TASK_ROUTING_POLICY_VERSION);
+        assert_eq!(preserved.preset, TaskRoutingPreset::Custom);
+        let custom_writing = preserved
+            .role_rules
+            .iter()
+            .find(|r| r.role == TaskRole::Writing)
+            .expect("custom writing rule");
+        assert_eq!(
+            custom_writing.preferred_providers,
+            vec![ProviderKind::Codex]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,14 +36,16 @@ import {
   resolveConnectionStateResource
 } from '../shell/TopBarDisplayModel';
 import {
-  OrbitHeaderIconButton,
+  OrbitBottomScrollSettler,
   OrbitHostStatusDot,
   OrbitIcon,
+  OrbitJumpToBottomButton,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
   OrbitMenuSectionHeader,
   OrbitSpinner,
   dismissHarmonyKeyboard,
+  isScrollerTrulyAtBottom,
   isUserInitiatedScrollSource,
   resolveHostStatusColor,
   resolveSelectedHost
@@ -124,13 +126,57 @@ export struct StreamStage {
   private initialBottomScrollPending: boolean = true;
   private initialBottomTimerId: number = -1;
   private resizeTimerId: number = -1;
+  private isAlive: boolean = false;
+  private bottomJumpExpectedKey: string = '';
+  private readonly bottomSettler: OrbitBottomScrollSettler = new OrbitBottomScrollSettler({
+    getUIContext: (): UIContext | null => {
+      try {
+        return this.getUIContext();
+      } catch (_err) {
+        return null;
+      }
+    },
+    getScroller: (): Scroller => this.listScroller,
+    getTargetIndex: (): number => {
+      const count = this.store.stageRowsDataSource.totalCount();
+      return count > 0 ? count : -1;
+    },
+    isStillValid: (): boolean => {
+      return (
+        this.isAlive &&
+        this.activeSessionListKey === this.bottomJumpExpectedKey &&
+        !this.hasUserScrolledUp &&
+        !this.isUserDraggingUpward &&
+        !this.isApplyingOlderAnchor &&
+        !this.pendingOlderRestoreActive &&
+        this.store.stageRowsDataSource.totalCount() > 0
+      );
+    },
+    onSettled: (atBottom: boolean): void => {
+      if (!this.isAlive || this.activeSessionListKey !== this.bottomJumpExpectedKey) {
+        return;
+      }
+      if (this.hasUserScrolledUp) {
+        this.atBottomEdge = false;
+      } else {
+        this.atBottomEdge = atBottom;
+        if (atBottom) {
+          this.lastVisibleIndex = this.lastListItemIndex();
+        }
+      }
+      this.syncJumpToLatestVisibility();
+    }
+  });
 
   aboutToAppear(): void {
+    this.isAlive = true;
     this.syncWaveShimmer();
     this.syncActiveTurnKeyToSession();
   }
 
   aboutToDisappear(): void {
+    this.isAlive = false;
+    this.bottomSettler.cancel();
     this.isWaveRowAttached = false;
     this.stopWaveShimmer();
     this.projectMenuOpen = false;
@@ -226,7 +272,7 @@ export struct StreamStage {
 
   private syncJumpToLatestVisibility(): void {
     const rowCount = this.store.stageRows.length;
-    const nextShow = rowCount > 0 && (
+    const nextShow = rowCount > 0 && !this.bottomSettler.isActive() && (
       this.lastVisibleIndex < this.lastRealRowListIndex() || !this.atBottomEdge
     );
     if (this.showJumpToLatestBtn !== nextShow) {
@@ -235,11 +281,11 @@ export struct StreamStage {
   }
 
   private isListAtBottomSafely(): boolean {
-    try {
-      return this.listScroller.isAtEnd();
-    } catch (_err) {
-      return false;
+    const count = this.store.stageRowsDataSource.totalCount();
+    if (count === 0) {
+      return true;
     }
+    return isScrollerTrulyAtBottom(this.listScroller, count);
   }
 
   private isAtReservedLoadOlderBand(): boolean {
@@ -489,12 +535,12 @@ export struct StreamStage {
 
   private lastRealRowListIndex(): number {
     // `LazyForEach` over `stageRowsDataSource` starts directly at List index 0 (no static header ListItem).
-    return Math.max(0, this.store.stageRows.length - 1);
+    return Math.max(0, this.store.stageRowsDataSource.totalCount() - 1);
   }
 
   private lastListItemIndex(): number {
     // Trailing ActivityWave + resting bottom cushion ListItem sits directly after all stage rows.
-    return this.store.stageRows.length;
+    return this.store.stageRowsDataSource.totalCount();
   }
 
   private initialListBottomIndex(): number {
@@ -515,46 +561,35 @@ export struct StreamStage {
     return OrbitTokens.SPACE_SECTION;
   }
 
-  private scrollToBottomSafely(animated: boolean = false): void {
-    const totalRows = this.store.stageRows.length;
+  private scrollToBottomSafely(animated: boolean = false, explicitUserJump: boolean = false): void {
+    const totalRows = this.store.stageRowsDataSource.totalCount();
     if (totalRows === 0) {
+      this.bottomSettler.cancel();
       return;
     }
-    const lastIdx = this.lastListItemIndex();
+    const lastIdx = totalRows;
+    if (explicitUserJump) {
+      this.hasUserScrolledUp = false;
+      this.isUserDraggingUpward = false;
+    }
     this.atBottomEdge = true;
     this.lastVisibleIndex = lastIdx;
     this.syncJumpToLatestVisibility();
-    try {
-      this.listScroller.scrollToIndex(lastIdx, animated, ScrollAlign.END);
-    } catch (_err) {
-      // Fallback handled by scrollEdge below.
-    }
-    if (!animated) {
-      const expectedKey = this.activeSessionListKey;
-      const snapToEdge = (): void => {
-        if (
-          this.activeSessionListKey !== expectedKey ||
-          this.hasUserScrolledUp ||
-          !this.atBottomEdge ||
-          this.store.stageRows.length === 0
-        ) {
-          return;
-        }
+    if (animated) {
+      this.bottomSettler.cancel();
+      try {
+        this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
+      } catch (_err) {
         try {
           this.listScroller.scrollEdge(Edge.Bottom);
-        } catch (_err) {
+        } catch (_edgeErr) {
           // Ignore if scroller detached during unmount.
         }
-        this.lastVisibleIndex = this.lastListItemIndex();
-        this.atBottomEdge = true;
-        this.syncJumpToLatestVisibility();
-      };
-      try {
-        this.getUIContext().postFrameCallback(new OlderAnchorFrameCallback(snapToEdge));
-      } catch (_err) {
-        snapToEdge();
       }
+      return;
     }
+    this.bottomJumpExpectedKey = this.activeSessionListKey;
+    this.bottomSettler.start(explicitUserJump);
   }
 
   private scheduleInitialScrollToBottom(): void {
@@ -562,23 +597,11 @@ export struct StreamStage {
       clearTimeout(this.initialBottomTimerId);
       this.initialBottomTimerId = -1;
     }
-    if (this.hasUserScrolledUp || this.store.stageRows.length === 0) {
+    if (this.hasUserScrolledUp || this.store.stageRowsDataSource.totalCount() === 0) {
       return;
     }
     this.initialBottomScrollPending = false;
-    this.scrollToBottomSafely(false);
-    const expectedKey = this.activeSessionListKey;
-    this.initialBottomTimerId = setTimeout(() => {
-      this.initialBottomTimerId = -1;
-      if (
-        this.activeSessionListKey === expectedKey &&
-        !this.hasUserScrolledUp &&
-        this.atBottomEdge &&
-        this.store.stageRows.length > 0
-      ) {
-        this.scrollToBottomSafely(false);
-      }
-    }, 90);
+    this.scrollToBottomSafely(false, true);
   }
 
   private bottomFeatherHeightVp(): number {
@@ -1025,6 +1048,7 @@ export struct StreamStage {
     ) {
       return;
     }
+    this.bottomSettler.cancel();
     if (!manualTap) {
       if (!this.olderLoadArmedByUserDrag || this.consecutiveNoProgressOlderLoads >= 2) {
         return;
@@ -1131,6 +1155,7 @@ export struct StreamStage {
 
   @Monitor('store.selectedAgentId', 'fleetStore.selectedHostId')
   onSelectedAgentChanged(_mon: IMonitor): void {
+    this.bottomSettler.cancel();
     if (this.initialBottomTimerId !== -1) {
       clearTimeout(this.initialBottomTimerId);
       this.initialBottomTimerId = -1;
@@ -1182,7 +1207,7 @@ export struct StreamStage {
     this.isUserDraggingUpward = false;
     this.olderLoadArmedByUserDrag = false;
     this.atBottomEdge = true;
-    this.scrollToBottomSafely(false);
+    this.scrollToBottomSafely(false, true);
   }
 
   private isHostOnline(host: HostCardDto): boolean {
@@ -1824,58 +1849,28 @@ export struct StreamStage {
   }
 
   /**
-   * Native HarmonyOS 7 floating scroll-to-latest button (`OrbitHeaderIconButton` + `ImmersiveMaterial`):
-   * - `40×40vp` (`OrbitTokens.HIT_COMPACT`) circular glass surface backed by `ImmersiveMaterial`
-   *   (with automatic graceful fallback to `ORBIT_COLOR.subtleSurface` + hairline border).
-   * - Renders `SymbolGlyph($r('sys.symbol.arrow_down'))`; zero badge dot. During active streaming,
-   *   a concentric `36vp` orbital ring overlays the inside edge with `HitTestMode.None`.
-   * - Full `48×48vp` invisible touch response region for effortless mobile tapping.
+   * High-legibility floating scroll-to-latest button (`OrbitJumpToBottomButton`):
+   * shared with `StageScopedRowsList` so both main stage and subagent/peer panels render an opaque
+   * elevated circle with crisp hairline rim, soft drop shadow, and high-contrast `iconPrimary` arrow.
    */
   @Builder
   private renderJumpToLatestButton(): void {
-    Stack({ alignContent: Alignment.Center }) {
-      OrbitHeaderIconButton({
-        symbol: $r('sys.symbol.arrow_down'),
-        iconSize: 18,
-        iconWeight: FontWeight.Normal,
-        iconColor: ORBIT_COLOR.fgMuted,
-        buttonSize: OrbitTokens.HIT_COMPACT,
-        accessibilityLabel: this.isGeneratingActive
-          ? $r('app.string.a11y_scroll_latest_streaming')
-          : $r('app.string.a11y_scroll_latest_message'),
-        triggerHaptic: true,
-        onAction: (): void => {
-          this.clearPendingOlderAnchor();
-          this.hasUserScrolledUp = false;
-          this.isUserDraggingUpward = false;
-          this.olderLoadArmedByUserDrag = false;
-          this.scrollToBottomSafely(false);
-        }
-      })
-        .responseRegion({
-          x: -OrbitTokens.SPACE_XS,
-          y: -OrbitTokens.SPACE_XS,
-          width: OrbitTokens.HIT_MIN,
-          height: OrbitTokens.HIT_MIN
-        })
-
-      if (this.isGeneratingActive) {
-        OrbitSpinner({
-          spinnerSize: 36,
-          strokeWidth: 1.8,
-          tone: 'muted',
-          ringOpacity: 0.75
-        })
-          .hitTestBehavior(HitTestMode.None)
-          .transition(
-            this.shellStore.reducedMotion
-              ? TransitionEffect.IDENTITY
-              : TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut })
-          )
+    OrbitJumpToBottomButton({
+      isGenerating: this.isGeneratingActive,
+      accessibilityLabel: this.isGeneratingActive
+        ? $r('app.string.a11y_scroll_latest_streaming')
+        : $r('app.string.a11y_scroll_latest_message'),
+      buttonSize: OrbitTokens.HIT_COMPACT,
+      triggerHaptic: true,
+      onAction: (): void => {
+        this.clearPendingOlderAnchor();
+        this.hasUserScrolledUp = false;
+        this.isUserDraggingUpward = false;
+        this.isUserDraggingList = false;
+        this.olderLoadArmedByUserDrag = false;
+        this.scrollToBottomSafely(false, true);
       }
-    }
-    .width(OrbitTokens.HIT_COMPACT)
-    .height(OrbitTokens.HIT_COMPACT)
+    })
   }
 
   private jumpToLatestTransition(): TransitionEffect {
@@ -2033,7 +2028,11 @@ export struct StreamStage {
                 (scrollOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): void => {
                   const isUserScroll = isUserInitiatedScrollSource(scrollSource);
                   this.isUserDraggingList = isUserScroll && scrollState === ScrollState.Scroll;
-                  if (isUserScroll && scrollOffset < -1) {
+                  if (
+                    isUserScroll &&
+                    scrollOffset < -1 &&
+                    (scrollState === ScrollState.Scroll || !this.bottomSettler.isActive())
+                  ) {
                     this.isUserDraggingUpward = true;
                   } else if (scrollOffset > 1) {
                     this.isUserDraggingUpward = false;
@@ -2061,15 +2060,23 @@ export struct StreamStage {
                       this.consecutiveNoProgressOlderLoads = 0;
                     }
                     if (scrollOffset < -2) {
-                      this.hasUserScrolledUp = true;
-                      if (this.atBottomEdge) {
-                        this.atBottomEdge = false;
-                        this.syncJumpToLatestVisibility();
-                      }
-                      // Arm older-history load ONLY during an active user upward drag (never idle / spring settle).
                       if (scrollState === ScrollState.Scroll) {
+                        // Active finger/scrollbar upward drag always cancels programmatic bottom settle.
+                        this.bottomSettler.cancel();
+                        this.hasUserScrolledUp = true;
+                        if (this.atBottomEdge) {
+                          this.atBottomEdge = false;
+                          this.syncJumpToLatestVisibility();
+                        }
+                        // Arm older-history load ONLY during an active user upward drag (never idle / spring settle).
                         this.olderLoadArmedByUserDrag = true;
                         this.maybeAutoLoadOlder(this.firstVisibleIndex);
+                      } else if (!this.bottomSettler.isActive()) {
+                        this.hasUserScrolledUp = true;
+                        if (this.atBottomEdge) {
+                          this.atBottomEdge = false;
+                          this.syncJumpToLatestVisibility();
+                        }
                       }
                     }
                     if (this.store.keyboardHeightVp > 0) {
@@ -2129,7 +2136,9 @@ export struct StreamStage {
                   this.store.stageRows.length > 0
                 ) {
                   if (endIndex < lastRowIdx) {
-                    this.atBottomEdge = false;
+                    if (!this.bottomSettler.isActive()) {
+                      this.atBottomEdge = false;
+                    }
                   } else if (!this.isUserDraggingUpward && this.isListAtBottomSafely()) {
                     this.atBottomEdge = true;
                     this.hasUserScrolledUp = false;

@@ -39,6 +39,7 @@ import {
   OrbitBottomScrollSettler,
   OrbitHostStatusDot,
   OrbitIcon,
+  OrbitInsetScrollBar,
   OrbitJumpToBottomButton,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
@@ -83,6 +84,7 @@ interface StageActivityWaveSummary {
 export struct StreamStage {
   @Param topHeaderInsetVp: number = 0;
   @Param bottomDockInsetVp: number = 0;
+  @Param scrollBarBottomInsetVp: number = 0;
   @Event onScrolledFromTopChange: (scrolled: boolean) => void = (_scrolled: boolean): void => {};
 
   @Local private showJumpToLatestBtn: boolean = false;
@@ -178,7 +180,7 @@ export struct StreamStage {
     this.isAlive = false;
     this.bottomSettler.cancel();
     this.isWaveRowAttached = false;
-    this.stopWaveShimmer();
+    this.stopWaveShimmer(false);
     this.projectMenuOpen = false;
     this.hostMenuOpen = false;
     this.execMenuOpen = false;
@@ -419,8 +421,16 @@ export struct StreamStage {
     this.syncWaveShimmer();
   }
 
-  private stopWaveShimmer(): void {
+  private stopWaveShimmer(allowFlush: boolean = true): void {
+    const wasActive = this.waveShimmerRunning || this.waveShimmerOpacity !== 0.95;
     this.waveShimmerRunning = false;
+    if (!wasActive) {
+      return;
+    }
+    if (!allowFlush) {
+      this.waveShimmerOpacity = 0.95;
+      return;
+    }
     try {
       const uiCtx: UIContext = this.getUIContext();
       try {
@@ -1916,7 +1926,7 @@ export struct StreamStage {
           })
           .onDisAppear((): void => {
             this.isWaveRowAttached = false;
-            this.stopWaveShimmer();
+            this.stopWaveShimmer(false);
           })
       }
       .width('100%')
@@ -2285,17 +2295,15 @@ export struct StreamStage {
           .zIndex(2)
         }
 
-        // Topmost native ScrollBar cleanly bounded above the floating Composer dock
-        ScrollBar({
+        // Topmost native ScrollBar strictly bounded below the floating Header and above the
+        // OmniComposer input card (still gliding cleanly in the right gutter past auxiliary
+        // shelves such as Plan Progress / Goal / Decision cards).
+        OrbitInsetScrollBar({
           scroller: this.listScroller,
-          direction: ScrollBarDirection.Vertical,
-          state: BarState.Auto
+          state: BarState.Auto,
+          topInsetVp: Math.max(0, this.topHeaderInsetVp) + OrbitTokens.SPACE_XS,
+          bottomInsetVp: Math.max(OrbitTokens.SPACE_XS, this.scrollBarBottomInsetVp)
         })
-          .height('100%')
-          .padding({
-            top: Math.max(0, this.topHeaderInsetVp),
-            bottom: this.bottomDockInsetVp
-          })
           .position({ right: 0, top: 0 })
           .zIndex(3)
       }

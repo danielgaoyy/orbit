@@ -89,7 +89,10 @@ import {
   resolveCompactActionLabel,
   resolveCompactActionLabelColor
 } from '../composer/ContextOccupancyPill';
-import { OmniComposer } from '../composer/OmniComposer';
+import {
+  OmniComposer,
+  resolveComposerOuterBottomPaddingVp
+} from '../composer/OmniComposer';
 
 const BRIEFING_RAIL_WIDTH_VP: number = 304;
 const DRAWER_OFFSCREEN_SHADOW_MARGIN_VP: number = 24;
@@ -141,6 +144,7 @@ export struct AdaptiveWorkspace {
   @Local private isDraggingSidebarWidth: boolean = false;
   @Local private isInNativeHoverMode: boolean = false;
   @Local private bottomDockHeightVp: number = 112;
+  @Local private composerCardHeightVp: number = 96;
   @Local private topBarRowHeightVp: number = OrbitTokens.TOP_BAR_HEIGHT;
   @Local private isStageScrolledFromTop: boolean = false;
   @Local private isTitleMenuOpen: boolean = false;
@@ -346,6 +350,19 @@ export struct AdaptiveWorkspace {
 
   private effectiveTopHeaderHeightVp(): number {
     return this.store.safeTopVp + Math.max(OrbitTokens.TOP_BAR_HEIGHT, this.topBarRowHeightVp);
+  }
+
+  private effectiveComposerBottomInsetVp(): number {
+    if (this.isInNativeHoverMode || !this.hasPairedHosts()) {
+      return 0;
+    }
+    return Math.max(
+      0,
+      this.composerCardHeightVp + resolveComposerOuterBottomPaddingVp(
+        this.store.keyboardHeightVp,
+        this.store.safeBottomVp
+      )
+    );
   }
 
   private topHeaderVeilTotalHeightVp(): number {
@@ -2235,6 +2252,7 @@ export struct AdaptiveWorkspace {
                       bottomDockInsetVp: this.isInNativeHoverMode
                         ? 0
                         : (this.hasPairedHosts() ? this.bottomDockHeightVp : 0),
+                      scrollBarBottomInsetVp: this.effectiveComposerBottomInsetVp(),
                       onScrolledFromTopChange: (scrolled: boolean): void => {
                         if (this.isStageScrolledFromTop !== scrolled) {
                           this.isStageScrolledFromTop = scrolled;
@@ -2263,7 +2281,14 @@ export struct AdaptiveWorkspace {
                   Column() {
                     PlanReviewCard()
                     StickyDecisionDock()
-                    OmniComposer()
+                    OmniComposer({
+                      onComposerCardHeightChange: (heightVp: number): void => {
+                        const nextH = Math.ceil(heightVp);
+                        if (nextH > 0 && Math.abs(nextH - this.composerCardHeightVp) >= 1) {
+                          this.composerCardHeightVp = nextH;
+                        }
+                      }
+                    })
                   }
                   .width('100%')
                   .alignItems(HorizontalAlign.Center)

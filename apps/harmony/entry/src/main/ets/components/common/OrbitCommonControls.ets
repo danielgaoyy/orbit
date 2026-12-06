@@ -676,6 +676,40 @@ export struct OrbitJumpToBottomButton {
   }
 }
 
+/**
+ * Vertically inset native `ScrollBar` without child thumb nodes.
+ *
+ * ArkUI's API 12+ default canvas-painted `ScrollBar` draws across its entire frame rect and
+ * ignores its own `.padding({ top, bottom })`. Wrapping it inside a padded, hit-test-transparent
+ * `Column` constrains the actual `ScrollBar` layout bounds strictly between `topInsetVp` and
+ * `bottomInsetVp` while keeping native HarmonyOS 7 drag/hover/auto-fade behavior intact.
+ */
+@ComponentV2
+export struct OrbitInsetScrollBar {
+  @Param @Require scroller: Scroller;
+  @Param state: BarState = BarState.Auto;
+  @Param topInsetVp: number = 0;
+  @Param bottomInsetVp: number = 0;
+
+  build() {
+    Column() {
+      ScrollBar({
+        scroller: this.scroller,
+        direction: ScrollBarDirection.Vertical,
+        state: this.state
+      })
+        .layoutWeight(1)
+    }
+    .height('100%')
+    .padding({
+      top: Math.max(0, this.topInsetVp),
+      bottom: Math.max(0, this.bottomInsetVp)
+    })
+    .alignItems(HorizontalAlign.End)
+    .hitTestBehavior(HitTestMode.Transparent)
+  }
+}
+
 export type OrbitSpinnerTone = 'muted' | 'secondary' | 'primary' | 'onAccent' | 'warning';
 
 interface OrbitSpinnerVisuals {
@@ -772,7 +806,15 @@ export struct OrbitSpinner {
     return Math.max(1.4, Math.round(this.spinnerSize * 0.115 * 10) / 10);
   }
 
-  private stopMotion(): void {
+  private stopMotion(allowFlush: boolean = true): void {
+    if (this.spinAngle === 0 && this.pulseOpacity === 1) {
+      return;
+    }
+    if (!allowFlush) {
+      this.spinAngle = 0;
+      this.pulseOpacity = 1;
+      return;
+    }
     try {
       const uiCtx: UIContext = this.getUIContext();
       flushUiUpdatesSafely();
@@ -845,12 +887,12 @@ export struct OrbitSpinner {
 
   aboutToRecycle(): void {
     this.isAttached = false;
-    this.stopMotion();
+    this.stopMotion(false);
   }
 
   aboutToDisappear(): void {
     this.isAttached = false;
-    this.stopMotion();
+    this.stopMotion(false);
   }
 
   build() {
@@ -874,7 +916,7 @@ export struct OrbitSpinner {
           })
           .onDisAppear((): void => {
             this.isAttached = false;
-            this.stopMotion();
+            this.stopMotion(false);
           })
           .accessibilityLevel('no')
           .hitTestBehavior(HitTestMode.None)
@@ -906,7 +948,7 @@ export struct OrbitSpinner {
         })
         .onDisAppear((): void => {
           this.isAttached = false;
-          this.stopMotion();
+          this.stopMotion(false);
         })
         .accessibilityLevel('no')
         .hitTestBehavior(HitTestMode.None)

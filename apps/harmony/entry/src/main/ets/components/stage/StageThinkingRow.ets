@@ -73,12 +73,12 @@ export struct StageThinkingRow {
 
   aboutToRecycle(): void {
     this.isRowAttached = false;
-    this.stopPulseAnimation();
+    this.stopPulseAnimation(false);
   }
 
   aboutToDisappear(): void {
     this.isRowAttached = false;
-    this.stopPulseAnimation();
+    this.stopPulseAnimation(false);
   }
 
   @Monitor('item.isActiveThinking', 'isGroupActive', 'shellStore.reducedMotion')
@@ -86,8 +86,16 @@ export struct StageThinkingRow {
     this.syncPulseAnimation();
   }
 
-  private stopPulseAnimation(): void {
+  private stopPulseAnimation(allowFlush: boolean = true): void {
+    const wasActive = this.pulseRunning || this.pulseOpacity !== 1.0;
     this.pulseRunning = false;
+    if (!wasActive) {
+      return;
+    }
+    if (!allowFlush) {
+      this.pulseOpacity = 1.0;
+      return;
+    }
     try {
       const uiCtx: UIContext = this.getUIContext();
       flushThinkingUiUpdatesSafely();
@@ -310,7 +318,7 @@ export struct StageThinkingRow {
       })
       .onDisAppear((): void => {
         this.isRowAttached = false;
-        this.stopPulseAnimation();
+        this.stopPulseAnimation(false);
       })
     }
   }

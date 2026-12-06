@@ -40,7 +40,7 @@ export struct OrbitSubagentAvatar {
   aboutToRecycle(): void {
     this.isMounted = false;
     this.isVisible = false;
-    this.stopBreathAnimation();
+    this.stopBreathAnimation(false);
   }
 
   aboutToReuse(): void {
@@ -52,7 +52,7 @@ export struct OrbitSubagentAvatar {
   aboutToDisappear(): void {
     this.isMounted = false;
     this.isVisible = false;
-    this.stopBreathAnimation();
+    this.stopBreathAnimation(false);
   }
 
   @Monitor('status', 'shellStore.reducedMotion')
@@ -101,11 +101,15 @@ export struct OrbitSubagentAvatar {
     }
   }
 
-  private stopBreathAnimation(): void {
+  private stopBreathAnimation(allowFlush: boolean = true): void {
     if (!this.isAnimating && !this.breathOn) {
       return;
     }
     this.isAnimating = false;
+    if (!allowFlush) {
+      this.breathOn = false;
+      return;
+    }
     try {
       this.getUIContext().animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         this.breathOn = false;

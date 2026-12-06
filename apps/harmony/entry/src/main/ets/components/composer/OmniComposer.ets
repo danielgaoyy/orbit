@@ -108,8 +108,19 @@ interface PlanShelfSummary {
   allCompleted: boolean;
 }
 
+export function resolveComposerOuterBottomPaddingVp(
+  keyboardHeightVp: number,
+  safeBottomVp: number
+): number {
+  return keyboardHeightVp > 0
+    ? OrbitTokens.SPACE_SM
+    : Math.max(OrbitTokens.SPACE_SM, safeBottomVp);
+}
+
 @ComponentV2
 export struct OmniComposer {
+  @Event onComposerCardHeightChange: (heightVp: number) => void = (_heightVp: number): void => {};
+
   @Local dismissedTriggerToken: string = '';
   @Local planShelfExpanded: boolean = false;
   @Local caretOffset: number = 0;
@@ -2435,6 +2446,12 @@ export struct OmniComposer {
       .padding({ top: OrbitTokens.SPACE_SM })
       .borderRadius(OrbitTokens.RADIUS_XL)
       .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
+      .onAreaChange((_oldArea: Area, newArea: Area): void => {
+        const h = Number(newArea.height);
+        if (Number.isFinite(h) && h > 0) {
+          this.onComposerCardHeightChange(h);
+        }
+      })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Center)
@@ -2443,9 +2460,7 @@ export struct OmniComposer {
       left: OrbitTokens.SPACE_LG,
       right: OrbitTokens.SPACE_LG,
       top: OrbitTokens.SPACE_SM,
-      bottom: this.store.keyboardHeightVp > 0
-        ? OrbitTokens.SPACE_SM
-        : Math.max(OrbitTokens.SPACE_SM, this.store.safeBottomVp)
+      bottom: resolveComposerOuterBottomPaddingVp(this.store.keyboardHeightVp, this.store.safeBottomVp)
     })
   }
 }

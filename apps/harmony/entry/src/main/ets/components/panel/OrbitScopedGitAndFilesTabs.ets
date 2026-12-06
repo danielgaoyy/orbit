@@ -59,6 +59,7 @@ import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitDisclosureChevron,
   OrbitIcon,
+  OrbitInsetScrollBar,
   OrbitSpinner,
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource
@@ -1002,18 +1003,14 @@ export struct OrbitScopedGitTabView {
         }
       })
 
-      ScrollBar({
+      OrbitInsetScrollBar({
         scroller: this.diffVScroller,
-        direction: ScrollBarDirection.Vertical,
-        state: BarState.Auto
+        state: BarState.Auto,
+        topInsetVp: OrbitTokens.SPACE_XS,
+        bottomInsetVp: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_MD
+          : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
       })
-        .height('100%')
-        .padding({
-          top: OrbitTokens.SPACE_XS,
-          bottom: this.store.keyboardHeightVp > 0
-            ? OrbitTokens.SPACE_MD
-            : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-        })
         .position({ right: 0, top: 0 })
         .zIndex(2)
     }
@@ -3871,16 +3868,12 @@ export struct OrbitScopedFileViewerTabView {
             }
           })
 
-          ScrollBar({
+          OrbitInsetScrollBar({
             scroller: this.codeScroller,
-            direction: ScrollBarDirection.Vertical,
-            state: BarState.Auto
+            state: BarState.Auto,
+            topInsetVp: OrbitTokens.SPACE_SM,
+            bottomInsetVp: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
           })
-            .height('100%')
-            .padding({
-              top: OrbitTokens.SPACE_SM,
-              bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-            })
             .position({ right: 0, top: 0 })
             .zIndex(2)
         }

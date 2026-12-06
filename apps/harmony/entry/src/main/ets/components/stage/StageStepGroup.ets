@@ -200,12 +200,12 @@ export struct StageStepGroup {
 
   aboutToRecycle(): void {
     this.isHeaderAttached = false;
-    this.stopShimmerAnimation();
+    this.stopShimmerAnimation(false);
   }
 
   aboutToDisappear(): void {
     this.isHeaderAttached = false;
-    this.stopShimmerAnimation();
+    this.stopShimmerAnimation(false);
   }
 
   @Monitor('isActive', 'shellStore.reducedMotion')
@@ -213,8 +213,18 @@ export struct StageStepGroup {
     this.syncShimmerAnimation();
   }
 
-  private stopShimmerAnimation(): void {
+  private stopShimmerAnimation(allowFlush: boolean = true): void {
+    const wasActive = this.shimmerRunning || this.shimmerOpacity !== 1.0;
     this.shimmerRunning = false;
+    if (!wasActive) {
+      return;
+    }
+    if (!allowFlush) {
+      // Never call `flushUIUpdates()` / `animateTo()` during teardown (`~CustomNodeBase` / recycle),
+      // as re-entrant `PipelineContext::FlushUITasks()` triggers `__cxa_pure_virtual` SIGABRT.
+      this.shimmerOpacity = 1.0;
+      return;
+    }
     try {
       const uiCtx: UIContext = this.getUIContext();
       flushStepUiUpdatesSafely();
@@ -591,7 +601,7 @@ export struct StageStepGroup {
           })
           .onDisAppear((): void => {
             this.isHeaderAttached = false;
-            this.stopShimmerAnimation();
+            this.stopShimmerAnimation(false);
           })
         }
 
